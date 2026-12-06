@@ -1,14 +1,14 @@
 # PTC 四范式与返回字段速查
 
-> 依据：2026-12-06 当日实测画像，285 轮 run_code / 1110 次工具调用，平均每轮 2.89 个子调用
+> 依据：2026-12-06 实测画像，285 轮 run_code / 1110 次工具调用，平均每轮 2.89 个子调用
 > 痛点：40.4% 是 ≤1 个子调用的单壳，86.5% 集中在 ops_bash、读文件、dsh_find
-> 口径：口号约束力弱，给可照抄的范式才管用；每条都在同一个 run_code 里闭环
+> 现役版本在 `maid-agent-team-dsh/skills/tool-craft/SKILL.md`（放下目录即注册），本文保留同源说明
 
 ## 返回字段速查
 
 | 工具 | 取值 |
 |---|---|
-| dsh_find | `{ ok, count, lines }`，文本在 `lines` |
+| dsh_find | `{ ok, count, lines, files }`，文本在 lines，命中文件在 files |
 | ops_read_files | `data.items[i].items[j].text` |
 | ops_inspect_local_file | `data.items[j].text` |
 | ops_bash | `stdout.text` / `exitCode` / `kind` |
@@ -17,8 +17,10 @@
 ## 范式 A 搜筛读一轮闭环
 
 ```ts
-const hit = await tools.dsh_find({ path: "E:/Dev/DSH-Plugins", content: "关键词", literal: true, max: 5 })
-console.log(String(hit.lines ?? "").split("\n").slice(0, 5).join("\n"))
+const hit = await tools.dsh_find({ path: "<repo>", content: "关键词", literal: true, max: 8 })
+const files = (hit.files ?? []).map((f) => String(f.path ?? f)).slice(0, 3)
+const rd = await Promise.all(files.map((p) => tools.ops_read_files({ files: [{ path: p, limit: 40 }] })))
+console.log(JSON.stringify({ hits: hit.count, read: rd.length }))
 ```
 
 ## 范式 B 互不依赖的只读并发
@@ -49,5 +51,5 @@ console.log(rows.join("\n"))
 
 ## 即时纠偏（已落地在 guards）
 
-- 顶层 run_code 每轮落一行 `batch:n run_code subCalls=N` 到 dsh-guards.log，供算单壳率
-- 连续 3 轮 subCalls ≤ 1 时，结果尾部追加一行软提醒（只提醒不拦截）
+- 顶层 run_code 每轮落一行 `batch:n run_code subCalls=N` 到 dsh-guards.log
+- 连续 3 轮都是「刚好 1 个常规子调用」才追加软提醒；交互类与 0 子调用不计

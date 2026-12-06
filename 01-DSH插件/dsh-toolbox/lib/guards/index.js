@@ -100,7 +100,9 @@ const pendingHints = new WeakMap();
 const rootHintStash = new Map();
 // 2026-12-06(Neon V6 第3层): 单壳连发软提醒——按顶层 run_code 统计内层子调用数, 连续三轮都只有 ≤1 个就轻敲一次
 const rootSubCalls = new Map();
-let singleShellStreak = 0;
+const rootInteractive = new Map();
+// 2026-12-06(Neon V7): 连发计数按会话隔离, 免得开多窗/子代理串数
+const shellStreaks = new Map();
 
 const SEARCH_LEGIT_TOOLS = new Set(["dsh_find", "read", "read_file", "ops_read_file", "ops_read_files", "ops_inspect_local_file", "view_file", "read_image"]);
 const EVASION_WINDOW_MS = 90_000;
@@ -477,7 +479,13 @@ export function apply(ctx, config = {}) {
           const rootKey = String(exec?.rootCallId || exec?.callId || "");
           const ownHints = (() => { try { const h = pendingHints.get(exec) || []; pendingHints.delete(exec); return h; } catch { return []; } })();
           if (isInnerCall) {
-            if (rootKey) rootSubCalls.set(rootKey, (rootSubCalls.get(rootKey) || 0) + 1);
+            if (rootKey) {
+              rootSubCalls.set(rootKey, (rootSubCalls.get(rootKey) || 0) + 1);
+              if (rootSubCalls.size > 128) rootSubCalls.delete(rootSubCalls.keys().next().value);
+              // 交互阻塞类(问面板/计划模式)本就该单步跑, 命中即视为「不是碎步」
+              const innerTool = String(exec?.name || "");
+              if (innerTool === "maid_ask" || innerTool === "ask_user_question" || innerTool === "exit_plan_mode") rootInteractive.set(rootKey, 1);
+            }
             if (ownHints.length && rootKey) {
               const cur = rootHintStash.get(rootKey) || [];
               rootHintStash.set(rootKey, [...cur, ...ownHints].slice(-8));
@@ -510,11 +518,20 @@ export function apply(ctx, config = {}) {
           if (String(exec?.name || "") === "run_code") {
             // 2026-12-06(Neon V6 第4层): 每轮把子调用数落一行日志, 供后续算单壳率
             emit({ source: "batch:n", detail: "run_code subCalls=" + subCalls });
-            singleShellStreak = subCalls <= 1 ? singleShellStreak + 1 : 0;
-            if (singleShellStreak >= 3) {
-              singleShellStreak = 0;
-              blocks = [...blocks, { type: "text", text: "[批处理提醒] 已连续 3 轮 run_code 各仅 1 次子调用；关联的搜/读/验或并行只读步骤请合并进同一脚本" }];
+            const sessKey = String(exec?.agent?.id || exec?.sessionId || "default");
+            const sawInteractive = rootInteractive.get(rootKey) === 1;
+            if (rootKey) rootInteractive.delete(rootKey);
+            // 2026-12-06(Neon V7): 只对「刚好 1 个常规子调用」累计; 交互类与 0 子调用(纯计算)都不算碎步
+            if (sawInteractive || subCalls !== 1) shellStreaks.set(sessKey, 0);
+            else {
+              const n = (shellStreaks.get(sessKey) || 0) + 1;
+              shellStreaks.set(sessKey, n);
+              if (n >= 3) {
+                shellStreaks.set(sessKey, 0);
+                blocks = [...blocks, { type: "text", text: "[批处理提醒] 已连续 3 轮 run_code 各仅 1 次常规子调用；关联的搜/读/验或并行只读步骤请合并进同一脚本" }];
+              }
             }
+            if (shellStreaks.size > 64) shellStreaks.delete(shellStreaks.keys().next().value);
           }
           const changed = blocks !== base && blocks.length !== base.length ? true : blocks.some((b, i) => b !== base[i]);
           if (!changed) return downstream;
