@@ -27,5 +27,8 @@
   "peerDependencies": {
     "@deepseek-ai/cordis": "*",
     "@deepseek-ai/dsh-system-prompt": "*"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
   }
 }

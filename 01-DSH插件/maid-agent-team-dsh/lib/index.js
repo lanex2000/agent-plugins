@@ -18,6 +18,7 @@ import { join } from 'node:path';
 import { SOLO_HEAD } from './core/text-blocks.js';
 import { makeLogger, makeCallLogger } from './core/log.js';
 import { touchedPath } from './core/call-gate.js';
+import { registerAskCard } from './modules/ask-card.js';
 import { defineTool } from './core/define-tool.js';
 import { checkReadiness } from './core/readiness.js';
 
@@ -413,6 +414,11 @@ export async function apply(ctx, config = {}) {
   } catch (e) { LOGGER.warn('Review 工具注册失败：' + String((e && e.message) || e)); }
 
   await registerToolFace(ctx, { LOGGER, DATA_ROOT, config });
+  // 2026-12-06: 借宿主 actionCards 出「多题提问卡」——GUI 真弹窗、无 120 秒超时
+  try {
+    const offAskCard = registerAskCard(ctx, { LOGGER });
+    if (offAskCard) LOGGER.info('提问卡已注册：maid_ask_panel');
+  } catch (e) { LOGGER.warn('提问卡挂载失败：' + String((e && e.message) || e)); }
   await _flow.apply(ctx);
 
   LOGGER.info('载入完成：组件 ' + COMPONENT_NAMES.length + ' 件｜辅助 ' + AUXILIARY_MODULES.length + ' 件｜模式 ' + divisionMode + '｜技能 ' + soloSkills + ' 件｜审计=' + RECORDER.file);
