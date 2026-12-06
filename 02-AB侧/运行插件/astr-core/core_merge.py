@@ -223,9 +223,13 @@ class MsgMerge:
                 st = None
             if st is None:
                 st = {"ver": 0, "dead": False, "first": time.monotonic(),
-                      "last": time.monotonic(), "texts": []}
+                      "last": time.monotonic(), "texts": [], "ev": None}
                 self._st[key] = st
             st["ver"] += 1
+            # 2026-12-06(Neon P1-1): 新消息到达立刻唤醒等待中的合并协程, 不再靠 tick 轮询
+            _ev = st.get("ev")
+            if _ev is not None and not _ev.is_set():
+                _ev.set()
             my = st["ver"]
             st["last"] = time.monotonic()
             st["texts"].append(text)
@@ -237,7 +241,17 @@ class MsgMerge:
             tick = max(0.05, float(self._cfg["tick"]))
 
             while True:
-                await asyncio.sleep(tick)
+                # 2026-12-06(Neon P1-1): 事件唤醒, 新消息 set 后立即复核; 超时兜底用 tick
+                _ev = st.get("ev")
+                if _ev is None:
+                    _ev = asyncio.Event()
+                    st["ev"] = _ev
+                try:
+                    await asyncio.wait_for(_ev.wait(), timeout=tick)
+                except asyncio.TimeoutError:
+                    pass
+                else:
+                    _ev.clear()
                 if st.get("dead") or st.get("ver") != my:
                     event.stop_event()
                     return
