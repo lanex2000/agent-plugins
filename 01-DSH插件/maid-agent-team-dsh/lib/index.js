@@ -417,7 +417,7 @@ export async function apply(ctx, config = {}) {
   // 2026-12-06: 借宿主 actionCards 出「多题提问卡」——GUI 真弹窗、无 120 秒超时
   try {
     const offAskCard = registerAskCard(ctx, { LOGGER });
-    if (offAskCard) LOGGER.info('提问卡已注册：maid_ask_panel');
+    if (offAskCard) LOGGER.info('提问卡已注册：maid_ask（GUI 弹窗）');
   } catch (e) { LOGGER.warn('提问卡挂载失败：' + String((e && e.message) || e)); }
   await _flow.apply(ctx);
 

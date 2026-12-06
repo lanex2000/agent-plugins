@@ -7,7 +7,8 @@
  */
 import { z } from "zod";
 
-export const ASK_CARD_ACTION = "maid_ask_panel";
+// 2026-12-06(大人令): 两个提问入口融合成一个名字——卡片 action 与技能同名 maid_ask
+export const ASK_CARD_ACTION = "maid_ask";
 
 const QuestionSchema = z.object({
   id: z.string().min(1),
@@ -29,7 +30,7 @@ export function registerAskCard(ctx, deps = {}) {
   try {
     return svc.register({
       action: ASK_CARD_ACTION,
-      skill: "maid-ask-panel",
+      skill: "maid-ask",
       invitation: "需要大人拍板时用这张卡：一次列出全部问题，无 120 秒超时",
       details: DetailsSchema,
       verbs: { submit: { writes: true }, dismiss: {} },
