@@ -263,6 +263,12 @@ class MsgMerge:
                     await asyncio.wait_for(_ev.wait(), timeout=wait_s)
                 except asyncio.TimeoutError:
                     pass
+                # 2026-12-06(Neon V9): 醒来先复核 dead/ver 并刷新 now——
+                # 用睡前的 now 判 break 会永远不成立, 白绕一圈; 被顶掉时也要及时 stop_event
+                if st.get("dead") or st.get("ver") != my:
+                    event.stop_event()
+                    return
+                now = time.monotonic()
                 if ((now - st["first"] >= win_min and now - st["last"] >= quiet)
                         or (now - st["first"] >= win_max)):
                     break

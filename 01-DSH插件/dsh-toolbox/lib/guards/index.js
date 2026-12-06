@@ -92,7 +92,8 @@ function collectReadPaths(args) {
   const out = [];
   if (args && typeof args.path === "string" && args.path) out.push(args.path);
   if (args && Array.isArray(args.files)) for (const f of args.files) if (f && typeof f.path === "string" && f.path) out.push(f.path);
-  return out;
+  // 2026-12-06(Neon V9): 单次调用里同一文件传多个行段只算 1 次, 否则会误报重复读
+  return [...new Set(out)];
 }
 const rootSubCalls = new Map();
 const rootInteractive = new Map();
