@@ -98,6 +98,9 @@ function parseAskApproval(raw) {
 const pendingHints = new WeakMap();
 // 2026-12-06(Neon V5): PTC 内层子调用的提示按 rootCallId 攒着, 到顶层出口再交付(内层不进模型上下文)
 const rootHintStash = new Map();
+// 2026-12-06(Neon V6 第3层): 单壳连发软提醒——按顶层 run_code 统计内层子调用数, 连续三轮都只有 ≤1 个就轻敲一次
+const rootSubCalls = new Map();
+let singleShellStreak = 0;
 
 const SEARCH_LEGIT_TOOLS = new Set(["dsh_find", "read", "read_file", "ops_read_file", "ops_read_files", "ops_inspect_local_file", "view_file", "read_image"]);
 const EVASION_WINDOW_MS = 90_000;
@@ -429,14 +432,6 @@ export function apply(ctx, config = {}) {
     } else if (normExec._tool === 'ask_user_question' && !savedPartial) {
       gateGuard.markAskApproved?.(sid);
     }
-    if (savedPartial) {
-      emit({ source: "ask-partial", detail: "SAVED on-return file=" + savedPartial.file + " answered=" + savedPartial.answeredCount });
-      if (res && typeof res === "object" && !Array.isArray(res)) {
-        res = { ...res, askPartialPath: savedPartial.file, askPartialHint: savedPartial.hint };
-      } else if (typeof res === "string") {
-        res = res + "\n" + savedPartial.hint;
-      }
-    }
 
     // 2026-12-06(Neon V3): 宿主标准信封 {isError,value,content} 一律原样返回——
     // 克隆会打断宿主 canonicalResults 引用, 改出来的 content 也会被 normalizeDispatchResult 洗掉;
@@ -447,6 +442,16 @@ export function apply(ctx, config = {}) {
         if (hints.length) pendingHints.set(exec, hints);
       } catch { /* 可吞:登记失败只影响提示交付, 不挡结果 */ }
       return res;
+    }
+
+    // 2026-12-06(Neon V6): 非信封形态才附 askPartial——顺序挪到信封判断之后, 免得提前克隆宿主引用
+    if (savedPartial) {
+      emit({ source: "ask-partial", detail: "SAVED on-return file=" + savedPartial.file + " answered=" + savedPartial.answeredCount });
+      if (res && typeof res === "object" && !Array.isArray(res)) {
+        res = { ...res, askPartialPath: savedPartial.file, askPartialHint: savedPartial.hint };
+      } else if (typeof res === "string") {
+        res = res + "\n" + savedPartial.hint;
+      }
     }
 
     // 2026-12-06(Neon V4): 截断只留 tools/post-execute 一条活路——这里再调一次 guardResult
@@ -472,6 +477,7 @@ export function apply(ctx, config = {}) {
           const rootKey = String(exec?.rootCallId || exec?.callId || "");
           const ownHints = (() => { try { const h = pendingHints.get(exec) || []; pendingHints.delete(exec); return h; } catch { return []; } })();
           if (isInnerCall) {
+            if (rootKey) rootSubCalls.set(rootKey, (rootSubCalls.get(rootKey) || 0) + 1);
             if (ownHints.length && rootKey) {
               const cur = rootHintStash.get(rootKey) || [];
               rootHintStash.set(rootKey, [...cur, ...ownHints].slice(-8));
@@ -497,6 +503,18 @@ export function apply(ctx, config = {}) {
           if (hints.length) {
             // additionalContexts 要 UserMessage[], 裸字符串会违契约; 直接并入 content 更稳
             blocks = [...blocks, { type: "text", text: hints.join("\n") }];
+          }
+          // 2026-12-06(Neon V6 第3层): 只提醒不拦截, 连续三轮单壳才敲一次
+          const subCalls = rootKey ? (rootSubCalls.get(rootKey) || 0) : 0;
+          if (rootKey) rootSubCalls.delete(rootKey);
+          if (String(exec?.name || "") === "run_code") {
+            // 2026-12-06(Neon V6 第4层): 每轮把子调用数落一行日志, 供后续算单壳率
+            emit({ source: "batch:n", detail: "run_code subCalls=" + subCalls });
+            singleShellStreak = subCalls <= 1 ? singleShellStreak + 1 : 0;
+            if (singleShellStreak >= 3) {
+              singleShellStreak = 0;
+              blocks = [...blocks, { type: "text", text: "[批处理提醒] 已连续 3 轮 run_code 各仅 1 次子调用；关联的搜/读/验或并行只读步骤请合并进同一脚本" }];
+            }
           }
           const changed = blocks !== base && blocks.length !== base.length ? true : blocks.some((b, i) => b !== base[i]);
           if (!changed) return downstream;
