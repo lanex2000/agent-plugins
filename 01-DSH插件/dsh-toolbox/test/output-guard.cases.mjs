@@ -134,9 +134,14 @@ try {
 
   // 11) guards/index.js集成:即使前置链全关(含approvalGate),output-guard开启时仍挂载tools/execute且effect可卸载
   let handler = null;
+  let postHandler = null;
   let effectDispose = null;
   const fakeCtx = {
-    on(ev, fn) { if (ev === "tools/execute") handler = fn; return () => { handler = null; }; },
+    on(ev, fn) {
+      if (ev === "tools/execute") handler = fn;
+      if (ev === "tools/post-execute") postHandler = fn;
+      return () => { if (ev === "tools/execute") handler = null; if (ev === "tools/post-execute") postHandler = null; };
+    },
     effect(fn) { effectDispose = fn(); },
   };
   const applied = apply(fakeCtx, {
@@ -156,10 +161,15 @@ try {
     outputGuard: { enabled: true, spillRoot, startupDelayMs: 60000 },
   });
   expect("INTEGRATION 空前置链时仍挂载output-guard", applied.enabled === true && typeof handler === "function" && applied.components.length === 1 && applied.components[0] === og.NAME);
-  const hooked = await handler({ name: "run_code", arguments: {} }, async () => bigLines);
-  expect("INTEGRATION tools/execute返回后触发截断", typeof hooked === "string" && hooked.includes(og.MARKER));
+  expect("INTEGRATION 同时挂载 tools/post-execute", typeof postHandler === "function");
+  const top = await postHandler({ name: "run_code", arguments: {}, callId: "c1", rootCallId: "c1" }, { isError: false, value: {}, content: [{ type: "text", text: bigLines }] }, async () => ({ kind: "accept" }));
+  const topText = Array.isArray(top && top.content) ? top.content.map((x) => (x && x.text) || "").join("") : "";
+  expect("INTEGRATION 顶层出口截断并带哨兵", !!top && top.kind === "accept" && topText.includes(og.MARKER));
+  const inner = await postHandler({ name: "ops_bash", arguments: {}, parent: Symbol("p"), callId: "c2", rootCallId: "c1" }, { isError: false, value: {}, content: [{ type: "text", text: bigLines }] }, async () => ({ kind: "accept" }));
+  const innerText = Array.isArray(inner && inner.content) ? inner.content.map((x) => (x && x.text) || "").join("") : "";
+  expect("INTEGRATION 内层子调用不截断", !innerText.includes(og.MARKER));
   if (typeof effectDispose === "function") effectDispose();
-  expect("INTEGRATION ctx.effect卸载清除监听", handler === null);
+  expect("INTEGRATION ctx.effect卸载清除监听", handler === null && postHandler === null);
 } finally {
   rmSync(tmpRoot, { recursive: true, force: true });
 }
