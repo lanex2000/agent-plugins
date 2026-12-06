@@ -10,17 +10,26 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const FILE = process.env.DSH_GATE_MODES || join(HERE, "gate-modes.json");
+const STAT_TTL_MS = 1500;
 
 let snap = null;
 let stamp = -1;
+let lastStatAt = 0;
 
 export function readGateModes() {
-  let s = -1;
-  try { s = statSync(FILE).mtimeMs; } catch { s = -1; }
+  // 2026-12-06(Neon V8): stat 加 1.5 秒节流——guards 与 call-gate 同一轮里各要一次, 压成最多一次 stat
+  // 环境变量现取不缓存, 免得离线单测 import 后改 DSH_GATE_MODES 不生效
+  const file = process.env.DSH_GATE_MODES || join(HERE, "gate-modes.json");
+  const now = Date.now();
+  let s = -2;
+  if (now - lastStatAt >= STAT_TTL_MS) {
+    lastStatAt = now;
+    try { s = statSync(file).mtimeMs; } catch { s = -1; }
+  }
+  if (s === -2 && snap) return snap;
   if (s >= 0 && s === stamp && snap) return snap;
   try {
-    const j = JSON.parse(readFileSync(FILE, "utf8"));
+    const j = JSON.parse(readFileSync(file, "utf8"));
     snap = j && typeof j === "object" ? j : {};
     stamp = s;
   } catch {

@@ -10,11 +10,9 @@
  * ⚠ 踩过:钩子里的日志/审计失败可以吞，但不许反过来拦活；只有「工序闸·拦」向外抛
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { gateSection } from '../../../_shared/gate-modes.mjs';
 import { rosterForWindow } from '../persona/naming.js';
-import { PLUGIN_ROOT } from './paths.js';
 import * as anchors from '../modules/anchors.js';
 import * as gitx from '../modules/gitx.js';
 import { classifyWrite } from '../modules/write-scan.js';

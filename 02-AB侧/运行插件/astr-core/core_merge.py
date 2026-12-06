@@ -119,6 +119,10 @@ class MsgMerge:
     def _kill(st: dict) -> None:
         st["ver"] = int(st.get("ver") or 0) + 1
         st["dead"] = True
+        # 2026-12-06(Neon V8): 杀掉时也唤醒等待者, 别让它们靠超时兜底才退
+        _ev = st.get("ev")
+        if _ev is not None and not _ev.is_set():
+            _ev.set()
 
     _ORPHAN_PER_KEY = 20
     _ORPHAN_TOTAL = 256
@@ -226,10 +230,12 @@ class MsgMerge:
                       "last": time.monotonic(), "texts": [], "ev": None}
                 self._st[key] = st
             st["ver"] += 1
-            # 2026-12-06(Neon P1-1): 新消息到达立刻唤醒等待中的合并协程, 不再靠 tick 轮询
+            # 2026-12-06(Neon V8): 先 set 旧事件唤醒在等的协程, 再换新实例——
+            # 复用同一个 Event 会在本协程自己进入等待时被立刻返回并 clear, 抢走别人的信号
             _ev = st.get("ev")
             if _ev is not None and not _ev.is_set():
                 _ev.set()
+            st["ev"] = asyncio.Event()
             my = st["ver"]
             st["last"] = time.monotonic()
             st["texts"].append(text)
@@ -238,24 +244,25 @@ class MsgMerge:
             win_min = float(self._cfg["win_min"])
             win_max = float(self._cfg["win_max"])
             quiet = float(self._cfg["quiet"])
-            tick = max(0.05, float(self._cfg["tick"]))
-
             while True:
-                # 2026-12-06(Neon P1-1): 事件唤醒, 新消息 set 后立即复核; 超时兜底用 tick
-                _ev = st.get("ev")
-                if _ev is None:
-                    _ev = asyncio.Event()
-                    st["ev"] = _ev
-                try:
-                    await asyncio.wait_for(_ev.wait(), timeout=tick)
-                except asyncio.TimeoutError:
-                    pass
-                else:
-                    _ev.clear()
                 if st.get("dead") or st.get("ver") != my:
                     event.stop_event()
                     return
                 now = time.monotonic()
+                elapsed = now - st["first"]
+                # 2026-12-06(Neon V8): 超时不用 tick 空醒, 直接睡到「下一个可能成立的时刻」
+                _ev = st.get("ev")
+                if _ev is None or _ev.is_set():
+                    _ev = asyncio.Event()
+                    st["ev"] = _ev
+                remain_max = win_max - elapsed
+                wait_quiet = max(0.0, quiet - (now - st["last"]))
+                wait_min = max(0.0, win_min - elapsed)
+                wait_s = max(0.05, min(remain_max if remain_max > 0 else 0.05, max(wait_quiet, wait_min), 5.0))
+                try:
+                    await asyncio.wait_for(_ev.wait(), timeout=wait_s)
+                except asyncio.TimeoutError:
+                    pass
                 if ((now - st["first"] >= win_min and now - st["last"] >= quiet)
                         or (now - st["first"] >= win_max)):
                     break
