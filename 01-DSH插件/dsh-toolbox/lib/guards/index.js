@@ -452,6 +452,7 @@ export function apply(ctx, config = {}) {
   // 2026-12-06(Neon P0): 截断迁到 tools/post-execute——execute 里改 res.content 会被宿主
   // normalizeDispatchResult 拿原始 value 覆盖回去(等于白截); post-execute 是宿主认可的输出口
   let offPostExecute = null;
+  let postWarned = false;
   if (typeof ctx.on === "function") {
     try {
       offPostExecute = ctx.on("tools/post-execute", async (exec, result, next) => {
@@ -467,8 +468,11 @@ export function apply(ctx, config = {}) {
           const pm = { ...sharedGateModes(), ...profileModes };
           const postMode = pm[outputGuard.NAME] || outCfg.mode || "block";
           // 复用 output-guard: 豁免工具/落盘路径/图片块/代理对安全/多块预算全在这一处
+          // 2026-12-06(重启实测): post-execute 的 exec 是 ToolExecution(含 name/tool), 不是 dispatch exec;
+          // 不再借 normalizeExec, 直接组最小对象, 免得形态不符抛错后被 catch 吞掉(表现为钩子静默空跑)
+          const tn = String(exec?.name || exec?.tool?.name || exec?.toolName || "");
           const guarded = (outCfg.enabled !== false && postMode !== "off")
-            ? outputGuard.guardResult(normalizeExec(exec), base, { ...outCfg, mode: postMode, emit })
+            ? outputGuard.guardResult({ _tool: tn, arguments: exec?.arguments ?? {} }, base, { ...outCfg, mode: postMode, emit })
             : base;
           let blocks = Array.isArray(guarded) ? guarded : base;
           const hints = (() => { try { const h = pendingHints.get(exec) || []; pendingHints.delete(exec); return h; } catch { return []; } })();
@@ -479,7 +483,11 @@ export function apply(ctx, config = {}) {
           const changed = blocks !== base && blocks.length !== base.length ? true : blocks.some((b, i) => b !== base[i]);
           if (!changed) return downstream;
           return { kind: "accept", content: blocks, ...(downstream && downstream.additionalContexts ? { additionalContexts: downstream.additionalContexts } : {}) };
-        } catch { return downstream; }
+        } catch (e) {
+          // 可吞:截断失败不许挡工具结果, 但必须留痕一次, 否则等于静默空跑
+          if (!postWarned) { postWarned = true; LOGGER?.warn?.("post-execute 处理失败(已降级透传):" + String((e && e.message) || e)); }
+          return downstream;
+        }
       });
     } catch (e) { LOGGER?.warn?.("post-execute 钩子未挂:" + String((e && e.message) || e)); }
   }
