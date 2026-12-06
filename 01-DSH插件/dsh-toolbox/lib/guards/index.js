@@ -96,6 +96,8 @@ function parseAskApproval(raw) {
 // 2026-12-06(Neon P0): execute 侧拼给模型的提示会被宿主用原始 value 覆盖,
 // 这里按 exec 对象记一份, 交给 tools/post-execute 以 additionalContexts 交付
 const pendingHints = new WeakMap();
+// 2026-12-06(Neon V5): PTC 内层子调用的提示按 rootCallId 攒着, 到顶层出口再交付(内层不进模型上下文)
+const rootHintStash = new Map();
 
 const SEARCH_LEGIT_TOOLS = new Set(["dsh_find", "read", "read_file", "ops_read_file", "ops_read_files", "ops_inspect_local_file", "view_file", "read_image"]);
 const EVASION_WINDOW_MS = 90_000;
@@ -375,8 +377,11 @@ export function apply(ctx, config = {}) {
       throw err;
     }
 
+    // 2026-12-06(Neon V5): 先判宿主信封——信封形态不许提前克隆改写, 否则后面返回的已不是宿主原引用
+    const isHostEnvelope = res && typeof res === "object" && !Array.isArray(res) && "isError" in res && "value" in res;
+
     // 2026-12-04: 把本轮的 warn 文本附到结果上(string 直接续写,对象挂 guardWarn 字段),其余类型只留日志
-    if (warnHints.length) {
+    if (!isHostEnvelope && warnHints.length) {
       const hint = warnHints.join("\n");
       if (typeof res === "string") res = res + "\n" + hint;
       else if (res && typeof res === "object" && !Array.isArray(res)) {
@@ -436,7 +441,6 @@ export function apply(ctx, config = {}) {
     // 2026-12-06(Neon V3): 宿主标准信封 {isError,value,content} 一律原样返回——
     // 克隆会打断宿主 canonicalResults 引用, 改出来的 content 也会被 normalizeDispatchResult 洗掉;
     // 提示与截断统一交给 tools/post-execute, 这里只登记待交付的提示
-    const isHostEnvelope = res && typeof res === "object" && !Array.isArray(res) && "isError" in res && "value" in res;
     if (isHostEnvelope) {
       try {
         const hints = [...(warnHints || []), savedPartial?.hint].filter(Boolean);
@@ -462,6 +466,19 @@ export function apply(ctx, config = {}) {
         try {
           // 下游已拦(block)或换了值: 原样透传, 不许覆盖
           if (downstream && typeof downstream === "object" && (downstream.kind === "block" || Object.hasOwn(downstream, "value"))) return downstream;
+          // 2026-12-06(Neon V5): PTC 内层子调用(exec.parent 有值)的 value 是给沙箱脚本用的完整数据,
+          // 截断它会把脚本解析拦腰斩断; 内层只攒提示, 截断留给真正的出口(顶层 run_code / 原生直调)
+          const isInnerCall = exec?.parent !== undefined && exec?.parent !== null;
+          const rootKey = String(exec?.rootCallId || exec?.callId || "");
+          const ownHints = (() => { try { const h = pendingHints.get(exec) || []; pendingHints.delete(exec); return h; } catch { return []; } })();
+          if (isInnerCall) {
+            if (ownHints.length && rootKey) {
+              const cur = rootHintStash.get(rootKey) || [];
+              rootHintStash.set(rootKey, [...cur, ...ownHints].slice(-8));
+              if (rootHintStash.size > 64) rootHintStash.delete(rootHintStash.keys().next().value);
+            }
+            return downstream;
+          }
           const dBlocks = downstream && Array.isArray(downstream.content) ? downstream.content : null;
           const base = dBlocks || (result && Array.isArray(result.content) ? result.content : null);
           if (!base) return downstream;
@@ -475,7 +492,8 @@ export function apply(ctx, config = {}) {
             ? outputGuard.guardResult({ _tool: tn, arguments: exec?.arguments ?? {} }, base, { ...outCfg, mode: postMode, emit })
             : base;
           let blocks = Array.isArray(guarded) ? guarded : base;
-          const hints = (() => { try { const h = pendingHints.get(exec) || []; pendingHints.delete(exec); return h; } catch { return []; } })();
+          const hints = [...(rootHintStash.get(rootKey) || []), ...ownHints];
+          if (rootKey) rootHintStash.delete(rootKey);
           if (hints.length) {
             // additionalContexts 要 UserMessage[], 裸字符串会违契约; 直接并入 content 更稳
             blocks = [...blocks, { type: "text", text: hints.join("\n") }];
@@ -485,11 +503,11 @@ export function apply(ctx, config = {}) {
           return { kind: "accept", content: blocks, ...(downstream && downstream.additionalContexts ? { additionalContexts: downstream.additionalContexts } : {}) };
         } catch (e) {
           // 可吞:截断失败不许挡工具结果, 但必须留痕一次, 否则等于静默空跑
-          if (!postWarned) { postWarned = true; LOGGER?.warn?.("post-execute 处理失败(已降级透传):" + String((e && e.message) || e)); }
+          if (!postWarned) { postWarned = true; emit({ source: "output-guard:err", detail: "post-execute 处理失败(已降级透传):" + String((e && e.message) || e) }); }
           return downstream;
         }
       });
-    } catch (e) { LOGGER?.warn?.("post-execute 钩子未挂:" + String((e && e.message) || e)); }
+    } catch (e) { emit({ source: "output-guard:err", detail: "post-execute 钩子未挂:" + String((e && e.message) || e) }); }
   }
   // 2026-11-29:热重载要把监听解掉，否则旧实例的闸一直挂在链上
   if (typeof ctx?.effect === "function") {
