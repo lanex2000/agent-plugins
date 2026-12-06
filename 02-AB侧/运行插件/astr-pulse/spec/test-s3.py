@@ -478,10 +478,10 @@ def case_probe_gate():
     calls = []
     try:
         pb.napcat_login_ok = lambda timeout=0: calls.append(timeout) or True
-        pb._probe_cache.update({"at": 0.0, "ok": False})
+        pb._probe_cache.update({"at": None, "ok": False})
         ok = pb.probe_transport()
         pb.napcat_login_ok = lambda timeout=0: False
-        pb._probe_cache.update({"at": 0.0, "ok": False})
+        pb._probe_cache.update({"at": None, "ok": False})
         bad = pb.probe_transport()
         print("  ok=%s bad=%s calls=%s" % (ok, bad, calls))
         check("probe_transport 调共享 napcat_login_ok", bool(calls) and ok is True and bad is False)
@@ -496,7 +496,7 @@ def case_probe_gate():
               pb.beat_gate(paused, now, False, context_ok=True) == ("skip", "transport_down"))
     finally:
         pb.napcat_login_ok = old
-        pb._probe_cache.update({"at": 0.0, "ok": False})
+        pb._probe_cache.update({"at": None, "ok": False})
 
 
 def case_pulse_archive_and_push():
