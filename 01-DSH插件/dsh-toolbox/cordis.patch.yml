@@ -1,0 +1,41 @@
+# dsh-toolbox bundle patch —— 五件合一, 一个包五条子路径
+#
+# 挂点: 一条insert插五个条目, 顺序obs→guards→stream→everything→inbox;
+# 本件整体位置在maid-agent-team-dsh之前(core-skills-dsh已于2026-11-23并入该包)
+# 开关: 每条各自config.enabled; obs用obsLog.enabled
+# guards的分闸在config里逐段给:
+# foreground/repoGuard/deleteGuard/waitAgentGuard/searchGuard/textGuard/outputGuard
+# 也可用config.modes按闸名给block/warn/warn-once/off
+# 逃生口: 把对应条目enabled改false; 要整件摘掉就从profile的bundles名单里删dsh-toolbox
+#
+# ⚠ 顺序要紧: dsh-toolbox-obs必须排第一——观测件要先包住技能注册表,
+# 才记得到后续提供方的register()(目录快照兜底仍在, 顺序不理想也不漏)
+# 其余四条按guards→stream→everything→inbox排, 与原五包各自的位置一致
+- insert:
+    - id: dsh-toolbox-obs
+      name: 'dsh-toolbox/obs'
+      config:
+        obsLog:
+          enabled: true
+    - id: dsh-toolbox-guards
+      name: 'dsh-toolbox/guards'
+      config:
+        foreground:
+          enabled: true
+        repoGuard:
+          enabled: true
+    - id: dsh-toolbox-stream
+      name: 'dsh-toolbox/stream'
+      config:
+        enabled: true
+    - id: dsh-toolbox-everything
+      name: 'dsh-toolbox/everything'
+      config:
+        enabled: true
+        esPath: ''
+    - id: dsh-toolbox-inbox
+      name: 'dsh-toolbox/inbox'
+      config:
+        enabled: true
+        port: 8799
+        sessionId: ''

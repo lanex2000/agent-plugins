@@ -1,0 +1,6 @@
+name: AstrPulse
+display_name: AstrPulse
+desc: AB侧情绪与主动消息:16维驱动条,15秒一拍;主动消息每4小时一段、每段1-2条、日≤6,凌晨0-6点静默;发送成功记回执,/pulse recall按回执撤回;探活缓存30秒。
+short_desc: 情绪驱动+主动消息:4小时一段1-2条、日≤6、凌晨静默
+author: lane
+version: 2.1.2

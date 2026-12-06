@@ -1,0 +1,13 @@
+{
+  "name": "dsh-plugins-shared-tools",
+  "private": true,
+  "type": "module",
+  "description": "DSH-Plugins仓内共用检查工具的依赖位(不随插件发布):eslint+globals,供_shared/core/eslint.config.mjs使用",
+  "scripts": {
+    "check:names": "cd .. && node _shared/node_modules/eslint/bin/eslint.js --config _shared/core/eslint.config.mjs maid-agent-team-dsh/lib dsh-toolbox/lib google-proxy/lib"
+  },
+  "devDependencies": {
+    "eslint": "^10.0.0",
+    "globals": "^16.0.0"
+  }
+}

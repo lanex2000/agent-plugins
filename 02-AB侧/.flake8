@@ -1,0 +1,7 @@
+[flake8]
+# 2026-10-28 立：AB 四件只查「未定义名」这一类（F821）——今晚两次静默回归都是它
+#   naming/常量漏导入 → 运行期 NameError 被 catch 吞，py_compile 与语法检查都看不见。
+# 2026-12-02(Gemini 4 Neon): 移除已废弃的 astr-memory bind() F821 豁免
+select = F821
+exclude = __pycache__,spec,_tmp
+max-line-length = 200

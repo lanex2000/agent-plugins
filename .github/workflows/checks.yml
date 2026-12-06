@@ -1,0 +1,63 @@
+name: checks
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dsh:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: syntax (node --check)
+        run: |
+          set -e
+          n=0
+          while IFS= read -r f; do node --check "$f"; n=$((n+1)); done < <(git -c core.quotepath=false ls-files '01-DSH插件/*.mjs' '01-DSH插件/*.js')
+          echo "checked=$n"
+      - name: guard case suites
+        run: |
+          set -e
+          cd 01-DSH插件/dsh-toolbox
+          for t in test/*.cases.mjs; do
+            echo "== $t"
+            out=$(node "$t")
+            echo "$out" | tail -2
+            echo "$out" | grep -q 'CASES PASS'
+          done
+      # 2026-12-06: 人设与结构判据步骤随私有内容一并移除（公开镜像不含人设源）
+
+  ab:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: syntax compileall
+        run: python -m compileall -q 02-AB侧/运行插件
+      - name: abshared same-source
+        run: python 02-AB侧/运行插件/scripts/shared-sync.py --check
+      - name: spec suites
+        run: |
+          set -e
+          cd 02-AB侧/运行插件
+          for t in astr-core/spec/test-core-vnext.py \
+                   astr-memory/spec/test-memory-vnext.py \
+                   astr-pulse/spec/test-pulse-vnext.py \
+                   astr-pulse/spec/test-s3.py \
+                   astr-pulse/spec/test-push-turn.py \
+                   astr-pulse/spec/test-send-bookkeeping.py \
+                   astr-tools/spec/test-f-send.py \
+                   astr-tts/spec/test-f-tts.py \
+                   scripts/check-recall-id-parse.py \
+                   scripts/check-memory-filters.py; do
+            echo "== $t"
+            python "$t"
+          done

@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+node_modules/
+_logs/
+logs/
+*.log
+data/
+*.db
+*.db-wal
+*.db-shm
+*.bak
+*.bak.*
+.DS_Store
+runtime/

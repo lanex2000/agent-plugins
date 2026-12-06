@@ -1,0 +1,31 @@
+{
+  "generatedAt": "2026-11-01",
+  "note": "扫描排除表（06-228）：生成物与二进制不进扫描口径，否则「生成一次变一次」永远假红。扫描器（docscan）回活仓后直接读本件；未接线前本件是唯一口径。",
+  "excludeDirs": [
+    "node_modules",
+    ".git",
+    "__pycache__",
+    ".venv",
+    "dist",
+    "build"
+  ],
+  "excludeGlobs": [
+    "*.7z",
+    "*.zip",
+    "*.png",
+    "*.jpg",
+    "*.webp",
+    "*.pdf",
+    "*.db",
+    "*.log"
+  ],
+  "generatedPaths": [
+    "E:/Dev/DSH-Plugins/maid-agent-team-dsh/docs/ghp/_gen",
+    "E:/Dev/DSH-Plugins/_registry/注册表.json",
+    "E:/Dev/DSH-Plugins/_registry/注册表.md"
+  ],
+  "why": {
+    "_gen": "由 tools/gen-ghp.mjs 从 src/ghp-真源.md 生成，改一次真源会整批变",
+    "注册表": "从各插件 metadata 汇总生成，不是手写真源"
+  }
+}

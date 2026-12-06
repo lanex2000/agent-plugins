@@ -1,0 +1,123 @@
+# core_inject.py —— 注入通道:运营口径(RULES_CORE/COND) + 固定基础场景(BASE_SCENE) + 亲密/余韵段
+# 做什么:往 req.system_prompt 注入运营口径、私聊基础场景、条件段与亲密/余韵段，并清理历史 system 副本
+# 入口:class Inject(inject_rules_tail / inject_detail / inject_cond)
+# 判据:compileall 与 spec/test-core-vnext.py 通过；群聊绝不注入私域 BASE_SCENE 与亲密段
+# 变更:2026-12-02(Gemini 4 Neon):纯图/表情包保留 BASE_SCENE、办事态牢骚轻过滤、亲密 dom 角色锁注入、静音断联一次性软着陆衔接
+# 踩过:群/私聊判定异常一律 fail-closed(_priv=False)，防止私域设定漏进群聊；purge_marks 必传 never=_NEVER_PURGE
+# 依赖:core_const、core_group、core_intimate、abshared(push_system/purge_marks)、pluginlog
+# 被谁用:main
+# 不许做:不改 req.contexts 以外的历史、不写库、不发消息、不碰归档
+
+from astrbot.api import star
+from astrbot.api.event import AstrMessageEvent
+
+from .abshared import purge_marks as _purge_ctx, push_system as _push_system
+from .core_const import (
+    BASE_SCENE,
+    COND_TRIGGERS,
+    RULES_COND,
+    RULES_COND_GROUP,
+    RULES_CORE,
+    RULES_CORE_亲密,
+    RULES_CORE_余韵,
+    _NEVER_PURGE,
+    _SCENE_CAP,
+    _SYS_CAP_INTIMATE,
+    _SYS_CAP_RULES,
+    _SYS_MARK_COND,
+    _SYS_MARK_INTIMATE,
+    _SYS_MARK_RULES,
+    _SYS_MARK_SCENE,
+    _SYS_MARK_SCENE_OLD,
+)
+from .core_group import RULES_GROUP
+from .core_intimate import (
+    consume_abandoned,
+    phase as intimate_phase,
+    role as intimate_role,
+    sess_key as sess_key_of,
+)
+from .pluginlog import exc, info
+
+_HARD_OPS_TRIGGERS = (
+    "删掉", "删除", "删了", "修改", "重装", "卸载",
+    "重启", "插件", "配置", "数据库", "报错", "日志", "脚本",
+)
+_VENT_EMO_WORDS = ("烦", "累", "头疼", "难受", "崩溃")
+_EXPLICIT_CMD_WORDS = ("帮我", "查", "看", "改", "搜", "修")
+_DOM_LOCK_LINE = "本段角色已锁：她已交出主动权，全程只称「你」，绝不喊「主人」或「您」。"
+_ABANDON_BRIDGE_MARK = "【衔接】"
+_ABANDON_BRIDGE_LINE = (
+    "【衔接】刚才亲密中途她突然没影了，现在自己回来搭话；"
+    "先自然带半句轻埋怨、小不满或调侃接住人，点到即止、别翻细节也不端着，看她意思再决定续上还是歇着。"
+)
+
+
+def _is_private_safe(event: AstrMessageEvent, where: str) -> bool:
+    """群/私聊判定失败一律按群聊处理(fail-closed)，防止私域口径漏进群聊。"""
+    try:
+        return bool(event.is_private_chat())
+    except Exception as e:  # noqa: BLE001
+        exc(where, e)
+        return False
+
+
+class Inject:
+    def __init__(self, context: star.Context) -> None:
+        self.context = context
+
+    async def inject_rules_tail(self, event: AstrMessageEvent, req) -> None:
+        """注入私聊/群聊运营口径到 req.system_prompt，并清理历史中的同名 system 副本。"""
+        try:
+            priv = _is_private_safe(event, "Inject.inject_rules_tail")
+            rules = RULES_CORE if priv else RULES_GROUP
+            _push_system(req, _SYS_MARK_RULES + "\n" + rules, _SYS_CAP_RULES)
+            _purge_ctx(getattr(req, "contexts", None), (_SYS_MARK_RULES,), never=_NEVER_PURGE)
+        except Exception as e:  # noqa: BLE001
+            info("purge", detail=f"运营口径注入失败：{type(e).__name__}: {e}")
+
+    async def inject_detail(self, event: AstrMessageEvent, req) -> None:
+        """仅私聊注入固定基础设定 BASE_SCENE（含纯表情包/图片消息），群聊直接跳过。"""
+        try:
+            if not BASE_SCENE or not _is_private_safe(event, "Inject.inject_detail"):
+                return
+            _push_system(req, _SYS_MARK_SCENE + "\n" + BASE_SCENE, _SCENE_CAP)
+            _purge_ctx(
+                getattr(req, "contexts", None),
+                (_SYS_MARK_SCENE, _SYS_MARK_SCENE_OLD),
+                never=_NEVER_PURGE,
+            )
+        except Exception as e:  # noqa: BLE001
+            exc("Inject.inject_detail", e)
+
+    async def inject_cond(self, event: AstrMessageEvent, req) -> None:
+        """末段(priority=-10)按三态注入亲密/余韵/衔接块，并按触发词与情绪过滤追加条件口径。"""
+        try:
+            ctxs = getattr(req, "contexts", None)
+            _purge_ctx(ctxs, (_SYS_MARK_COND,), never=_NEVER_PURGE)
+            _purge_ctx(ctxs, (_SYS_MARK_INTIMATE, _ABANDON_BRIDGE_MARK), never=_NEVER_PURGE)
+            priv = _is_private_safe(event, "Inject.inject_cond")
+            key = sess_key_of(event) if priv else ""
+            int_phase = intimate_phase(key) if priv else "off"
+            txt = str(getattr(event, "message_str", "") or "")
+            if int_phase == "intimate":
+                body = _SYS_MARK_INTIMATE + "\n" + RULES_CORE_亲密
+                if intimate_role(key) == "dom":
+                    body += "\n" + _DOM_LOCK_LINE
+                _push_system(req, body, max(_SYS_CAP_INTIMATE, len(body) + 2))
+            elif int_phase == "afterglow":
+                _push_system(
+                    req,
+                    _SYS_MARK_INTIMATE + "\n" + RULES_CORE_余韵,
+                    len(_SYS_MARK_INTIMATE) + len(RULES_CORE_余韵) + 2,
+                )
+            elif priv and consume_abandoned(key):
+                _push_system(req, _ABANDON_BRIDGE_LINE, len(_ABANDON_BRIDGE_LINE) + 2)
+            triggers = _HARD_OPS_TRIGGERS if int_phase in ("intimate", "afterglow") else COND_TRIGGERS
+            if not any(w in txt for w in triggers):
+                return
+            if any(w in txt for w in _VENT_EMO_WORDS) and not any(w in txt for w in _EXPLICIT_CMD_WORDS):
+                return
+            _push_system(req, _SYS_MARK_COND + "\n" + (RULES_COND if priv else RULES_COND_GROUP))
+        except Exception as e:  # noqa: BLE001
+            info("purge", detail=f"条件段注入失败：{type(e).__name__}: {e}")

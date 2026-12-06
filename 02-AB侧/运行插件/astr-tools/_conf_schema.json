@@ -1,0 +1,32 @@
+{
+  "group_text": {
+    "description": "S8群聊正文私域词表",
+    "type": "bool",
+    "default": true,
+    "hint": "发到群里的正文先过私域词表(称呼/身体亲密词/状态数值)。关掉＝群里照发，默认开。"
+  },
+  "image_dir": {
+    "description": "S10发图只许作品目录",
+    "type": "bool",
+    "default": true,
+    "hint": "图片只放行作品目录下的本地绝对路径(禁http/base64/.. 穿越)。关掉＝不校验，默认开。"
+  },
+  "recall_scope": {
+    "description": "S11撤回作用域",
+    "type": "bool",
+    "default": true,
+    "hint": "只撤本会话、只撤窗口内且是我发的消息，且默认dry-run。关掉＝放开作用域，默认开。"
+  },
+  "future_task": {
+    "description": "S12定时任务域",
+    "type": "bool",
+    "default": true,
+    "hint": "非私聊会话不给future_task工具(避免群里建出投递到群的任务)。关掉＝不限，默认开。"
+  },
+  "recall_window_min": {
+    "description": "S11撤回窗口(分钟)",
+    "type": "float",
+    "default": 2,
+    "hint": "撤回窗口，代码内不超过QQ硬限 118 秒。填非数字会回落到 2 分钟并留痕(gate事件bad_value)。"
+  }
+}

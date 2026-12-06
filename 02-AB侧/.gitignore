@@ -1,0 +1,17 @@
+# 副本自身的忽略规则（不进仓的历史噪音）
+node_modules/
+_logs/
+logs/
+data/
+__pycache__/
+dist/
+*.bak
+*.backup
+*.bak.*
+*.7z
+*.zip
+pulse.db
+soliloquy.md
+stale.json
+# 第三方克隆（各自独立 git 仓，不进本仓）
+第三方/

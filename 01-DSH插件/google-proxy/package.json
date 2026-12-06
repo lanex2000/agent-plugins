@@ -1,0 +1,30 @@
+{
+  "name": "@local/dsh-google-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "description": "仅本机:只把谷歌域名交给本地代理,宿主的其余请求照旧直连",
+  "license": "UNLICENSED",
+  "type": "module",
+  "main": "lib/index.js",
+  "files": [
+    "lib/",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "exports": {
+    ".": "./lib/index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "check": "node --check lib/index.js"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*"
+  }
+}

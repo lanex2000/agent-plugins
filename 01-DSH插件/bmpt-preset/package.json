@@ -1,0 +1,27 @@
+{
+  "name": "@local/dsh-bmpt-preset",
+  "version": "1.1.0",
+  "private": true,
+  "description": "BMPT预设：Bash · Minimal · PTC · Ops-Tool",
+  "license": "UNLICENSED",
+  "type": "module",
+  "files": [
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "exports": {
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "check": "node -e \"console.log(JSON.parse(require('fs').readFileSync('package.json','utf8')).name)\""
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*"
+  }
+}

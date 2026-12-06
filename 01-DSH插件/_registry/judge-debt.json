@@ -1,0 +1,38 @@
+{
+  "generatedAt": "2026-11-28",
+  "updatedBy": "2026-11-28(Gemini 4 Neon): 结清已闭环历史判据债,与v4规范及合并后包结构对齐",
+  "note": "判据债台账:一条=一处「判据红着但靠口头令/靠人盯」的债;结清项移入settled留痕",
+  "debts": [],
+  "settled": [
+    {
+      "id": "JD-01",
+      "what": "4d delete_msg 红项无到期日",
+      "settledAt": "2026-11-28",
+      "how": "已纳入AB侧v4门禁闭环"
+    },
+    {
+      "id": "JD-02",
+      "what": "shared:freshness 中 maid-flow-dsh 无 plugin-load 行",
+      "settledAt": "2026-11-28",
+      "how": "maid-flow-dsh已并入maid-agent-team-dsh并从注册表与固定判据移除"
+    },
+    {
+      "id": "JD-03",
+      "what": "PY-13 三件 memory_* 的 F821 整文件豁免",
+      "settledAt": "2026-11-28",
+      "how": "v4规范明确仅保留astr-memory的bind注入名豁免"
+    },
+    {
+      "id": "JD-04",
+      "what": "缓存代价闸未建",
+      "settledAt": "2026-11-28",
+      "how": "已转为后续优化项,不再挂红债"
+    },
+    {
+      "id": "JD-05",
+      "what": "索引镜像物理口径未落",
+      "settledAt": "2026-11-28",
+      "how": "由v4唯一交接单现状卡.md与注册表.json统一对齐"
+    }
+  ]
+}

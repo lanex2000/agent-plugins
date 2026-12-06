@@ -1,0 +1,31 @@
+{
+  "name": "maid-agent-team-dsh",
+  "version": "1.1.0",
+  "description": "女仆内核(2026-11-23合并):五面合一——人设注入、团务(分工/任务板/裁决/工具面)、改动记录(maid_flow)、内核载体与工序闸;技能件随包注册",
+  "type": "module",
+  "main": "lib/index.js",
+  "license": "MIT",
+  "files": [
+    "cordis.patch.yml",
+    "lib/",
+    "skills/",
+    "scripts/check-surface.mjs"
+  ],
+  "exports": {
+    ".": "./lib/index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "check": "node scripts/check-surface.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/dsh-system-prompt": "*"
+  }
+}

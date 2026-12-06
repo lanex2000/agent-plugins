@@ -1,0 +1,206 @@
+/**
+ * 做什么:test/ctx-compact.cases.mjs —— dedupe.js阶梯式整块折旧探针用例
+ * 入口:node dsh-toolbox/test/ctx-compact.cases.mjs
+ * 判据:末行打印CASES PASS且退出码0；红＝任一断言失败
+ * 变更:2026-12-02(Gemini 4 Neon):新建阶梯折旧、前缀冻结、协议配对与豁免工具探针
+ * 2026-12-02(Gemini 4 Neon):补四边角断言(空串/null纯思考补占位、宿主前裁不漂移、数组tool_result保块结构、首条user被裁锚点续接)
+ * 2026-12-03(Gemini 4 Neon):补空数组/纯空白text块纯思考补占位、AI SDK非text对象型output保对象形态、配置Number.isFinite校验、sessionKeyOf容错、跨回合清思考记账与热区首条tool配对assistant保护
+ * ⚠ 踩过:每轮滑动裁剪会打穿Prefix Cache，必须断言两次折旧之间前缀逐字节全等
+ */
+import assert from 'node:assert/strict'
+import { compactHistory, mountDedupe } from '../lib/stream/components/dedupe.js'
+
+let passed = 0
+function test(name, fn) {
+  fn()
+  passed += 1
+}
+
+function makeToolTurn(idx, toolName, len = 1200) {
+  const id = 'call_' + idx
+  return [
+    {
+      role: 'assistant',
+      reasoning_content: '思考内容_' + idx + '_' + 'x'.repeat(300),
+      content: [{ type: 'thinking', thinking: '内部思考_' + idx }, { type: 'text', text: '执行第' + idx + '步' }],
+      tool_calls: [{ id, function: { name: toolName, arguments: '{}' } }],
+    },
+    {
+      role: 'tool',
+      tool_call_id: id,
+      name: toolName,
+      content: '输出_' + idx + '_' + 'a'.repeat(len),
+    },
+  ]
+}
+
+test('跨user回合清空上一回合thinking并保留当前回合thinking', () => {
+  const msgs = [
+    { role: 'user', content: '第一轮问题' },
+    { role: 'assistant', reasoning_content: '旧思考', content: '旧回答' },
+    { role: 'user', content: '第二轮问题' },
+    { role: 'assistant', reasoning_content: '新思考', content: '新回答' },
+  ]
+  const r = compactHistory(msgs, { foldedBefore: 0, foldedAnchor: '', epochs: 0 })
+  assert.equal(r.thinkingStripped, 1)
+  assert.equal(r.next[1].reasoning_content, undefined)
+  assert.equal(r.next[3].reasoning_content, '新思考')
+  assert.equal(msgs[1].reasoning_content, '旧思考')
+})
+
+test('空串与null及空数组与纯空白text块纯思考assistant消息剥离后补非空占位防400', () => {
+  const msgs = [
+    { role: 'user', content: '第一轮' },
+    { role: 'assistant', reasoning_content: '只有推理1', content: '' },
+    { role: 'assistant', reasoning: '只有推理2', content: null },
+    { role: 'assistant', reasoning_content: '空数组纯思考', content: [] },
+    { role: 'assistant', content: [{ type: 'thinking', thinking: '思考块' }, { type: 'text', text: '  \n\t ' }] },
+    { role: 'assistant', content: [{ type: 'thinking', thinking: '带媒体不替换' }, { type: 'image', url: 'https://example.com/a.png' }] },
+    { role: 'assistant', reasoning_content: '带tool_calls不补正文', content: '', tool_calls: [{ id: 'c1', function: { name: 'read', arguments: '{}' } }] },
+    { role: 'user', content: '第二轮' },
+  ]
+  const r = compactHistory(msgs, { foldedBefore: 0, foldedAnchor: '', epochs: 0 })
+  assert.equal(r.next[1].content, '〔思考已折旧〕')
+  assert.equal(r.next[2].content, '〔思考已折旧〕')
+  assert.deepEqual(r.next[3].content, [{ type: 'text', text: '〔思考已折旧〕' }])
+  assert.deepEqual(r.next[4].content, [{ type: 'text', text: '〔思考已折旧〕' }])
+  assert.deepEqual(r.next[5].content, [{ type: 'image', url: 'https://example.com/a.png' }])
+  assert.equal(r.next[6].content, '')
+})
+
+test('阶梯触发与前缀冻结:两次折旧之间输出逐字节一致且热区首条tool配对assistant思考链受保护', () => {
+  const state = { foldedBefore: 0, foldedAnchor: '', epochs: 0 }
+  const msgs = [{ role: 'user', content: '长任务' }]
+  for (let i = 1; i <= 15; i += 1) msgs.push(...makeToolTurn(i, 'read', 1200))
+
+  const r1 = compactHistory(msgs, state, { hotToolTurns: 4, stepToolTurns: 10, foldMinChars: 500 })
+  assert.equal(r1.epochAdvanced, true)
+  assert.equal(r1.toolsFolded, 11)
+  assert.equal(state.foldedAnchor, 'tc:call_12')
+  const lastTool = r1.next[r1.next.length - 1]
+  assert.equal(lastTool.content.startsWith('输出_15_'), true)
+  const firstTool = r1.next[2]
+  assert.equal(firstTool.tool_call_id, 'call_1')
+  assert.match(firstTool.content, /^\[ctx-compact已折旧\|工具:read\|原长:\d+字\|需要时请重读\]$/)
+  // 热区首条tool(call_12)所配对的assistant思考链不被提前剥离,而call_11的assistant思考链已剥离
+  const asst11 = r1.next.find((m) => m.role === 'assistant' && m.tool_calls?.[0]?.id === 'call_11')
+  const asst12 = r1.next.find((m) => m.role === 'assistant' && m.tool_calls?.[0]?.id === 'call_12')
+  assert.equal(asst11.reasoning_content, undefined)
+  assert.equal(typeof asst12.reasoning_content, 'string')
+  assert.equal(asst12.content.some((b) => b.type === 'thinking'), true)
+
+  const prefixBefore = JSON.stringify(r1.next)
+  for (let i = 16; i <= 18; i += 1) msgs.push(...makeToolTurn(i, 'read', 1200))
+  const r2 = compactHistory(msgs, state, { hotToolTurns: 4, stepToolTurns: 10, foldMinChars: 500 })
+  assert.equal(r2.epochAdvanced, false)
+  assert.equal(JSON.stringify(r2.next.slice(0, r1.next.length)), prefixBefore)
+})
+
+test('宿主前裁历史后锚点精准对齐不多折且首条user被裁不断链', () => {
+  let handler = null
+  const ctx = { on: (_ev, fn) => { handler = fn; return () => {} }, logger: {} }
+  mountDedupe(ctx, { compact: { hotToolTurns: 4, stepToolTurns: 10, foldMinChars: 500 } })
+  assert.equal(typeof handler, 'function')
+
+  const base = [{ role: 'user', content: '首条原始问题' }]
+  for (let i = 1; i <= 15; i += 1) base.push(...makeToolTurn(i, 'read', 1200))
+  const m1 = base.slice()
+  handler({ messages: m1 }, () => null)
+  // 第12条tool(call_12)处于热区首条,原样保留
+  const idx12Before = m1.findIndex((m) => m.tool_call_id === 'call_12')
+  assert.equal(m1[idx12Before].content.startsWith('输出_12_'), true)
+
+  // 模拟宿主前裁掉前3条(含首条user和第1轮assistant/tool),再新来1轮user
+  const trimmed = [{ role: 'user', content: '被裁后新首条' }, ...base.slice(3)]
+  handler({ messages: trimmed }, () => null)
+  const idx11After = trimmed.findIndex((m) => m.tool_call_id === 'call_11')
+  const idx12After = trimmed.findIndex((m) => m.tool_call_id === 'call_12')
+  // call_11仍被折旧(未解冻),call_12仍未被多折(未下标漂移)
+  assert.match(trimmed[idx11After].content, /^\[ctx-compact已折旧\|/)
+  assert.equal(trimmed[idx12After].content.startsWith('输出_12_'), true)
+})
+
+test('数组形态tool_result.content折后保留块结构', () => {
+  const state = { foldedBefore: 0, foldedAnchor: '', epochs: 0 }
+  const msgs = [
+    { role: 'user', content: 'Anthropic块结构测试' },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_1', name: 'read', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: [{ type: 'text', text: '长块_' + 'z'.repeat(1500) }] }] },
+  ]
+  for (let i = 2; i <= 15; i += 1) msgs.push(...makeToolTurn(i, 'bash', 1200))
+
+  const r = compactHistory(msgs, state, { hotToolTurns: 4, stepToolTurns: 10, foldMinChars: 500 })
+  const foldedBlock = r.next[2].content[0]
+  assert.equal(foldedBlock.tool_use_id, 'tu_1')
+  assert.equal(Array.isArray(foldedBlock.content), true)
+  assert.equal(foldedBlock.content[0].type, 'text')
+  assert.match(foldedBlock.content[0].text, /^\[ctx-compact已折旧\|工具:read\|原长:\d+字\|需要时请重读\]$/)
+})
+
+test('AI SDK非text对象型tool-result.output(json/error-text/content)折旧后保留对象形态', () => {
+  const state = { foldedBefore: 0, foldedAnchor: '', epochs: 0 }
+  const msgs = [
+    { role: 'user', content: 'AI SDK对象output测试' },
+    { role: 'assistant', content: [{ type: 'tool-call', toolCallId: 'sdk_1', toolName: 'read', input: {} }] },
+    { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'sdk_1', toolName: 'read', output: { type: 'json', value: { data: 'j'.repeat(1500) } } }] },
+    { role: 'assistant', content: [{ type: 'tool-call', toolCallId: 'sdk_2', toolName: 'bash', input: {} }] },
+    { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'sdk_2', toolName: 'bash', output: { type: 'error-text', value: 'ERR_' + 'e'.repeat(1500) } }] },
+    { role: 'assistant', content: [{ type: 'tool-call', toolCallId: 'sdk_3', toolName: 'read', input: {} }] },
+    { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'sdk_3', toolName: 'read', output: { type: 'content', value: [{ type: 'text', text: 'c'.repeat(1500) }] } }] },
+  ]
+  for (let i = 4; i <= 17; i += 1) msgs.push(...makeToolTurn(i, 'bash', 1200))
+
+  const r = compactHistory(msgs, state, { hotToolTurns: 4, stepToolTurns: 10, foldMinChars: 500 })
+  const out1 = r.next[2].content[0].output
+  const out2 = r.next[4].content[0].output
+  const out3 = r.next[6].content[0].output
+  assert.equal(out1.type, 'text')
+  assert.match(out1.value, /^\[ctx-compact已折旧\|工具:read\|/)
+  assert.equal(out2.type, 'error-text')
+  assert.match(out2.value, /^\[ctx-compact已折旧\|工具:bash\|/)
+  assert.equal(out3.type, 'text')
+  assert.match(out3.value, /^\[ctx-compact已折旧\|工具:read\|/)
+})
+
+test('非有限配置校验与sessionKeyOf循环引用容错及跨回合清思考统计记账', () => {
+  // Number.isFinite校验
+  const rBadCfg = compactHistory(
+    [{ role: 'user', content: 'u1' }, { role: 'assistant', reasoning_content: 'r1', content: 'a1' }, { role: 'user', content: 'u2' }],
+    { foldedBefore: 0, foldedAnchor: '', epochs: 0 },
+    { hotToolTurns: NaN, stepToolTurns: 'bad', minWatermarkStep: Infinity, watermarkChars: NaN, foldMinChars: null },
+  )
+  assert.equal(rBadCfg.thinkingStripped, 1)
+
+  // mountDedupe:循环引用user.content不抛异常且跨user回合清思考(epochAdvanced===false)计入stats
+  let handler = null
+  const ctx = { on: (_ev, fn) => { handler = fn; return () => {} }, logger: {} }
+  const mounted = mountDedupe(ctx, { compact: { maxSessions: NaN } })
+  const cyc = { label: 'loop' }
+  cyc.self = cyc
+  const msgs = [
+    { role: 'user', content: cyc },
+    { role: 'assistant', reasoning_content: '跨回合旧思考_123456', content: '旧答复' },
+    { role: 'user', content: '第二回合' },
+  ]
+  handler({ messages: msgs }, () => null)
+  assert.equal(mounted.stats.compactEpochs, 0)
+  assert.equal(mounted.stats.compactThinking, 1)
+  assert.equal(mounted.stats.compactSavedChars > 0, true)
+})
+
+test('豁免工具与短结果不折旧且不产生空content数组', () => {
+  const state = { foldedBefore: 0, foldedAnchor: '', epochs: 0 }
+  const msgs = [{ role: 'user', content: '测试豁免' }]
+  msgs.push(...makeToolTurn(1, 'ask_user_question', 2000))
+  msgs.push(...makeToolTurn(2, 'read', 200))
+  msgs.push({ role: 'assistant', content: [{ type: 'thinking', thinking: '纯思考' }] })
+  for (let i = 3; i <= 16; i += 1) msgs.push(...makeToolTurn(i, 'bash', 1500))
+
+  const r = compactHistory(msgs, state, { hotToolTurns: 4, stepToolTurns: 10, foldMinChars: 800 })
+  assert.equal(r.epochAdvanced, true)
+  assert.equal(r.next[2].content.startsWith('输出_1_'), true)
+  assert.equal(r.next[4].content.startsWith('输出_2_'), true)
+  assert.equal(Array.isArray(r.next[5].content) && r.next[5].content.length === 1, true)
+})
+
+console.log('CASES PASS total=' + passed)

@@ -1,0 +1,265 @@
+{
+  "generatedAt": "2026-12-04T19:30:59.071+08:00",
+  "caliber": {
+    "root": "E:/Dev/DSH-Plugins",
+    "profiles": "C:\\Users\\LANE\\.dsh\\profiles",
+    "extras": []
+  },
+  "profiles": [
+    {
+      "name": "desktop",
+      "bundles": [
+        "@deepseek-ai/dsh-base",
+        "@deepseek-ai/dsh-web-app",
+        "@deepseek-ai/dsh-experimental-tool-worktree",
+        "@deepseek-ai/dsh-experimental-terminal-bundle",
+        "@deepseek-ai/dsh-experimental-session-search",
+        "@deepseek-ai/dsh-experimental-session-titles-bundle",
+        "dsh-context",
+        "dsh-session-manager",
+        "@deepseek-ai/dsh-experimental-plugin-market-bundle",
+        "dsh-ops",
+        "@local/dsh-google-proxy",
+        "dsh-toolbox",
+        "maid-agent-team-dsh",
+        "@local/dsh-bmpt-preset",
+        "@deepseek-ai/dsh-experimental-forge-bundle",
+        "@deepseek-ai/dsh-personalized-recommendations",
+        "@deepseek-ai/dsh-deepseek-chat-import"
+      ],
+      "inserts": [
+        "dsh-ops-legacy-shell",
+        "google-proxy"
+      ],
+      "deps": [
+        "@dsh-ops/bash-win32-x64",
+        "@local/dsh-bmpt-preset",
+        "@local/dsh-google-proxy",
+        "dsh-context",
+        "dsh-ops",
+        "dsh-session-manager",
+        "dsh-toolbox",
+        "maid-agent-team-dsh"
+      ]
+    },
+    {
+      "name": "web",
+      "bundles": [
+        "@deepseek-ai/dsh-base",
+        "@deepseek-ai/dsh-web-app"
+      ],
+      "inserts": [],
+      "deps": []
+    }
+  ],
+  "plugins": [
+    {
+      "name": "@local/dsh-bmpt-preset",
+      "version": "1.1.0",
+      "purpose": "BMPT预设：Bash · Minimal · PTC · Ops-Tool",
+      "path": "E:\\Dev\\DSH-Plugins\\bmpt-preset",
+      "bundlePatch": "./cordis.patch.yml",
+      "loadedIn": [
+        "desktop"
+      ],
+      "depsIn": [
+        "desktop"
+      ],
+      "assembly": "已装配（desktop）",
+      "injected": [],
+      "tools": [],
+      "calls": {},
+      "skills": [],
+      "tests": 0
+    },
+    {
+      "name": "dsh-ops",
+      "version": "0.5.7",
+      "purpose": "Native file and PTC tools for DSH on Windows x64, Linux x64 and macOS arm64/x64; Windows-only optional Bash payload and host PowerShell integration",
+      "path": "E:\\Dev\\DSH-Plugins\\dsh-ops",
+      "bundlePatch": "./cordis.patch.yml",
+      "loadedIn": [
+        "desktop"
+      ],
+      "depsIn": [
+        "desktop"
+      ],
+      "assembly": "已装配（desktop）",
+      "injected": [],
+      "tools": [
+        "plugins.row.config",
+        "plugins.detail.section"
+      ],
+      "calls": {},
+      "skills": [],
+      "tests": 0
+    },
+    {
+      "name": "dsh-toolbox",
+      "version": "1.1.0",
+      "purpose": "五件合一工具箱: obs / guards / stream / everything / inbox, 一个包五条子路径",
+      "path": "E:\\Dev\\DSH-Plugins\\dsh-toolbox",
+      "bundlePatch": "./cordis.patch.yml",
+      "loadedIn": [
+        "desktop"
+      ],
+      "depsIn": [
+        "desktop"
+      ],
+      "assembly": "已装配（desktop）",
+      "injected": [],
+      "tools": [
+        "dsh_find"
+      ],
+      "calls": {},
+      "skills": [],
+      "tests": 0
+    },
+    {
+      "name": "@local/dsh-google-proxy",
+      "version": "1.0.0",
+      "purpose": "仅本机:只把谷歌域名交给本地代理,宿主的其余请求照旧直连",
+      "path": "E:\\Dev\\DSH-Plugins\\google-proxy",
+      "bundlePatch": "./cordis.patch.yml",
+      "loadedIn": [
+        "desktop"
+      ],
+      "depsIn": [
+        "desktop"
+      ],
+      "assembly": "已装配（desktop）",
+      "injected": [],
+      "tools": [],
+      "calls": {},
+      "skills": [],
+      "tests": 0
+    },
+    {
+      "name": "maid-agent-team-dsh",
+      "version": "1.1.0",
+      "purpose": "女仆内核(2026-11-23合并):五面合一——人设注入、团务(分工/任务板/裁决/工具面)、改动记录(maid_flow)、内核载体与工序闸;技能件随包注册",
+      "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh",
+      "bundlePatch": "./cordis.patch.yml",
+      "loadedIn": [
+        "desktop"
+      ],
+      "depsIn": [
+        "desktop"
+      ],
+      "assembly": "已装配（desktop）",
+      "injected": [
+        "maid-agent-team:solo@1",
+        "maid-division@2",
+        "sister-persona@—"
+      ],
+      "tools": [
+        "maid_flow",
+        "maid_mode",
+        "maid_split",
+        "maid_review",
+        "maid_change_scope"
+      ],
+      "calls": {},
+      "skills": [
+        {
+          "name": "audit",
+          "description": "Use when asked to audit a codebase, or when the /audit command runs — find security, correctness, and quality issues across a",
+          "bodyLines": 29,
+          "chars": 750,
+          "source": "maid-agent-team-dsh",
+          "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\audit\\SKILL.md",
+          "registered": "静态：lib 里有 register 调用（**运行时是否成功无记录**）"
+        },
+        {
+          "name": "bug",
+          "description": "Use when the user reports a bug or asks to capture one — ask the minimal questions needed, then produce a structured bug",
+          "bodyLines": 28,
+          "chars": 583,
+          "source": "maid-agent-team-dsh",
+          "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\bug\\SKILL.md",
+          "registered": "静态：lib 里有 register 调用（**运行时是否成功无记录**）"
+        },
+        {
+          "name": "code-quality",
+          "description": "本仓「高质量代码」与AI写码护栏判据集：防幻觉路径、防假绿、防静默跳过、十组AI劣质写法→本仓写法对照、写码前五问与收口五检.质量定义的真源＝注入段`_shared/core/rules/code-maid.quality.md`，本件不复述只给判法与护栏",
+          "bodyLines": 45,
+          "chars": 2162,
+          "source": "maid-agent-team-dsh",
+          "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\code-quality\\SKILL.md",
+          "registered": "静态：lib 里有 register 调用（**运行时是否成功无记录**）"
+        },
+        {
+          "name": "dev-workflow",
+          "description": "本机开发流程SOP(**唯一真源**)——首屏＝轻重分流(T0/直通车/完整流程)/四条铁律/自治四停/路由；细则按册读(references三册：01写码与交付、02现役坐标与坑、lessons坑表；旧TUI史录已归档至docs/归档/dev-workflow-tui-archive/)。任何动代码/动文件的活，开工前先读本首屏。",
+          "bodyLines": 41,
+          "chars": 1859,
+          "source": "maid-agent-team-dsh",
+          "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\dev-workflow\\SKILL.md",
+          "registered": "静态：lib 里有 register 调用（**运行时是否成功无记录**）"
+        },
+        {
+          "name": "maid-ab-restart",
+          "description": "AB侧(AstrBot)后端静默重启流程——含四条判据、一次停启纪律与四项回退动作",
+          "bodyLines": 30,
+          "chars": 986,
+          "source": "maid-agent-team-dsh",
+          "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\maid-ab-restart\\SKILL.md",
+          "registered": "静态：lib 里有 register 调用（**运行时是否成功无记录**）"
+        },
+        {
+          "name": "maid-brief",
+          "description": "接到大人指令后，先把指令补全成一份可执行的任务书(目标/范围/约束/验收/拆分/依赖/风险/回退)，再动手。用于\"指令含糊、范围大、要拆给多人\"的场合。",
+          "bodyLines": 29,
+          "chars": 733,
+          "source": "maid-agent-team-dsh",
+          "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\maid-brief\\SKILL.md",
+          "registered": "静态：lib 里有 register 调用（**运行时是否成功无记录**）"
+        },
+        {
+          "name": "maid-inventory",
+          "description": "女仆团清点纪律——摸清盘上有什么、读到里面、给定处置，以及改动前后怎么验。用于「清点/梳理/检查/整盘盘点」类活，或任何要动跨目录文件之前。",
+          "bodyLines": 32,
+          "chars": 593,
+          "source": "maid-agent-team-dsh",
+          "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\maid-inventory\\SKILL.md",
+          "registered": "静态：lib 里有 register 调用（**运行时是否成功无记录**）"
+        },
+        {
+          "name": "maid-ledger",
+          "description": "女仆团落痕纪律——台账一行怎么写、追加不回改、报账硬证＝台账行、状态四态与锚口径。",
+          "bodyLines": 32,
+          "chars": 762,
+          "source": "maid-agent-team-dsh",
+          "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\maid-ledger\\SKILL.md",
+          "registered": "静态：lib 里有 register 调用（**运行时是否成功无记录**）"
+        },
+        {
+          "name": "maid-review",
+          "description": "任务级裁决(对应GitHub PR Review)——审什么、怎么写裁决、四条可跑判据。",
+          "bodyLines": 29,
+          "chars": 745,
+          "source": "maid-agent-team-dsh",
+          "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\maid-review\\SKILL.md",
+          "registered": "静态：lib 里有 register 调用（**运行时是否成功无记录**）"
+        }
+      ],
+      "tests": 0
+    },
+    {
+      "name": "dsh-plugins-shared-tools",
+      "version": "",
+      "purpose": "DSH-Plugins仓内共用检查工具的依赖位(不随插件发布):eslint+globals,供_shared/core/eslint.config.mjs使用",
+      "path": "E:\\Dev\\DSH-Plugins\\_shared",
+      "bundlePatch": null,
+      "loadedIn": [],
+      "depsIn": [],
+      "assembly": "未装",
+      "injected": [],
+      "tools": [],
+      "calls": {},
+      "skills": [],
+      "tests": 0
+    }
+  ],
+  "extras": []
+}

@@ -1,0 +1,50 @@
+# astr-tools
+
+> 版本2.1.2(以metadata.yaml为准);单一`AstrToolsPlugin`壳,提供7件生产工具与输出硬闸
+
+## 做什么
+
+AB侧对外工具与输出闸:网页搜索与抓取(`web_search`/`web_fetch`)、QQ撤回(`recall_messages`)、OneBot动作(`onebot_action`)、本机检索(`find_files`)、会话回顾(`session_tail`)与事件探针(`event_probe`),配`gate_future_task`钩子及输出侧硬闸S4/S8/S11/S12。撤回一律走NapCat`delete_msg`,窗口120秒(`tools_const.WINDOW_SEC`取118留2秒余量)。
+
+- 装法:把本件目录整体放进宿主`data/plugins/`,点桌面AB图标重启,日志出现`[AstrTools]`载入行且0 ERROR即生效。副本内不装、不跑,只作改动区。
+- 开关:整件关＝把目录移出plugins后重启。单闸关:`_conf_schema.json`五键(`group_text`/`image_dir`/`recall_scope`/`future_task`/`recall_window_min`)显式写false或改数值;缺省回落`tools_const.GATE_DEFAULTS`。
+- 发送闸:发送分支在调NapCat之前统一过`abshared.reply_guard`(在S4跨会话判后),分段消息逐段过闸;九条规则中①意象/③动作括号/⑨道具开头仅观测不改写,保留禁词/粗话/群内主仆词等硬闸。
+- 检索上限与日志:`find_files`默认20条(`tools_const.NUM_DEFAULT`)、上限100(`tools_files.NUM_MAX`),`web_search`上限50(`tools_const.NUM_MAX`);日志统一`k=v`不落整段响应。
+
+## 入口
+
+- 插件入口:`main.py`的单一`AstrToolsPlugin`类(原六类合成已收口),方法体委托到`tools_*.py`与`napcat_api.py`
+- 公开工具(7件):`web_search`/`web_fetch`/`recall_messages`/`onebot_action`/`find_files`/`session_tail`/`event_probe`;钩子:`gate_future_task`与`terminate`
+
+| 件 | 管什么 |
+| --- | --- |
+| `main.py` | 单一`AstrToolsPlugin`定义、7件工具与钩子注册;方法体委托`tools_*.py` |
+| `tools_napcat.py` | `recall_messages`/`onebot_action`/`gate_future_task`入口与发送闸 |
+| `tools_recall.py` | 撤回判读链(收候选→规则/模型判读→复核执行),只撤本会话且在窗内 |
+| `napcat_api.py` | 底层通道:取token、调NapCat接口、取消息对象、拉历史 |
+| `tools_gates.py` | 输出侧硬闸判据纯函数(含`OB_ALLOW`白名单) |
+| `tools_search.py` | DeepSeek `/v1/tools/search`与fetch直连 |
+| `tools_files.py` | Everything索引检索本地文件(`es.exe`) |
+| `tools_probe.py` | 会话回顾与事件统计(只读) |
+| `tools_const.py` | 常量表(阈值/超时/长度/词表;纯数据零import) |
+| `abshared.py`/`pluginlog.py` | 四件共用件,四份逐字节相同,由`scripts/shared-sync.py`同步 |
+| `spec/` | 离线发送出口判据(`test-f-send.py`) |
+
+## 判据
+
+- 静态:`python -X utf8 -m compileall -q astr-tools`全过;`python -X utf8 -m flake8 --config ../../.flake8 astr-tools`无输出
+- 三档门禁:`cd AB插件 && python -X utf8 _gates/run-gates.py`(默认`--fast`总闸12项)/`--full`(总闸16项+文本+P6 spec+可选flake8)/`--strict`(总闸22项),末行均为`GATES 红段 0`
+- 专项单测:`spec/test-f-send.py`与`scripts/check-recall-id-parse.py`(9用例全过)
+- 撤回台账:成功与失败均落`data/recall_ledger.db`,记录`cmd_mid`/`msg_id`/`ok`/`ts`及原文(`text`,≤200字)/时间(`at_iso`)/会话(`umo`)三锚,老库启动自动补列
+
+## 踩过
+
+- 撤回采用两段式(收集候选→判读→执行),模型超时走`_fallback_after_model`兜底;闸门放在调NapCat之前,不靠提示词自律
+- 关单件闸的配置键在`GATE_DEFAULTS`默认全开,在config中显式写false关闭
+- 同目录自有件行尾按现状维护,共享件随真源为LF
+
+## 依赖
+
+- 四件共用`abshared.py`/`pluginlog.py`(真源`astr-core`,只许用`scripts/shared-sync.py`同步)
+- NapCat HTTP(默认本机3000端口,可用`AB_NAPCAT_BASE`/`AB_NAPCAT_CFG`覆盖,token不落明文)
+- 外部件:Everything(`es.exe`,可用`EVERYTHING_ES`覆盖)供`tools_files`检索;框架依赖`astrbot.api`

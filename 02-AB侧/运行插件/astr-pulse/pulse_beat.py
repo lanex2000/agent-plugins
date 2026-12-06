@@ -1,0 +1,913 @@
+# pulse_beat.py —— pulse 的节拍件:每拍编排(BeatMixin:_beat/心跳/动作选取/发送收尾)
+# 做什么:BeatMixin 的每拍编排；演化在 pulse_tick、仲裁在 pulse_arbiter、生成与发送在 pulse_compose
+# 入口:class BeatMixin(_beat 与拍内各闸门方法)
+# 判据:python3 -m compileall -q astr-pulse && python3 astr-pulse/spec/test-pulse-vnext.py
+# 变更:2026-12-02(Gemini 4 Neon): 透传本拍 _over 给 _compose 与 _scene_only_guard，早闸统一引用 QUIET_HOURS
+# 踩过:连发补句须透传启动前快照的 tier/reason_src，断网跳拍不累加 veto_streak
+import asyncio
+from datetime import timedelta
+import json
+import os
+import random
+
+from astrbot.api import logger
+
+from .abshared import intimate_phase, swallow
+from .pluginlog import exc, info, warn
+from .pulse_arbiter import (
+    _over_hits,
+    _resolve_overdrive,
+    _tier_by_state,
+    resolve_table,
+)
+from .pulse_breaker import beat_gate, breaker_active, probe_transport
+from .pulse_compose import (
+    SEND_FAIL,
+    SEND_OK,
+    SEND_SUPPRESS,
+    SEND_UNKNOWN,
+    SYSTEM_PROMPT,
+)
+from .pulse_drives import (
+    AFTERMATH,
+    BACKLOG_BYPASS,
+    CLOSE_CLEAR,
+    CLOSE_LIGHT,
+    FATIGUE_NO_TOUCH,
+    FATIGUE_SHORT,
+    HOUR_SHIFT_ON,
+    NEG_PER_NOREPLY,
+    OVERDRIVE_DAILY_CAP,
+    PENALTY_DROP,
+    STAGE_DEFAULT,
+    TASTE_NEED,
+    THRESHOLDS,
+    URGENCY_BYPASS,
+    positive_eval,
+)
+from .pulse_rules import (
+    ASK_DAILY_MAX,
+    ASK_DECLINE_MIN,
+    ASK_GAP_HOURS,
+    ASK_MAX_IN_WINDOW,
+    ASK_QUIET_IN_SCENE,
+    ASK_QUIET_IN_WINDOW,
+    ASK_SULK_ON_REJECT,
+    ASK_WINDOW_DAYS,
+    ASK_WINDOW_END,
+    ASK_WINDOW_GRACE,
+    ASK_WINDOW_START,
+    BASE_DT_HOURS,
+    BEAT_TIMEOUT_S,
+    DAILY_SEND_CAP,
+    DECIDE_GAP_S,
+    FLOOR_MIN_GAP_SEC,
+    FLOOR_TOPIC_GAP_SEC,
+    IGNORE_HOURS,
+    LONG_ABSENT_HOURS,
+    MIN_QUIET_HOURS,
+    PRESENCE_MINUTES,
+    QUIET_HOURS,
+    SHAPE_SILENT_S,
+    SLOT_HOURS,
+    SOLILOQUY_GAP_MIN,
+    TICK_SECONDS,
+    WINDOW_QUOTA,
+    slot_allow,
+)
+from .pulse_text import (
+    MIN_INTERVAL_S,
+    _debt_step,
+    _now,
+    _parse,
+    _scene_only_guard,
+    _window,
+    boost_after,
+    min_interval_ok,
+    taste_peak_counts,
+)
+from .pulse_tick import balance_table, daily_bias, eff_need, limit_step
+
+DAY_CAP = DAILY_SEND_CAP
+
+
+class BeatMixin:
+    """单拍执行链。"""
+
+    async def _beat(self, force=False):
+        """单拍整体超时闸：超时落 WARN 并原样抛出 TimeoutError。"""
+        _lock = getattr(self, "_beat_lock", None)
+        if _lock is None:
+            _lock = asyncio.Lock()
+            self._beat_lock = _lock
+        if _lock.locked():
+            warn("beat", where="_beat", action="skip", why="already_running")
+            return
+        async with _lock:
+            try:
+                return await asyncio.wait_for(self._beat_impl(force=force), timeout=BEAT_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                warn("beat", where="_beat", etype="timeout", sec=BEAT_TIMEOUT_S)
+                raise
+
+    def _context_ok(self):
+        ctx = getattr(self, "context", None)
+        return ctx is not None and callable(getattr(ctx, "send_message", None))
+
+    async def _beat_impl(self, force=False):
+        self._last_reason_src = ""
+        self._last_thr_all = []
+        self._last_tier = "daily"
+        self._last_line = ""
+        st = self._load()
+        if not st:
+            return
+        st = self._reset_decline(st)
+        st = self._probe_positive(st)
+        _probe_ok = await asyncio.to_thread(probe_transport)
+        _ctx_ok = bool(self._context_ok())
+        _gate, _why = beat_gate(st, _now(), _probe_ok, context_ok=_ctx_ok)
+        if _why == "context_only":
+            info("probe", action="context_fallback", napcat="down", context="ok")
+        if _gate == "skip" and not (force and (_probe_ok or _ctx_ok)):
+            _why_gate = "breaker" if breaker_active(st, _now()) else "probe"
+            _ts = _now()
+            _last = self._td_log
+            if _last is None or _last[0] != _why_gate or (_ts - _last[1]).total_seconds() >= 600:
+                self._td_log = (_why_gate, _ts)
+                info("skip", reason="transport_down", gate=_why_gate, force=bool(force))
+            self._evolve_offline(st)
+            return
+        if _why == "breaker_recovered":
+            info("breaker", action="recovered", why="probe_ok")
+            self.save_fields(st, send_fail_n=0, send_pause_until="")
+        drives = json.loads(st["drives"])
+        _prev_drives = dict(drives)
+        last_msg = _parse(st.get("last_user_msg") or "")
+        await self._boot_notice(st, drives)
+        quiet_hours = ((_now() - last_msg).total_seconds() / 3600) if last_msg else 99.0
+        self._stage_update(st)
+        dt_hours = self._beat_dt_hours(st)
+        _boost = self._boost_decay(st, dt_hours)
+        _bias = daily_bias(_now().strftime("%Y-%m-%d"))
+        drives = balance_table(self._apply_aftermath(
+            self._tick_drives(drives, min(quiet_hours, 24), dt_hours, quiet_hours, boost=_boost,
+                              bias=_bias),
+            st, dt_hours), dt_hours)
+        drives = self._beat_penalize_ignored(st, drives, _prev_drives, dt_hours)
+        if await self._beat_preempt(st, drives):
+            return
+        win = _window()
+        if await self._beat_night_gate(st, drives, win, force, quiet_hours):
+            return
+
+        _lk = (self._last_over or {}).get("key", "")
+        _pend = self._over_pending
+        _quiet_ok = quiet_hours >= MIN_QUIET_HOURS
+        _over = _resolve_overdrive(drives, st, win, last_key=_lk, pending=_pend, umo=self._umo) \
+            if _quiet_ok else None
+        _ask_need = MIN_QUIET_HOURS
+        if 19 <= _now().hour < 24:
+            _ask_need = min(_ask_need, ASK_QUIET_IN_WINDOW)
+        if _over is None and quiet_hours >= _ask_need:
+            _cand = _resolve_overdrive(drives, st, win, last_key=_lk, pending=_pend, umo=self._umo)
+            if _cand and _cand.get("key") == "over_taste" and quiet_hours >= _ask_need:
+                _over = _cand
+                logger.debug("[astr-pulse] ask 走放宽门槛（静默 %.2fh）" % quiet_hours)
+        _over = self._fatigue_override(drives, _over)
+        self._beat_tier_now(st, drives, _over)
+        _over = self._beat_taste_gate(st, drives, win, _over, _quiet_ok, _pend, _lk)
+
+        _handled, reason, _mark_over = await self._beat_overdrive(st, drives, _over, force, quiet_hours)
+        if _handled:
+            return
+        if not await self._beat_allowed_gate(st, drives, reason, _over, force, quiet_hours):
+            return
+        await self._beat_deliver(st, drives, reason, _over, force, quiet_hours, _mark_over)
+
+    def _evolve_offline(self, st):
+        """断网期本地演化：只推 tick 与 last_tick，不发消息、不调模型。"""
+        try:
+            drives = json.loads(st["drives"])
+            last_msg = _parse(st.get("last_user_msg") or "")
+            quiet_hours = ((_now() - last_msg).total_seconds() / 3600) if last_msg else 99.0
+            dt_hours = self._beat_dt_hours(st)
+            if dt_hours * 3600.0 < 60.0:
+                return
+            _boost = self._boost_decay(st, dt_hours)
+            _bias = daily_bias(_now().strftime("%Y-%m-%d"))
+            drives = balance_table(self._apply_aftermath(
+                self._tick_drives(drives, min(quiet_hours, 24), dt_hours, quiet_hours,
+                                  boost=_boost, bias=_bias),
+                st, dt_hours), dt_hours)
+            self.save_fields(st, drives=json.dumps(drives),
+                             last_tick=_now().isoformat(timespec="seconds"))
+        except Exception as e:  # noqa: BLE001
+            exc("pulse_beat._evolve_offline", e)
+
+    def _beat_penalize_ignored(self, st, drives, _prev_drives, dt_hours=None):
+        """上次那条没人接的罚：白天/夜晚/凌晨三档，罚完落盘并返回改过的 drives。"""
+        at = _parse(st.get("last_proactive_at") or "")
+        if (st.get("last_proactive_text")
+                and st.get("last_proactive_replied") == 0
+                and at and (_now() - at).total_seconds() > IGNORE_HOURS * 3600):
+            win = _window(at.hour) if at else _window()
+            n_nr = min(3, self._noreply(st) + 1)
+            drives["attachment"] = self._clamp(drives["attachment"] + 4.0)
+            drives["stress"] = self._clamp(drives["stress"] + 5.0)
+            _pen = {}
+            if win == "day":
+                drives["sulk"] = self._clamp(drives.get("sulk", 10.0) + NEG_PER_NOREPLY * n_nr)
+                _, _pen = self._joy_pen(st, drives, 6.0, "主动消息被晾（白天·未接 %d 次）" % n_nr)
+                drives["trust"] = self._clamp(drives.get("trust", 55.0) - 1.5 * n_nr)
+            elif win == "night":
+                drives["sulk"] = self._clamp(drives.get("sulk", 10.0) + 4.0)
+                _, _pen = self._joy_pen(st, drives, 3.0, "主动消息被晾（夜晚·未接 %d 次）" % n_nr)
+            if win == "dawn":
+                drives["missing"] = self._clamp(drives.get("missing", 18.0) + 5.0)
+            _extra = {}
+            if (st.get("last_ask_at") and st.get("last_ask_at") == st.get("last_proactive_at")
+                    and st.get("last_ask_rejected_at") != st.get("last_ask_at")):
+                drives["sulk"] = self._clamp(drives.get("sulk", 10.0) + ASK_SULK_ON_REJECT)
+                _dn = int(st.get("decline_n") or 0) + 1
+                _extra = {
+                    "last_ask_rejected_at": _now().isoformat(timespec="seconds"),
+                    "ask_decline_until": (_now() + timedelta(minutes=ASK_DECLINE_MIN)).isoformat(timespec="seconds"),
+                    "decline_n": _dn,
+                }
+                if _dn >= 3:
+                    _extra["decline_silent_until"] = (
+                        _now() + timedelta(seconds=SHAPE_SILENT_S)
+                    ).isoformat(timespec="seconds")
+                logger.info("[astr-pulse] 索求被拒：委屈 +%.0f，冷却 %d 分钟，连拒 %d 次%s"
+                            % (ASK_SULK_ON_REJECT, ASK_DECLINE_MIN, _dn,
+                               "（静默 %d 秒）" % SHAPE_SILENT_S if _dn >= 3 else ""))
+            drives = balance_table(drives, dt_hours)
+            drives, _spend = self._settle_step(drives, _prev_drives, st)
+            self.save_fields(st, drives=json.dumps(drives), step_pending=json.dumps(_spend),
+                             last_tick=_now().isoformat(timespec="seconds"),
+                             last_proactive_replied=-1,
+                             noreply=n_nr, **_extra, **_pen)
+            logger.info(f"[astr-pulse] 上次那条没人接（第 {n_nr} 次，{win}），情绪按 {win} 规则走")
+        else:
+            drives, _spend = self._settle_step(drives, _prev_drives, st)
+            self.save_fields(st, drives=json.dumps(drives), step_pending=json.dumps(_spend),
+                             last_tick=_now().isoformat(timespec="seconds"))
+        try:
+            self._log_peaks(drives)
+        except Exception as e:  # noqa: BLE001
+            exc("pulse_engine._log_peaks", e)
+        return drives
+
+    async def _beat_preempt(self, st, drives):
+        """到点提醒优先于一切：四态分别结算。"""
+        for _rid, _txt, _umo, _tok in self._due_reminders():
+            self._last_reason_src = "reminder"
+            _res = await self._send(_txt, "reminder", drives, respect_quota=False, umo=_umo)
+            if _res is SEND_OK:
+                self._done_reminder(_rid, _tok)
+                logger.info("[astr-pulse] 到点提醒已发：%s" % str(_txt)[:24])
+            elif _res is SEND_SUPPRESS:
+                self._suppress_reminder(_rid, _tok)
+                logger.warning("[astr-pulse] 到点提醒被出口闸判为不发，置终态不再重试：%s" % str(_txt)[:24])
+            elif _res is SEND_FAIL:
+                self._release_reminder(_rid, _tok)
+                logger.info("[astr-pulse] 到点提醒未发成，已退回待重试：%s" % str(_txt)[:24])
+            else:
+                self._mark_reminder_unknown(_rid, _tok)
+                logger.warning("[astr-pulse] 到点提醒结果不明，已挂账待对账（不重发）：%s" % str(_txt)[:24])
+            return True
+        return False
+
+    async def _beat_night_gate(self, st, drives, win, force, quiet_hours):
+        """夜晚/凌晨闸：转独白就返回 True。"""
+        win = win if win in ("morning", "noon", "afternoon", "evening", "night", "dawn") else _window()
+        if win in ("night", "dawn") and not force:
+            at = _parse(st.get("last_proactive_at") or "")
+            unanswered = (st.get("last_proactive_text") and st.get("last_proactive_replied") == 0
+                          and at and (_now() - at).total_seconds() > SOLILOQUY_GAP_MIN * 60)
+            if win == "dawn":
+                _q = self._quota(st)
+                _floor = int(_q.get(win, 0)) < int(WINDOW_QUOTA.get(win, (0, 0))[0])
+                if not _floor and not self._overdrive(drives, st, win) and quiet_hours < 10.0:
+                    await self._night_soliloquy(st, drives)
+                    return True
+            elif unanswered and not self._overdrive(drives, st, win):
+                await self._night_soliloquy(st, drives)
+                return True
+        return False
+
+    def _beat_tier_now(self, st, drives, _over):
+        try:
+            _clo_t = float(drives.get("closeness", 0) or 0)
+            _is_ask = bool(_over and _over.get("key") == "over_taste" and _over.get("act") == "ask_for_it")
+            _line_t = ("ask" if _is_ask else
+                       ("clear" if _clo_t >= CLOSE_CLEAR else ("light" if _clo_t >= CLOSE_LIGHT else "")))
+            self._last_line = _line_t
+            self._last_tier = _tier_by_state(_over, _line_t, stage=st.get("stage"))
+            if _over is None and not _line_t:
+                self._last_tier = "daily"
+        except Exception:  # noqa: BLE001
+            self._last_tier = "daily"
+
+    def _beat_taste_gate(self, st, drives, win, _over, _quiet_ok, _pend, _lk):
+        _taste_no_debt = False
+        if _over and _over.get("key") == "over_taste":
+            _line, _over = self._taste_action(drives, st, win)
+            _taste_no_debt = _line != "ask"
+            self._last_line = _line
+            self._last_tier = _tier_by_state(_over, _line, stage=st.get("stage"))
+            if _line in ("light", "clear"):
+                logger.debug("[astr-pulse] 欲望线被频率压住（%s），降级为 %s" % (_line, _over["act"]))
+            elif _line != "ask":
+                logger.debug("[astr-pulse] 欲望线冷却中（%s），本拍不提" % _line)
+        if _quiet_ok:
+            self._over_pending = _debt_step(
+                _pend, [x[1] for x in _over_hits(drives, _lk, _pend)],
+                str(((_over or {}).get("key") or "")),
+                str(((_over or {}).get("key0") or "")),
+                "over_taste" if _taste_no_debt else "")
+        return _over
+
+    async def _beat_overdrive(self, st, drives, _over, force, quiet_hours):
+        _day = _now().strftime("%Y-%m-%d")
+        if st.get("over_day") != _day:
+            self.save_fields(st, over_day=_day, over_n=0)
+            st["over_n"] = 0
+        _until = _parse(st.get("over_until") or "")
+        if _until and _now() < _until and not force:
+            logger.debug("[astr-pulse] 超限后的静默窗口内，不说话")
+            return True, "", None
+        _mark_over = None
+        _over_counts = bool(_over) and taste_peak_counts(_over.get("act"))
+        if _over and (not _over_counts or int(st.get("over_n") or 0) < OVERDRIVE_DAILY_CAP):
+            reason = _over["key"]
+            self._last_reason_src = "overdrive"
+            _aft = AFTERMATH.get(_over["act"]) or {}
+
+            def _mark_over():  # noqa: F811
+                self._last_over = _over
+                self._boost_renew(st)
+                self.save_fields(
+                    st,
+                    over_key=_over["key"],
+                    over_lvl=_over["lvl"],
+                    over_n=int(st.get("over_n") or 0) + (1 if _over_counts else 0),
+                    over_until=(_now() + timedelta(minutes=_over["silence_min"])).isoformat(timespec="seconds")
+                    if _over["silence_min"] else "",
+                    after_key=_over["act"] if _aft else "",
+                    after_until=(_now() + timedelta(hours=float(_aft.get("hours") or 0))).isoformat(timespec="seconds")
+                    if _aft else "",
+                )
+
+            if _over["act"] == "silent":
+                logger.info("[astr-pulse] 超限沉默：%s（不发送，只记独白）" % _over["key"])
+                _mark_over()
+                await self._night_soliloquy(st, drives, force=True)
+                return True, "", None
+        else:
+            self._last_over = None
+            reason = self._pick_reason(drives, quiet_hours)
+        if not reason:
+            return True, "", None
+        return False, reason, _mark_over
+
+    async def _beat_allowed_gate(self, st, drives, reason, _over, force, quiet_hours):
+        ok, why = self._allowed(st, quiet_hours,
+                                relax_presence=bool(_over and _over.get("key") == "over_taste"))
+        if not ok and not force:
+            _now2 = _now()
+            _key = str(why)
+            _last_at = self._skip_log_at
+            _last_key = self._skip_log_key
+            if (_last_at is None or _key != _last_key
+                    or (_now2 - _last_at).total_seconds() >= 600):
+                self._skip_log_at = _now2
+                self._skip_log_key = _key
+                info("skip", reason="allowed_denied", gate="allowed", why=_key,
+                     reason_src=str(reason), gap_h=round(float(quiet_hours), 2), umo=self._umo)
+                try:
+                    self._log("skip", drives, "", {"gate": "allowed", "why": _key, "reason": str(reason)})
+                except Exception:  # noqa: BLE001
+                    swallow("pulse_engine._beat.skip")
+            if why == "还没有可用会话":
+                logger.warning(f"[astr-pulse] 触发{reason}但拦住：{why}（重启后还没收到过私聊消息）")
+            return False
+        return True
+
+    def _beat_early_send_gate(self, st, force=False, relax_presence=False):
+        """防空烧早闸：群聊/亲密余韵/凌晨静默/DECIDE_GAP_S/最小间隔/在场/日上限。"""
+        _st = self._load() or st or {}
+        _umo = str(self._umo or "")
+        if _umo and self._umo_kind(_umo) == "group":
+            info("skip", reason="group_blocked", gate="private_only_early", umo=_umo)
+            return "group_blocked"
+        if _umo and intimate_phase(_umo) != "off":
+            info("skip", reason="intimate_active", gate="intimate_early", umo=_umo)
+            return "intimate_active"
+        # 2026-12-02(Gemini 4 Neon): force=True(/pulse now) 仅保留 group_blocked/intimate_active 硬红线，其余节流与日上限统一豁免
+        if force:
+            return ""
+        _h_quiet = _now().hour
+        if QUIET_HOURS[0] <= _h_quiet < QUIET_HOURS[1]:
+            info("skip", reason="quiet_hours", gate="time_gate_early", hour=_h_quiet)
+            return "quiet_hours"
+        _try_dt = _parse(str(_st.get("last_try") or ""))
+        if _try_dt is not None and (_now() - _try_dt).total_seconds() < DECIDE_GAP_S:
+            return "decide_gap"
+        _ok_i, _gap_i = min_interval_ok(_st.get("last_send"))
+        if not _ok_i:
+            info("skip", reason="min_interval", gate="send_interval_early",
+                 gap=round(float(_gap_i), 1), need=MIN_INTERVAL_S)
+            return "min_interval"
+        _lm = _parse(_st.get("last_user_msg") or "")
+        _pres_s = (PRESENCE_MINUTES * 30) if relax_presence else (PRESENCE_MINUTES * 60)
+        if _lm and (_now() - _lm).total_seconds() < _pres_s:
+            info("skip", reason="user_recent", gate="time_gate_early",
+                 gap_min=round((_now() - _lm).total_seconds() / 60))
+            return "user_recent"
+        _today = _now().strftime("%Y-%m-%d")
+        _sent_today = int(_st.get("sent_count") or 0) if str(_st.get("sent_day") or "")[:10] == _today else 0
+        if _sent_today >= DAILY_SEND_CAP:
+            info("skip", reason="daily_cap", gate="daily_cap_early", sent=_sent_today, cap=DAILY_SEND_CAP)
+            return "daily_cap"
+        return ""
+
+    async def _beat_deliver(self, st, drives, reason, _over, force, quiet_hours, _mark_over):
+        """第二关 + LLM 直生 + 轻量守卫 + 发送 + 连发。"""
+        veto = int(st.get("veto_streak") or 0)
+        _, top = self._dominant(drives)
+        floor = bool(self._quota_floor)
+        _st_c = self._load() or {}
+        if floor and reason:
+            _prev_reason = str(_st_c.get("last_reason") or "")
+            _prev_at = _parse(_st_c.get("last_send") or "")
+            if (reason == _prev_reason and _prev_at
+                    and (_now() - _prev_at).total_seconds() < FLOOR_TOPIC_GAP_SEC):
+                logger.debug("[astr-pulse] 保底同话题去重：%s 刚说过，跳过本拍" % reason)
+                return
+        if self._beat_early_send_gate(_st_c, force=force, relax_presence=bool(_over and _over.get("key") == "over_taste")):
+            return
+        self.save_fields(st, last_try=_now().isoformat(timespec="seconds"))
+        # 2026-12-02(Gemini 4 Neon): 直接复用本拍已完成冷却/日上限裁剪的 _over，不再重复调用 _overdrive 覆盖
+        if not force and not floor and not _over and top < URGENCY_BYPASS and veto < BACKLOG_BYPASS:
+            if not await self._worth_saying(reason, drives, quiet_hours, st):
+                if not getattr(self, "_last_worth_net_skip", False):
+                    self.save_fields(st, veto_streak=veto + 1)
+                return
+        self.save_fields(st, veto_streak=0)
+
+        try:
+            _clo_f = float(drives.get("closeness", 0) or 0)
+            _is_ask = bool(_over and _over.get("key") == "over_taste" and _over.get("act") == "ask_for_it")
+            if _is_ask:
+                _line_f = "ask"
+            elif self._last_line in ("light", "clear", "cooldown", "quotagap", "window"):
+                _line_f = self._last_line
+            else:
+                _line_f = ("clear" if _clo_f >= CLOSE_CLEAR else ("light" if _clo_f >= CLOSE_LIGHT else ""))
+            self._last_line = _line_f
+            self._last_tier = _tier_by_state(_over, _line_f, stage=st.get("stage"))
+        except Exception:  # noqa: BLE001
+            swallow("pulse_engine._beat")
+        text = await self._compose(reason, drives, quiet_hours, over=_over)
+        if not text:
+            return
+        _cur_ov = _over if _over is not None else self._last_over
+        _gact = str((_cur_ov or {}).get("act") or "") or None
+        text, _gch = _scene_only_guard(text, self._last_tier, _gact)
+        if _gch:
+            logger.info("[astr-pulse] 括号守卫整理过一次（tier=%s）" % self._last_tier)
+        _send_res = await self._send(text, reason, drives, force=force)
+        _logged_text = getattr(self, "_last_sent_text", "") or text
+        if _send_res is SEND_UNKNOWN:
+            logger.warning(f"[astr-pulse] 主动发送结果不明（{reason}|tier={self._last_tier}），不重发、待对账 len={len(_logged_text)}")
+        elif _send_res is SEND_SUPPRESS:
+            logger.info(f"[astr-pulse] 主动消息被出口闸拦截（{reason}|tier={self._last_tier}）")
+        elif _send_res is SEND_OK:
+            logger.info(f"[astr-pulse] 主动发出（{reason}|tier={self._last_tier}）len={len(_logged_text)}")
+            if _mark_over:
+                _mark_over()
+            if reason == "over_taste":
+                self._mark_ask(st)
+            _ov = self._last_over
+            _burst = int((_ov or {}).get("burst") or 1)
+            _burst_task = self._burst_task
+            if _burst > 1 and _window() != "dawn" and (_burst_task is None or _burst_task.done()):
+                _snap_tier = str(self._last_tier or "daily")
+                _snap_src = str(self._last_reason_src or "overdrive")
+                self._burst_task = asyncio.create_task(
+                    self._burst_follow(reason, drives, _burst - 1, tier=_snap_tier, reason_src=_snap_src,
+                                       prev_text=_logged_text)
+                )
+
+    async def _burst_follow(self, reason, drives, count, tier="daily", reason_src="overdrive", prev_text=""):
+        """连发补句：距上一条 20~90 秒后由 LLM 补一句短话；失败则安静中止。"""
+        try:
+            for _i in range(min(2, max(0, int(count)))):
+                await asyncio.sleep(random.uniform(20, 90) + random.uniform(0.0, 5.0))
+                _wake_st = self._load() or {}
+                if self._terminated:
+                    break
+                if int(_wake_st.get("last_proactive_replied") or 0) == 1:
+                    logger.info(f"[astr-pulse] 连发中止：她已经回了（{reason}）")
+                    break
+                if _window() == "dawn":
+                    logger.info(f"[astr-pulse] 连发中止：已经在深夜（{reason}）")
+                    break
+                _prompt = (
+                    f"你刚才主动发了一句：「{str(prev_text or '')[:80]}」，她还没回。"
+                    f"现在顺着同一股情绪({reason})补一句极短的跟进（6-18字），别重复刚才的话，别问「在吗」，只输出这一句。"
+                )
+                _line, _err = await self._call_llm(SYSTEM_PROMPT, _prompt, max_tokens=60)
+                if not _line:
+                    break
+                _res = await self._send(
+                    _line, reason, drives, is_burst=True, tier=tier, reason_src=reason_src,
+                )
+                if _res is SEND_UNKNOWN:
+                    logger.warning(f"[astr-pulse] 连发第 {_i + 2} 条结果不明，停止后续连发（{reason}）")
+                    break
+                if _res is not SEND_OK:
+                    logger.info(f"[astr-pulse] 连发第 {_i + 2} 条被闸（{reason}）")
+                    break
+                prev_text = _line
+                logger.info(f"[astr-pulse] 连发第 {_i + 2} 条（{reason}）")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            exc("pulse_beat._burst_follow", e)
+
+    def _beat_dt_hours(self, st):
+        """本拍实际经过时长（小时）——停机 >30s 按 3:1 压缩，钳位 [15s, 7200s]。"""
+        _lt = _parse(st.get("last_tick") or "")
+        if not _lt:
+            return BASE_DT_HOURS
+        raw_s = max(0.0, (_now() - _lt).total_seconds())
+        compress = os.environ.get("PULSE_GAP_COMPRESS", "1") != "0"
+        stopped = raw_s > 2 * TICK_SECONDS
+        applied_s = raw_s / 3.0 if (compress and stopped) else raw_s
+        applied_s = max(float(TICK_SECONDS), min(applied_s, 2.0 * 3600.0))
+        if compress and stopped and applied_s != raw_s:
+            _log = getattr(self, "_log", None)
+            if callable(_log):
+                _log("gap", {}, "长停机折算", {"raw_s": round(raw_s, 3), "applied_s": round(applied_s, 3)})
+        return applied_s / 3600.0
+
+    def _boost_decay(self, st, dt_hours=None):
+        b = boost_after(float(st.get("boost") or 0.0), dt_hours=dt_hours)
+        if b:
+            self.save_fields(st, boost=b)
+        elif float(st.get("boost") or 0.0):
+            self.save_fields(st, boost=0.0)
+        return b
+
+    def _boost_renew(self, st):
+        _at = _parse(st.get("boost_at") or "")
+        since = ((_now() - _at).total_seconds() / 60.0) if _at else 999.0
+        b = boost_after(float(st.get("boost") or 0.0), renew=True, since_min=since)
+        if b > float(st.get("boost") or 0.0):
+            _at_s = _now().strftime("%Y-%m-%d %H:%M:%S")
+            self.save_fields(st, boost=b, boost_at=_at_s)
+        return b
+
+    def _apply_aftermath(self, d, st, dt_hours=None):
+        try:
+            key = st.get("after_key") or ""
+            until = _parse(st.get("after_until") or "")
+            if not key or not until or _now() >= until:
+                return d
+            eff = (AFTERMATH.get(key) or {}).get("per_h") or {}
+            step = float(dt_hours) if dt_hours else (TICK_SECONDS / 3600.0)
+            _nr = int(st.get("noreply") or 0)
+            if _nr >= 2:
+                step *= 0.5
+            for f, per_h in eff.items():
+                d[f] = self._clamp(float(d.get(f, 0.0)) + per_h * step)
+        except Exception:  # noqa: BLE001
+            swallow("pulse_engine._apply_aftermath")
+        return d
+
+    def _settle_step(self, drives, prev, st):
+        try:
+            pend = json.loads(st.get("step_pending") or "{}")
+            if not isinstance(pend, dict):
+                pend = {}
+        except Exception as e:  # noqa: BLE001
+            exc("pulse_engine._settle_step", e)
+            pend = {}
+        return limit_step(prev, drives, pend)
+
+    def _dominant(self, drives):
+        if not drives:
+            return "attachment", 0.0
+        k = max(drives, key=lambda x: float(drives.get(x) or 0.0))
+        return k, float(drives.get(k) or 0.0)
+
+    def _pick_reason(self, drives, quiet_hours):
+        self._last_reason_src = ""
+        _st = self._load() or {}
+        _today = _now().strftime("%Y-%m-%d")
+        _over_n = int(_st.get("over_n") or 0) if _st.get("over_day") == _today else 0
+        _until = _parse(_st.get("over_until") or "") if _st.get("over_day") == _today else None
+        _over_capped = (_over_n >= OVERDRIVE_DAILY_CAP or bool(_until and _now() < _until))
+        od = "" if _over_capped else self._overdrive(drives, _st, _window())
+        if od == "over_taste" and self._taste_action(drives, _st, _window())[0] != "ask":
+            od = ""
+        if od and quiet_hours >= MIN_QUIET_HOURS:
+            self._last_reason_src = "overdrive"
+            return od
+        if quiet_hours >= LONG_ABSENT_HOURS:
+            self._last_reason_src = "band"
+            return "long_absent"
+        if quiet_hours < MIN_QUIET_HOURS:
+            return None
+        if quiet_hours < 5.0:
+            band = ["curious", "joy"]
+        elif quiet_hours < 10.0:
+            band = ["miss"]
+        elif quiet_hours < LONG_ABSENT_HOURS:
+            band = ["miss", "down"]
+        else:
+            band = ["long_absent"]
+        extra, extra_w, _thr_all = [], {}, []
+        _stage_p = _st.get("stage") or STAGE_DEFAULT
+        _hour_p = _now().hour if HOUR_SHIFT_ON else None
+        for key, cfg in THRESHOLDS.items():
+            dim = cfg.get("drive")
+            val = eff_need(float(cfg.get("value", 100.0)), _stage_p, _hour_p, key)
+            cur = float(drives.get(dim, 0.0))
+            ok = cur >= val
+            alt = cfg.get("alt")
+            if not ok and alt and float(drives.get(alt[0], 0.0)) >= eff_need(
+                    float(alt[1]), _stage_p, _hour_p, key):
+                ok, cur, val = True, float(drives.get(alt[0], 0.0)), eff_need(float(alt[1]), _stage_p, _hour_p, key)
+            if ok:
+                _thr_all.append([key, round(cur, 1), val])
+            if ok and key not in band:
+                extra.append(key)
+                extra_w[key] = 1.0 + min(2.0, (cur - val) / 10.0)
+        band = band + extra
+        last = (self._load() or {}).get("last_reason") or ""
+        pool = [k for k in band if k != last] or band
+        weights = []
+        for k in pool:
+            w = extra_w.get(k, 1.0)
+            if k == "curious" and drives.get("curiosity", 0) >= 60:
+                w += 1.0
+            if k == "joy" and drives.get("joy", 0) >= 65:
+                w += 1.0
+            if k == "miss" and drives.get("attachment", 0) >= 85:
+                w += 1.0
+            if k == "down" and max(drives.get("stress", 0), drives.get("fatigue", 0)) >= 65:
+                w += 1.0
+            weights.append(w)
+        self._last_thr_all = _thr_all
+        chosen = random.choices(pool, weights=weights, k=1)[0]
+        self._last_reason_src = "threshold" if chosen in extra else "band"
+        return chosen
+
+    def _ask_hist(self, st):
+        try:
+            raw = json.loads((st or {}).get("ask_hist") or "[]")
+        except Exception:  # noqa: BLE001
+            raw = []
+        out = []
+        for t in raw if isinstance(raw, list) else []:
+            dt = _parse(t)
+            if dt and (_now() - dt) <= timedelta(days=ASK_WINDOW_DAYS):
+                out.append(dt)
+        return sorted(out)
+
+    def _intimacy_line(self, drives, st, window=None, in_scene=None):
+        g = lambda k, d=0.0: float(drives.get(k, d) or 0.0)
+        st = st or {}
+        des, clo = g("desire", 20.0), g("closeness", 30.0)
+        glow = g("afterglow", 6.0)
+        close_tier = ("clear" if (clo >= CLOSE_CLEAR or glow >= 40.0)
+                      else ("light" if clo >= CLOSE_LIGHT else ""))
+        decl = _parse(st.get("ask_decline_until") or "")
+        last = _parse(st.get("last_ask_at") or "")
+        if decl and _now() < decl:
+            gate = "cooldown"
+        elif len(self._ask_hist(st)) >= ASK_MAX_IN_WINDOW:
+            gate = "quotagap"
+        elif last and (_now() - last) < timedelta(hours=ASK_GAP_HOURS):
+            gate = "quotagap"
+        else:
+            gate = ""
+        _h = _now().hour
+        _in_window = (ASK_WINDOW_START <= _h < ASK_WINDOW_END
+                      or (in_scene is True and _h < ASK_WINDOW_GRACE))
+        _today = _now().strftime("%Y-%m-%d")
+        _daily = sum(1 for t in self._ask_hist(st) if t.strftime("%Y-%m-%d") == _today)
+        if not _in_window or _daily >= ASK_DAILY_MAX:
+            gate = gate or "window"
+        if in_scene is False and close_tier == "light":
+            close_tier = "clear"
+        _too_tired = (g("fatigue", 35.0) >= FATIGUE_SHORT or g("stress", 30.0) >= 75.0)
+        taste = (des >= TASTE_NEED and not _too_tired)
+        if gate == "cooldown":
+            return close_tier or "cooldown"
+        if taste and not gate:
+            return "ask"
+        if taste and gate:
+            return close_tier or "light"
+        return close_tier
+
+    def _taste_action(self, drives, st, window):
+        line = self._intimacy_line(drives, st, window, in_scene=False)
+        if line == "ask":
+            return line, {"act": "ask_for_it", "burst": 1, "silence_min": 0,
+                          "key": "over_taste", "lvl": "over"}
+        if line in ("light", "clear"):
+            return line, {"act": "ask_touch" if line == "light" else "hold_me", "burst": 1,
+                          "silence_min": 0, "key": "over_close", "key0": "over_taste",
+                          "lvl": "over"}
+        return line, None
+
+    def _mark_ask(self, st=None):
+        """索求成功：只记活跃列 last_ask_at / ask_hist，不写废弃列 ask_level。"""
+        try:
+            st = st or self._load() or {}
+            hist = [t.isoformat(timespec="seconds") for t in self._ask_hist(st)]
+            hist = (hist + [_now().isoformat(timespec="seconds")])[-8:]
+            self.save_fields(
+                st,
+                last_ask_at=_now().isoformat(timespec="seconds"),
+                ask_hist=json.dumps(hist, ensure_ascii=False),
+            )
+            return True
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[astr-pulse] 索求记账失败: {type(e).__name__}")
+            return False
+
+    def _on_rejected(self, st=None, drives=None):
+        try:
+            st = st or self._load() or {}
+            at = _parse(st.get("last_ask_at") or "")
+            if not at:
+                return False
+            done = _parse(st.get("last_ask_rejected_at") or "")
+            if done and done >= at:
+                return False
+            if drives is None:
+                try:
+                    drives = json.loads(st.get("drives") or "{}")
+                except Exception:  # noqa: BLE001
+                    drives = {}
+            drives = self._norm_drives(drives)
+            drives["sulk"] = self._clamp(float(drives.get("sulk", 0.0)) + ASK_SULK_ON_REJECT)
+            drives = self._balance(drives)
+            self.save_fields(
+                st,
+                drives=json.dumps(drives),
+                last_ask_rejected_at=_now().isoformat(timespec="seconds"),
+                ask_decline_until=(_now() + timedelta(minutes=ASK_DECLINE_MIN)).isoformat(timespec="seconds"),
+            )
+            logger.info("[astr-pulse] 索求被拒：委屈 +%.0f，冷却 %d 分钟" % (ASK_SULK_ON_REJECT, ASK_DECLINE_MIN))
+            return True
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[astr-pulse] 被拒记账失败: {type(e).__name__}")
+            return False
+
+    def _fatigue_override(self, drives, over):
+        try:
+            if float(drives.get("fatigue", 0) or 0) < FATIGUE_NO_TOUCH:
+                return over
+            if over is not None and over.get("key") not in ("over_close", "over_taste"):
+                return over
+            return {"act": "want_held", "burst": 1, "silence_min": 0,
+                    "key": over.get("key") if over else "over_close",
+                    "lvl": over.get("lvl") if over else "over"}
+        except (TypeError, ValueError, AttributeError):
+            return over
+
+    def _quota(self, st):
+        try:
+            q = json.loads(st.get("quota") or "{}")
+        except Exception:  # noqa: BLE001
+            q = {}
+        if not isinstance(q, dict):
+            q = {}
+        today = _now().strftime("%Y-%m-%d")
+        if q.get("date") != today:
+            q = {"date": today, "day": 0, "night": 0, "dawn": 0, "slots": {}}
+        if not isinstance(q.get("slots"), dict):
+            q["slots"] = {}
+        return q
+
+    def _reset_decline(self, st):
+        """她回话后清连拒退避计数（不再读写废弃的 shape_* 列）。"""
+        try:
+            um = _parse(st.get("last_user_msg") or "")
+            if not um:
+                return st
+            rej = _parse(st.get("last_ask_rejected_at") or "")
+            if int(st.get("decline_n") or 0) and (not rej or um > rej):
+                self.save_fields(st, decline_n=0, decline_silent_until="")
+                st["decline_n"] = 0
+                st["decline_silent_until"] = ""
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[astr-pulse] 退避计数清零失败: {type(e).__name__}")
+        return st
+
+    def _probe_positive(self, st):
+        p = self._pos_pending
+        if not p:
+            return st
+        if (_now() - p["at"]).total_seconds() < 600:
+            return st
+        try:
+            try:
+                d = json.loads(st.get("drives") or "{}")
+            except ValueError:
+                d = {}
+            rd = {k: float(d.get(k, 0.0) or 0.0) for k in ("joy", "closeness")}
+            ev = positive_eval(p["baseline"], rd, p.get("tag", "warm"))
+            info("positive_eval", slot=p.get("slot"), tag=p.get("tag"),
+                 joy_base=ev["baseline"]["joy"], clo_base=ev["baseline"]["closeness"],
+                 joy_now=ev["reading"]["joy"], clo_now=ev["reading"]["closeness"],
+                 pct_joy=(ev["pct"] or {}).get("joy"), pct_clo=(ev["pct"] or {}).get("closeness"),
+                 verdict=ev["verdict"],
+                 after_min=round((_now() - p["at"]).total_seconds() / 60.0, 1))
+        finally:
+            self._pos_pending = None
+        return st
+
+    def _noreply(self, st):
+        try:
+            at = _parse(st.get("last_proactive_at") or "")
+            if not at or at.strftime("%Y-%m-%d") != _now().strftime("%Y-%m-%d"):
+                return 0
+            return max(0, int(st.get("noreply") or 0))
+        except (TypeError, ValueError, AttributeError):
+            return 0
+
+    def _quota_limits(self, st, win):
+        """本时段配额上下限（含被晾降频）；hi <= 0 时直接返回 (0, 0)。"""
+        lo, hi = WINDOW_QUOTA.get(win, (0, 0))
+        if int(hi) <= 0:
+            return 0, 0
+        nr = self._noreply(st)
+        if nr:
+            lvl = min(int(nr), 3)
+            cap = 1 if win == "dawn" else 3
+            hi = max(1, hi - min(int(PENALTY_DROP.get(lvl, 3)), cap))
+            lo = 1 if win == "dawn" else 0
+        return int(lo), int(hi)
+
+    def _allowed(self, st, quiet_hours, relax_presence=False):
+        self._quota_floor = False
+        if not st or not st.get("enabled"):
+            return False, "开关关闭"
+        _need_min = (min(PRESENCE_MINUTES, int(ASK_QUIET_IN_SCENE * 60)) if relax_presence
+                     else PRESENCE_MINUTES)
+        if quiet_hours * 3600 < _need_min * 60:
+            return False, "大人刚说过话，不打扰"
+        win = _window()
+        q = self._quota(st)
+        lo, hi = self._quota_limits(st, win)
+        self._quota_floor = int(q.get(win, 0)) < int(lo)
+        _last_send_ts = _parse(st.get("last_send") or "")
+        if _last_send_ts:
+            try:
+                _send_gap = (_now() - _last_send_ts).total_seconds()
+            except Exception:  # noqa: BLE001
+                _send_gap = None
+            if _send_gap is not None and _send_gap < FLOOR_MIN_GAP_SEC:
+                return False, "距上一条不足 %d 秒（保底也要过最小间隔）" % FLOOR_MIN_GAP_SEC
+        if not self._quota_floor:
+            nxt = _parse(st.get("next_allowed") or "")
+            if nxt and _now() < nxt:
+                return False, "还在冷却里"
+        if q.get(win, 0) >= hi:
+            return False, "本时段配额已满（%s）" % win
+        _slot = str(_now().hour // SLOT_HOURS)
+        if not slot_allow((q.get("slots") or {}).get(_slot) or 0):
+            return False, "这一时段已经开过口"
+        if sum(int(q.get(k, 0)) for k in ("day", "night", "dawn")) >= DAY_CAP:
+            return False, "今天说得够多了"
+        _dn = int(st.get("decline_n") or 0)
+        _sil = _parse(st.get("decline_silent_until") or "")
+        if _sil and _now() < _sil:
+            return False, "连拒三次静默中"
+        if _sil and _now() >= _sil and _dn:
+            self.save_fields(st, decline_n=0, decline_silent_until="")
+            st["decline_n"] = 0
+        _dec = _parse(st.get("ask_decline_until") or "")
+        if _dec and _now() < _dec:
+            return False, "被拒后 %d 分钟冷却" % ASK_DECLINE_MIN
+        if _dec and (_now() - _dec).total_seconds() >= 7 * 86400 and int(st.get("decline_n") or 0):
+            self.save_fields(st, decline_n=0)
+            st["decline_n"] = 0
+        if not self._umo:
+            return False, "还没有可用会话"
+        return True, ""
+
+    def _overdrive(self, drives, st=None, window=None, last_key=""):
+        _st = st if isinstance(st, dict) else {}
+        _win = window if window is not None else _window()
+        _lk = last_key or ((getattr(self, "_last_over", None) or {}).get("key") or "")
+        _res = resolve_table(drives, _st, _win, last_key=_lk)
+        return (_res or {}).get("key", "")

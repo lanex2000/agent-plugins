@@ -1,0 +1,144 @@
+/**
+ * 做什么:everything/content.js —— dsh_find的内容检索(受限本地扫描,failure透明)
+ * 入口:searchContent(args)
+ * 判据:node --check；test/everything.cases.mjs的纯函数与临时目录样本
+ * 变更:2026-12-03 新建(搜索闸白名单化配套):es内容索引不可靠,给唯一检索口一个受限回退
+ * 2026-12-03(Gemini 4 Neon): 新增paths多目录数组入参(不拆分号),支持一次并查多目录并去重
+ * ⚠ 踩过:回退必须有上限——文件数、单文件字节、总耗时都要卡,否则"唯一入口"变全盘读
+ */
+
+import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs';
+import { join, extname, resolve } from 'node:path';
+
+const DEFAULT_MAX_FILES = 2000;
+const MAX_FILES_CAP = 20000;
+const DEFAULT_MAX_BYTES = 1 << 20;
+const MAX_BYTES_CAP = 8 << 20;
+const DEFAULT_LIMIT = 20;
+const MAX_LIMIT = 128;
+const DEFAULT_DEPTH = 8;
+const TEXT = 200;
+
+const SKIP_DIRS = new Set(['node_modules', '.git', '.svn', '__pycache__', '.venv', 'venv', 'dist', 'build', '.next', 'target', 'runtime']);
+
+function toNum(v, d, cap) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return d;
+  return Math.max(1, Math.min(cap, Math.trunc(n)));
+}
+
+function extsOf(v) {
+  if (v === undefined || v === null || v === '') return null;
+  const list = Array.isArray(v) ? v : String(v).split(',');
+  const out = list.map((x) => String(x).trim().replace(/^\./, '').toLowerCase()).filter(Boolean);
+  return out.length ? new Set(out) : null;
+}
+
+/** 2026-12-03(Gemini 4 Neon):收集单路径或paths多目录数组(严禁按分号拆分,保留含分号路径原样) */
+function collectDirs(args) {
+  const out = [];
+  const seen = new Set();
+  const add = (raw) => {
+    const p = String(raw || '').trim().replace(/\\/g, '/');
+    if (!p) return;
+    const drive = /^\/([a-zA-Z])\/(.*)$/.exec(p);
+    const norm = drive ? (drive[1].toUpperCase() + ':/' + drive[2]) : p;
+    if (!seen.has(norm)) { seen.add(norm); out.push(norm); }
+  };
+  if (Array.isArray(args.paths)) {
+    for (const item of args.paths) add(item);
+  }
+  if (args.path) add(args.path);
+  return out;
+}
+
+/** 纯:一行是否命中(供测试直接喂) */
+export function lineMatches(line, needle, literal, caseSensitive) {
+  if (!line || !needle) return false;
+  if (literal) {
+    return caseSensitive ? line.includes(needle) : line.toLowerCase().includes(needle.toLowerCase());
+  }
+  try {
+    return new RegExp(needle, caseSensitive ? '' : 'i').test(line);
+  } catch {
+    return false;
+  }
+}
+
+/** 内容检索:path或paths必填;返回结构化结果 */
+export function searchContent(args = {}) {
+  const dirs = collectDirs(args);
+  const needle = String(args.content || '').trim();
+  // 2026-12-02(Gemini 4 Neon):早退错误返回补全count/lines对齐dsh_find输出Schema
+  if (dirs.length === 0) return { ok: false, count: 0, lines: '', reason: 'path-required', note: '内容检索必须给path或paths（防止全盘读）' };
+  if (!needle) return { ok: false, count: 0, lines: '', reason: 'content-required', note: '内容检索词为空' };
+  const existingDirs = dirs.filter((d) => existsSync(d));
+  if (existingDirs.length === 0) return { ok: false, count: 0, lines: '', reason: 'path-missing', note: '路径不存在:' + dirs.join(', ') };
+  const literal = args.literal !== false;
+  const caseSensitive = args.caseSensitive === true;
+  const extSet = extsOf(args.ext);
+  const maxFiles = toNum(args.maxFiles, DEFAULT_MAX_FILES, MAX_FILES_CAP);
+  const maxBytes = toNum(args.maxBytesPerFile, DEFAULT_MAX_BYTES, MAX_BYTES_CAP);
+  const depthMax = toNum(args.depth, DEFAULT_DEPTH, 32);
+  const limit = toNum(args.max, DEFAULT_LIMIT, MAX_LIMIT);
+  const offset = Math.max(0, Math.trunc(Number(args.offset) || 0));
+
+  const stack = existingDirs.slice().reverse().map((dir) => ({ dir, depth: 0 }));
+  const seenFiles = new Set();
+  const files = [];
+  let scanned = 0;
+  let totalLines = 0;
+  let truncated = false;
+
+  while (stack.length) {
+    const { dir, depth } = stack.pop();
+    if (depth > depthMax) { truncated = true; continue; }
+    let ents;
+    try { ents = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const e of ents) {
+      if (e.isDirectory()) {
+        if (!SKIP_DIRS.has(e.name)) stack.push({ dir: join(dir, e.name), depth: depth + 1 });
+        continue;
+      }
+      if (!e.isFile()) continue;
+      if (scanned >= maxFiles) { truncated = true; break; }
+      if (extSet && !extSet.has(extname(e.name).slice(1).toLowerCase())) continue;
+      const fp = join(dir, e.name);
+      const fpKey = resolve(fp);
+      if (seenFiles.has(fpKey)) continue;
+      seenFiles.add(fpKey);
+      let size = 0;
+      try { size = statSync(fp).size; } catch { continue; }
+      if (size > maxBytes) { truncated = true; continue; }
+      scanned += 1;
+      let buf;
+      try { buf = readFileSync(fp); } catch { continue; }
+      if (buf.subarray(0, 4096).includes(0)) continue;
+      const text = buf.toString('utf8');
+      const hits = [];
+      const rows = text.split(/\r?\n/);
+      for (let i = 0; i < rows.length; i += 1) {
+        if (!lineMatches(rows[i], needle, literal, caseSensitive)) continue;
+        hits.push({ line: i + 1, text: rows[i].slice(0, TEXT) });
+        totalLines += 1;
+      }
+      if (hits.length) files.push({ path: fp, size, modified: '', matches: hits.slice(0, limit) });
+    }
+    if (scanned >= maxFiles) { truncated = true; break; }
+  }
+
+  const page = files.slice(offset, offset + limit);
+  const body = page.map((f) => f.path + (f.matches.length ? '\n' + f.matches.map((m) => '  ' + m.line + ': ' + m.text).join('\n') : '')).join('\n');
+  const nextOffset = Math.min(offset + page.length, files.length);
+  return {
+    ok: true,
+    count: totalLines,
+    total: files.length,
+    lines: body.slice(0, 8192),
+    files: page,
+    nextOffset,
+    truncated: truncated || nextOffset < files.length,
+    note: (truncated || nextOffset < files.length) ? '还有后续(用offset翻页)或已到扫描上限;可收窄path/ext/maxBytesPerFile' : '',
+    reason: '',
+  };
+}

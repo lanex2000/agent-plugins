@@ -1,0 +1,305 @@
+# -*- coding: utf-8 -*-
+# memory_select.py —— 按关键词挑记忆并组注入块（Layer 2）
+# 做什么:按关键词命中挑记忆，去重并按预算拼成不超过 200 字的注入块挂当轮消息末尾；亲密/余韵期停注
+# 入口:MemoCache _keys _memo_sig pick_memo_block _pick_memo_block _memo_block seed_block apply_inject _memo_cache
+# 判据:python3 -m compileall -q astr-memory
+# 变更:2026-12-02(Gemini 4 Neon):拼块头加「心里有数即可」防生硬照念提示，移除无命中时强塞 [画像] 的兜底逻辑
+# 踩过:_gseen 若在 MAX_CHARS 预算前递增会导致超长被跳条目误占同组 2 条配额
+# 依赖:标准库 + astrbot.api.logger + .pluginlog + .abshared + .memory_const + .memory_store
+
+import re
+import time
+
+from astrbot.api import logger
+
+from .pluginlog import exc
+from .abshared import (
+    intimate_phase,
+    purge_injected_turns as _purge_turns,
+    purge_marks,
+    push_turn as _push_turn,
+    sha12 as _sha12,
+)
+from .memory_const import (
+    INJECT_PRIORITY, KEEP_GROUPS, MATCH_RULE, MAX_CHARS, MAX_CHARS_HARD, MAX_INJECT,
+    MEM_MARK, PUB_MARK, _KEYS_STOP_EXTRA, _MEMO_WIN,
+    count_key, entry_weight, mid, pub_stripped,
+)
+from .memory_store import (
+    _bump_count, _entries, _entry_stale, _load, _load_counts, _load_sections,
+    _stale_touch, _usage, file_stamp, health_report, superseded_ids,
+)
+
+_MECH_WORDS = (
+    "记忆", "插件", "人设", "脚本", "提示词", "落位表", "情绪系统", "DSH",
+    "住在这台机器", "是不是程序", "人工智能",
+)
+_META_ASK_WORDS = ("程序", "这台机器", "你是谁", "插件", "人设", "提示词", "人工智能", "真实存在")
+_META_AI_RE = re.compile(r"(?<![A-Za-z])ai(?![A-Za-z])", re.I)
+_MEM_BLOCK_HDR = f"{MEM_MARK}（心里有数即可，与眼前话题真搭上才顺口带出，无关就不提、别照念）"
+
+
+class MemoCache:
+    """按 LRU 上限缓存会话记忆块，版本戳绑定 (mem_mtime, assertions_mtime)。"""
+
+    def __init__(self, max_size: int = 64):
+        self.max_size = max(1, int(max_size or 64))
+        self._data = {}
+
+    def get(self, key, default=None):
+        # 2026-12-04:命中即挪到队尾,淘汰才按最近最少使用;原先只 get 不刷新,热键会被 set 挤掉
+        if key not in self._data:
+            return default
+        val = self._data.pop(key)
+        self._data[key] = val
+        return val
+
+    def set(self, key, value) -> None:
+        self._data.pop(key, None)
+        self._data[key] = value
+        while len(self._data) > self.max_size:
+            self._data.pop(next(iter(self._data)), None)
+
+    def clear(self) -> None:
+        self._data.clear()
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __contains__(self, key) -> bool:
+        return key in self._data
+
+
+_memo_cache = MemoCache(64)
+_READ_ERR_LOGGED = {"done": False}
+_HEALTH_DONE = {"done": False}
+_LAST_KEYS = {}  # umo -> 上一轮用户关键词(上限64,供短追问接话)
+
+
+def _memo_sig(keys) -> str:
+    return _sha12("\x00".join(sorted(keys)))
+
+
+def _without_superseded(bodies):
+    """去掉已被取代的旧条。"""
+    items = list(bodies or [])
+    dead = superseded_ids()
+    return [b for b in items if str(mid(b)) not in dead]
+
+
+def pick_memo_block(keys, private, allow_meta=False, is_task=False):
+    """按关键词选记忆并拼块；返回 (块文本, 条数)。空串＝本轮不注入。"""
+    items = _entries(_load())
+    if not items:
+        return "", 0
+    _dead = superseded_ids()
+    items = [x for x in items if str(mid(x[1])) not in _dead]
+    scored = []
+    for group, body in items:
+        if not private and not body.startswith(PUB_MARK):
+            continue
+        if not allow_meta and any(_w in body for _w in _MECH_WORDS):
+            continue
+        low = body.lower()
+        # 2026-12-03(Gemini 4 Neon): 分层计分(>=3字词/英文词2分,2字词1分),门槛>=2分压低单2字滑窗误召回
+        hit_keys = [k for k in keys if k in low]
+        score = sum(2 if len(k) >= 3 else 1 for k in hit_keys)
+        if score >= 2:
+            scored.append((score, group, body))
+    if not scored:
+        return "", 0
+    _cnt = _load_counts()
+    _now_ts = time.time()
+
+    def _sort_key(x):
+        _hit, _grp, _body = x
+        _w = entry_weight(_hit, _cnt.get(count_key(_body), 0), _entry_stale(_body, _grp, _now_ts))
+        if is_task:
+            if _grp in ("事实", "事务", "近况", "大人"):
+                _w += 1.2
+            elif _grp in ("我们", "她自己"):
+                _w -= 1.0
+        _g_bonus = max(0, 3 - INJECT_PRIORITY.get(_grp, 3)) * 0.25
+        return (-round(_w + _g_bonus, 4), INJECT_PRIORITY.get(_grp, 3))
+
+    scored.sort(key=_sort_key)
+    _cand_n = len(scored)
+    _multi_group = len({g for _, g, _ in scored}) > 1
+    picked, picked_bodies, _seen_mids, total = [], [], set(), 0
+    _gseen = {}
+    for _hit, group, body in scored:
+        _m = mid(body)
+        if _m in _seen_mids:
+            continue
+        if _multi_group and _gseen.get(group, 0) >= 2:
+            continue
+        _body = pub_stripped(body)
+        line = ("[%s] %s" % (group, _body)) if group else _body
+        if total + len(line) > MAX_CHARS and group not in KEEP_GROUPS:
+            continue
+        if total + len(line) > MAX_CHARS_HARD:
+            continue
+        _seen_mids.add(_m)
+        _gseen[group] = _gseen.get(group, 0) + 1
+        picked.append(line)
+        picked_bodies.append(body)
+        total += len(line)
+        if len(picked) >= MAX_INJECT:
+            break
+    if not picked:
+        return "", 0
+    for _line in picked:
+        _bump_count(_line.split("] ", 1)[-1])
+    _stale_touch(picked_bodies)
+    logger.debug("[astr-memory] 候选 %d 条、进注入 %d 条（只有后者记提及）" % (_cand_n, len(picked)))
+    return _MEM_BLOCK_HDR + "\n" + "\n".join("- " + x for x in picked), len(picked)
+
+
+_pick_memo_block = pick_memo_block
+
+
+def seed_block() -> str:
+    """主动消息的种子块：走画像＋近况；只读，不碰缓存与计数。"""
+    try:
+        secs_now = _load_sections() or {}
+    except Exception as e:  # noqa: BLE001
+        exc("seed_block", e)
+        return ""
+    # 2026-12-03(Gemini 4 Neon): 优先取未过期「近况」最新 2 条 + 「大人」「偏好」补足至 3 条，让主动聊天贴近近况
+    now_ts = time.time()
+    picked = []
+    seen = set()
+    def _take(g, limit, fresh_only=False):
+        got = 0
+        for body in reversed(_without_superseded(secs_now.get(g) or [])):
+            if fresh_only and _entry_stale(body, g, now_ts):
+                continue
+            b = pub_stripped(str(body or "").strip())
+            if not b or len(b) > MAX_CHARS:
+                continue
+            if any(_w in b for _w in _MECH_WORDS):
+                continue
+            _k = (g, mid(body))
+            if _k in seen:
+                continue
+            seen.add(_k)
+            picked.append(("[%s] " % g) + b)
+            got += 1
+            if got >= limit or len(picked) >= 3:
+                break
+    _take("近况", 2, fresh_only=True)
+    if len(picked) < 3:
+        _take("大人", 1)
+    if len(picked) < 3:
+        _take("偏好", 3 - len(picked))
+    if len(picked) < 3:
+        _take("近况", 3 - len(picked), fresh_only=False)
+    if not picked:
+        return ""
+    return MEM_MARK + "\n" + "\n".join("- " + x for x in picked)
+
+
+def _memo_block(keys, private, umo, now, allow_meta=False, is_task=False):
+    """本轮要注入的记忆块：窗口内同关键词、场景态与双 mtime 版本戳 ⇒ 复用，否则重选。"""
+    umo_k = str(umo or "").strip()
+    if not umo_k:
+        return pick_memo_block(keys, private, allow_meta=allow_meta, is_task=is_task)
+    win = int(now // _MEMO_WIN)
+    sig = _memo_sig(keys)
+    scene_tag = ("m1" if allow_meta else "m0") + ("t1" if is_task else "t0") + ("p1" if private else "p0")
+    stamp = file_stamp()
+    hit = _memo_cache.get(umo_k)
+    if (hit and hit["win"] == win and hit["sig"] == sig
+            and hit.get("stamp") == stamp and hit.get("scene") == scene_tag):
+        logger.debug(f"[cache] 记忆 复用 窗口={win} 条={hit['n']}")
+        return hit["text"], hit["n"]
+    block, n = pick_memo_block(keys, private, allow_meta=allow_meta, is_task=is_task)
+    _memo_cache.set(umo_k, {"win": win, "sig": sig, "text": block, "n": n, "stamp": stamp, "scene": scene_tag})
+    logger.debug(f"[cache] 记忆 重算 窗口={win} 条={n} 字符={len(block)}")
+    return block, n
+
+
+def _keys(msg):
+    """从消息里取关键词：中文 2 字＋3 字滑窗，英文数字按词。"""
+    s = str(msg or "")
+    keys = set(re.findall(r"[A-Za-z0-9_]{3,}", s.lower()))
+    zh = re.findall(r"[\u4e00-\u9fff]", s)
+    for i in range(len(zh) - 1):
+        keys.add(zh[i] + zh[i + 1])
+    for i in range(len(zh) - 2):
+        keys.add(zh[i] + zh[i + 1] + zh[i + 2])
+    stop = {
+        "什么", "怎么", "这个", "那个", "我们", "你们", "他们", "可以", "现在",
+        "时候", "一个", "没有", "就是", "还是", "因为", "所以", "但是", "如果",
+        "大人", "一下", "有点", "觉得", "知道", "这件", "那件", "事情",
+    }
+    return {k for k in keys if k not in stop and k not in _KEYS_STOP_EXTRA}
+
+
+def _health_once():
+    """每进程喊一次入口体检：空库或最后一次 inject 超 24h 就告警。"""
+    if _HEALTH_DONE["done"]:
+        return
+    _HEALTH_DONE["done"] = True
+    try:
+        st = health_report()
+        if st.get("status") != "ok":
+            logger.warning(
+                "[astr-memory] 入口体检 status=%s entries=%s age_hours=%s"
+                % (st.get("status"), st.get("entries"), st.get("age_hours"))
+            )
+    except Exception as e:  # noqa: BLE001
+        exc("memory_select._health_once", e)
+
+
+async def apply_inject(event, req) -> None:
+    """一轮注入：清历史副本 → 取关键词 → 选块 → 用 push_turn 挂到当轮消息末尾。"""
+    _health_once()
+    try:
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        purge_marks(getattr(req, "contexts", None), (MEM_MARK,))
+        _purge_turns(getattr(req, "contexts", None), umo=umo)
+        if intimate_phase(umo) != "off":
+            return
+        msg = ""
+        for attr in ("message_str", "message"):
+            v = getattr(event, attr, None)
+            if v:
+                msg = str(v)
+                break
+        text = str(msg or "").strip()
+        if not text:
+            return
+        keys = _keys(msg)
+        # 2026-12-03(Gemini 4 Neon): 短追问(<8字或含指代词)借上一轮用户关键词防接话断忆
+        is_followup = len(text) < 8 or any(w in text for w in ("那个", "上次", "后来", "然后呢", "结果呢", "怎么了"))
+        if is_followup and umo:
+            prev_k = _LAST_KEYS.get(umo)
+            if prev_k:
+                keys = set(keys) | set(prev_k)
+        elif len(text) >= 4 and keys and umo:
+            _LAST_KEYS[umo] = set(keys)
+            while len(_LAST_KEYS) > 64:
+                _LAST_KEYS.pop(next(iter(_LAST_KEYS)))
+        if len(text) < 4 and not keys:
+            return
+        if not keys:
+            return
+        _private = False
+        try:
+            _private = bool(event.is_private_chat())
+        except Exception as e:  # noqa: BLE001
+            exc("AstrMemory.inject", e)
+            _private = False
+        _allow_meta = any(w in text for w in _META_ASK_WORDS) or bool(_META_AI_RE.search(text))
+        _is_task = "【条件口径】" in str(getattr(req, "system_prompt", "") or "")
+        block, n = _memo_block(keys, _private, umo, time.time(), allow_meta=_allow_meta, is_task=_is_task)
+        if block and _push_turn(req, block, umo=umo):
+            logger.info(f"[astr-memory] 注入 {n} 条记忆")
+            _usage("inject", count=n, keys=sorted(keys)[:5])
+    except Exception as e:  # noqa: BLE001
+        if not _READ_ERR_LOGGED["done"]:
+            _READ_ERR_LOGGED["done"] = True
+            logger.warning(f"[astr-memory] 注入失败，本轮不注入: {type(e).__name__}: {e}")
+        else:
+            logger.debug(f"[astr-memory] 注入失败: {type(e).__name__}: {e}")

@@ -1,0 +1,6 @@
+name: AstrTTS
+display_name: AstrTTS
+desc: 给宿主加一个DeepSeek语音合成适配器(类型deepseek_tts_api)，供provider_tts_settings选用。走POST /v1/tools/tts整段合成，wav直存temp；api_key支持$ENV_NAME写法，密钥不必落配置。不修改宿主任何文件，只用公开的注册接口。
+short_desc: DeepSeek语音合成适配器；密钥可用环境变量引用
+author: lane
+version: 1.0.0

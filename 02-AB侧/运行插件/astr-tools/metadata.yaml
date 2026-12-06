@@ -1,0 +1,6 @@
+name: AstrTools
+display_name: AstrTools
+desc: AB侧对外动作：网页搜索/抓取(DeepSeek直连)＋QQ撤回(NapCat HTTP)。撤回窗口120秒(按118秒执行，留2秒网络余量)，撤回最新N条并回话说明撤了哪几条；单条失败重试2次、间隔350ms。输出四道硬闸S8/S10/S11/S12：发群前过词表、发图只放行本地作品路径、撤回默认dry-run且限本会话、非私聊裁掉future_task；删单条走S11三道判据(自己发的/窗口内/本会话)。
+short_desc: 对外动作：搜索/抓取＋QQ撤回(120秒窗口)；输出四闸S8/S10/S11/S12
+author: lane
+version: 2.1.2

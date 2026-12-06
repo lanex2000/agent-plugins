@@ -1,0 +1,9 @@
+# maid-agent-team-dsh bundle patch
+# 挂点：由profile的bundle装载，按dsh.profile.bundles的顺序展开；桌面档的bundles里dsh-toolbox在前，本包排在它之后
+# 开关：config.writeGate=warn只报不拦；改回block即恢复拦写盘，整件停用见profile该entry的enabled
+# 逃生口：出问题删掉本条insert，或把profile里该entry置enabled:false，整件摘除且不影响别的插件
+- insert:
+    - id: maid-agent-team
+      name: 'maid-agent-team-dsh'
+      config:
+        writeGate: warn

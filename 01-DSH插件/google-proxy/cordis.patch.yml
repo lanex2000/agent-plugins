@@ -1,0 +1,6 @@
+# 挂点:宿主全局fetch旁路代理(仅谷歌API域名)
+# 开关:HTTPS_PROXY/HTTP_PROXY环境变量覆盖默认本地代理地址
+# 逃生口:移除本插件挂载或在profile中禁用即可恢复直连
+- insert:
+    - id: dsh-google-proxy
+      name: "@local/dsh-google-proxy"

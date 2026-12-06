@@ -1,0 +1,28 @@
+# 运行时数据(按日增长,不进库)
+# 例外:台账进库(人读的审计面,append-only,一天一件)
+_logs/*
+!_logs/maid-agent-team-dsh/
+_logs/maid-agent-team-dsh/*
+!_logs/maid-agent-team-dsh/ledger/
+*/_logs/
+logs/
+data/
+__pycache__/
+dist/
+node_modules/
+
+# 压缩包与临时/备份文件(v4规范统一拦截)
+*.zip
+*.7z
+*.tmp
+*.bak
+*.bak.*
+*.backup
+*.old
+*.orig
+*~
+_registry/*.bak*
+_logs/**/*.bak
+
+# 第三方克隆(各自独立git仓,不进本仓)
+第三方/

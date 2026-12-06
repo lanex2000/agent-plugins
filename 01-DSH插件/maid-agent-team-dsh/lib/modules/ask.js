@@ -1,0 +1,393 @@
+/**
+ * 做什么:ask.js——不阻塞的选项题面板(替代宿主ask_user_question在run_code里被120秒掐死、且超时不回交已答项)
+ * 入口:openAsk / answerAsk / skipAsk / statusAsk / closeAsk / prune / renderAsk / readEvents
+ * 判据:node --check；scripts/ask-selftest.mjs印ASK SELFTEST PASS；红＝取不回已答项、多选越限、事件断流
+ * 变更:2026-11-25新建；同日补原子写与七日过期清理
+ *      2026-11-28 校验空id与非法id,answerAsk禁止写入已关闭面板
+ *      2026-12-02 M1:五题型(kind)+scope/optional/author/answeredBy、跳过与已答分离、
+ *      事件流_events.jsonl、答案CAS独占写、dedupeKey复用同一卡
+ *      2026-12-03(Gemini 4 Neon):approval默认补Y/N/D快捷选项并支持Y/N/D及中英文快捷确认映射(判据:scripts/ask-selftest.mjs)
+ * ⚠ 踩过:宿主ask_user_question的答案只活在一次调用的返回值里,调用被掐就全丢;本件一律落盘
+ *      事件流只追加不回改,seq进程内自增,启动时从文件尾恢复,读端只认更大seq
+ */
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { randomBytes, createHash } from 'node:crypto';
+import { DATA_ROOT } from '../core/paths.js';
+import { withLock } from '../flow/lock.js';
+
+export const TOOL_NAME = 'maid_ask';
+const KEEP_MS = 7 * 24 * 3600 * 1000;
+const KINDS = new Set(['approval', 'single', 'multi', 'fill', 'choice_extra']);
+// 2026-12-03(Gemini 4 Neon):approval默认快捷选项与Y/N/D快捷确认映射
+const DEFAULT_APPROVAL_OPTIONS = [
+  { value: 'approve', label: 'Y/同意', desc: '批准执行' },
+  { value: 'deny', label: 'N/拒绝', desc: '取消操作' },
+  { value: 'defer', label: 'D/稍后', desc: '暂缓决定' },
+];
+const APPROVAL_SHORTCUTS = new Map([
+  ['y', 'approve'], ['yes', 'approve'], ['approve', 'approve'], ['同意', 'approve'], ['批准', 'approve'], ['确认', 'approve'],
+  ['n', 'deny'], ['no', 'deny'], ['deny', 'deny'], ['拒绝', 'deny'], ['取消', 'deny'], ['否', 'deny'],
+  ['d', 'defer'], ['defer', 'defer'], ['稍后', 'defer'], ['延后', 'defer'],
+]);
+
+const DIR = () => join(DATA_ROOT, 'ask');
+const IDX = () => join(DIR(), '_index.json');
+const EVT = () => join(DIR(), '_events.jsonl');
+const panelKey = (id) => 'ask:panel:' + String(id);
+const IDX_KEY = 'ask:index';
+
+function fileOf(id) {
+  const safe = String(id ?? '').replace(/[^A-Za-z0-9_-]/g, '');
+  if (!safe) throw new Error('ask面板id为空或含非法字符');
+  return join(DIR(), safe + '.json');
+}
+
+/** 原子写:先写临时件再改名,进程在写中途被杀也不会留半截文件 */
+function atomicWrite(path, text) {
+  // 2026-11-27:临时件按进程与随机后缀唯一——原来固定 .tmp，两个面板同时写会互截断
+  const tmp = path + '.' + process.pid + '.' + Math.random().toString(36).slice(2, 8) + '.tmp';
+  try {
+    writeFileSync(tmp, text, 'utf8');
+    renameSync(tmp, path);
+  } catch (e) {
+    try { unlinkSync(tmp); } catch { /* 可吞:临时件清不掉不影响原错 */ }
+    throw e;
+  }
+}
+
+function read(id) {
+  return JSON.parse(readFileSync(fileOf(id), 'utf8'));
+}
+
+/** 调用方必须已持panel锁;索引单独加锁并在锁内重读,两个面板并发开也不会各拿旧索引覆盖。 */
+function writeLocked(state) {
+  mkdirSync(DIR(), { recursive: true });
+  atomicWrite(fileOf(state.id), JSON.stringify(state, null, 1));
+  withLock(IDX_KEY, () => {
+    const idx = readIndex();
+    const hit = idx.find((e) => e.id === state.id);
+    if (!hit) idx.push({ id: state.id, createdAt: state.createdAt, dedupeKey: state.dedupeKey || '' });
+    else if (state.dedupeKey) hit.dedupeKey = state.dedupeKey;
+    atomicWrite(IDX(), JSON.stringify(idx, null, 1));
+  });
+}
+
+function readIndex() {
+  // 2026-11-27:只有索引不存在才算空；读坏时不许回空表，
+  //   否则prune会拿空索引回写,把既有面板全变成孤儿
+  let raw;
+  try { raw = readFileSync(IDX(), 'utf8'); } catch (e) {
+    if (e && e.code === 'ENOENT') return [];
+    throw e;
+  }
+  try {
+    const idx = JSON.parse(raw);
+    if (!Array.isArray(idx)) throw new Error('不是数组');
+    return idx;
+  } catch (e) { throw new Error('ask 索引损坏，未清理：' + e.message); }
+}
+
+/** 事件流:只追加,seq进程内自增;重启后从文件尾恢复,不用扫全表 */
+let _seq = null;
+function nextSeq() {
+  if (_seq === null) {
+    let last = 0;
+    try {
+      const lines = readFileSync(EVT(), 'utf8').trim().split('\n');
+      const tail = JSON.parse(lines[lines.length - 1]);
+      last = Number(tail.seq) || 0;
+    } catch { last = 0; } // 可吞:文件不存在或尾行半截时从0起,事件只用于唤醒不是账本
+    _seq = last;
+  }
+  _seq += 1;
+  return _seq;
+}
+
+function emit(type, state, items) {
+  mkdirSync(DIR(), { recursive: true });
+  const row = { seq: nextSeq(), at: new Date().toISOString(), panelId: state.id, rev: state.rev || 0, type };
+  if (items) row.items = items;
+  appendFileSync(EVT(), JSON.stringify(row) + '\n', 'utf8');
+  return row;
+}
+
+/** 读事件:sinceSeq之后的所有行,按seq升序;读坏的行跳过不炸 */
+export function readEvents(sinceSeq = 0) {
+  let raw;
+  try { raw = readFileSync(EVT(), 'utf8'); } catch (e) {
+    if (e && e.code === 'ENOENT') return [];
+    throw e;
+  }
+  const out = [];
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue;
+    let row;
+    try { row = JSON.parse(line); } catch { continue; } // 可吞:半截行由下一次写补齐,不阻断读
+    if ((Number(row.seq) || 0) > sinceSeq) out.push(row);
+  }
+  return out.sort((a, b) => a.seq - b.seq);
+}
+
+/** 清理:超过7天的面板连同文件一起下掉(只看索引,不遍历目录);索引锁内重读再合并 */
+export function prune(now = Date.now()) {
+  return withLock(IDX_KEY, () => {
+    const idx = readIndex().filter((e) => {
+      const old = now - Date.parse(e.createdAt || 0) > KEEP_MS;
+      if (old && existsSync(fileOf(e.id))) {
+        try { unlinkSync(fileOf(e.id)); } catch { /* 可吞:清不掉就留到下次 */ }
+        try {
+          for (const f of readdirSync(DIR())) {
+            if (f.startsWith(e.id + '.rev') && f.endsWith('.answer.json')) {
+              try { unlinkSync(join(DIR(), f)); } catch {}
+            }
+          }
+        } catch {}
+      }
+      return !old;
+    });
+    mkdirSync(DIR(), { recursive: true });
+    atomicWrite(IDX(), JSON.stringify(idx, null, 1));
+    return idx.length;
+  });
+}
+
+function newId() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return 'ask-' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '-' + randomBytes(3).toString('hex');
+}
+
+function normOptions(options) {
+  return (options || []).map((o) => {
+    if (typeof o === 'string') return { value: o, label: o, desc: '' };
+    return { value: String(o.value ?? o.label ?? ''), label: String(o.label ?? o.value ?? ''), desc: String(o.desc ?? '') };
+  });
+}
+
+function normItem(q, i) {
+  const kind = KINDS.has(q.kind) ? q.kind : (q.options ? 'single' : 'fill');
+  return {
+    id: String(q.id || 'q' + (i + 1)),
+    kind,
+    title: String(q.title || q.question || ''),
+    options: (kind === 'approval' && (!q.options || !q.options.length)) ? DEFAULT_APPROVAL_OPTIONS.map((o) => ({ ...o })) : normOptions(q.options),
+    multi: kind === 'multi' ? true : Boolean(q.multi),
+    maxSelect: kind === 'multi' ? Number(q.maxSelect || 0) || 0 : 0,
+    minLen: kind === 'fill' ? Number(q.minLen ?? 1) : 0,
+    maxLen: kind === 'fill' ? Number(q.maxLen ?? 200) : 0,
+    extraRequiredWhen: kind === 'choice_extra' ? String(q.extraRequiredWhen ?? '') : '',
+    optional: q.optional === undefined ? kind !== 'approval' : Boolean(q.optional),
+    scope: q.scope || null,
+    reversible: q.reversible === undefined ? null : Boolean(q.reversible),
+    blocker: String(q.blocker || ''),
+  };
+}
+
+export function openAsk(questions, meta = {}) {
+  if (!Array.isArray(questions) || !questions.length) throw new Error('questions必须是非空数组');
+  prune();
+  const items = questions.map(normItem);
+  const ids = items.map((x) => x.id);
+  if (new Set(ids).size !== ids.length) throw new Error('题目id重复:' + ids.join(','));
+
+  // 去重:同dedupeKey且仍待答时复用旧卡,只累加触发次数,不刷出第二张
+  const dedupeKey = String(meta.dedupeKey || '');
+  if (dedupeKey) {
+    const idx = readIndex();
+    for (let i = idx.length - 1; i >= 0; i -= 1) {
+      if (idx[i].dedupeKey !== dedupeKey) continue;
+      let old = null;
+      try { old = read(idx[i].id); } catch { continue; }
+      if (!old.closed) {
+        old.triggerCount = Number(old.triggerCount || 1) + 1;
+        withLock(panelKey(old.id), () => writeLocked(old));
+        emit('dedupe', old);
+        return old;
+      }
+    }
+  }
+
+  const now = new Date();
+  const state = {
+    id: newId(),
+    createdAt: now.toISOString(),
+    expiresAt: new Date(now.getTime() + KEEP_MS).toISOString(),
+    author: meta.author || { kind: 'maid', name: '女仆长' },
+    dedupeKey,
+    triggerCount: 1,
+    rev: 0,
+    closed: false,
+    items,
+    answers: {},
+  };
+  withLock(panelKey(state.id), () => { writeLocked(state); emit('open', state); });
+  return state;
+}
+
+/** 校验并归一化答案:多选越限、填空超长、选其他没填,一律拒收 */
+function normAnswer(item, v) {
+  const raw = typeof v === 'string' ? { choice: [v] } : (v || {});
+  const _rawChoice = raw.choice ?? raw.selected ?? [];
+  const choice = (Array.isArray(_rawChoice) ? _rawChoice : [_rawChoice]).map(String);
+  const text = String(raw.text ?? raw.custom ?? '');
+  let verdict = raw.verdict ?? null;
+  // 2026-12-03(Gemini 4 Neon):verdict入口同步支持Y/N/D等快捷映射(如{ verdict: 'Y' })
+  if (verdict !== null) {
+    const mapped = APPROVAL_SHORTCUTS.get(String(verdict).trim().toLowerCase());
+    if (mapped) verdict = mapped;
+  }
+  if (verdict !== null && !['approve', 'deny', 'defer'].includes(verdict)) throw new Error('verdict只能是approve/deny/defer:' + item.id);
+
+  if (item.kind === 'approval') {
+    if (!verdict && choice.length === 1) {
+      const mapped = APPROVAL_SHORTCUTS.get(choice[0].trim().toLowerCase());
+      if (mapped) verdict = mapped;
+    }
+    if (!verdict) throw new Error('审批题必须给verdict(支持approve/deny/defer或Y/N/D快捷确认):' + item.id);
+  } else if (item.kind === 'multi') {
+    if (item.maxSelect && choice.length > item.maxSelect) throw new Error('多选超过上限' + item.maxSelect + ':' + item.id);
+  } else if (item.kind === 'fill') {
+    // 旧调用把填空答案塞在selected里,这里兼容一次;新调用走text
+    const body = text || choice.join('／');
+    if (body.length < item.minLen) throw new Error('填空少于下限' + item.minLen + ':' + item.id);
+    if (item.maxLen && body.length > item.maxLen) throw new Error('填空超过上限' + item.maxLen + ':' + item.id);
+    return { choice: [], text: body, verdict, skipped: false, at: new Date().toISOString() };
+  } else if (item.kind === 'choice_extra') {
+    if (!choice.length) throw new Error('选项题必须选一项:' + item.id);
+    if (item.extraRequiredWhen && choice.includes(item.extraRequiredWhen) && !text.trim()) throw new Error('选了' + item.extraRequiredWhen + '必须填补充:' + item.id);
+  } else if (!choice.length && !text.trim()) {
+    throw new Error('单选题必须选一项:' + item.id);
+  }
+  return { choice, text, verdict, skipped: false, at: new Date().toISOString() };
+}
+
+export function answerAsk(id, answers, by = { kind: 'user', name: '大人' }) {
+  return withLock(panelKey(id), () => {
+    const state = read(id);
+    if (state.closed) throw new Error('面板已收口关闭,禁止继续写入:' + id);
+    if (!answers || typeof answers !== 'object') throw new Error('answers必须是对象');
+
+    const next = {};
+    for (const [k, v] of Object.entries(answers)) {
+      const item = state.items.find((x) => x.id === k);
+      if (!item) throw new Error('没有这道题:' + k);
+      next[k] = { ...normAnswer(item, v), by };
+    }
+
+    state.answers = { ...state.answers, ...next };
+    state.rev = Number(state.rev || 0) + 1;
+
+    // 答案另存一份带版本的文件,独占创建:并发两个端同时答,后到的拿EEXIST,不覆盖先到的
+    const ansFile = join(DIR(), state.id + '.rev' + state.rev + '.answer.json');
+    const payload = JSON.stringify({ panelId: state.id, rev: state.rev, answeredBy: by, answeredAt: new Date().toISOString(), answers: next }, null, 1);
+    try {
+      writeFileSync(ansFile, payload, { encoding: 'utf8', flag: 'wx' });
+    } catch (e) {
+      if (e && e.code === 'EEXIST') { emit('dedupe', state, Object.keys(next)); return state; }
+      throw e;
+    }
+
+    writeLocked(state);
+    emit('answer', state, Object.keys(next));
+    return state;
+  });
+}
+
+export function skipAsk(id, itemIds = [], by = { kind: 'user', name: '大人' }) {
+  return withLock(panelKey(id), () => {
+    const state = read(id);
+    if (state.closed) throw new Error('面板已收口关闭:' + id);
+    // 2026-12-02(修):不给items时只跳可选题;原实现会把必答题一并算进去,撞到必答就整批报错
+    const ids = itemIds.length ? itemIds : state.items.filter((x) => x.optional).map((x) => x.id);
+    if (!ids.length) throw new Error('面板里没有可跳过的题:' + id);
+    for (const k of ids) {
+      const item = state.items.find((x) => x.id === k);
+      if (!item) throw new Error('没有这道题:' + k);
+      if (!item.optional) throw new Error('必答题不能跳过:' + k);
+      state.answers[k] = { choice: [], text: '', verdict: null, skipped: true, at: new Date().toISOString(), by };
+    }
+    state.rev = Number(state.rev || 0) + 1;
+    writeLocked(state);
+    emit('skip', state, ids);
+    return state;
+  });
+}
+
+/**
+ * 2026-12-06(Neon V5 根治建议): 把一次 answer 里的审批题裁决汇总成单一枚举
+ * 目的: 门禁不再靠正则猜入参形态(JSON 串/对象/标签/快捷词), 只看结构化结论
+ * 口径: 任一题 deny 即 deny; 无 deny 有 defer 即 defer; 全 approve 才 approve; 无审批题 none
+ */
+export function summarizeApproval(state) {
+  // 2026-12-06 二修(Neon V6): 只看本轮回填题号会漏判——先拒 q1 再单答 q2:Y 会误成 approve
+  // 口径: 扫整张面板的非可选审批题, 任一 deny→deny; 有 defer 或未答→defer; 全 approve 才 approve
+  const rank = { none: 0, approve: 1, defer: 2, deny: 3 };
+  let out = 'none';
+  let seen = false;
+  for (const item of state?.items || []) {
+    if (item.kind !== 'approval' || item.optional) continue;
+    seen = true;
+    const ans = state?.answers?.[item.id];
+    const v = ans && ans.verdict ? String(ans.verdict) : 'defer';
+    if ((rank[v] ?? 0) > rank[out]) out = v;
+  }
+  return seen ? out : 'none';
+}
+
+export function statusAsk(id) {
+  return withLock(panelKey(id), () => {
+    const state = read(id);
+    const done = state.items.filter((q) => state.answers[q.id] && !state.answers[q.id].skipped).map((q) => q.id);
+    const skipped = state.items.filter((q) => state.answers[q.id] && state.answers[q.id].skipped).map((q) => q.id);
+    const remaining = state.items.filter((q) => !state.answers[q.id]).map((q) => q.id);
+    return { state, answered: done, skipped, remaining, rev: state.rev || 0 };
+  });
+}
+
+export function closeAsk(id) {
+  return withLock(panelKey(id), () => {
+    const state = read(id);
+    state.closed = true;
+    state.rev = Number(state.rev || 0) + 1;
+    writeLocked(state);
+    emit('close', state);
+    return state;
+  });
+}
+
+export function renderAsk(state) {
+  const lines = ['# ' + state.id + (state.closed ? '（已收口）' : ''), ''];
+  for (const q of state.items) {
+    const a = state.answers[q.id];
+    const mark = !a ? '[ ] ' : (a.skipped ? '[-] ' : '[x] ');
+    lines.push(mark + q.id + '.' + q.kind + ' ' + q.title);
+    if (q.options.length) lines.push('   ' + q.options.map((o) => o.label).join(' ／ '));
+    if (a && !a.skipped) {
+      const bits = [];
+      if (a.verdict) bits.push(a.verdict);
+      if (a.choice.length) bits.push(a.choice.join('／'));
+      if (a.text) bits.push('补:' + a.text);
+      lines.push('   → ' + bits.join('｜'));
+    }
+    if (a && a.skipped) lines.push('   → 已跳过');
+    lines.push('');
+  }
+  const done = Object.values(state.answers).filter((a) => a && !a.skipped).length;
+  const sk = Object.values(state.answers).filter((a) => a && a.skipped).length;
+  lines.push('已答 ' + done + '/' + state.items.length + (sk ? '（跳过 ' + sk + '）' : ''));
+  return lines.join('\n');
+}
+
+/** 记一条拒答事件:校验没过也留痕,事后能查谁试过什么 */
+export function noteReject(panelId, reason) {
+  const id = String(panelId || '');
+  if (!id) return null;
+  return emit('reject', { id, rev: 0 }, [String(reason || '')]);
+}
+
+/** 审批去重键:同类动作同一目标只留一张卡 */
+export function makeDedupeKey(kind, scope, cmdHash = '') {
+  const raw = [kind, scope && scope.kind, scope && scope.target, cmdHash].join('|');
+  return createHash('sha1').update(raw).digest('hex').slice(0, 12);
+}

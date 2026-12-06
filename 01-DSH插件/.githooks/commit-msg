@@ -1,0 +1,18 @@
+#!/bin/sh
+# >>> maid-flow (idempotent；删掉这三行即停用) >>>
+"E:/Dev/Node/Mise/installs/node/22.23.2/node.exe" "E:\Dev\DSH-Plugins\maid-agent-team-dsh\lib\flow\commitmsg.js" "$1" || exit 1
+# <<< maid-flow <<<
+
+# commit-msg：格式 = type(scope): 摘要；正文须有「判据：」行（trivial 可免）
+msgfile="$1"
+first=$(head -1 "$msgfile")
+if ! echo "$first" | grep -qE '^(feat|fix|refactor|perf|docs|test|chore|revert)(\([a-z0-9,._-]+\))?: .{4,}'; then
+  echo "[commit-msg] 标题格式须为 <type>(<scope>): <摘要>；type ∈ feat/fix/refactor/perf/docs/test/chore/revert" >&2
+  exit 1
+fi
+if ! grep -q '^判据[：:]' "$msgfile"; then
+  if grep -q '\[trivial\]' "$msgfile"; then exit 0; fi
+  echo "[commit-msg] 正文缺「判据：」行（写了什么算对、怎么验、读数）；仅当标题含 [trivial] 可免" >&2
+  exit 1
+fi
+exit 0

@@ -1,0 +1,209 @@
+# pulse_engine.py —— pulse 的引擎层:心跳编排(EngineMixin)＋演化/仲裁两件的再导出
+# 做什么:EngineMixin 保留状态演化/触碰/启动自报等核心方法；每拍编排在 pulse_beat
+# 入口:class EngineMixin；_beat 与拍内方法在 pulse_beat.BeatMixin
+# 判据:python3 -m compileall -q astr-pulse && python3 astr-pulse/spec/test-pulse-vnext.py
+# 变更:2026-12-02(Gemini 4 Neon): 切换导入至 pulse_drives/pulse_rules，_boot_notice 接入统一 _call_llm 入口
+# 踩过:_boot_notice 必须先置进程内 _boot_notice_fired 再落库，防库写失败时每拍重报
+import asyncio
+
+from astrbot.api import logger
+
+from .pluginlog import info, warn
+from .pulse_arbiter import over_hits_table, resolve_table, tier_table
+from .pulse_beat import BeatMixin
+from .pulse_breaker import boot_note_attempt, boot_should_send
+from .pulse_compose import BOOT_NOTICE_PROMPT, SEND_OK, SEND_UNKNOWN, SYSTEM_PROMPT
+from .pulse_drives import (
+    STAGE_CLOSE_GATE,
+    STAGE_DAY_KEY,
+    STAGE_DEFAULT,
+    STAGE_HIST_DAYS,
+    STAGE_INTIMATE_GATE,
+    STAGE_NEW_GATE,
+    positive_bump,
+    positive_eval,
+)
+from .pulse_rules import (
+    BEAT_TIMEOUT_S,
+    BOOT_NOTICE_ATTEMPT_GAP_MIN,
+    BOOT_NOTICE_RETRY_GAP_SECONDS,
+    BOOT_NOTICE_RETRY_MAX,
+    BOOT_RUN_COOLDOWN_MINUTES,
+    slot_bounds,
+)
+from .pulse_text import _now, _parse
+from .pulse_tick import _RUN_ID, DRIVE_TABLE, balance_table, tick_table
+
+_REEXPORT_FOR_SPEC = (over_hits_table, resolve_table, tier_table, DRIVE_TABLE, BEAT_TIMEOUT_S)
+
+TOUCH_GAIN = 0.35
+TOUCH_SAT_START = 60.0
+
+
+def _damp_up(old_v, raw_add):
+    """正向增量过减速与软饱和；负向不动，一说话就该哄得回来。"""
+    if raw_add <= 0.0:
+        return raw_add
+    gain = raw_add * TOUCH_GAIN
+    if old_v > TOUCH_SAT_START:
+        gain *= max(0.08, (100.0 - float(old_v)) / (100.0 - TOUCH_SAT_START))
+    return gain
+
+
+class EngineMixin(BeatMixin):
+    @property
+    def _umo(self):
+        """历史/落库的唯一出口：私聊优先、群兜底。"""
+        return self._umo_private or self._umo_group
+
+    @staticmethod
+    def _clamp(v):
+        return max(0.0, min(100.0, round(v, 4)))
+
+    def _tick_drives(self, drives, quiet_hours, dt_hours=1.0 / 12.0, quiet_raw=None, boost=0.0,
+                     bias=None):
+        """驱动条一拍（tick_table）。"""
+        return tick_table(drives, quiet_hours, dt_hours, quiet_raw, boost=boost, bias=bias)
+
+    def _stage_update(self, st):
+        """关系阶段日级慢判定：每日首次 _beat 更新 st['stage']，逐拍只读。"""
+        day = _now().strftime("%Y-%m-%d")
+        cur = st.get("stage") or STAGE_DEFAULT
+        if st.get(STAGE_DAY_KEY) == day:
+            return cur
+        avg = self.hist_avgs(STAGE_HIST_DAYS)
+        if not avg:
+            self.save_fields(st, stage=cur, stage_day=day)
+            return cur
+        close_avg, trust_avg = avg["close"], avg["trust"]
+        if trust_avg < STAGE_NEW_GATE["trust"] or close_avg < STAGE_NEW_GATE["close"]:
+            new_stage = "new"
+        elif close_avg >= STAGE_INTIMATE_GATE["close"] and trust_avg >= STAGE_INTIMATE_GATE["trust"]:
+            new_stage = "intimate"
+        elif close_avg >= STAGE_CLOSE_GATE["close"] and trust_avg >= STAGE_CLOSE_GATE["trust"]:
+            new_stage = "close"
+        else:
+            new_stage = STAGE_DEFAULT
+        self.save_fields(st, stage=new_stage, stage_day=day)
+        return new_stage
+
+    def _touch(self, drives, gap_seconds=0.0, warm=False):
+        """一次触碰只给一份增量；密集对话按间隔打折，正向过减速与软饱和。"""
+        d = dict(drives)
+        _pre_pos = {k: float(d.get(k, 0.0) or 0.0) for k in ("joy", "closeness")}
+        scale = 1.0 if gap_seconds >= 180 else (0.4 if gap_seconds >= 45 else 0.15)
+        d["attachment"] = self._clamp(d["attachment"] + 5.0 * scale)
+        d["curiosity"] = self._clamp(d["curiosity"] + 3.0 * scale)
+        d["joy"] = self._clamp(d["joy"] + 3.5 * scale)
+        d["stress"] = self._clamp(d["stress"] - 6.0 * scale)
+        d["fatigue"] = self._clamp(d["fatigue"] - 1.2 * scale)
+        d["missing"] = self._clamp(d.get("missing", 18.0) - 8.0 * scale)
+        d["sulk"] = self._clamp(d.get("sulk", 10.0) - 5.0 * scale)
+        d["anticipation"] = self._clamp(d.get("anticipation", 38.0) + 2.0 * scale)
+        d["boredom"] = self._clamp(d.get("boredom", 25.0) - 12.0 * scale)
+        d["trust"] = self._clamp(d.get("trust", 55.0) + 0.45 * scale)
+        if warm:
+            d["afterglow"] = self._clamp(d.get("afterglow", 0.0) + 9.0 * scale)
+            d["trust"] = self._clamp(d.get("trust", 55.0) + 1.2 * scale)
+            d["desire"] = self._clamp(d.get("desire", 20.0) + 15.0 * scale)
+            d["closeness"] = self._clamp(d.get("closeness", 30.0) + 5.0 * scale)
+            d["shy"] = self._clamp(d.get("shy", 14.0) + 3.0 * scale)
+            for _dim, _need, _extra in (("sulk", 35.0, 15.0), ("missing", 33.0, 20.0), ("boredom", 41.0, 15.0)):
+                if float(d.get(_dim, 0.0) or 0.0) >= _need:
+                    d[_dim] = self._clamp(float(d.get(_dim, 0.0)) - _extra * scale)
+            _bl = dict(_pre_pos)
+            if not any(_bl.values()):
+                _head = self.hist_slot_head()
+                if _head:
+                    _bl = _head
+            _pb = positive_bump(d, "warm", baseline=_bl)
+            d = _pb["drives"]
+            _warm_bl = _pb["_eval"]["baseline"]
+        else:
+            _warm_bl = None
+            d["closeness"] = self._clamp(d.get("closeness", 30.0) + 1.5 * scale)
+        for _k in list(d.keys()):
+            _old = float(drives.get(_k, 0.0) or 0.0)
+            _new = float(d.get(_k, 0.0) or 0.0)
+            if _new > _old:
+                d[_k] = self._clamp(_old + _damp_up(_old, _new - _old))
+        if _warm_bl is not None:
+            _ev = positive_eval(_warm_bl, {k: float(d.get(k, 0.0) or 0.0) for k in ("joy", "closeness")}, "warm")
+            _s, _e = slot_bounds(_now().hour)
+            info("positive", tag="warm", slot="%02d-%02d" % (_s, _e),
+                 joy_base=_ev["baseline"]["joy"], clo_base=_ev["baseline"]["closeness"],
+                 joy_now=_ev["reading"]["joy"], clo_now=_ev["reading"]["closeness"],
+                 pct_joy=(_ev["pct"] or {}).get("joy"), pct_clo=(_ev["pct"] or {}).get("closeness"),
+                 verdict=_ev["verdict"])
+            self._pos_pending = {"at": _now(), "baseline": _ev["baseline"], "tag": "warm",
+                                 "slot": "%02d-%02d" % (_s, _e), "verdict0": _ev["verdict"]}
+        return d
+
+    def _balance(self, d):
+        """互斥压值（balance_table）。"""
+        return balance_table(d)
+
+    async def _boot_notice(self, st, drives):
+        """新进程起来后自报平安：统一走 _call_llm 生成，不拼台词池。"""
+        if str(st.get("boot_run_id") or "") == _RUN_ID:
+            return False
+        if not boot_should_send(st, _RUN_ID):
+            return False
+        if getattr(self, "_boot_notice_fired", False):
+            return False
+        _prev = _parse(st.get("last_boot_notice_at") or "")
+        if _prev:
+            if _prev.date() == _now().date():
+                self.save_fields(st, boot_run_id=_RUN_ID)
+                return False
+            if (_now() - _prev).total_seconds() < BOOT_RUN_COOLDOWN_MINUTES * 60:
+                self.save_fields(st, boot_run_id=_RUN_ID)
+                return False
+        _att = _parse(st.get("boot_attempt_at") or "")
+        if _att and (_now() - _att).total_seconds() < BOOT_NOTICE_ATTEMPT_GAP_MIN * 60:
+            return False
+        text, err = await self._call_llm(SYSTEM_PROMPT, BOOT_NOTICE_PROMPT, max_tokens=80)
+        text = (text or "").strip()
+        if not text:
+            warn("boot_notice", where="llm", why=str(err or "empty"))
+            self.save_fields(st, boot_attempt_at=_now().isoformat(timespec="seconds"))
+            return False
+        self._last_reason_src = "boot_notice"
+        _boot_res = await self._send_boot_with_retry(text, drives)
+        if _boot_res is SEND_UNKNOWN:
+            self._boot_notice_fired = True
+            self.save_fields(st, boot_run_id=_RUN_ID)
+            logger.warning("[astr-pulse] 重启自报结果不明，不重发、待对账：%s" % text[:24])
+            return False
+        if not _boot_res:
+            _done = boot_note_attempt(st, _RUN_ID)
+            _kv = {"boot_attempt_run": _RUN_ID,
+                   "boot_attempt_n": int(st.get("boot_attempt_n") or 0)}
+            if _done:
+                _kv["boot_run_id"] = _RUN_ID
+            self.save_fields(st, **_kv)
+            return False
+        self._boot_notice_fired = True
+        self.save_fields(st, last_boot_notice_at=_now().isoformat(timespec="seconds"), boot_run_id=_RUN_ID)
+        logger.info("[astr-pulse] 重启后自报平安：%s" % text)
+        return True
+
+    async def _send_boot_with_retry(self, text, drives):
+        """报平安发送：ApiNotAvailable 退避重试，SEND_UNKNOWN 立即停手。"""
+        for _attempt in range(1, BOOT_NOTICE_RETRY_MAX + 1):
+            try:
+                _res = await self._send(text, "boot_notice", drives, respect_quota=False)
+                if _res is SEND_OK:
+                    return True
+                if _res is SEND_UNKNOWN:
+                    warn("boot_notice", where="send", why="unknown_no_retry")
+                    return SEND_UNKNOWN
+                break
+            except Exception as e:  # noqa: BLE001
+                if type(e).__name__ != "ApiNotAvailable":
+                    raise
+                warn("boot_notice", where="send", attempt=_attempt, err=type(e).__name__)
+                if _attempt < BOOT_NOTICE_RETRY_MAX:
+                    await asyncio.sleep(BOOT_NOTICE_RETRY_GAP_SECONDS)
+        warn("boot_notice", where="send", why="window_exhausted")
+        return False

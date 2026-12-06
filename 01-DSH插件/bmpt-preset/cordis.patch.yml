@@ -1,0 +1,131 @@
+# bmpt-preset bundle patch：BMPT预设(Bash · Minimal · PTC · Ops-Tool)
+# 挂点：由profile的bundles列表按包名整体挂入，宿主按order 5排在各预设之后；不插进别的预设条目内部
+# 开关：profile的cordis.yml里把本件enabled置false，或把包名从bundles列表移除，即整件不加载
+# 逃生口：从bundles列表删掉包名并重启宿主，BMPT预设即从预设表消失；本文件不写宿主状态，摘掉即回滚
+# 2026-10-31 大人令立档。要点：
+# 1) 工具走代码呈现(PTC)，一次run_code里可连调多件工具
+# 2) 不挂persona：女仆人设由maid-agent-team-dsh注入，它还会清掉所有persona段，
+# BMPT专属规矩由maid-agent-team-dsh里的bmpt-rules段补(只在agentPreset=bmpt时生效；2026-12-01 Gemini 4 Neon同步包名)
+# 3) 不挂skill/workflow/goal/schedule/present
+# 4) 压缩保留：触发线 0.7，摘要走flash且自带输出上限；工具结果裁剪收到插件默认档(8k/4k/1k)
+# 5) 挂dsh-tool-cordis只读运行时巡检：查活服务、槽位与主题token用；宿主已在web-app层provide(cordis-host-runner/cordis-inspect-providers)，本件只inject不provide
+- insert:
+    - id: preset-bmpt
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: bmpt
+        name: BMPT模式
+        description: Bash · Minimal · PTC · Ops-Tool：工具代码化呈现，文件操作shell优先，回答与思考保持简短
+        order: 5
+        plugins:
+          # ── 呈现：PTC(需宿主已组合ptc-runtime)──
+          - id: tool-presentation
+            name: '@deepseek-ai/dsh-agent-tool-presentation'
+            config:
+              mode: ptc
+
+          # ── 指令与环境 ──
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+
+          # ── shell：平台择一，配套后台作业工具 ──
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+
+          # ── 文件：基础件保留，ops_* 由profile的dsh-ops组件提供 ──
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          # 2026-12-06: 摘掉 tool-fs-search(glob/grep). 搜索闸 100% 拦它们,
+          # 工具面留着只会诱使模型去调然后被打回, 白烧往返(Neon 建议)
+
+
+          # ── 计划模式：提示词换成中文短版(2026-12-01 Gemini 4 Neon对齐tool-strip.js改为maid_ask) ──
+          - id: planning
+            name: cordis:group
+            group: true
+            isolate:
+              planMode: true
+            config:
+              - id: plan-mode
+                name: '@deepseek-ai/dsh-plan-mode'
+                config:
+                  section: |
+                    你在计划模式. 批准之前只做只读探索:不改文件、不改配置、不提交、不跑会改写工作区的东西.
+                    先查清现状再写方案,能查到的事实不要问用户;只有用户才有权决定的选择才用maid_ask.
+                    方案要决策完整:目标与验收标准、按子系统分组的改动、公开接口与数据流变化、边界与失败处理、测试与验收、明确写出的假设.
+                    写好就调用exit_plan_mode提交,且该回合只调它一个工具;不要把方案当正文贴出来,也不要用问句代替提交.
+                    被打回就按意见改完再提交;通道不可用时留在计划模式,请用户手动切换.
+
+          # ── 待办 ──
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+
+          # ── 搜索与抓取：走宿主官方接口 ──
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+
+          - id: tool-cordis
+            name: '@deepseek-ai/dsh-tool-cordis'
+
+          # ── 提问 ──
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+
+          # ── 分工：web-app层把host的subagent族全禁了，preset不补就一件都见不到 ──
+          # 只补团队这一支：toolName取spawn_teammate(女仆团链路认这个名字)
+          # 不挂subagent/subagent_fork/workflow/ralph，maid的禁子代理闸要剥的正是那几件
+          - id: tool-subagent-control
+            name: '@deepseek-ai/dsh-tool-subagent-control'
+            config:
+              interrupt: true
+          - id: tool-subagent
+            name: '@deepseek-ai/dsh-tool-subagent'
+            config:
+              provider: spawn
+              toolName: spawn_teammate
+
+          # ── 压缩：保留自动压缩，阈值提前、尾巴留长、摘要走flash ──
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+                config:
+                  thresholdRatio: 0.7
+                  retainRatio: 0.16
+                  headroomTokens: 65536
+                  maxTokens: 8192
+                  summarizationProvider: deepseek-account
+                  summarizationModel: deepseek-flash
+                  compactionRetries: 2
+                  maxOverflowRetries: 2
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+
+          # 巡检件(tool-cordis)已挂入本文件；团队工具(dsh-experimental-tool-agent-team)仍按需补，缺了再加
+          # 装完开新会话看工具清单，缺件说明patch没挂上

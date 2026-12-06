@@ -1,0 +1,56 @@
+{
+  "enabled": {
+    "description": "连发合并总开关",
+    "type": "bool",
+    "default": true,
+    "hint": "关掉＝不按窗口合并，每条消息各走一轮。默认true，与core_const.DEFAULTS同值(core_const.py:265)。"
+  },
+  "win_min": {
+    "description": "窗口最短等待(秒)",
+    "type": "float",
+    "default": 5.0,
+    "hint": "首条进来起至少等这么久才收口；取值0至win_max，默认5.0(core_const.py:266)。"
+  },
+  "win_max": {
+    "description": "窗口最长等待(秒)",
+    "type": "float",
+    "default": 15.0,
+    "hint": "单窗口总长上限，到点必收口；应不小于win_min，默认15.0(core_const.py:267)。"
+  },
+  "quiet": {
+    "description": "末条静默阈值(秒)",
+    "type": "float",
+    "default": 1.5,
+    "hint": "最后一条之后静默这么久就收口，默认1.5(core_const.py:268)。"
+  },
+  "tick": {
+    "description": "轮询间隔(秒)",
+    "type": "float",
+    "default": 0.3,
+    "hint": "代码取max(0.05,值)，低于0.05按0.05算(core_merge.py:193)；默认0.3(core_const.py:269)。"
+  },
+  "max_merge": {
+    "description": "单窗口最多并几条",
+    "type": "int",
+    "default": 10,
+    "hint": "到上限先flush旧桶再换桶，不丢已缓冲正文；默认10(core_const.py:270)。"
+  },
+  "only_private": {
+    "description": "只在私聊生效",
+    "type": "bool",
+    "default": false,
+    "hint": "true＝群消息立即放行、不参与合并；默认false(core_const.py:271)。"
+  },
+  "skip_at": {
+    "description": "带@的消息跳过窗口",
+    "type": "bool",
+    "default": false,
+    "hint": "true＝被@的消息立即放行，不等窗口；默认false(core_const.py:272)。"
+  },
+  "skip_admin": {
+    "description": "管理员消息跳过窗口",
+    "type": "bool",
+    "default": false,
+    "hint": "true＝管理员发的消息立即放行；默认false(core_const.py:273)。"
+  }
+}

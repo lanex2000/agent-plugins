@@ -1,0 +1,34 @@
+---
+name: maid-ab-restart
+description: AB侧(AstrBot)后端静默重启流程——含四条判据、一次停启纪律与四项回退动作
+---
+# AB侧重启纪律
+
+## 何时用
+改完AB侧插件或回灌人设表后需要加载新码;或后端失活、内存快照需要清空时
+
+## 输入
+- 重启理由与本轮改动清单(改前记旧pid)
+- NapCat HTTP配置(现读现用,token不落任何文档)
+- 启停入口:桌面AstrBot-WebUI图标,或大人明确指令「你来重启AB」时走`D:\AstrBot\.run-backend.cmd`
+
+## 步骤
+1. 若NapCat在线,先投「重启中」QQ通知;NapCat离线则记日志跳过
+2. 停前先用一次性探测确认凭据与路径(本机已配机器级环境变量、`.run-backend.cmd`兜底与解释器层`sitecustomize.py`);停旧进程后只做**一次**拉起,严禁为二次验证反复停启线上后端
+3. 用短轮询等后端就绪,按J1–J4逐条核对
+4. 四条全绿后由女仆长发完成报告(只报结果、四条读数、pulse日志有无ERROR与本轮改动,正文不塞PID与端口)
+
+## 判据
+- J1 provider加载行出现(`Loading model`与`Selected ... as default`都在)
+- J2 `AstrBot started`
+- J3 五件插件(`astr-core`/`astr-memory`/`astr-pulse`/`astr-tools`/`astr-tts`)各1条加载行
+- J4 就绪三条同时:①`http://127.0.0.1:6185/`返回200 ②后端仅1个进程 ③五件插件加载齐全
+- 反例:`Missing credentials`/`Provider was not found`均不算起来
+
+## 常见坑
+- 只看端口不核J1–J4就宣布就绪
+- 忘切工作目录`<USERPROFILE>\.astrbot`导致直连python启动失败
+- 验证兜底机制时拿线上后端反复重启(必须改用一次性`python -c`探测)
+
+## 产出
+J1–J4读数、pulse日志结论、本轮改动摘要;回退四项:还原人设表/停用新装插件/切回旧配置/清临时缓存
