@@ -55,5 +55,23 @@ console.log(rows.join("\n"))
 ## 什么时候允许单步
 交互阻塞（`maid_ask` / `ask_user_question` / `exit_plan_mode`）与纯计算（0 个子调用）不算碎步；其余「搜一壳、读一壳、验一壳」都该合进同一个脚本
 
+## 三条硬纪律
+
+1. **读文件一次读齐**：改文件前用 `ops_read_files` 一次传多个行段，或 `ops_inspect_local_file` 一次给 300~400 行
+   对同一文件第二次读＝第一次没读够的信号，别靠 `inspect` 一段段试
+2. **搜内容先确认路径**：`dsh_find` 用 `content:` 前，先确认那个目录里有这个文件
+   空结果优先判「Everything 没索引到」，不是「没有」；多个词一次查（`content:"a|b"`）
+3. **编辑一次改完整段**：同一文件要改几处先想清边界，能一次 replace 大块就一次
+   分段切刀会留半截引用（真实踩过：`gate-modes.mjs` 切两刀，`FILE` 悬着报错返工）
+
+## 反例三条（当天真犯过）
+
+- 同一个 `core_merge.py` 扫两遍（先找 `_kill`、再找 `tick`）——本该一次读够
+- 两次 `dsh_find content` 打在错目录（`astr-core` 里找 `call-gate.js`），空手而归还白跑两轮
+- 一次 `old == new` 的空编辑，工具直接报错
+
 ## 判据
-一个 `run_code` 里子调用数 ≥2 且闭环（搜到就读、改完就验）；连续 3 轮各只剩 1 个常规子调用时，guards 会在结果尾追加一行软提醒
+
+- 一个 `run_code` 里子调用数 ≥2 且闭环（搜到就读、改完就验）
+- 连续 3 轮各只剩 1 个常规子调用时，guards 会在结果尾追加一行软提醒
+- 同一轮内对同一路径读两次，`dsh-guards.log` 会记一行 `read:repeat`

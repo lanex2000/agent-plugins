@@ -85,6 +85,15 @@ const pendingHints = new WeakMap();
 // 2026-12-06(Neon V5): PTC 内层子调用的提示按 rootCallId 攒着, 到顶层出口再交付(内层不进模型上下文)
 const rootHintStash = new Map();
 // 2026-12-06(Neon V6 第3层): 单壳连发软提醒——按顶层 run_code 统计内层子调用数, 连续三轮都只有 ≤1 个就轻敲一次
+// 2026-12-06(Neon V8 复盘): 同一轮 run_code 内对同一文件重复读, 记一行 warn(不拦)
+const READ_TARGET_TOOLS = new Set(["ops_inspect_local_file", "ops_read_files", "read", "ops_read_file"]);
+const readRepeat = new Map();
+function collectReadPaths(args) {
+  const out = [];
+  if (args && typeof args.path === "string" && args.path) out.push(args.path);
+  if (args && Array.isArray(args.files)) for (const f of args.files) if (f && typeof f.path === "string" && f.path) out.push(f.path);
+  return out;
+}
 const rootSubCalls = new Map();
 const rootInteractive = new Map();
 // 2026-12-06(Neon V7): 连发计数按会话隔离, 免得开多窗/子代理串数
@@ -284,6 +293,22 @@ export function apply(ctx, config = {}) {
     const liveModes = { ...sharedGateModes(), ...profileModes };
     // 2026-12-01(Gemini 4 Neon): 入口统一字段归一化后传给各组件
     const normExec = { ...normalizeExec(exec), _requireAskTicket: true };
+    // 2026-12-06(Neon V8 复盘): 顶层 run_code 的内层读操作按 rootCallId 归组计次
+    if (exec && exec.parent && READ_TARGET_TOOLS.has(normExec._tool)) {
+      const rk0 = String(exec.rootCallId || exec.callId || "");
+      if (rk0) {
+        const paths0 = collectReadPaths(exec.arguments);
+        if (paths0.length) {
+          let m0 = readRepeat.get(rk0);
+          if (!m0) {
+            m0 = new Map();
+            readRepeat.set(rk0, m0);
+            if (readRepeat.size > 64) readRepeat.delete(readRepeat.keys().next().value);
+          }
+          for (const p0 of paths0) m0.set(p0, (m0.get(p0) || 0) + 1);
+        }
+      }
+    }
     if (JOB_TOOLS.has(normExec._tool)) {
       const rawArgs = exec?.arguments;
       if (rawArgs && typeof rawArgs === "object" && rawArgs.wait === undefined && rawArgs.wait_ms === undefined && rawArgs.timeout_ms === undefined) {
@@ -504,6 +529,14 @@ export function apply(ctx, config = {}) {
           if (String(exec?.name || "") === "run_code") {
             // 2026-12-06(Neon V6 第4层): 每轮把子调用数落一行日志, 供后续算单壳率
             emit({ source: "batch:n", detail: "run_code subCalls=" + subCalls });
+            // 2026-12-06(Neon V8 复盘): 汇总本轮重复读, 只记日志不拦
+            const rmap = rootKey ? readRepeat.get(rootKey) : null;
+            if (rmap) {
+              if (rootKey) readRepeat.delete(rootKey);
+              for (const [rp, rn] of [...rmap.entries()].filter(([, n]) => n >= 2).slice(0, 3)) {
+                emit({ source: "read:repeat", detail: "同一轮内重复读 " + rn + " 次: " + rp });
+              }
+            }
             const sessKey = String(exec?.agent?.id || exec?.sessionId || "default");
             const sawInteractive = rootInteractive.get(rootKey) === 1;
             if (rootKey) rootInteractive.delete(rootKey);
