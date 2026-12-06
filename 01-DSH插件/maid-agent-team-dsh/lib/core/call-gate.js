@@ -12,6 +12,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { gateSection } from '../../../_shared/gate-modes.mjs';
 import { rosterForWindow } from '../persona/naming.js';
 import { PLUGIN_ROOT } from './paths.js';
 import * as anchors from '../modules/anchors.js';
@@ -46,23 +47,9 @@ export function summarizeArgs(args) {
 }
 
 /** 全机闸门唯一开关(2026-11-02 大人令:各种闸合到一起):profile配置可覆盖本文件 */
-const SHARED_MODES = process.env.DSH_GATE_MODES || join(PLUGIN_ROOT, '..', '_shared', 'gate-modes.json');
-let SHARED_CACHE = null;
-let SHARED_STAMP = 0;
 function sharedMaidModes() {
-  // 2026-11-29:按mtime失效——改gate-modes.json不必重载插件
-  try {
-    const stamp = statSync(SHARED_MODES).mtimeMs;
-    if (SHARED_CACHE !== null && stamp === SHARED_STAMP) return SHARED_CACHE;
-    SHARED_STAMP = stamp;
-    const j = JSON.parse(readFileSync(SHARED_MODES, 'utf8'));
-    SHARED_CACHE = j && typeof j['maid-agent-team'] === 'object' ? j['maid-agent-team'] : {};
-  } catch {
-    /* 可吞:共享配置缺失或损坏就退回插件自己的config */
-    SHARED_STAMP = 0;
-    SHARED_CACHE = {};
-  }
-  return SHARED_CACHE;
+  // 2026-12-06(Neon P1-2): 与 dsh-toolbox guards 共用 _shared/gate-modes.mjs, 全机只 stat 一次
+  return gateSection('maid-agent-team');
 }
 
 const TOUCHED_STORE = new AsyncLocalStorage();

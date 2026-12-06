@@ -18,29 +18,15 @@ import { fileURLToPath } from "node:url";
 import { DSH_SCRATCH } from "../../../_shared/core/dsh-paths.mjs";
 import { bjTimestamp } from "../obs/obs-writer.js";
 import { JOB_TOOLS, cmdText, resolveAnyPath, toolName, trimMap } from "../components/shared.js";
+import { gateSection } from "../../../_shared/gate-modes.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(HERE, "..", "..", "..");
 
-/** 全机闸门唯一开关(2026-11-02 大人令:各种闸合到一起):profile配置可覆盖本文件 */
-// 2026-11-23审计:路径原先写死；补DSH_GATE_MODES覆盖口，默认值不动以免改现有行为
-const SHARED_MODES = process.env.DSH_GATE_MODES || join(REPO_ROOT, "_shared", "gate-modes.json");
-let SHARED_STAMP = -1;
-let SHARED_SNAP = null;
+/** 全机闸门唯一开关(2026-11-02 大人令:各种闸合到一起):读取器在 _shared/gate-modes.mjs */
 function sharedGateModes() {
-  // 2026-11-29:按mtime失效,改gate-modes.json不必重载插件
-  let stamp = 0;
-  try { stamp = statSync(SHARED_MODES).mtimeMs; } catch { /* 可吞:文件不在就按空表走 */ }
-  if (stamp === SHARED_STAMP && SHARED_SNAP) return SHARED_SNAP;
-  SHARED_STAMP = stamp;
-  try {
-    const j = JSON.parse(readFileSync(SHARED_MODES, "utf8"));
-    SHARED_SNAP = j && typeof j["dsh-guards"] === "object" ? j["dsh-guards"] : {};
-  } catch {
-    /* 可吞:共享配置缺失/损坏就退回profile配置 */
-    SHARED_SNAP = {};
-  }
-  return SHARED_SNAP;
+  // 2026-12-06(Neon P1-2): 与 call-gate 共用同一份读取器, 每次工具调用只 stat 一次
+  return gateSection("dsh-guards");
 }
 
 import * as foreground from "../components/foreground.js";
