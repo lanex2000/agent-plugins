@@ -14,6 +14,7 @@
 import json
 import os
 import re
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -27,6 +28,11 @@ TZ = timezone(timedelta(hours=8))
 TAIL_N = 200              # count：每次只看日志尾这么多行（够覆盖一次重启）
 HINT_WINDOW_MIN = 30      # minutes：掉线后这么多分钟内继续提示
 STATE_NAME = "offline.json"
+
+# 2026-12-06(Neon P1): 对话热路径每轮都读日志尾 64KB, 改成按 (路径, mtime, size) 缓存 20 秒;
+# 日志没动就不重复读盘, 只做两次 stat
+SCAN_CACHE_S = 20.0
+_SCAN_CACHE = {"at": 0.0, "key": None, "line": ""}
 
 # NapCat 的掉线标记(不同版本措辞不同，宁可多认几种；只用于「记一笔」，不据此做破坏性动作)
 # 2026-10-29(女仆长口径):离线行「账号状态变更为离线」，重连行「正在快速登录」——两种都算「掉过线」
@@ -126,12 +132,25 @@ def note_offline() -> str:
     2026-10-29：两处日志都不在（或读不动）⇒ 直接回空串，**不抛错**——看护不能挡住对话。
     2026-11-27(E组)：last_offline_at 只认日志行解析出的时刻；解析不出就留空，不写发现时间。
     """
-    line = ""
+    key_parts = []
     for p in log_candidates():
-        if os.path.exists(p):
-            line = scan_offline(tail_lines(p)) or ""
-            if line:
-                break
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        key_parts.append((p, st.st_mtime_ns, st.st_size))
+    key = tuple(key_parts)
+    now_mono = time.monotonic()
+    if key and _SCAN_CACHE["key"] == key and now_mono - _SCAN_CACHE["at"] < SCAN_CACHE_S:
+        line = _SCAN_CACHE["line"]
+    else:
+        line = ""
+        for p in log_candidates():
+            if os.path.exists(p):
+                line = scan_offline(tail_lines(p)) or ""
+                if line:
+                    break
+        _SCAN_CACHE.update({"at": now_mono, "key": key, "line": line})
     if not line:
         return ""
     event_at = parse_offline_time(line)
