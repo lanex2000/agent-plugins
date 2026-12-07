@@ -166,7 +166,6 @@ return { files: files.data?.items?.length, dirs: dirs.data?.items?.length,
 
 | Mistake | Correct approach |
 |---|---|
-| No plan line, or one that is not the first line | Open every program with it |
 | Dependent calls inside Promise.all | await the dependency first, then fan out |
 | More than 128 dispatches in one program | slice(0, 128) before mapping, continue in the next program |
 | Returning the whole payload | Return only the fields the next step needs |

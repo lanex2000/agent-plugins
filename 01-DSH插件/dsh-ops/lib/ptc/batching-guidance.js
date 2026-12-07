@@ -327,13 +327,6 @@ export const CATEGORY_PRIORITY = Object.freeze(['bypass', 'shape']);
  * @returns the model-facing text, without the plugin-context envelope.
  */
 export function noticeText(category, shape) {
-    if (category === 'plan') {
-        return [
-            'Your last program did not open with a plan line.',
-            'Start the next program on its first line with `// plan: <operation>; <operation>`, one entry per tool call.',
-            'A plan comment further down does not count.',
-        ].join('\n');
-    }
     if (category === 'bypass') {
         return [
             'Your last program did file work through the shell or Node IO, which bypasses path policy and the audit trail.',
@@ -344,7 +337,7 @@ export function noticeText(category, shape) {
     return [
         'Your last program spent a round trip on a single operation.',
         'Put independent operations in one program under `Promise.all`; keep a dependent call as a second `await` in the same program.',
-        'This is read from the program text alone: a loop or map counts as one dispatch site, so state the intended shape in the plan line.',
+        'This is read from the program text alone: a loop or map counts as one dispatch site, so state the intended shape in your reasoning.',
     ].join('\n');
 }
 /**
