@@ -27,7 +27,7 @@ description: AB侧(AstrBot)后端静默重启流程——含四条判据、一�
 
 ## 常见坑
 - 只看端口不核J1–J4就宣布就绪
-- 忘切工作目录`<USERPROFILE>\.astrbot`导致直连python启动失败
+- 忘切工作目录`C:\Users\LANE\.astrbot`导致直连python启动失败
 - 验证兜底机制时拿线上后端反复重启(必须改用一次性`python -c`探测)
 
 ## 产出
