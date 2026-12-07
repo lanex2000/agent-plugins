@@ -1,0 +1,83 @@
+# One row, named exactly like the package: dsh-client-modules mounts a package's
+# browser half on the row whose specifier is the package name, so this row also
+# carries the Plugins-page configuration for every feature.
+#
+# Each section owns its enable switch and only the keys that feature reads. The
+# data capture and the TUI integration stay off by default. Legacy component modules (mode-*, discovery, panel, tui, shell,
+# file, ptc, hide-official, background) remain exported: a saved override for one
+# of those specifiers still loads its legacy module, it just cannot match this row.
+- insert:
+    - id: dsh-ops
+      name: dsh-ops
+      config:
+        # Four bundle switches that gate the same-named preset switch; then each
+        # preset. All default on. The default preset has no key: it is a one-shot
+        # action on the row's detail page, never an automatic write.
+        global:
+          bash: true
+          hidePwsh: true
+          hideOfficialTools: true
+          dynamicTools: true
+        minimal:
+          enabled: true
+          spillRetentionDays: 30
+          spillTotalBudgetMiB: 256
+          spillSweepEnabled: true
+        standard:
+          enabled: true
+          residentTools: true
+          spillRetentionDays: 30
+          spillTotalBudgetMiB: 256
+          spillSweepEnabled: true
+        ptc:
+          enabled: true
+          residentTools: true
+          spillRetentionDays: 30
+          spillTotalBudgetMiB: 256
+          spillSweepEnabled: true
+        # The batching-guidance arm: its preset inherits the PTC tool surface and
+        # turns the guidance on. Other modes keep the key absent (default false).
+        ops-ptc:
+          enabled: true
+          residentTools: true
+          batchingGuidance: true
+          spillRetentionDays: 30
+          spillTotalBudgetMiB: 256
+          spillSweepEnabled: true
+        cordis:
+          enabled: true
+          residentTools: true
+          spillRetentionDays: 30
+          spillTotalBudgetMiB: 256
+          spillSweepEnabled: true
+        discovery:
+          enabled: true
+        # Inert until template is set; off by default so an install that never
+        # opted in gets no listener at all.
+        download-guard:
+          enabled: false
+          downloadGuard:
+            template: ""
+        # Result-cache retention. The aggregate budgets stay 0 (report only): the default sweep
+        # only reclaims roots whose cache data is already gone. maxAgeMs is the idle grace that
+        # protects another live host sharing the temp directory.
+        resultCache:
+          enabled: true
+          maxRoots: 0
+          maxTotalBytes: 0
+          maxAgeMs: 3600000
+          sweepEnabled: true
+        panel:
+          enabled: false
+        tui:
+          enabled: false
+        # Read-only disk ownership reporting. The retention block is a validated
+        # contract only: this release evicts nothing.
+        disk:
+          status:
+            includeRepository: false
+            maxEntries: 5000
+          retention:
+            enabled: false
+            maxAgeDays: 0
+            maxBytes: 0

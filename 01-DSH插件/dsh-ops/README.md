@@ -1,0 +1,197 @@
+<p align="center">
+ <img src="docs/assets/readme/dsh-ops-header.svg" alt="dsh-ops表头" width="640">
+</p>
+
+<p align="center">
+ <strong>中文</strong> | <a href="README.en.md">English</a>
+</p>
+
+<div align="center" style="text-align: center;">
+ <a href="https://trendshift.io/repositories/296103" title="Trendshift · JavaScript日榜">
+ <img src="https://trendshift.io/api/badge/trendshift/repositories/296103/daily?language=JavaScript" alt="Trendshift · JavaScript日榜" width="250" height="55" style="vertical-align: middle;">
+ </a>
+</div>
+
+<p align="center">
+ <a href="https://www.npmjs.com/package/dsh-ops"><img alt="npm" src="https://img.shields.io/npm/v/dsh-ops?style=flat-square&color=6c5ce7"></a>
+ <a href="https://www.npmjs.com/package/dsh-ops"><img alt="npm downloads" src="https://img.shields.io/npm/dm/dsh-ops?style=flat-square&color=4b6fff"></a>
+ <a href="https://github.com/T-Auto/dsh-ops/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/T-Auto/dsh-ops?style=flat-square&color=eab308"></a>
+</p>
+
+# dsh-ops
+
+以提高token效率为目的，提供新增的ops系列工具并隐藏部分官方工具为方案的插件，低改动面，低侵入性，与其他插件广泛兼容。
+
+- Bash与宿主Shell隐藏独立配置；Windows可用ops_bash替代pwsh，也可保留官方Shell。
+- Native/PTC消费者预设发布共享的有界工具面；Bash由单行开关控制，关闭替换时原版工具保持可用。
+- 第五个内置模式`ops-ptc`继承PTC工具面，由插件运行时注册(定义来自随包片段`presets/ops-ptc.patch.yml`，不是插件管理器行)，并可开启批量调用上下文提示(`batchingGuidance`)：会话首轮注入一次英文教学(`prompts/batching-guidance.md`，进入历史、不改系统提示词)，之后按根`run_code`程序形状(`bypass`/`plan`/`shape`，每类每轮一次、合规解锁)以`additionalContexts`纠偏、不阻断不改写程序；默认预设不强制：行详情页有一个按钮，点一次就把`ops-ptc`设为新会话默认，apply、重挂载与卸载都不会改你自己选的默认，详见[预设与默认模式](docs/预设与默认模式.md)。
+- 启用DSH预留的`tools_addition`动态工具加载，并提供渐进式纰漏的工具，作为高级功能(如pdf、word读取、超多文件批量修改)的加载平台，大大减少常见特定场景的token消耗量，且不会导致系统提示词膨胀
+- 为Native模式提供返回紧凑、带行号和更好错误回馈的工具以遏制报错循环，减少调用轮次
+- 为PTC模式提供一些返回结构化JSON值的工具以降低ai在ptc模式下编写TypeScript代码的token总量和心智负担
+- PTC SDK目录包含18个API：15个文件/文档工具，加批处理、结果引用和加载器。
+
+<p align="center">
+ <img src="https://github.com/user-attachments/assets/8238e4cd-61aa-4740-83bf-3aa6dd61291b" height="300" alt="dsh token效率">
+ &nbsp;&nbsp;&nbsp;
+ <img src="https://github.com/user-attachments/assets/a0c0fdfe-337a-43d5-8ca2-326d9287bfea" height="300" alt="第二张图">
+</p>
+<p align="center"><em>左：deepseek-v4.1-flash-1017在各harness的跑分与开销<br>右：ops在自用benchmark上取得的的成绩。完整benchmark将随后续更新发布<br>dsh-ops团队将致力于持续优化dsh的token效率，以更低的成本更好地完成同样的任务</em></p>
+
+交流群：企鹅1127808570
+
+## 安装、更新、卸载
+
+> 本分支候选的Windows默认载荷为完整Niubash 1.5.0，随`dsh-ops`主包管理，不再默认下载Git Bash可选包。所有npm、市场和CLI更新入口的二进制位置与清理边界见[升级与卸载](docs/升级与卸载.md#二进制位置与更新清理)。`@latest`仍指已发布版本，不代表此PR已发布。
+
+### 官方插件市场
+
+在目标DSH应用的插件市场中输入npm包名 **`dsh-ops`**，选择自定义地址，输入`https://mirrors.huaweicloud.com/repository/npm/`，安装后选择启用。目前不推荐用npmmirror安装，有bug。
+
+当然，如果你确定可以连接npm官方源那就选择官方源，如果你不确定那就按教程操作。
+
+![在插件市场中选择自定义地址并填入华为云npm镜像](docs/assets/marketplace-huaweicloud-mirror.png)
+
+
+
+### npm一键安装
+
+#### 安装方法
+
+```console
+npx --yes dsh-ops@latest install --profile desktop
+npx --yes dsh-ops@latest install --profile web
+npx --yes dsh-ops@latest install --profile tui
+```
+
+必须显式选择目标profile；`tui`映射到 **dsh-TUI产品的`dsh-tui` profile**，不是旧的`tui`目录。请先初始化目标应用。该入口委托官方DSH CLI安装，不另写一套profile锁与回滚逻辑。
+
+桌面端必须使用桌面应用自带的CLI；默认探测`%LOCALAPPDATA%\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd`。安装在其它位置时加`--dsh-cli "<安装目录>\resources\runtime\cli\bin\dsh.cmd"`。Web/TUI需要可用的DSH CLI，可同样显式指定。
+
+安装或卸载时可加`--dry-run`预演。它按指定路径或`PATH`(Windows同时使用`PATHEXT`)解析CLI，检查文件、POSIX执行权限及通过Node启动的入口文件，并在预演时同样拒绝不安全的Windows命令脚本路径；检查失败返回非零。预演只打印计划，不启动CLI、不修改profile。成功表示这些静态检查已通过，不保证所选程序的身份、版本、profile兼容性或后续安装结果。
+
+也可以直接使用官方命令：
+
+```console
+dsh plugin --profile web add dsh-ops
+dsh plugin --profile dsh-tui add dsh-ops
+"<桌面安装目录>\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add dsh-ops
+```
+
+普通DSH CLI不能管理保留的`desktop` profile；不要把它与桌面自带入口混淆。
+
+请安装registry发行包，或已完整构建并打包的源码tarball。直接`git+https`安装与未构建的
+源码检出缺少完整运行时；见[不支持通过Git通道安装](docs/升级与卸载.md#不支持通过-git-通道安装)。
+
+#### 更新方法
+
+宿主支持从DSH **0.2.2-rc.1** 起；0.5系列不再支持0.2.0/0.2.1或更早的0.2.2预览版。保留DSH adapter结构，按0.2.2原生工具准入和执行器接口接入。
+组件图标导出、profile刷新及配置/schema检查见
+[宿主兼容范围与展示元数据](docs/使用指南.md#宿主兼容范围与展示元数据)。
+
+重新运行相同的`npx --yes dsh-ops@latest install --profile ...`，或用官方CLI `add dsh-ops@latest`。按应用提示重载；替换已加载代码时重启应用。
+
+#### 卸载与查看状态
+
+```console
+npx --yes dsh-ops@latest status --profile desktop
+npx --yes dsh-ops@latest uninstall --profile desktop
+```
+
+把`desktop`换成`web`或`tui`即可。也可在市场卸载，或执行官方`dsh plugin --profile ... remove dsh-ops`。随包二进制由profile的包管理器管理；显式provision的副本不会随npm卸载，先查看`dsh-ops bash-runtime status`，再用`dsh-ops bash-runtime remove --dry-run`预览、`remove --yes`确认。不要误删系统shell、其它profile或共享缓存。详见[二进制位置与更新清理](docs/升级与卸载.md#二进制位置与更新清理)。
+
+旧版显式provision的`<DSH_HOME>/dsh-ops/`文件(provision的shell，以及早期版本可provision的FastCtx运行时)需单独清理：`npx --yes dsh-ops@latest uninstall --yes`。已移除的后台组件留下的`~/.fastctx/`状态默认不删；需要时显式加`--purge-fastctx`。
+
+组件bundle只插入一个`dsh-ops`行：其中按预设配置常驻、动态加载、Bash、文件替换与宿主PowerShell隐藏，并可通过`presets`显式接入自定义消费者。内置与外部预设共用装配流程。旧`mode-*`、`discovery`、`compat`、`panel`、`tui`及更早的`shell`、`file`、`ptc`、`hide-official`行覆盖须迁入单行；兼容开关已移除，改用各项隐藏开关。见[配置参考](docs/配置参考.md)。
+
+原`dsh-ops/background`组件(FastCtx后台任务)已移除。仍保留该行的profile照常加载：该行不发布任何工具，只记录一条警告，可直接删除。
+
+## 可选OPS只读侧栏
+
+在dsh-TUI中启用`dsh-ops/tui`行并重启，即可添加OPS侧栏；不抢焦点，不执行额外工具调用。没有`tuiPanels`的宿主仅让该可选行等待，不影响其它组件。见 [侧栏说明](docs/tui-panel.zh.md)。 聚焦后可用`f`筛选、`n`/`p`本地翻页、`a`确认跨会话提醒；只浏览有界保留元数据，不拉取结果分页。
+
+## 文档
+
+- [第三方预设集成接口](docs/集成接口.md) · [外部Native提供者](docs/外部工具提供者.md) · [作用域诊断](docs/集成诊断.md)
+
+- [使用指南](docs/使用指南.md) · [常见问题](docs/常见问题.md) · [组件参考](docs/组件参考.md) · [配置参考](docs/配置参考.md) · [预设与默认模式](docs/预设与默认模式.md)
+- [Windows运行时证据](docs/windows-runtime-evidence.zh.md)：载荷兼容、Low完整性、MSYS启动及杀软/审批排查。
+- [PTC设计与使用](docs/native-ptc.md) · [手动验证](docs/手动验收.md)
+- [贡献指南](docs/贡献指南.md) · [路线图](docs/路线图.md) · [变更日志](docs/CHANGELOG.md) · [溯源记录](docs/PROVENANCE.md)
+- [CI排错说明](docs/ci-troubleshooting.zh.md) · [CI troubleshooting](docs/ci-troubleshooting.md)
+
+## Windows Bash自检
+
+Windows Bash自检：`dsh-ops ladder`分别报告映像/祖先路径完整性标签与静态MSYS
+哈希兼容性。Low标签的可执行文件在full-access下仍可能产生Low子进程，无法修改
+既有Medium/无标签文件；不可读标签明确为unknown。详见
+[完整性检查](docs/常见问题.md#windows-bash-完整性标签)。
+
+## 许可证
+
+当前`dsh-ops`源码以 **MIT** 许可分发，见 [LICENSE](LICENSE)。`0.3.2`之前的版本曾内置以Apache-2.0许可的FastCtx源码；该源码随后台组件一并移除，当前发行版不再包含任何FastCtx代码或二进制。FastCtx的许可文本与上游声明保留在`licenses/fastctx/`，历史归属见 [NOTICE](NOTICE)。
+
+Windows随包Niubash及其WinuxCmd、Git等组件分别遵循上游许可证；原始许可证、NOTICE与来源记录随完整载荷保留。Git Bash仅保留为显式legacy后端与源码路径，不再默认下载其可选包。插件MIT许可不替代任何第三方许可；见 [NOTICE](NOTICE) 和[升级与卸载](docs/升级与卸载.md)。
+
+## 联动！
+
+dsh-ops和很多优质的项目互相之间有联动，如果你觉得帮到了你的话，记得给大家star哦~
+
+### 相关dsh插件
+
+dsh-ops与以下dsh插件存在双向之间的代码联动，同时安装并启动后有额外的联动功能
+
+| 插件 | Stars | 介绍 | 联动项 |
+| ------------------------------------------------------------ | ------ | ------------------------------------------------------------ | ---------------------------------- |
+| [dsh-TUI](https://github.com/ccch1mneyyy/dsh-TUI) | 6k⭐ | DSH社区内首个被官方推荐的插件！为DSH补上了缺失的TUI，高性能低占用，界面顶级，交互流畅 | 同时开启后在dsh-tui中可显示ops侧栏 |
+| [DeepSeek-Balance-Whale-Widget](https://github.com/MeteorNOX/DeepSeek-Balance-Whale-Widget) | 6k⭐ | 可以随时看余额的可爱小鲸鱼！几乎登上所有榜单的DSH必装插件之一！ | 暂时保密~ |
+| ... | | ... | ... |
+
+### 相关项目
+
+dsh-ops与以下项目有协作关系
+
+| 项目 | Stars | 介绍 | 协作内容 |
+| ------------------------------------------------------------ | ------ | ------------------------------------------------ | -------------------------------------- |
+| [dsh-tauri](https://github.com/dsh-tauri/deepseek-harness-desktop) | 3k ⭐ | 稳定，安全且非常有技术品味的tauri版本dsh客户端！ | dsh-tauri内置了dsh-ops并联合调优 |
+| [niubash](https://github.com/unixwin/niubash) | 300⭐ | 比Git bash更轻量，更高性能的Bash For Windows | dsh-ops使用niubash的bash实现并联合调优 |
+| ... | | ... | ... |
+
+## 致谢
+
+早期版本(`0.3.2`之前)曾内置并分发 [yc-duan](https://github.com/yc-duan) 的Codex插件FastCtx，并使用其源代码提供Rust工具面。FastCtx源码随后台组件一并移除，当前`native/`的Rust核心为dsh-ops原创的MIT代码；FastCtx的许可文本与需要转载的声明仍保留在`licenses/fastctx/`与 [NOTICE](NOTICE) 中，作为对历史版本的归属：
+
+> This product includes FastCtx
+> (https://github.com/yc-duan/fastctx), Copyright (c) 2026 yc-duan,
+> used under the Apache License 2.0.
+>
+> FastCtx is redistributed and/or modified here by the maintainer of
+> this distribution. Any such change is that maintainer's own work
+> and their sole responsibility. It is not endorsed by, not
+> supported by, and not attributable to the author of FastCtx, who
+> accepts no liability of any kind arising from this distribution or
+> from anything built on top of it.
+
+## 维护团队
+
+<table>
+ <tbody>
+ <tr>
+ <td align="center" width="150"><a href="https://github.com/T-Auto"><img src="https://github.com/T-Auto.png?size=160" width="96" height="96" alt="T-Auto"></a><br><a href="https://github.com/T-Auto"><b>T-Auto</b></a></td>
+ <td align="center" width="150"><a href="https://github.com/ccch1mneyyy"><img src="https://github.com/ccch1mneyyy.png?size=160" width="96" height="96" alt="ccch1mneyyy"></a><br><a href="https://github.com/ccch1mneyyy"><b>ccch1mneyyy</b></a></td>
+ <td align="center" width="150"><a href="https://github.com/Haoming9527"><img src="https://github.com/Haoming9527.png?size=160" width="96" height="96" alt="Haoming9527"></a><br><a href="https://github.com/Haoming9527"><b>Haoming9527</b></a></td>
+ <td align="center" width="150"><a href="https://github.com/Thatgfsj"><img src="https://github.com/Thatgfsj.png?size=160" width="96" height="96" alt="Thatgfsj"></a><br><a href="https://github.com/Thatgfsj"><b>Thatgfsj</b></a></td>
+ </tr>
+ </tbody>
+</table>
+
+※ 排名不分先后
+
+---
+
+## 贡献者
+
+[![Contributors](https://contrib.rocks/image?repo=T-Auto/dsh-ops)](https://github.com/T-Auto/dsh-ops)
+
+## Star趋势
+
+[![Star趋势图](https://api.star-history.com/svg?repos=T-Auto/dsh-ops&type=Date)](https://star-history.com/#T-Auto/dsh-ops&Date)
