@@ -1,0 +1,37 @@
+import { mountConsumer } from '../consumer/mount.js';
+import { replacementTargets } from '../consumer/replacements.js';
+import { resolveIntegrationConfig } from '../consumer/options.js';
+import { mountDiagnostics } from './diagnostics.js';
+import { joinIntegration } from '../consumer/registry.js';
+export { diagnose } from './diagnostics.js';
+export { registerNativeCapability } from '../discovery/providers.js';
+export { resolveIntegrationConfig } from '../consumer/options.js';
+export const name = 'dsh-ops-integration';
+export async function apply(ctx, raw) {
+    return mountIntegration(ctx, resolveIntegrationConfig(raw));
+}
+/** Internal resolved-plan entry: global gates suppress capabilities without revalidating saved intent. */
+export async function mountIntegration(ctx, config) {
+    const binding = await joinIntegration(ctx, config);
+    ctx.effect(() => binding.dispose, 'dsh-ops: preset integration binding');
+    let active = true;
+    ctx.effect(() => () => { active = false; }, 'dsh-ops: consumer lifetime');
+    const gate = { allows: (agent) => active && binding.allows(agent), watch: binding.watch };
+    mountDiagnostics(ctx, gate);
+    if (config.enabled)
+        mountConsumer(ctx, {
+            id: config.preset, gate, core: config.core, files: config.files, shell: config.shell,
+            presentation: config.presentation, residentTools: config.residentTools, residentNames: config.residentNames,
+            discovery: config.discovery, native: config.native, ptc: config.ptc,
+            replaceOfficial: config.replaceOfficial || config.hidePwsh,
+            replacementTargets: replacementTargets(config.replaceOfficial && config.files && config.presentation === 'native', config.hidePwsh && config.shell),
+            section: `preset-${config.preset}`,
+            external: { allowed: config.externalTools, alwaysLoaded: config.externalAlwaysLoaded, disabled: config.externalDisabled },
+        });
+}
+/** Mount inside a preset composition or with an explicit preset id at the host root. */
+export function integration(options) {
+    const captured = structuredClone(options);
+    resolveIntegrationConfig(captured);
+    return { name, apply(ctx) { return apply(ctx, structuredClone(captured)); } };
+}
