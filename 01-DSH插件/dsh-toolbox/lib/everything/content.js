@@ -4,6 +4,7 @@
  * 判据:node --check；test/everything.cases.mjs的纯函数与临时目录样本
  * 变更:2026-12-03 新建(搜索闸白名单化配套):es内容索引不可靠,给唯一检索口一个受限回退
  * 2026-12-03(Gemini 4 Neon): 新增paths多目录数组入参(不拆分号),支持一次并查多目录并去重
+ * 2026-12-07(Gemini 4 Neon): 扫描循环外预编译正则(非法正则立即返回invalid-regex)并加时间预算超时早停
  * ⚠ 踩过:回退必须有上限——文件数、单文件字节、总耗时都要卡,否则"唯一入口"变全盘读
  */
 
@@ -17,6 +18,8 @@ const MAX_BYTES_CAP = 8 << 20;
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 128;
 const DEFAULT_DEPTH = 8;
+const DEFAULT_TIME_BUDGET_MS = 6000;
+const MAX_TIME_BUDGET_MS = 30000;
 const TEXT = 200;
 
 const SKIP_DIRS = new Set(['node_modules', '.git', '.svn', '__pycache__', '.venv', 'venv', 'dist', 'build', '.next', 'target', 'runtime']);
@@ -76,12 +79,25 @@ export function searchContent(args = {}) {
   if (existingDirs.length === 0) return { ok: false, count: 0, lines: '', reason: 'path-missing', note: '路径不存在:' + dirs.join(', ') };
   const literal = args.literal !== false;
   const caseSensitive = args.caseSensitive === true;
+  // 2026-12-07(Gemini 4 Neon): 正则在扫描循环外预编译一次,非法正则立即返回invalid-regex
+  let compiledRe = null;
+  if (!literal) {
+    try {
+      compiledRe = new RegExp(needle, caseSensitive ? '' : 'i');
+    } catch (err) {
+      return { ok: false, count: 0, lines: '', reason: 'invalid-regex', note: '非法正则表达式:' + (err instanceof Error ? err.message : String(err)) };
+    }
+  }
+  const needleLower = caseSensitive ? needle : needle.toLowerCase();
   const extSet = extsOf(args.ext);
   const maxFiles = toNum(args.maxFiles, DEFAULT_MAX_FILES, MAX_FILES_CAP);
   const maxBytes = toNum(args.maxBytesPerFile, DEFAULT_MAX_BYTES, MAX_BYTES_CAP);
   const depthMax = toNum(args.depth, DEFAULT_DEPTH, 32);
   const limit = toNum(args.max, DEFAULT_LIMIT, MAX_LIMIT);
   const offset = Math.max(0, Math.trunc(Number(args.offset) || 0));
+  // 2026-12-07(Gemini 4 Neon): 加时间预算(默认6000ms),超时早停并标记truncated:true
+  const timeBudgetMs = toNum(args.timeBudgetMs, DEFAULT_TIME_BUDGET_MS, MAX_TIME_BUDGET_MS);
+  const deadline = Date.now() + timeBudgetMs;
 
   const stack = existingDirs.slice().reverse().map((dir) => ({ dir, depth: 0 }));
   const seenFiles = new Set();
@@ -89,13 +105,16 @@ export function searchContent(args = {}) {
   let scanned = 0;
   let totalLines = 0;
   let truncated = false;
+  let timedOut = false;
 
   while (stack.length) {
+    if (Date.now() >= deadline) { truncated = true; timedOut = true; break; }
     const { dir, depth } = stack.pop();
     if (depth > depthMax) { truncated = true; continue; }
     let ents;
     try { ents = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
     for (const e of ents) {
+      if (Date.now() >= deadline) { truncated = true; timedOut = true; break; }
       if (e.isDirectory()) {
         if (!SKIP_DIRS.has(e.name)) stack.push({ dir: join(dir, e.name), depth: depth + 1 });
         continue;
@@ -118,13 +137,20 @@ export function searchContent(args = {}) {
       const hits = [];
       const rows = text.split(/\r?\n/);
       for (let i = 0; i < rows.length; i += 1) {
-        if (!lineMatches(rows[i], needle, literal, caseSensitive)) continue;
-        hits.push({ line: i + 1, text: rows[i].slice(0, TEXT) });
+        if ((i & 1023) === 1023 && Date.now() >= deadline) { truncated = true; timedOut = true; break; }
+        const row = rows[i];
+        if (!row) continue;
+        const matched = compiledRe
+          ? compiledRe.test(row)
+          : (caseSensitive ? row.includes(needle) : row.toLowerCase().includes(needleLower));
+        if (!matched) continue;
+        hits.push({ line: i + 1, text: row.slice(0, TEXT) });
         totalLines += 1;
       }
       if (hits.length) files.push({ path: fp, size, modified: '', matches: hits.slice(0, limit) });
+      if (timedOut) break;
     }
-    if (scanned >= maxFiles) { truncated = true; break; }
+    if (scanned >= maxFiles || timedOut) { truncated = true; break; }
   }
 
   const page = files.slice(offset, offset + limit);
@@ -138,7 +164,9 @@ export function searchContent(args = {}) {
     files: page,
     nextOffset,
     truncated: truncated || nextOffset < files.length,
-    note: (truncated || nextOffset < files.length) ? '还有后续(用offset翻页)或已到扫描上限;可收窄path/ext/maxBytesPerFile' : '',
+    note: timedOut
+      ? '已达内容检索时间预算(' + timeBudgetMs + 'ms)提前停止;可收窄path/ext/maxBytesPerFile'
+      : ((truncated || nextOffset < files.length) ? '还有后续(用offset翻页)或已到扫描上限;可收窄path/ext/maxBytesPerFile' : ''),
     reason: '',
   };
 }

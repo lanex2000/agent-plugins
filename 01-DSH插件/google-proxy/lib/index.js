@@ -5,6 +5,7 @@
  * 变更:2026-11-28 首版
  * 2026-11-28(Gemini 4 Neon): 兼容Request与URL对象,改用hostname精确匹配,支持HTTPS_PROXY/HTTP_PROXY覆盖并挂ctx.effect卸载还原(判据:node --check与Request/URL单测)
  * 2026-11-29(deepseek):补inject;只代理https;init过滤undefined且headers过undici.Headers;卸载走活动槽+透传
+ * 2026-12-07(Gemini 4 Neon): activeAgent 改为 apply() 内局部变量 liveAgent 防热重载链式闭包复活,兼容小写 https_proxy/http_proxy
  * ⚠ 踩过:Node的fetch不读系统代理,直接url.includes会误伤查询参数,覆盖globalThis.fetch不还原会在热重载时叠层
  */
 import { createRequire } from "node:module";
@@ -20,9 +21,6 @@ const INSTALLED = Symbol.for("dsh.googleProxy.installed");
 
 export const name = "google-proxy";
 export const inject = [];
-/**模块级活动槽:卸不掉包装层时把它置空，旧包装自动透传，不会打到已关的agent */
-let activeAgent = null;
-
 /** 从字符串、URL实例或Request对象提取目标URL文本 */
 function extractUrl(input) {
   if (typeof input === "string") return input;
@@ -109,13 +107,15 @@ export function apply(ctx) {
   try {
     const requireFromRuntime = runtimeRequire();
     const undici = requireFromRuntime("undici");
-    const proxyUrl = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || DEFAULT_PROXY_URL;
+    // 2026-12-07(Gemini 4 Neon): 兼容小写 https_proxy/http_proxy
+    const proxyUrl = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || DEFAULT_PROXY_URL;
     const agent = new undici.ProxyAgent(proxyUrl);
     const original = globalThis.fetch;
-    activeAgent = agent;
+    // 2026-12-07(Gemini 4 Neon): 改为 apply() 局部 liveAgent,卸载置 null,防热重载链式闭包复活
+    let liveAgent = agent;
     const proxiedFetch = function proxiedFetch(input, init) {
       const url = extractUrl(input);
-      const live = activeAgent;
+      const live = liveAgent;
       // 2026-11-29:槽被置空就整条透传——外层摘不掉时也不许打到已关闭的连接池
       if (!live || !shouldProxy(url)) {
         return original.call(globalThis, input, init);
@@ -130,8 +130,8 @@ export function apply(ctx) {
         if (globalThis.fetch === proxiedFetch) globalThis.fetch = original;
         // 2026-11-29:INSTALLED一律清掉，否则外层被别的插件包住时，下一次载入直接早退、插件等于死的
         delete globalThis[INSTALLED];
-        // 2026-11-29:包装层摘不掉就先把agent从活槽里拿掉，旧包装透传，再关连接池
-        if (activeAgent === agent) activeAgent = null;
+        // 2026-12-07(Gemini 4 Neon): 局部槽置 null 使旧闭包永久透传,再关连接池
+        liveAgent = null;
         if (typeof agent.close === "function") {
           Promise.resolve(agent.close()).catch(() => { /* 可吞:卸载关闭代理连接池失败不阻断退出 */ });
         }

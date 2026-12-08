@@ -18,7 +18,7 @@ const ROOT = join(HERE, '..');
 const MAID_ID = 'maid-agent-team';
 const OBS_ID = 'dsh-toolbox-obs';
 const GUARDS_ID = 'dsh-toolbox-guards';
-const DEFAULT_PROFILE = '<USERPROFILE>/.dsh/profiles/desktop';
+const DEFAULT_PROFILE = 'C:/Users/LANE/.dsh/profiles/desktop';
 
 function unquote(s) {
   return String(s).trim().replace(/^['"]|['"]$/g, '');

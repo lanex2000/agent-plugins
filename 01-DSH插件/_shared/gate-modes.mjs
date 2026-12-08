@@ -3,6 +3,7 @@
  * 入口:readGateModes()、gateSection(name)
  * 判据:node --check 过;两个消费方(guards / call-gate)读同一份,改 JSON 不必重载插件
  * 变更:2026-12-06(Neon P1-2): 原先两处各写一份 statSync 缓存, 每次工具调用做两次 stat, 收成这一份
+ * 2026-12-07(Gemini 4 Neon): 缓存命中补 file === lastFile 校验, 防切换文件同 mtime 误命中旧缓存
  * ⚠ 踩过:两份实现口径一样却各自漂移过;此后只许改本文件
  */
 import { readFileSync, statSync } from "node:fs";
@@ -32,7 +33,8 @@ export function readGateModes() {
     try { s = statSync(file).mtimeMs; } catch { s = -1; }
   }
   if (s === -2 && snap && file === lastFile) return snap;
-  if (s >= 0 && s === stamp && snap) return snap;
+  // 2026-12-07(Gemini 4 Neon): 补 file === lastFile 校验
+  if (s >= 0 && s === stamp && snap && file === lastFile) return snap;
   try {
     const j = JSON.parse(readFileSync(file, "utf8"));
     snap = j && typeof j === "object" ? j : {};

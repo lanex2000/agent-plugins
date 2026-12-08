@@ -27,6 +27,7 @@ const baseTree = JSON.parse(gh(["api", "repos/" + repo + "/git/commits/" + head]
 const files = JSON.parse(readFileSync(manifest, "utf8"));
 const tree = [];
 for (const f of files) {
+  if (f.delete) { tree.push({ path: f.remote, mode: "100644", type: "blob", sha: null }); continue; }
   const b64 = readFileSync(f.local).toString("base64");
   const blob = JSON.parse(gh(["api", "--method", "POST", "repos/" + repo + "/git/blobs", "--input", "-"], { content: b64, encoding: "base64" })).sha;
   tree.push({ path: f.remote, mode: "100644", type: "blob", sha: blob });

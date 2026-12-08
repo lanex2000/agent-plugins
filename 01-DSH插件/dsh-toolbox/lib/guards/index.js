@@ -42,6 +42,7 @@ import * as outputGuard from "../components/output-guard.js";
 import * as approvalGate from "../components/approval-gate.js";
 import * as gateGuard from "../components/gate-guard.js";
 import * as periodGuard from "../components/period-guard.js";
+import * as readCache from "../components/read-cache.js";
 
 export const name = "dsh-guards";
 /** 不声明inject:拿不到tools服务时静默不挂，绝不拖垮启动。 */
@@ -80,8 +81,32 @@ function parseAskApproval(raw) {
 }
 
 // 2026-12-06(Neon P0): execute 侧拼给模型的提示会被宿主用原始 value 覆盖,
-// 这里按 exec 对象记一份, 交给 tools/post-execute 以 additionalContexts 交付
-const pendingHints = new WeakMap();
+// 2026-12-07(Gemini 4 Neon): 优先按 callId 存进带上限 Map(无 callId 退回 WeakMap), 防止宿主 execute 与 post-execute 传不同对象引用导致提示丢失
+const pendingHintsById = new Map();
+const pendingHintsByObj = new WeakMap();
+function setPendingHints(exec, hints) {
+  const cid = String(exec?.callId || "");
+  if (cid) {
+    pendingHintsById.set(cid, hints);
+    trimMap(pendingHintsById, 256);
+  } else if (exec && typeof exec === "object") {
+    pendingHintsByObj.set(exec, hints);
+  }
+}
+function takePendingHints(exec) {
+  const cid = String(exec?.callId || "");
+  if (cid && pendingHintsById.has(cid)) {
+    const h = pendingHintsById.get(cid) || [];
+    pendingHintsById.delete(cid);
+    return h;
+  }
+  if (exec && typeof exec === "object" && pendingHintsByObj.has(exec)) {
+    const h = pendingHintsByObj.get(exec) || [];
+    pendingHintsByObj.delete(exec);
+    return h;
+  }
+  return [];
+}
 // 2026-12-06(Neon V5): PTC 内层子调用的提示按 rootCallId 攒着, 到顶层出口再交付(内层不进模型上下文)
 const rootHintStash = new Map();
 // 2026-12-06(Neon V6 第3层): 单壳连发软提醒——按顶层 run_code 统计内层子调用数, 连续三轮都只有 ≤1 个就轻敲一次
@@ -115,6 +140,11 @@ function emit(hit) {
 }
 
 /** 2026-12-01(Gemini 4 Neon): 入口统一字段归一化,避免各组件重复解析toolName/cmdText/sessionId,同时不破坏原始exec与组件独立单测 */
+// 2026-12-07(Gemini 4 Neon): 统一 execute 与 post-execute 的 sessionId 口径
+function sessionIdOf(exec) {
+  return String(exec?.agent?.session?.id || exec?.sessionId || "global");
+}
+
 export function normalizeExec(exec) {
   const raw = exec && typeof exec === "object" ? exec : {};
   const args = raw.arguments && typeof raw.arguments === "object" ? raw.arguments : {};
@@ -124,7 +154,7 @@ export function normalizeExec(exec) {
     _normalized: true,
     _tool: toolName(raw),
     _cmd: cmdText(args),
-    _sessionId: String(raw?.agent?.session?.id || raw?.sessionId || "global"),
+    _sessionId: sessionIdOf(raw),
     // 2026-12-03(Gemini 4 Neon):透传轮次ID与时间戳供repeat-guard B轨与观察窗使用
     _turnId: String(raw?._turnId || raw?.rootCallId || raw?.turnId || raw?.agent?.turnId || ""),
     _ts: typeof raw?._ts === "number" && Number.isFinite(raw._ts) ? raw._ts : Date.now(),
@@ -265,10 +295,12 @@ export function apply(ctx, config = {}) {
   const tg = textOff ? { enabled: false, reason: "text-guard-off" } : textGuard.mount(ctx, { ...textCfg, getMode: textMode });
   const outCfg = config.outputGuard && typeof config.outputGuard === "object" ? config.outputGuard : {};
   const outEnabled = outCfg.enabled !== false && process.env.OUTPUT_GUARD_OFF !== "1" && (modes[outputGuard.NAME] || outCfg.mode || "block") !== "off";
+  const rcCfg = config.readCache && typeof config.readCache === "object" ? config.readCache : {};
+  const rcEnabled = rcCfg.enabled !== false && process.env.READ_CACHE_OFF !== "1" && (modes[readCache.NAME] || rcCfg.mode || "block") !== "off";
   const chain = buildChain(config).filter((c) => c.enabled);
   // 配置表没写的闸按组件自带默认档回填,读数时能看出实际生效档位(不回填则仍是老样子:只在链上兜底)
   for (const c of chain) if (modes[c.name] === undefined) modes[c.name] = c.defaultMode || "block";
-  if (!chain.length && !outEnabled) {
+  if (!chain.length && !outEnabled && !rcEnabled) {
     return { enabled: Boolean(tg?.enabled), reason: "all-components-off", components: tg?.enabled ? [textGuard.NAME] : [] };
   }
   /** warn-once的已告警集合:键＝闸名＋会话id */
@@ -294,6 +326,28 @@ export function apply(ctx, config = {}) {
     const liveModes = { ...sharedGateModes(), ...profileModes };
     // 2026-12-01(Gemini 4 Neon): 入口统一字段归一化后传给各组件
     const normExec = { ...normalizeExec(exec), _requireAskTicket: true };
+    // 2026-12-08(大人令·硬): 开团必须先走提问——maid_mode 切 duo/team 没最近一次开团同意就拦
+    if (normExec._tool === 'maid_mode') {
+      const wantMode = String(normExec.arguments?.mode || '').toLowerCase();
+      if ((wantMode === 'duo' || wantMode === 'team') && !gateGuard.hasRecentAsk(normExec._sessionId, 'team')) {
+        emit({ source: "team-gate", detail: "BLOCK_TEAM_NO_ASK mode=" + wantMode });
+        throw new Error("[工序闸·拦] 开团要先问过大人：请用 ask_user_question 提一个问题(id 以 maid_team 开头)，选项含 yes；答成同意后才可切 " + wantMode);
+      }
+    }
+    // 2026-12-08(大人令·硬): 禁止从工具层启动外部进程——宿主关掉连带杀子进程,DSH 重启即失联
+    if (process.env.RESIDENT_PROC_OK !== "1") {
+      const cmd0 = String(normExec._cmd || "");
+      const launchPatterns = [
+        [/\bStart-Process\b/i, "Start-Process"],
+        [/\bcmd(?:\.exe)?\s+\/{1,2}[ck]\s+start\b/i, "cmd start"],
+        [/\bnohup\b|\bsetsid\b|\bStart-Job\b/i, "nohup/setsid/Start-Job"],
+      ];
+      const hit = launchPatterns.find((pair) => pair[0].test(cmd0));
+      if (hit && !/\bGet-Process\b|\btasklist\b/i.test(cmd0)) {
+        emit({ source: "resident-process", detail: "BLOCK_RESIDENT " + String(hit[1]) + " cmd=" + cmd0.replace(/\s+/g, " ").slice(0, 120) });
+        throw new Error("[工序闸·拦] 这种方式起的进程会挂成宿主子进程(" + String(hit[1]) + ")，宿主关闭即被连带杀掉、DSH 重启即蒸发。改用 explorer 脱壳或登录计划任务注册；确需放行置 RESIDENT_PROC_OK=1");
+      }
+    }
     // 2026-12-06(Neon V8 复盘): 顶层 run_code 的内层读操作按 rootCallId 归组计次
     if (exec && exec.parent && READ_TARGET_TOOLS.has(normExec._tool)) {
       const rk0 = String(exec.rootCallId || exec.callId || "");
@@ -394,6 +448,29 @@ export function apply(ctx, config = {}) {
       throw err;
     }
 
+    // 2026-12-08: 读被截断当场提示——不让模型把半截内容当全文
+    try {
+      const flat = typeof res === "string" ? res : JSON.stringify(res ?? "");
+      const truncated = /complete=false/i.test(flat) || /"truncated":true/i.test(flat) || /TruncatedBy:\s*(?!none)/i.test(flat);
+      if (truncated) {
+        emit({ source: "read-truncated", detail: "READ_TRUNCATED tool=" + normExec._tool });
+        warnHints.push("[read-truncated] 本次读取只返回了部分内容；未读到 complete=true 前禁止据此下结论，只能报「读到第几行、共几行」");
+      }
+    } catch { /* 可吞:提示失败不影响返回 */ }
+
+    // 2026-12-08: 删/移已跟踪文件只记账不拦——越权当场可见,真事故仍由 irreversible-guard 硬拦
+    try {
+      const removeTools = new Set(["remove", "ops_remove", "delete_file", "ops_delete_file"]);
+      const rmText = String(normExec._cmd || "");
+      const looksRemove = removeTools.has(normExec._tool) || /SendToRecycleBin|Remove-Item|DeleteFile|\brm\s+-[rf]|\bgit\s+rm\b/.test(rmText);
+      if (looksRemove) {
+        const argPath = normExec.arguments?.path ?? normExec.arguments?.file_path ?? (Array.isArray(normExec.arguments?.paths) ? normExec.arguments.paths[0] : null);
+        const target = String(argPath ?? rmText).slice(0, 120);
+        emit({ source: "file-removal", detail: "FILE_REMOVAL tool=" + normExec._tool + " target=" + target });
+        warnHints.push("[file-removal] 本步在删或移文件：" + target + "；若属正式件，越权即停、先复原再报");
+      }
+    } catch { /* 可吞:提示失败不影响返回 */ }
+
     // 2026-12-06(Neon V5): 先判宿主信封——信封形态不许提前克隆改写, 否则后面返回的已不是宿主原引用
     const isHostEnvelope = res && typeof res === "object" && !Array.isArray(res) && "isError" in res && "value" in res;
 
@@ -427,6 +504,10 @@ export function apply(ctx, config = {}) {
         wset.delete(first);
       }
     }
+    // 2026-12-07(Gemini 4 Neon): 凡 WRITE_TOOLS / ops_batch / apply_patch 写盘后立即失效对应读缓存(含PTC内层写入)
+    if (readCache.WRITE_INVALIDATE_TOOLS.has(normExec._tool)) {
+      readCache.invalidateWrite(sid, normExec);
+    }
 
     repeatGuard.noteOutcome?.(normExec, res);
 
@@ -442,9 +523,15 @@ export function apply(ctx, config = {}) {
       const structured = payload && typeof payload === 'object' ? payload.approval : undefined;
       const approved = structured ? structured === 'approve' : parseAskApproval(normExec.arguments?.answers);
       const notErrored = !(res && typeof res === 'object' && res.isError === true);
-      if (act === 'answer' && notErrored && payload?.ok !== false && approved) gateGuard.markAskApproved?.(sid);
+      if (act === 'answer' && notErrored && payload?.ok !== false && approved) gateGuard.markAskApproved?.(sid, 'gate');
     } else if (normExec._tool === 'ask_user_question' && !savedPartial) {
-      gateGuard.markAskApproved?.(sid);
+      // 2026-12-08: 不再问什么都盖章——只有 id 前缀 maid_team 且答成同意, 才给开团通行票
+      const p2 = res && typeof res === 'object' && res.value && typeof res.value === 'object' ? res.value : res;
+      const answers = Array.isArray(p2?.answers) ? p2.answers : [];
+      const consent = answers.some((a) => String(a?.id || '').startsWith('maid_team')
+        && ((Array.isArray(a?.selected) && a.selected.some((v) => /^(?:yes|y|approve|ok|同意|开团)$/i.test(String(v))))
+          || /同意|开团/.test(String(a?.custom || ''))));
+      if (consent) gateGuard.markAskApproved?.(sid, 'team');
     }
 
     // 2026-12-06(Neon V3): 宿主标准信封 {isError,value,content} 一律原样返回——
@@ -453,7 +540,7 @@ export function apply(ctx, config = {}) {
     if (isHostEnvelope) {
       try {
         const hints = [...(warnHints || []), savedPartial?.hint].filter(Boolean);
-        if (hints.length) pendingHints.set(exec, hints);
+        if (hints.length) setPendingHints(exec, hints);
       } catch { /* 可吞:登记失败只影响提示交付, 不挡结果 */ }
       return res;
     }
@@ -489,7 +576,7 @@ export function apply(ctx, config = {}) {
           // 截断它会把脚本解析拦腰斩断; 内层只攒提示, 截断留给真正的出口(顶层 run_code / 原生直调)
           const isInnerCall = exec?.parent !== undefined && exec?.parent !== null;
           const rootKey = String(exec?.rootCallId || exec?.callId || "");
-          const ownHints = (() => { try { const h = pendingHints.get(exec) || []; pendingHints.delete(exec); return h; } catch { return []; } })();
+          const ownHints = (() => { try { return takePendingHints(exec); } catch { return []; } })();
           if (isInnerCall) {
             if (rootKey) {
               rootSubCalls.set(rootKey, (rootSubCalls.get(rootKey) || 0) + 1);
@@ -518,6 +605,17 @@ export function apply(ctx, config = {}) {
             ? outputGuard.guardResult({ _tool: tn, arguments: exec?.arguments ?? {} }, base, { ...outCfg, mode: postMode, emit })
             : base;
           let blocks = Array.isArray(guarded) ? guarded : base;
+          // 2026-12-07(Gemini 4 Neon): 顶层直调(!isInnerCall)出口递增热窗计数并执行P0重复读短路
+          const postSid = sessionIdOf(exec);
+          readCache.noteTopCall(postSid);
+          const rcMode = pm[readCache.NAME] || rcCfg.mode || "block";
+          if (rcCfg.enabled !== false && process.env.READ_CACHE_OFF !== "1" && rcMode !== "off" && readCache.READ_CACHE_TOOLS.has(tn.toLowerCase())) {
+            const rcHit = readCache.maybeShortCircuit({ sessionId: postSid, tool: tn, exec, result, blocks, config: rcCfg });
+            if (rcHit?.shortCircuited && Array.isArray(rcHit.blocks)) {
+              blocks = rcHit.blocks;
+              emit({ source: readCache.NAME, detail: rcHit.detail || ("SHORT_CIRCUIT " + tn) });
+            }
+          }
           const hints = [...(rootHintStash.get(rootKey) || []), ...ownHints];
           if (rootKey) rootHintStash.delete(rootKey);
           if (hints.length) {
@@ -538,7 +636,8 @@ export function apply(ctx, config = {}) {
                 emit({ source: "read:repeat", detail: "同一轮内重复读 " + rn + " 次: " + rp });
               }
             }
-            const sessKey = String(exec?.agent?.id || exec?.sessionId || "default");
+            // 2026-12-07(Gemini 4 Neon): 与 normalizeExec._sessionId 统一口径
+            const sessKey = postSid;
             const sawInteractive = rootInteractive.get(rootKey) === 1;
             if (rootKey) rootInteractive.delete(rootKey);
             // 2026-12-06(Neon V7): 只对「刚好 1 个常规子调用」累计; 交互类与 0 子调用(纯计算)都不算碎步
@@ -576,5 +675,6 @@ export function apply(ctx, config = {}) {
     .filter((c) => (modes[c.name] || "block") !== "off")
     .map((c) => c.name);
   if (outEnabled) activeComponents.push(outputGuard.NAME);
+  if (rcEnabled) activeComponents.push(readCache.NAME);
   return { enabled: true, modes, components: activeComponents.concat(tg?.enabled ? [textGuard.NAME] : []) };
 }

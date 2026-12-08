@@ -7,6 +7,7 @@
  * 2026-11-30(Gemini 4 Neon): 统一用toolName修exec.tool.name豁免失效,扩充女仆团轮询豁免,STATES加trimMap防泄漏
  * 2026-12-01(Gemini 4 Neon): 第二阶段收口——LIMIT由3调至5(放行正常调试连跑3-4次,第5次刹死循环),支持入口归一化字段
  * 2026-12-03(Gemini 4 Neon): 新增B轨跨模型轮次碎步压缩(dsh_find合并|/短只读命令合并&&/read窄切片/edit连改)与job_output空轮询硬闸,并增noteOutcome回传结果
+ * 2026-12-07(Gemini 4 Neon): analyzeJobOutcome先解包宿主信封res.value;decide防Track B warn吞Track A block;READ_TOOLS/EDIT_TOOLS补齐ops族
  * ⚠ 踩过:计累计会把正常反复读文件误伤,故A轨只计连续同参,B轨严格区分模型轮次与阶段穿插重置
  */
 import { createHash } from 'node:crypto';
@@ -21,8 +22,9 @@ const SHORT_CMD_MAX = 120;
 // 2026-12-03(Gemini 4 Neon): job_output/ops_job_output移出永久EXEMPT,交由B轨空轮询硬闸治理
 const EXEMPT = new Set(['maid_ask', 'inbox_read']);
 const CMD_SET = new Set(COMMAND_TOOLS);
-const READ_TOOLS = new Set(['read', 'read_file', 'ops_read_file', 'view_file']);
-const EDIT_TOOLS = new Set(['edit', 'edit_file', 'ops_edit_file', 'write', 'write_file', 'ops_write_file']);
+// 2026-12-07(Gemini 4 Neon): READ_TOOLS补入ops_read_files/ops_inspect_local_file;EDIT_TOOLS补入ops_replace/ops_batch/apply_patch
+const READ_TOOLS = new Set(['read', 'read_file', 'ops_read_file', 'ops_read_files', 'ops_inspect_local_file', 'view_file']);
+const EDIT_TOOLS = new Set(['edit', 'edit_file', 'ops_edit_file', 'ops_replace', 'ops_batch', 'apply_patch', 'write', 'write_file', 'ops_write_file']);
 const READONLY_BIN = new Set([
   'cat', 'head', 'tail', 'wc', 'stat', 'file', 'pwd', 'which', 'type',
   'echo', 'env', 'printenv', 'ps', 'df', 'free', 'uname', 'whoami', 'id', 'hostname', 'date', 'test', '[',
@@ -135,20 +137,24 @@ function isShortReadOnlyCmd(rawCmd) {
 
 function fileTargetOf(args) {
   const a = args && typeof args === 'object' ? args : {};
-  const raw = a.file_path ?? a.filePath ?? a.path ?? a.AbsolutePath ?? a.target_file ?? '';
+  let raw = a.file_path ?? a.filePath ?? a.path ?? a.AbsolutePath ?? a.target_file ?? '';
+  if (!raw && Array.isArray(a.files) && a.files.length === 1 && a.files[0] && typeof a.files[0] === 'object') {
+    raw = a.files[0].path ?? a.files[0].file_path ?? a.files[0].filePath ?? '';
+  }
   return String(raw || '').trim().replace(/\\/g, '/').toLowerCase();
 }
 
 function readSliceLines(args) {
   const a = args && typeof args === 'object' ? args : {};
+  const src = (Array.isArray(a.files) && a.files.length === 1 && a.files[0] && typeof a.files[0] === 'object') ? a.files[0] : a;
   for (const k of ['limit', 'lines', 'line_count', 'max_lines', 'num_lines']) {
-    if (a[k] !== undefined) {
-      const n = Number(a[k]);
+    if (src[k] !== undefined) {
+      const n = Number(src[k]);
       if (Number.isFinite(n) && n > 0) return n;
     }
   }
-  const s = a.start_line ?? a.startLine ?? a.StartLine;
-  const e = a.end_line ?? a.endLine ?? a.EndLine;
+  const s = src.start_line ?? src.startLine ?? src.StartLine;
+  const e = src.end_line ?? src.endLine ?? src.EndLine;
   if (s !== undefined && e !== undefined) {
     const sn = Number(s);
     const en = Number(e);
@@ -444,12 +450,14 @@ export function decide(exec) {
   const turnId = turnOf(exec);
   const now = tsOf(exec);
   const hitB = checkTrackB(st, exec, name, turnId, now);
-  if (hitB) return hitB;
+  // 2026-12-07(Gemini 4 Neon): Track B仅返回warn时若Track A已达LIMIT,优先返回Track A block防止死循环被warn吞掉
+  if (hitB && (hitB.action !== 'warn' || st.count < LIMIT)) return hitB;
 
   // A轨同参连续LIMIT=5保持不变
   if (st.count >= LIMIT) {
     return { track: 'A', action: 'block', kind: 'same-args', name, count: st.count };
   }
+  if (hitB) return hitB;
   return null;
 }
 
@@ -466,6 +474,15 @@ function isFailedResult(res) {
 
 function analyzeJobOutcome(res) {
   if (res == null) return { running: true, hasOutput: false, status: 'running' };
+  // 2026-12-07(Gemini 4 Neon): 先解包宿主信封res.value,避免把信封自带res.content误判为有新输出导致空轮询闸失效
+  if (typeof res === 'object' && !Array.isArray(res)) {
+    if ('isError' in res && 'value' in res && res.value !== undefined) {
+      return analyzeJobOutcome(res.value);
+    }
+    if (res.value && typeof res.value === 'object' && !Array.isArray(res.value)) {
+      return analyzeJobOutcome(res.value);
+    }
+  }
   if (typeof res === 'string') {
     const t = res.trim();
     const done = /\b(?:done|completed|finished|exited|failed|error)\b|已完成|已结束/i.test(t);

@@ -9,7 +9,7 @@ description: 拦AI写代码时的典型问题(幻觉路径、假绿、静默跳�
 
 ## 输入
 - 一句话目标与改动面(哪些文件、哪些调用点)
-- 仓内固定判据入口(本仓＝`node _gates/run-gates.mjs`)
+- 仓内固定判据入口(本仓＝`CI checks`)
 - 现场锚：改前`git -C <仓> status --porcelain`与HEAD
 
 ## 步骤
@@ -18,7 +18,7 @@ description: 拦AI写代码时的典型问题(幻觉路径、假绿、静默跳�
 3. 收口前：逐行核对git diff删除行去向(防修A抹B)；对被改函数或正则跑一正一反一边界终端手测；复跑固定集；报告写现象→根因→修法→读数→可否回退→未验。
 
 ## 判据
-- `node _gates/run-gates.mjs`末行GATES绿(语法/文本/结构/探针)
+- `CI checks`末行GATES绿(语法/文本/结构/探针)
 - 改动件`node --check`
 - `git -C <仓> status --porcelain`只含本批文件，收尾为空
 

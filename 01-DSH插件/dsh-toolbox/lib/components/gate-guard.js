@@ -42,13 +42,14 @@ const subagentCounts = new Map();
 const askApprovedAt = new Map();
 const ASK_APPROVAL_TTL_MS = 10 * 60 * 1000;
 
-export function markAskApproved(sid = 'global', now = Date.now()) {
-  askApprovedAt.set(String(sid || 'global'), now);
+/** 2026-12-08: 盖章按用途分域——'gate' 管重门禁命令, 'team' 管开团拉人, 互不顶替 */
+export function markAskApproved(sid = 'global', scope = 'gate', now = Date.now()) {
+  askApprovedAt.set(String(sid || 'global') + "|" + String(scope || 'gate'), now);
   trimMap(askApprovedAt, 256);
 }
 
-export function hasRecentAsk(sid = 'global', now = Date.now()) {
-  const ts = askApprovedAt.get(String(sid || 'global'));
+export function hasRecentAsk(sid = 'global', scope = 'gate', now = Date.now()) {
+  const ts = askApprovedAt.get(String(sid || 'global') + "|" + String(scope || 'gate'));
   return typeof ts === 'number' && (now - ts) <= ASK_APPROVAL_TTL_MS;
 }
 

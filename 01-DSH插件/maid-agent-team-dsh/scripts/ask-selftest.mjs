@@ -5,7 +5,7 @@
  * 变更:2026-11-25新建(大人令:提问工具超时不回交已答项)
  * ⚠ 踩过:数据根必须在import之前改env,paths.js在模块加载时读env
  */
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -111,6 +111,39 @@ const quick = ask.openAsk([{ id: 'g1', kind: 'approval', title: '确认执行run
 if (!ask.renderAsk(quick).includes('Y/同意')) throw new Error('approval缺默认快捷选项');
 const qAns = ask.answerAsk(quick.id, { g1: 'Y' });
 if (qAns.answers.g1.verdict !== 'approve') throw new Error('approval快捷Y未映射approve');
+
+// 2026-12-07(Gemini 4 Neon):验证入参严校、EEXIST重读磁盘胜出态、prune仅删项重写索引并清孤立侧车
+const vPanel = ask.openAsk([
+  { id: 's1', kind: 'single', title: '单选', options: ['A', 'B'] },
+  { id: 'm1', kind: 'multi', title: '多选', options: ['x', 'y'] },
+  { id: 'f1', kind: 'fill', title: '填空', minLen: 2 },
+]);
+mustThrow(() => ask.answerAsk(vPanel.id, ['bad']), 'answers为数组未拒');
+mustThrow(() => ask.answerAsk(vPanel.id, { s1: { choice: ['A', 'B'] } }), '单选多值未拒');
+mustThrow(() => ask.answerAsk(vPanel.id, { s1: { choice: ['C'] } }), '单选非法值未拒');
+mustThrow(() => ask.answerAsk(vPanel.id, { m1: { choice: [] } }), '多选空数组未拒');
+mustThrow(() => ask.answerAsk(vPanel.id, { f1: { text: '   ' } }), '填空纯空白未拒');
+mustThrow(() => ask.answerAsk(vPanel.id, { f1: { text: ' a ' } }), '填空trim后不足minLen未拒');
+ask.answerAsk(vPanel.id, { s1: 'A', m1: { choice: ['x'] }, f1: { text: ' ok ' } });
+
+// EEXIST 胜出态重读:预先占位 rev2 侧车文件,再次回答应返回磁盘上 rev1 胜出状态而非脏 rev2
+const clashFile = join(dir, 'ask', vPanel.id + '.rev2.answer.json');
+writeFileSync(clashFile, JSON.stringify({ panelId: vPanel.id, rev: 2, answers: {} }), 'utf8');
+const winState = ask.answerAsk(vPanel.id, { s1: 'B' });
+if (winState.rev !== 1 || winState.answers.s1.choice[0] !== 'A') {
+  throw new Error('EEXIST未重读磁盘胜出态:' + JSON.stringify({ rev: winState.rev, s1: winState.answers.s1 }));
+}
+
+// prune 无过期项不重写 _index.json,且过期项主文件已删时仍清理孤立侧车
+const idxPath = join(dir, 'ask', '_index.json');
+const mtimeBefore = statSync(idxPath).mtimeMs;
+ask.prune(Date.now());
+if (statSync(idxPath).mtimeMs !== mtimeBefore) throw new Error('无过期项时prune重写了_index.json');
+unlinkSync(join(dir, 'ask', vPanel.id + '.json'));
+const orphanSidecar = join(dir, 'ask', vPanel.id + '.rev1.answer.json');
+if (!existsSync(orphanSidecar)) throw new Error('侧车文件不存在,无法测孤立清理');
+ask.prune(Date.now() + 8 * 24 * 3600 * 1000);
+if (existsSync(orphanSidecar) || existsSync(clashFile)) throw new Error('主文件已删时孤立侧车未清理');
 
 rmSync(dir, { recursive: true, force: true });
 console.log('ASK SELFTEST PASS ' + JSON.stringify({ answered: s.answered, remaining: s.remaining, concurrentPanels: opened.length, concurrentAnswers: ms.answered.length }));

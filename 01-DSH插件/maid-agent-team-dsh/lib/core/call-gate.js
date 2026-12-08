@@ -66,6 +66,10 @@ export function mountCallGate(ctx, config, deps) {
         const t0 = Date.now();
         const tn = exec?.name ?? exec?.tool?.name ?? 'unknown';
         const args = exec?.arguments ?? {};
+        // 2026-12-08: 拉人票只认当前会话——每次工具调用先登记会话 id
+        if (spawnGate && typeof spawnGate.noteSession === 'function') {
+          safeRun(() => spawnGate.noteSession(exec?.agent?.session?.id ?? exec?.session?.id ?? exec?.sessionId ?? null));
+        }
         // ── 工序闸(2026-10-03·大人令「危险动作拦、纪律动作报」)──
         // 死守硬拦:P1边枚举边改盘/P2顺junction递归搬运(两条都已实际造成损失)
         let lfBefore = null;
@@ -188,7 +192,8 @@ export function mountCallGate(ctx, config, deps) {
         }
         try {
           const res = await next();
-          if (spawnReserved) {
+          // 2026-12-07(Gemini 4 Neon): 无论是否扣票,只要本次成功占了新 slug 也要落盘防重启重名
+          if (spawnReserved || spawnSlot) {
             spawnReserved = false;
             if (spawnGate && typeof spawnGate.commit === 'function') {
               safeRun(() => spawnGate.commit(tn));

@@ -9,6 +9,7 @@
  * 2026-11-28(Gemini 4 Neon): maid_mode切模式与人数闸改为运行期动态读取生效(判据:check-surface.mjs与check-section-owners.mjs)
  * 2026-12-01(Gemini 4 Neon): 对齐maid_mode动态刷新与maid_split分档阈值描述(判据:check-surface.mjs)
  * 2026-12-02(Gemini 4 Neon): 接入一次性拉人票(maid_mode confirm=true发slots张票,wireDesktopStrips与call-gate双向守门,起满自动回摘)
+ * 2026-12-07(Gemini 4 Neon): spawnGate.reserve 复核 <=6 硬上限并从 division.json 回填 usedSlugs
  * 工具面数量不在此写死，以check-surface的输出为准(2026-11-26 D-2)。
  * ⚠ 踩过:v0.3.0→0.3.1 不写ctx属性(曾致装配中止、legacy四工具未注册 ⇒ maid_report报unknown tool)；
  * 日志不许先于事实说「已注册」，否则注册抛错时会谎报
@@ -18,7 +19,6 @@ import { join } from 'node:path';
 import { SOLO_HEAD } from './core/text-blocks.js';
 import { makeLogger, makeCallLogger } from './core/log.js';
 import { touchedPath } from './core/call-gate.js';
-import { registerAskCard } from './modules/ask-card.js';
 import { defineTool } from './core/define-tool.js';
 import { checkReadiness } from './core/readiness.js';
 
@@ -30,6 +30,7 @@ import * as division from './modules/division.js';
 import * as host from './modules/host.js';
 import * as review from './modules/review.js';
 import { registerToolFace } from './core/toolface.js';
+import { registerSessionBridge } from './modules/session-bridge.js';
 import { wireSession } from './core/session-wire.js';
 import { PLUGIN_ROOT, DATA_ROOT, TOOLS_DIR, GATE_DIR } from './core/paths.js';
 // 2026-11-26(D-1):budget/kernel/persona三条静态import会把兄弟_shared拉进模块图，
@@ -127,14 +128,48 @@ export async function apply(ctx, config = {}) {
   LOGGER.info('水位测量：' + (BUDGET.enabled ? '已挂（只记 usage）' : '未挂（' + BUDGET.reason + '）'));
 
   const ts = await import('./core/tool-strip.js');
+  // 2026-12-07(Gemini 4 Neon): 抽出共享 countMembers 供 spawnGate.reserve 与装配闸统一复核 <=6 硬上限
+  const countMembers = () => {
+    try {
+      const r = typeof ctx.get === 'function' ? ctx.get('roster') : ctx.roster;
+      const live = r && typeof r.list === 'function' ? r.list() : null;
+      if (Array.isArray(live) && live.length > 0) return live.length;
+    } catch { /* 可吞:动态读roster失败回退文件 */ }
+    return division.readMemberCount(DATA_ROOT);
+  };
+  // 2026-12-07(Gemini 4 Neon): 启动/加载时从持久化 division.json 回填 usedSlugs,防重启重名
+  const initUsedSlugs = (() => {
+    try {
+      const st = division.readMode(DATA_ROOT);
+      return Array.isArray(st.usedSlugs) ? [...st.usedSlugs] : [];
+    } catch { return []; }
+  })();
   const spawnGate = {
-    usedSlugs: [],
-    resetSlugs() { this.usedSlugs.length = 0; },
+    usedSlugs: initUsedSlugs,
+    sessionId: null,
+    /** 登记当前会话 id（拉人票只在该会话内有效） */
+    noteSession(sid) { this.sessionId = sid ? String(sid) : null },
+    resetSlugs() {
+      this.usedSlugs.length = 0;
+      try { division.writeUsedSlugs(DATA_ROOT, []); } catch { /* 可吞:清空已占slug落盘失败不影响运行 */ }
+    },
     reserve(toolName) {
-      if (!ts.spawnGateEnabled() || !ts.reuseGateEnabled() || ts.newSlotRequested()) {
+      if (!ts.spawnGateEnabled()) {
         return { ok: true, consumed: false };
       }
-      const res = division.consumeSpawnTicket(DATA_ROOT);
+      // 2026-12-07(Gemini 4 Neon): 即使 MAID_NEW_SLOT=1 或 MAID_GATE_REUSE=0,仍复核 countMembers() >= 6 硬上限
+      const curMembers = countMembers();
+      if (curMembers != null && Number(curMembers) >= division.MAX_MEMBERS) {
+        return {
+          ok: false,
+          consumed: false,
+          why: '已达硬上限(' + Number(curMembers) + '/' + division.MAX_MEMBERS + '人,含女仆长),即使 MAID_NEW_SLOT=1 或 MAID_GATE_REUSE=0 也不得超员新起',
+        };
+      }
+      if (!ts.reuseGateEnabled() || ts.newSlotRequested()) {
+        return { ok: true, consumed: false };
+      }
+      const res = division.consumeSpawnTicket(DATA_ROOT, this.sessionId);
       if (!res.consumed) {
         return { ok: false, consumed: false, why: '一次性拉人票已耗尽(剩余0张),严禁反复新起女仆;确需补格请先由大人点名并调maid_mode(confirm=true,slots=N)领票或置MAID_NEW_SLOT=1' };
       }
@@ -142,10 +177,12 @@ export async function apply(ctx, config = {}) {
       return { ok: true, consumed: true, remaining: res.remaining };
     },
     commit() {
+      // 2026-12-07(Gemini 4 Neon): 落盘已占 slug 防重启撞名
+      try { division.writeUsedSlugs(DATA_ROOT, this.usedSlugs); } catch { /* 可吞:回写已占slug失败不影响刷新 */ }
       try { ctx.emit?.('system-prompt/change'); } catch { /* 可吞:通知刷新失败不影响落盘 */ }
     },
     refund(toolName) {
-      const next = division.refundSpawnTicket(DATA_ROOT);
+      const next = division.refundSpawnTicket(DATA_ROOT, this.sessionId);
       try { LOGGER.info('拉人票退还(spawn失败):tool=' + toolName + ' remaining=' + next.remaining); } catch { /* 可吞:日志失败不影响退票 */ }
     },
   };
@@ -230,15 +267,9 @@ export async function apply(ctx, config = {}) {
       const gw = ts.wireDesktopStrips(ctx, {
         logger: LOGGER,
         record: (text) => { try { RECORDER.note(text); } catch { /* 可吞：打点失败不影响装配 */ } },
-        spawnTickets: () => division.readSpawnTickets(DATA_ROOT).remaining,
-        countMembers: () => {
-          try {
-            const r = typeof ctx.get === 'function' ? ctx.get('roster') : ctx.roster;
-            const live = r && typeof r.list === 'function' ? r.list() : null;
-            if (Array.isArray(live) && live.length > 0) return live.length;
-          } catch { /* 可吞:动态读roster失败回退文件 */ }
-          return division.readMemberCount(DATA_ROOT);
-        },
+        // 2026-12-08: 装配闸读票也要带会话 id，否则绕开「票只认本会话」的限制
+        spawnTickets: () => division.readSpawnTickets(DATA_ROOT, spawnGate.sessionId).remaining,
+        countMembers,
       });
       LOGGER.info('装配闸 ' + (gw.wired ? '已挂(禁子代理+拉人票+人数闸)' : '未挂(' + gw.why + ')'));
     } else {
@@ -300,7 +331,7 @@ export async function apply(ctx, config = {}) {
               ? 0
               : (args.slots != null ? args.slots : (division.DEFAULT_SLOTS[want] ?? 0));
             spawnGate.resetSlugs();
-            const tk = division.grantSpawnTickets(DATA_ROOT, wantSlots, args.reason || ('maid_mode ' + want));
+            const tk = division.grantSpawnTickets(DATA_ROOT, wantSlots, args.reason || ('maid_mode ' + want), spawnGate.sessionId);
             try { LOGGER.info('maid_mode self-grant ' + want + ' confirm=' + String(args.confirm === true) + ' slots=' + tk.remaining); } catch { /* 可吞:日志失败不影响切换 */ }
             try { ctx.emit?.('system-prompt/change'); } catch { /* 可吞:通知刷新失败不影响落盘 */ }
             return Promise.resolve({ ok: true, mode: st.mode, updatedAt: st.updatedAt, reason: st.reason, spawnTickets: tk.remaining, note: '已切到 ' + division.MODES[st.mode].label + '(已触发刷新;一次性拉人票=' + tk.remaining + '张)' });
@@ -414,11 +445,13 @@ export async function apply(ctx, config = {}) {
   } catch (e) { LOGGER.warn('Review 工具注册失败：' + String((e && e.message) || e)); }
 
   await registerToolFace(ctx, { LOGGER, DATA_ROOT, config });
-  // 2026-12-06: 借宿主 actionCards 出「多题提问卡」——GUI 真弹窗、无 120 秒超时
+  // 2026-12-08: 跨会话互通——走宿主 sessionController.prompt，不走父子树那条
   try {
-    const offAskCard = registerAskCard(ctx, { LOGGER });
-    if (offAskCard) LOGGER.info('提问卡已注册：maid_ask（GUI 弹窗）');
-  } catch (e) { LOGGER.warn('提问卡挂载失败：' + String((e && e.message) || e)); }
+    const offBridge = registerSessionBridge(ctx, { LOGGER });
+    // effect 会立刻执行回调并把返回值当卸载器；直接传卸载器等于当场注销两件工具
+    if (typeof ctx.effect === 'function' && typeof offBridge === 'function') ctx.effect(() => offBridge);
+    LOGGER.info('会话互通已注册：session_list／session_send');
+  } catch (e) { LOGGER.warn('会话互通挂载失败：' + String((e && e.message) || e)); }
   await _flow.apply(ctx);
 
   LOGGER.info('载入完成：组件 ' + COMPONENT_NAMES.length + ' 件｜辅助 ' + AUXILIARY_MODULES.length + ' 件｜模式 ' + divisionMode + '｜技能 ' + soloSkills + ' 件｜审计=' + RECORDER.file);

@@ -7,6 +7,7 @@
  *      2026-12-02 M1:五题型(kind)+scope/optional/author/answeredBy、跳过与已答分离、
  *      事件流_events.jsonl、答案CAS独占写、dedupeKey复用同一卡
  *      2026-12-03(Gemini 4 Neon):approval默认补Y/N/D快捷选项并支持Y/N/D及中英文快捷确认映射(判据:scripts/ask-selftest.mjs)
+ *      2026-12-07(Gemini 4 Neon):dedupeKey加锁防竞态,EEXIST重读磁盘胜出态,严校入参,prune仅删项重写索引并清孤立侧车
  * ⚠ 踩过:宿主ask_user_question的答案只活在一次调用的返回值里,调用被掐就全丢;本件一律落盘
  *      事件流只追加不回改,seq进程内自增,启动时从文件尾恢复,读端只认更大seq
  */
@@ -132,22 +133,36 @@ export function readEvents(sinceSeq = 0) {
 /** 清理:超过7天的面板连同文件一起下掉(只看索引,不遍历目录);索引锁内重读再合并 */
 export function prune(now = Date.now()) {
   return withLock(IDX_KEY, () => {
-    const idx = readIndex().filter((e) => {
+    const orig = readIndex();
+    let files = null;
+    const getFiles = () => {
+      if (files === null) {
+        try { files = readdirSync(DIR()); } catch { files = []; }
+      }
+      return files;
+    };
+    let pruned = 0;
+    const idx = orig.filter((e) => {
       const old = now - Date.parse(e.createdAt || 0) > KEEP_MS;
-      if (old && existsSync(fileOf(e.id))) {
-        try { unlinkSync(fileOf(e.id)); } catch { /* 可吞:清不掉就留到下次 */ }
-        try {
-          for (const f of readdirSync(DIR())) {
-            if (f.startsWith(e.id + '.rev') && f.endsWith('.answer.json')) {
-              try { unlinkSync(join(DIR(), f)); } catch {}
-            }
+      if (old) {
+        pruned += 1;
+        // 2026-12-07(Gemini 4 Neon): 主文件已删时也清理孤立的 .rev*.answer.json 侧车文件
+        if (existsSync(fileOf(e.id))) {
+          try { unlinkSync(fileOf(e.id)); } catch { /* 可吞:清不掉就留到下次 */ }
+        }
+        for (const f of getFiles()) {
+          if (f.startsWith(e.id + '.rev') && f.endsWith('.answer.json')) {
+            try { unlinkSync(join(DIR(), f)); } catch { /* 可吞:侧车清不掉留到下次 */ }
           }
-        } catch {}
+        }
       }
       return !old;
     });
-    mkdirSync(DIR(), { recursive: true });
-    atomicWrite(IDX(), JSON.stringify(idx, null, 1));
+    // 2026-12-07(Gemini 4 Neon): 仅在确实删了过期项时才重写 _index.json
+    if (pruned > 0) {
+      mkdirSync(DIR(), { recursive: true });
+      atomicWrite(IDX(), JSON.stringify(idx, null, 1));
+    }
     return idx.length;
   });
 }
@@ -192,19 +207,22 @@ export function openAsk(questions, meta = {}) {
   if (new Set(ids).size !== ids.length) throw new Error('题目id重复:' + ids.join(','));
 
   // 去重:同dedupeKey且仍待答时复用旧卡,只累加触发次数,不刷出第二张
+  // 2026-12-07(Gemini 4 Neon): 将 dedupeKey 命中重读与 triggerCount 自增放进面板锁内,消除并发覆盖竞态
   const dedupeKey = String(meta.dedupeKey || '');
   if (dedupeKey) {
     const idx = readIndex();
     for (let i = idx.length - 1; i >= 0; i -= 1) {
       if (idx[i].dedupeKey !== dedupeKey) continue;
-      let old = null;
-      try { old = read(idx[i].id); } catch { continue; }
-      if (!old.closed) {
+      const reused = withLock(panelKey(idx[i].id), () => {
+        let old = null;
+        try { old = read(idx[i].id); } catch { return null; }
+        if (!old || old.closed) return null;
         old.triggerCount = Number(old.triggerCount || 1) + 1;
-        withLock(panelKey(old.id), () => writeLocked(old));
+        writeLocked(old);
         emit('dedupe', old);
         return old;
-      }
+      });
+      if (reused) return reused;
     }
   }
 
@@ -246,18 +264,25 @@ function normAnswer(item, v) {
     }
     if (!verdict) throw new Error('审批题必须给verdict(支持approve/deny/defer或Y/N/D快捷确认):' + item.id);
   } else if (item.kind === 'multi') {
+    // 2026-12-07(Gemini 4 Neon): 拒绝 multi 空选 { choice: [] }
+    if (!choice.length) throw new Error('多选题至少选一项:' + item.id);
     if (item.maxSelect && choice.length > item.maxSelect) throw new Error('多选超过上限' + item.maxSelect + ':' + item.id);
   } else if (item.kind === 'fill') {
     // 旧调用把填空答案塞在selected里,这里兼容一次;新调用走text
-    const body = text || choice.join('／');
+    // 2026-12-07(Gemini 4 Neon): 先 trim 再判 minLen,防止纯空白蒙混过关
+    const body = (text || choice.join('／')).trim();
     if (body.length < item.minLen) throw new Error('填空少于下限' + item.minLen + ':' + item.id);
     if (item.maxLen && body.length > item.maxLen) throw new Error('填空超过上限' + item.maxLen + ':' + item.id);
     return { choice: [], text: body, verdict, skipped: false, at: new Date().toISOString() };
   } else if (item.kind === 'choice_extra') {
     if (!choice.length) throw new Error('选项题必须选一项:' + item.id);
     if (item.extraRequiredWhen && choice.includes(item.extraRequiredWhen) && !text.trim()) throw new Error('选了' + item.extraRequiredWhen + '必须填补充:' + item.id);
-  } else if (!choice.length && !text.trim()) {
-    throw new Error('单选题必须选一项:' + item.id);
+  } else {
+    // 2026-12-07(Gemini 4 Neon): 校验 single 必须且仅选一项,且在有效选项集合内
+    if (choice.length !== 1) throw new Error('单选题必须且只能选一项:' + item.id);
+    if (item.options.length > 0 && !item.options.some((o) => o.value === choice[0])) {
+      throw new Error('单选题选项无效:' + choice[0] + '(' + item.id + ')');
+    }
   }
   return { choice, text, verdict, skipped: false, at: new Date().toISOString() };
 }
@@ -266,7 +291,8 @@ export function answerAsk(id, answers, by = { kind: 'user', name: '大人' }) {
   return withLock(panelKey(id), () => {
     const state = read(id);
     if (state.closed) throw new Error('面板已收口关闭,禁止继续写入:' + id);
-    if (!answers || typeof answers !== 'object') throw new Error('answers必须是对象');
+    // 2026-12-07(Gemini 4 Neon): 拒绝数组形态的 answers
+    if (!answers || typeof answers !== 'object' || Array.isArray(answers)) throw new Error('answers必须是对象');
 
     const next = {};
     for (const [k, v] of Object.entries(answers)) {
@@ -284,7 +310,12 @@ export function answerAsk(id, answers, by = { kind: 'user', name: '大人' }) {
     try {
       writeFileSync(ansFile, payload, { encoding: 'utf8', flag: 'wx' });
     } catch (e) {
-      if (e && e.code === 'EEXIST') { emit('dedupe', state, Object.keys(next)); return state; }
+      if (e && e.code === 'EEXIST') {
+        // 2026-12-07(Gemini 4 Neon): 遇 EEXIST 重读磁盘上的胜出状态返回,不再返回未落盘的脏 state
+        const winner = read(id);
+        emit('dedupe', winner, Object.keys(next));
+        return winner;
+      }
       throw e;
     }
 

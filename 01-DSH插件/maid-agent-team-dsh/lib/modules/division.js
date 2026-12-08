@@ -7,6 +7,7 @@
  * 变更:2026-10-28样式梳理(task-28):补五段头与「可吞:」注释
  * 变更:2026-12-02(Gemini 4 Neon): 新增一次性拉人票状态(readSpawnTickets/grantSpawnTickets/consumeSpawnTicket/refundSpawnTicket)取代纯静态环境变量锁死
  * 变更:2026-12-03(Gemini 4 Neon): 清零全文件全角句号,统一标点口径(判据:node --check)
+ * 变更:2026-12-07(Gemini 4 Neon): division.json 持久化 usedSlugs 并提供 writeUsedSlugs 防重启重名
  * ⚠ 踩过:(暂无)
  *
  * 背景(2026-10-23 大人令):TUI侧有pane多格的分工(长/助理/女仆1-4)，
@@ -44,7 +45,7 @@ export const MODE_NAMES = Object.keys(MODES);
 export const MAX_MEMBERS = 6;
 
 /** 各模式默认发放的一次性拉人票张数(solo清零、duo=助理1+女仆1、team=助理1+女仆4) */
-export const DEFAULT_SLOTS = { solo: 0, duo: 2, team: 5 };
+export const DEFAULT_SLOTS = { solo: 0, duo: 1, team: 1 };
 
 /** 开关:写作用域重叠判据(默认开；MAID_GATE_SCOPES=0 退回「只看sameFile」) */
 export function scopesGateEnabled() {
@@ -104,11 +105,22 @@ function writeTicketsAtomic(dataRoot, payload) {
   return atomicWriteJson(join(dir, TICKETS_FILE), payload);
 }
 
+/** 拉人票有效期:签发后 10 分钟内可用,过期按 0 张(2026-12-08 跨话题作废的替代实现) */
+export const TICKET_TTL_MS = 10 * 60 * 1000;
+
 /** 读一次性拉人票余量;缺件或损坏按0张处理(fail-closed) */
-export function readSpawnTickets(dataRoot) {
+export function readSpawnTickets(dataRoot, sessionId = null) {
   try {
     const raw = readFileSync(join(dataRoot, STATE_DIR, TICKETS_FILE), 'utf8');
     const j = JSON.parse(raw);
+    // 2026-12-08: 拉人票只在签发它的会话内有效；换会话或旧版无 sessionId 一律按 0 张(fail-closed)
+    if (sessionId != null && String((j && j.sessionId) || '') !== String(sessionId)) {
+      return { remaining: 0, granted: 0, updatedAt: (j && j.updatedAt) || null, reason: 'session-mismatch' };
+    }
+    const stamped = Date.parse(String((j && j.grantedAt) || ''));
+    if (Number.isFinite(stamped) && Date.now() - stamped > TICKET_TTL_MS) {
+      return { remaining: 0, granted: 0, updatedAt: (j && j.updatedAt) || null, reason: 'expired', sessionId: (j && j.sessionId) || null };
+    }
     const remaining = clampSlots(j && j.remaining);
     const granted = clampSlots(j && j.granted);
     return {
@@ -116,25 +128,29 @@ export function readSpawnTickets(dataRoot) {
       granted,
       updatedAt: (j && j.updatedAt) || null,
       reason: String((j && j.reason) || ''),
+      sessionId: (j && j.sessionId) || null,
+      grantedAt: (j && j.grantedAt) || null,
     };
   } catch { /* 可吞:无票据文件或损坏均按0张fail-closed */ }
   return { remaining: 0, granted: 0, updatedAt: null, reason: '' };
 }
 
 /** 发放或清零一次性拉人票(原子落盘,上限MAX_MEMBERS-1=5) */
-export function grantSpawnTickets(dataRoot, count, reason = '') {
+export function grantSpawnTickets(dataRoot, count, reason = '', sessionId = null) {
   const n = clampSlots(count);
   return writeTicketsAtomic(dataRoot, {
     remaining: n,
     granted: n,
     updatedAt: new Date().toISOString(),
     reason: String(reason || ''),
+    sessionId: sessionId ? String(sessionId) : null,
+    grantedAt: new Date().toISOString(),
   });
 }
 
 /** 扣减1张一次性拉人票;余量为0时拒绝扣减并返回consumed=false */
-export function consumeSpawnTicket(dataRoot) {
-  const cur = readSpawnTickets(dataRoot);
+export function consumeSpawnTicket(dataRoot, sessionId = null) {
+  const cur = readSpawnTickets(dataRoot, sessionId);
   if (cur.remaining <= 0) {
     return { consumed: false, ...cur };
   }
@@ -143,13 +159,15 @@ export function consumeSpawnTicket(dataRoot) {
     granted: cur.granted,
     updatedAt: new Date().toISOString(),
     reason: cur.reason,
+    sessionId: cur.sessionId || null,
+    grantedAt: cur.grantedAt || null,
   });
   return { consumed: true, ...next };
 }
 
 /** spawn失败时退还1张拉人票(不超过原发放额与上限,solo/未发放不退票) */
-export function refundSpawnTicket(dataRoot) {
-  const cur = readSpawnTickets(dataRoot);
+export function refundSpawnTicket(dataRoot, sessionId = null) {
+  const cur = readSpawnTickets(dataRoot, sessionId);
   // 2026-12-02(Gemini 4 Neon):granted<=0直接返回,上限取min(MAX_MEMBERS-1,granted)防solo复活与duo超发
   if (cur.granted <= 0) return cur;
   const cap = Math.min(MAX_MEMBERS - 1, cur.granted);
@@ -159,8 +177,24 @@ export function refundSpawnTicket(dataRoot) {
     granted: cur.granted,
     updatedAt: new Date().toISOString(),
     reason: cur.reason,
+    sessionId: cur.sessionId || null,
+    grantedAt: cur.grantedAt || null,
   });
   return next;
+}
+
+function normUsedSlugs(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const s of list) {
+    const k = typeof s === 'string' ? s.trim() : '';
+    if (k && !seen.has(k)) {
+      seen.add(k);
+      out.push(k);
+    }
+  }
+  return out;
 }
 
 export function readMode(dataRoot) {
@@ -168,21 +202,49 @@ export function readMode(dataRoot) {
     const raw = readFileSync(join(dataRoot, STATE_DIR, STATE_FILE), 'utf8');
     const j = JSON.parse(raw);
     if (MODE_NAMES.includes(j.mode)) {
-      return { mode: j.mode, updatedAt: j.updatedAt || null, reason: j.reason || '', by: j.by || '' };
+      return {
+        mode: j.mode,
+        updatedAt: j.updatedAt || null,
+        reason: j.reason || '',
+        by: j.by || '',
+        usedSlugs: normUsedSlugs(j.usedSlugs),
+      };
     }
   } catch { /* 可吞：没状态文件 = 默认 solo */ }
-  return { mode: 'solo', updatedAt: null, reason: '', by: '' };
+  return { mode: 'solo', updatedAt: null, reason: '', by: '', usedSlugs: [] };
 }
 
-export function writeMode(dataRoot, mode, reason = '', by = '') {
+export function writeMode(dataRoot, mode, reason = '', by = '', usedSlugs = []) {
   if (!MODE_NAMES.includes(mode)) {
     throw new Error('未知模式：' + mode + '（可用：' + MODE_NAMES.join('/') + '）');
   }
   const dir = join(dataRoot, STATE_DIR);
   mkdirSync(dir, { recursive: true });
   // 2026-11-29:记谁切的方向——工具面自己切的标model，大人亲手切的留空
-  const payload = { mode, updatedAt: new Date().toISOString(), reason: String(reason || ''), by: String(by || '') };
+  // 2026-12-07(Gemini 4 Neon): 持久化 usedSlugs 防重启撞名
+  const payload = {
+    mode,
+    updatedAt: new Date().toISOString(),
+    reason: String(reason || ''),
+    by: String(by || ''),
+    usedSlugs: normUsedSlugs(usedSlugs),
+  };
   // 2026-12-02(Gemini 4 Neon):统一收口到atomicWriteJson,复用EBUSY重试与残留.tmp清理
+  return atomicWriteJson(join(dir, STATE_FILE), payload);
+}
+
+/** 2026-12-07(Gemini 4 Neon): 更新 division.json 中的已占 slug 列表,保留现行 mode 与元数据 */
+export function writeUsedSlugs(dataRoot, usedSlugs) {
+  const cur = readMode(dataRoot);
+  const dir = join(dataRoot, STATE_DIR);
+  mkdirSync(dir, { recursive: true });
+  const payload = {
+    mode: cur.mode,
+    updatedAt: cur.updatedAt,
+    reason: cur.reason,
+    by: cur.by,
+    usedSlugs: normUsedSlugs(usedSlugs),
+  };
   return atomicWriteJson(join(dir, STATE_FILE), payload);
 }
 

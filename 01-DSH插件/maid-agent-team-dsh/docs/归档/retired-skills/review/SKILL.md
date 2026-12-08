@@ -10,7 +10,7 @@ description: Use when asked to review a codebase or a change, or when the /revie
 
 ## 输入
 - 目标：整仓/分支diff/用户点名的区域
-- 判据入口与运行方式(本仓`node _gates/run-gates.mjs`)
+- 判据入口与运行方式(本仓`CI checks`)
 
 ## 步骤
 1. 固定目标与基线commit。

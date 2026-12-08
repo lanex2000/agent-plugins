@@ -7,6 +7,7 @@
  * 变更:2026-11-23并入maid-agent-team-dsh;人设真源迁到本包`docs/persona/sisters-persona.md`,生成件persona.js/bmpt-rules.js
  * 2026-11-28(Gemini 4 Neon): 消除systemPrompt.assemble双跑与卸载泄漏,push后按order排序(判据:check-surface.mjs)
  * 2026-12-01(Gemini 4 Neon): bmpt-rules order调为PERSONA_ORDER+3，避开solo(1)与maid-division(2)双撞号
+ * 2026-12-07(Gemini 4 Neon): currentModel按sessionId隔离限容Map,syncSisterSections命中即透传保KV缓存,清全角句号
  * ⚠ 踩过:见文内带 ⚠ 的段落(逐条都在注释里)
  */
 /**
@@ -54,7 +55,8 @@ const DEFAULT_MODEL = 'deepseek-flash'   // model id：assemble 事件到达前�
 // 写进去也会被顶掉；而本件注入的段不受该名单约束，故在此追加一段独立段
 const BMPT_PRESET_ID = 'bmpt'
 const BMPT_SECTION_NAME = 'bmpt-rules'
-const DEEPSEEK_THINKING_LINE = '推理(DeepSeek模型补丁):内部思考用英文电报体短语(中间工具步≤3行,禁成段展开与复述),正文仍用简体中文。'
+// 2026-12-07(Gemini 4 Neon): 清除注入提示词里的全角句号
+const DEEPSEEK_THINKING_LINE = '推理(DeepSeek模型补丁):内部思考用英文电报体短语(中间工具步≤3行,禁成段展开与复述),正文仍用简体中文'
 function logLine(line) {
   if (process.env.DSH_TUI_SISTER_DEBUG !== '1') return
   try {
@@ -181,8 +183,33 @@ export function apply(ctx, config) {
   }
   ctx.provide('sisterMode', service)
 
-  // 当前会话模型(assemble事件 / 方法包装更新；按它选姐妹)
-  let currentModel = DEFAULT_MODEL
+  // 2026-12-07(Gemini 4 Neon): 按 sessionId 隔离当前会话模型(限容 Map + 默认 fallback),防 deepseek-flash 摘要调用串扰非 DeepSeek 主会话
+  const MAX_SESSION_MODELS = 200
+  const DEFAULT_SESSION_KEY = '__default__'
+  const sessionModels = new Map()
+  function resolveSessionKey(context) {
+    const raw = context?.sessionId
+      ?? context?.agent?.sessionId
+      ?? (typeof context?.agent?.session === 'string' ? context.agent.session : context?.agent?.session?.id ?? context?.agent?.session?.sessionId)
+      ?? (typeof context?.session === 'string' ? context.session : context?.session?.id ?? context?.session?.sessionId)
+      ?? (typeof context?.scope === 'string' ? context.scope : null)
+    return (typeof raw === 'string' && raw.length > 0) ? raw : DEFAULT_SESSION_KEY
+  }
+  function rememberSessionModel(sessionKey, modelId) {
+    if (sessionModels.has(sessionKey)) sessionModels.delete(sessionKey)
+    sessionModels.set(sessionKey, modelId)
+    while (sessionModels.size > MAX_SESSION_MODELS) {
+      const oldest = sessionModels.keys().next().value
+      if (oldest === undefined) break
+      sessionModels.delete(oldest)
+    }
+  }
+  function inOrderAt(sections, idx) {
+    const cur = sections[idx]?.order ?? 0
+    const prevOk = idx === 0 || (sections[idx - 1]?.order ?? 0) <= cur
+    const nextOk = idx === sections.length - 1 || cur <= (sections[idx + 1]?.order ?? 0)
+    return prevOk && nextOk
+  }
 
   // persona段白名单(2026-09-30 收窄；2026-10-01 补 0.1.7 宿主段名)：只清已知persona段，
   // 避免误清他插件同名段。0.1.7 宿主把persona段**定名并集中在registry拥有**——
@@ -221,28 +248,67 @@ export function apply(ctx, config) {
       return assembly
     }
     const agent = context?.agent
+    const sessionKey = resolveSessionKey(context)
     const modelId = agent?.options?.model ?? assembly?.model
-    if (typeof modelId === 'string' && modelId.length > 0) currentModel = modelId
-    const sister = service.resolve(currentModel)
-    for (let i = assembly.sections.length - 1; i >= 0; i--) {
-      const name = assembly.sections[i]?.name
-      if (PERSONA_SECTION_NAMES.has(name)) {
-        assembly.sections.splice(i, 1)
-      }
-    }
+    if (typeof modelId === 'string' && modelId.length > 0) rememberSessionModel(sessionKey, modelId)
+    const activeModel = sessionModels.get(sessionKey) ?? DEFAULT_MODEL
+    const sister = service.resolve(activeModel)
     // 2026-12-01(Gemini 4 Neon):单格保留精简女仆长语态卡(headSolo)；话题硬边界已在MAID_PERSONA真源写清，不再重复拼接topicLine
     const isSolo = assembly.sections.some((x) => x?.name === 'maid-agent-team:solo')
     const soloCard = sessionRole.role === 'head' ? voiceCardFor('headSolo') : sessionVoiceCard
     const roleLine = isSolo
       ? '【本格职分】' + sessionRole.label + '(' + sessionRole.role + ')\n【职分语态卡】' + soloCard
       : sessionRoleLine
-    assembly.sections.push({ name: 'sister-persona', text: sister.persona + (roleLine ? ('\n' + roleLine) : ''), order: PERSONA_ORDER })
+    const wantPersonaText = sister.persona + (roleLine ? ('\n' + roleLine) : '')
+    const wantBmpt = readAgentPreset(context) === BMPT_PRESET_ID
+    const wantBmptOrder = PERSONA_ORDER + 3
+
+    // 2026-12-07(Gemini 4 Neon): sister-persona/bmpt-rules 已在目标位置且内容完全一致时直接原样透传,避免每轮 splice/push/sort 打穿 KV Prefix Cache
+    let personaCount = 0
+    let personaIdx = -1
+    let bmptCount = 0
+    let bmptIdx = -1
+    let hasStale = false
+    for (let i = 0; i < assembly.sections.length; i++) {
+      const secName = assembly.sections[i]?.name
+      if (secName === 'sister-persona') {
+        personaCount += 1
+        personaIdx = i
+      } else if (secName === BMPT_SECTION_NAME) {
+        bmptCount += 1
+        bmptIdx = i
+      } else if (PERSONA_SECTION_NAMES.has(secName)) {
+        hasStale = true
+      }
+    }
+    const personaReady = personaCount === 1
+      && assembly.sections[personaIdx]?.text === wantPersonaText
+      && (assembly.sections[personaIdx]?.order ?? 0) === PERSONA_ORDER
+      && inOrderAt(assembly.sections, personaIdx)
+    const bmptReady = wantBmpt
+      ? (bmptCount === 1
+        && assembly.sections[bmptIdx]?.text === BMPT_RULES
+        && (assembly.sections[bmptIdx]?.order ?? 0) === wantBmptOrder
+        && inOrderAt(assembly.sections, bmptIdx))
+      : bmptCount === 0
+    if (!hasStale && personaReady && bmptReady) {
+      logLine(`assemble(noop): session=${sessionKey} model=${activeModel} → ${sister.label} | personaChars=${sister.persona.length}`)
+      return assembly
+    }
+
+    for (let i = assembly.sections.length - 1; i >= 0; i--) {
+      const name = assembly.sections[i]?.name
+      if (PERSONA_SECTION_NAMES.has(name)) {
+        assembly.sections.splice(i, 1)
+      }
+    }
+    assembly.sections.push({ name: 'sister-persona', text: wantPersonaText, order: PERSONA_ORDER })
     // 2026-12-01(Gemini 4 Neon):BMPT档额外追加规矩段(order=3,同时避开solo段order=1与maid-division段order=2撞号)
-    if (readAgentPreset(context) === BMPT_PRESET_ID) {
-      assembly.sections.push({ name: BMPT_SECTION_NAME, text: BMPT_RULES, order: PERSONA_ORDER + 3 })
+    if (wantBmpt) {
+      assembly.sections.push({ name: BMPT_SECTION_NAME, text: BMPT_RULES, order: wantBmptOrder })
     }
     assembly.sections.sort((a, b) => (a?.order ?? 0) - (b?.order ?? 0))
-    logLine(`assemble: model=${currentModel} → ${sister.label} | personaChars=${sister.persona.length}`)
+    logLine(`assemble: session=${sessionKey} model=${activeModel} → ${sister.label} | personaChars=${sister.persona.length}`)
     return assembly
   }
 

@@ -7,6 +7,7 @@
  * 2026-12-02(Gemini 4 Neon): 补阶梯式整块折旧compactHistory(跨user回合清旧思考链+锚点水位线冻结前缀折旧长工具结果,保Prefix Cache)
  * 2026-12-02(Gemini 4 Neon): 依实测反馈修四边角(空串/null纯思考补占位、锚点防宿主前裁错位、数组tool_result保块结构、首条user被裁不断链)
  * 2026-12-03(Gemini 4 Neon): 修空数组/纯空白text纯思考补占位、AI SDK非text对象型output保对象形态、配置Number.isFinite校验、热区首条tool配对assistant保护与跨回合清思考记账
+ * 2026-12-07(Gemini 4 Neon): dedupeMessages改为正序保留首次出现防打穿KV Prefix Cache;sessionStates记lastStrippedUserIdx防同回合重复记账与写jsonl
  * ⚠ 踩过:见文内带 ⚠ 的段落(逐条都在注释里)
  *
  * 依赖:../stream-hook.js(只此一份)
@@ -64,22 +65,22 @@ export function fpOf(msg) {
 }
 
 /**
- * 原地去重:同指纹的system消息只留最后一条
- * 返回被删除的条数(不改动非system、不同内容的消息，也不改顺序)。
+ * 2026-12-07(Gemini 4 Neon): 原地去重改为正序扫描,同指纹system消息保留首次出现、丢弃后续重复项,防删[0]打穿KV Prefix Cache
+ * 返回被删除的条数(不改动非system、不同内容的消息，也不改顺序)
  */
-function dedupeMessages(messages) {
+export function dedupeMessages(messages) {
   if (!Array.isArray(messages) || messages.length < 2) return 0
   const seen = new Set()
   const drop = []
-  for (let i = messages.length - 1; i >= 0; i--) {
+  for (let i = 0; i < messages.length; i += 1) {
     const fp = fpOf(messages[i])
     if (fp === null) continue
     if (seen.has(fp)) drop.push(i)
     else seen.add(fp)
   }
   if (drop.length === 0) return 0
-  // drop由后往前收集，天然降序 ⇒ 逐个splice不扰动前面的索引
-  for (const i of drop) messages.splice(i, 1)
+  // drop为升序，倒序splice不扰动前面的索引
+  for (let k = drop.length - 1; k >= 0; k -= 1) messages.splice(drop[k], 1)
   return drop.length
 }
 
@@ -479,6 +480,7 @@ export function compactHistory(messages, state = { foldedBefore: 0, foldedAnchor
     toolsFolded: 0,
     savedChars: 0,
     foldedBefore: state.foldedBefore || 0,
+    lastUserIdx: -1,
     epochAdvanced: false,
     next: messages,
   }
@@ -511,6 +513,7 @@ export function compactHistory(messages, state = { foldedBefore: 0, foldedAnchor
     if (m?.role === 'user' && !isPureToolResultUser(m)) lastUserIdx = i
     if (isToolResultMessage(m)) toolIdxs.push(i)
   }
+  stats.lastUserIdx = lastUserIdx
 
   // 推进水位线(只在越过步长或字符水位时整块跳步,平时保持前缀冻结)
   if (toolIdxs.length > hot) {
@@ -625,7 +628,7 @@ export function mountDedupe(ctx, config = {}) {
         }
       }
     }
-    st = { foldedBefore: 0, foldedAnchor: '', epochs: 0 }
+    st = { foldedBefore: 0, foldedAnchor: '', epochs: 0, lastStrippedUserIdx: -1 }
     sessionStates.set(key, st)
     while (sessionStates.size > maxSessions) {
       const oldest = sessionStates.keys().next().value
@@ -663,20 +666,25 @@ export function mountDedupe(ctx, config = {}) {
             msgs.length = 0
             msgs.push(...compact.next)
           }
+          let crossTurnThinkAccounted = false
           if (compact.epochAdvanced) {
+            if (compact.thinkingStripped > 0) st.lastStrippedUserIdx = compact.lastUserIdx
             stats.compactEpochs += 1
             stats.compactThinking += compact.thinkingStripped
             stats.compactTools += compact.toolsFolded
             stats.compactSavedChars += compact.savedChars
             logger.info?.('[ctx-dedupe-dsh] 阶梯折旧推进至#' + compact.foldedBefore + '（清思考' + compact.thinkingStripped + '条、折工具' + compact.toolsFolded + '条、省约' + compact.savedChars + '字）')
-          } else if (compact.thinkingStripped > 0) {
-            // 2026-12-03(Gemini 4 Neon):跨user回合清思考也纳入统计与观测记账
+          } else if (compact.thinkingStripped > 0 && compact.lastUserIdx !== (st.lastStrippedUserIdx ?? -1)) {
+            // 2026-12-07(Gemini 4 Neon): 按lastStrippedUserIdx去重记账,避免同一user回合内每次请求重复打日志、累加stats与狂写jsonl
+            st.lastStrippedUserIdx = compact.lastUserIdx
+            crossTurnThinkAccounted = true
             stats.compactThinking += compact.thinkingStripped
             stats.compactSavedChars += compact.savedChars
             logger.info?.('[ctx-dedupe-dsh] 跨回合清思考' + compact.thinkingStripped + '条（省约' + compact.savedChars + '字）')
           }
+          compact._crossTurnThinkAccounted = crossTurnThinkAccounted
         }
-        if (removed > 0 || dsml.blocks > 0 || compact?.epochAdvanced || (compact?.thinkingStripped ?? 0) > 0) {
+        if (removed > 0 || dsml.blocks > 0 || compact?.epochAdvanced || compact?._crossTurnThinkAccounted) {
           const provider = options?.provider ?? ''
           const model = options?.model ?? ''
           record({

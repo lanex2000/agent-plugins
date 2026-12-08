@@ -39,8 +39,9 @@ const CLEANUP_EVERY_WRITES = 50;
 const CLEANUP_INTERVAL_MS = 30 * 60 * 1000;
 
 const TEXT_SLOTS = ["stdout", "stderr", "output", "text", "content", "result", "logs"];
+// 2026-12-07(Gemini 4 Neon): 补入ops_read_files与ops_inspect_local_file豁免截断
 const EXEMPT_EXACT = new Set([
-  "read", "read_file", "view_file", "ops_read_file",
+  "read", "read_file", "view_file", "ops_read_file", "ops_read_files", "ops_inspect_local_file",
   "write", "edit", "ops_write_file", "ops_edit_file", "ops_replace", "ops_batch", "apply_patch",
   "ask_user_question", "exit_plan_mode", "spawn_teammate", "skill", "skill_load",
   "dsh_find",
