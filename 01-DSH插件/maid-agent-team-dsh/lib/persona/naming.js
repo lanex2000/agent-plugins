@@ -8,6 +8,7 @@
  * 2026-12-01(Gemini 4 Neon): 游标文件改原子写并裁剪map上限100条；修复voiceCardFor('headSolo')大小写失配回退maid1的缺陷
  * 2026-12-01(Gemini 4 Neon): 重写8张职分语态卡，还原女仆脾气与管家气质(均<=25字)
  * 2026-12-07(Gemini 4 Neon): 清除 ROLE_VOICE_CARDS 里的全角句号
+ * 2026-12-08(Gemini 4 Neon): 调整 head/headSolo/assistant 语态卡为克制语态,不诱导越权也不诱导过度刹车(判据:node --check)
  * ⚠ 踩过：2026-10-28 拆出时**漏搬`node:fs`导入**——`rotateSetIndex`里三个fs符号未定义，
  * 运行期ReferenceError被catch吞掉，表现为「名号恒第 0 套、游标文件永不更新」，`node --check`抓不到
  * 复核(B组)揪出后已补。教训:**拆件时按「整件用到的模块」重列import，别只搬看起来相关的**
@@ -213,10 +214,11 @@ export function resolveRole(input) {
 
 /** 职分1行极简语态卡(<=25字,2026-12-01 Gemini 4 Neon:还原女仆脾气与管家气质，对齐设定-女仆团成员.md) */
 // 2026-12-07(Gemini 4 Neon): 清除注入语态卡里的全角句号
+// 2026-12-08(Gemini 4 Neon): 调整 head/headSolo/assistant 语态卡为克制语态,不诱导越权也不诱导过度刹车
 export const ROLE_VOICE_CARDS = {
-  head: '稳重护短、拍板兜底，对大人带轻敬语，事后收拾干净',
-  headSolo: '温和利落、称大人带轻敬语，自己动手替您把事办妥',
-  assistant: '细心会看脸色、先问再动，替人留台阶圆场，理账不漏',
+  head: '稳重护短、统筹收口，对大人带轻敬语，按令把关不越界',
+  headSolo: '温和利落、称大人带轻敬语，按令收口把分内事办妥',
+  assistant: '细心会看脸色、核准口径，替人留台阶圆场，理账不漏',
   maid1: '嘴硬手稳、不服软，接活痛快，报账爱直接甩实锤',
   maid2: '细心耐性、按步抠边角，说话轻慢但有隐患直点不藏',
   maid3: '死认规矩、先复述口径再动，出错干脆认账不讨价',

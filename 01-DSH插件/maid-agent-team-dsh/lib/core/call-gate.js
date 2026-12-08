@@ -1,12 +1,13 @@
 /**
  * 做什么:tools/execute钩子本体(工序闸P1/P2/P5、F3写盘识别、改件留痕、拉人票扣减与调用日志)
- * 入口:touchedPath、summarizeArgs、mountCallGate
+ * 入口:touchedPath、summarizeArgs、isMaidSubagent、mountCallGate
  * 判据:node --check；桩ctx里tools/execute钩子仍在且事件名单不变；改一次文件后台账多一行
  * 变更:2026-11-03 桌面优先重构:删「叫格死闸」与「收口门禁」两段(回件线专用，桌面无消费方)
  * 2026-11-27(C组):调用日志只记argKeys/长度/脱敏类别，不再落args正文、目标正文或错误原文
  * 2026-11-28(Gemini 4 Neon): 用AsyncLocalStorage局部上下文替代全局TOUCHED_PATH消除并发竞态(判据:node --check)
  * 2026-12-02(Gemini 4 Neon): 接入spawn_teammate一次性拉人票运行期硬扣减;vNext第2剪彻底移除P6旧台账、P12与gitGate死分支,死守P1/P2/F3/A1改件台账与脱敏日志
  * 2026-12-02(Gemini 4 Neon): 抽safeRun/safeNote/safeCallLog消除旁路重复try,修复改件留痕catch里漏包try的RECORDER.note(判据:node --check)
+ * 2026-12-08(Gemini 4 Neon): 接入待命只读锁(standby=true硬拦子格写盘/改码/git写操作/run_code写盘);writeGate缺省兜底改为warn防误杀PTC内层写盘
  * ⚠ 踩过:钩子里的日志/审计失败可以吞，但不许反过来拦活；只有「工序闸·拦」向外抛
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -15,7 +16,32 @@ import { gateSection } from '../../../_shared/gate-modes.mjs';
 import { rosterForWindow } from '../persona/naming.js';
 import * as anchors from '../modules/anchors.js';
 import * as gitx from '../modules/gitx.js';
+import * as division from '../modules/division.js';
 import { classifyWrite } from '../modules/write-scan.js';
+
+const SUBAGENT_NAME_RE = /(?:^|[\s:/_-])(?:assistant|maid[-_]?\d+|subagent|worker)(?:$|[\s:/_-])|女仆助理|女仆\d+|支援\d+/i;
+const GIT_WRITE_SUB_RE = /^(?:add|commit|rm|mv|restore|reset|clean|apply|merge|rebase|cherry-pick|revert|push|pull|fetch|clone|init|switch|checkout|gc|prune|stash|tag)$/i;
+const STANDBY_BLOCK_MSG = '[待命只读锁] 当前团队处于待命/分工阶段(standby=true),严禁子格写盘改码;请只做纸面分工,等大人下开工令并由女仆长调 maid_mode(standby=false) 解锁后再动盘';
+
+/** 2026-12-08(Gemini 4 Neon): 识别女仆子格(非主格),供待命只读锁精准拦截 */
+export function isMaidSubagent(exec) {
+  if (!exec || typeof exec !== 'object') return false;
+  if (exec.isMaidSubagent === true || exec.isSubagent === true || exec.agent?.isSubagent === true) return true;
+  if (exec.agent?.parentId || exec.agent?.parentSessionId || exec.parentSessionId) return true;
+  const fields = [
+    exec.agent?.preset,
+    exec.agent?.name,
+    exec.agent?.role,
+    exec.agent?.id,
+    exec.preset,
+    exec.agentName,
+    exec.role,
+  ];
+  if (fields.some((v) => v && SUBAGENT_NAME_RE.test(String(v)))) return true;
+  const role = String(exec.agent?.role || exec.role || '').trim().toLowerCase();
+  if (role && role !== 'lead' && role !== 'main' && role !== 'master' && role !== 'primary' && role !== '女仆长') return true;
+  return false;
+}
 
 const SENSITIVE_KEY = /(token|secret|pass(word|wd)?|api[-_]?key|authorization|cookie|credential|private[-_]?key|session)/i;
 const PAYLOAD_KEYS = new Set(['content', 'text', 'oldstring', 'newstring', 'newtext', 'oldtext', 'prompt', 'command', 'cmd', 'script', 'code', 'body', 'message', 'messages', 'answers', 'questions', 'data', 'value']);
@@ -117,11 +143,24 @@ export function mountCallGate(ctx, config, deps) {
           const maidModes = sharedMaidModes();
           // ── F3写盘识别(三档:确定写拦/opaque warn/读放行)──
           const wr = classifyWrite(tn, args);
+          // 2026-12-08(Gemini 4 Neon): 代码级「开团默认待命只读锁」——非 solo 且 standby=true 时物理硬拦子格写盘/改码/git写/run_code写盘
+          const isGitWriteTool = /(?:^|[:/.])maid_git$/i.test(String(tn))
+            && GIT_WRITE_SUB_RE.test(String(args.action ?? args.subcommand ?? args.cmd ?? args.op ?? '').trim());
+          const isWriteOp = wr.verdict === 'write' || isFileTool || isGitWriteTool;
+          if (isWriteOp && isMaidSubagent(exec)) {
+            const modeState = division.readMode(DATA_ROOT);
+            if (modeState.mode !== 'solo' && modeState.standby === true) {
+              safeNote(`待命只读锁｜block｜mode=${modeState.mode}｜tool=${tn}`);
+              safeCallLog(tn, '拦下', 'standby-readonly ' + summarizeArgs(args));
+              throw new Error(STANDBY_BLOCK_MSG);
+            }
+          }
           if (wr.verdict === 'write') {
             const why = 'F3写盘：' + wr.hits.join(',');
             // 2026-12-01(Gemini 4 Neon): file-tool(edit/write/ops_replace)正常改代码静默放行,不再每次刷F3 warn;F3继续盯shell/run_code/terminal_send
             if (!wr.hits.includes('file-tool')) {
-              const wgPolicy = String(config?.writeGate || maidModes.writeGate || 'block').toLowerCase();
+              // 2026-12-08(Gemini 4 Neon): writeGate 缺省兜底改为 warn,防止配置缺失误杀 PTC 内层正常写盘
+              const wgPolicy = String(config?.writeGate || maidModes.writeGate || 'warn').toLowerCase();
               // 2026-11-30(修):writeGate=off要静默,原来照样记warn与日志
               if (wgPolicy !== 'off') {
                 safeNote(`工序闸｜${wgPolicy === 'block' ? 'block' : 'warn'}｜${why}｜cmdLen=${cmd.length}`);
@@ -148,7 +187,7 @@ export function mountCallGate(ctx, config, deps) {
         } catch (e) {
           // 只有「工序闸·拦」才向外抛；闸子自身出错绝不拦活，但必须留痕
           const msg = String(e?.message ?? e);
-          if (msg.startsWith('[工序闸·拦]')) throw e;
+          if (msg.startsWith('[工序闸·拦]') || msg.startsWith('[待命只读锁]')) throw e;
           safeNote(`工序闸｜selfError｜${msg.slice(0, 200)}`);
           safeRun(() => LOGGER.warn(`工序闸自身出错（不拦活，已留痕）：${msg}`));
         }

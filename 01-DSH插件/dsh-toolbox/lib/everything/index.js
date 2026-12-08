@@ -335,7 +335,8 @@ export function apply(ctx, config = {}) {
 
   const disposeTool = ctx.tools.register(defineTool({
     name: 'dsh_find',
-    description: '并列词必须用|一次查完,拆分调用会被闸拦;本机文件检索（Everything索引，只读）：按名字/正则找文件、按内容词检索、看某目录里有什么、按修改时间或大小排序。多词合并用|，如query:"foo|bar"或content:"foo|bar",literal:false；多目录传paths:["dirA","dirB"]（不拆分号）。内容检索必须给path或paths，走受限本地扫描（maxFiles/maxBytesPerFile可调），不会全盘扫。结果可翻页（offset/nextOffset）；连不上Everything会明确报ok=false，别把报错当「没找到」。不删、不改、不打开文件。',
+    // 2026-12-08(Gemini 4 Neon): 移除恐吓式「拆分调用会被闸拦」与全部全角句号
+    description: '本机文件检索(Everything索引,只读):按名字/正则找文件、按内容词检索、看某目录里有什么、按修改时间或大小排序;并列词建议用|合并查完,如query:"foo|bar"或content:"foo|bar",literal:false;多目录传paths:["dirA","dirB"](不拆分号);内容检索必须给path或paths,走受限本地扫描(maxFiles/maxBytesPerFile可调),不会全盘扫;结果可翻页(offset/nextOffset);连不上Everything会明确报ok=false,别把报错当「没找到」;不删、不改、不打开文件',
     // 2026-10-30 修(Invalid schema for function 'dsh_find': type null):
     // 本插件**没走宿主defineTool**(模块级identity直传)，所以parameters不会被
     // parameterSchemaSpecToJsonSchema() 编译；写成属性表再注册出去，type就是null，

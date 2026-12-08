@@ -1,6 +1,6 @@
 /**
  * 做什么:division.js —— 桌面端(DSH单会话档)女仆分工:模式状态 + 判据 + 注入段
- * 入口:NAME、MODES、MODE_NAMES、MAX_MEMBERS、DEFAULT_SLOTS、readMode、writeMode、judge、renderSection、normalizeScope、scopesOverlap、
+ * 入口:NAME、MODES、MODE_NAMES、MAX_MEMBERS、DEFAULT_SLOTS、readMode、writeMode、setStandby、judge、renderSection、normalizeScope、scopesOverlap、
  * firstOverlap、memberGate、readMemberCount、scopesGateEnabled、memberGateEnabled、readSpawnTickets、grantSpawnTickets、consumeSpawnTicket、refundSpawnTicket
  * 判据:node --check本文件；红＝node --check失败或导出契约不符
  * 变更:2026-11-04大人令「长不执行」:注入加H0硬规则、judge失败回hold；2026-11-23大人令「默认自己动手」:删只读档口径，hold只表示不开团
@@ -8,6 +8,7 @@
  * 变更:2026-12-02(Gemini 4 Neon): 新增一次性拉人票状态(readSpawnTickets/grantSpawnTickets/consumeSpawnTicket/refundSpawnTicket)取代纯静态环境变量锁死
  * 变更:2026-12-03(Gemini 4 Neon): 清零全文件全角句号,统一标点口径(判据:node --check)
  * 变更:2026-12-07(Gemini 4 Neon): division.json 持久化 usedSlugs 并提供 writeUsedSlugs 防重启重名
+ * 变更:2026-12-08(Gemini 4 Neon): division.json 持久化 standby(待命只读锁)并导出 setStandby;renderSection 仅非 solo 渲染 H0 且明示待命只读锁
  * ⚠ 踩过:(暂无)
  *
  * 背景(2026-10-23 大人令):TUI侧有pane多格的分工(长/助理/女仆1-4)，
@@ -202,8 +203,11 @@ export function readMode(dataRoot) {
     const raw = readFileSync(join(dataRoot, STATE_DIR, STATE_FILE), 'utf8');
     const j = JSON.parse(raw);
     if (MODE_NAMES.includes(j.mode)) {
+      // 2026-12-08(Gemini 4 Neon): solo 恒为 standby=false; duo/team 缺省为 standby=true(开团默认待命只读锁)
+      const standby = j.mode === 'solo' ? false : (j.standby !== false);
       return {
         mode: j.mode,
+        standby,
         updatedAt: j.updatedAt || null,
         reason: j.reason || '',
         by: j.by || '',
@@ -211,10 +215,10 @@ export function readMode(dataRoot) {
       };
     }
   } catch { /* 可吞：没状态文件 = 默认 solo */ }
-  return { mode: 'solo', updatedAt: null, reason: '', by: '', usedSlugs: [] };
+  return { mode: 'solo', standby: false, updatedAt: null, reason: '', by: '', usedSlugs: [] };
 }
 
-export function writeMode(dataRoot, mode, reason = '', by = '', usedSlugs = []) {
+export function writeMode(dataRoot, mode, reason = '', by = '', usedSlugs = [], standby = undefined) {
   if (!MODE_NAMES.includes(mode)) {
     throw new Error('未知模式：' + mode + '（可用：' + MODE_NAMES.join('/') + '）');
   }
@@ -222,14 +226,34 @@ export function writeMode(dataRoot, mode, reason = '', by = '', usedSlugs = []) 
   mkdirSync(dir, { recursive: true });
   // 2026-11-29:记谁切的方向——工具面自己切的标model，大人亲手切的留空
   // 2026-12-07(Gemini 4 Neon): 持久化 usedSlugs 防重启撞名
+  // 2026-12-08(Gemini 4 Neon): 持久化 standby——solo 恒为 false, 切入 duo/team 默认 true
+  const nextStandby = mode === 'solo' ? false : (typeof standby === 'boolean' ? standby : true);
   const payload = {
     mode,
+    standby: nextStandby,
     updatedAt: new Date().toISOString(),
     reason: String(reason || ''),
     by: String(by || ''),
     usedSlugs: normUsedSlugs(usedSlugs),
   };
   // 2026-12-02(Gemini 4 Neon):统一收口到atomicWriteJson,复用EBUSY重试与残留.tmp清理
+  return atomicWriteJson(join(dir, STATE_FILE), payload);
+}
+
+/** 2026-12-08(Gemini 4 Neon): 单独切换待命只读锁(standby),保留现行 mode/usedSlugs 与元数据;solo 恒为 false */
+export function setStandby(dataRoot, flag) {
+  const cur = readMode(dataRoot);
+  const dir = join(dataRoot, STATE_DIR);
+  mkdirSync(dir, { recursive: true });
+  const nextStandby = cur.mode === 'solo' ? false : Boolean(flag);
+  const payload = {
+    mode: cur.mode,
+    standby: nextStandby,
+    updatedAt: new Date().toISOString(),
+    reason: cur.reason,
+    by: cur.by,
+    usedSlugs: normUsedSlugs(cur.usedSlugs),
+  };
   return atomicWriteJson(join(dir, STATE_FILE), payload);
 }
 
@@ -240,6 +264,7 @@ export function writeUsedSlugs(dataRoot, usedSlugs) {
   mkdirSync(dir, { recursive: true });
   const payload = {
     mode: cur.mode,
+    standby: cur.standby,
     updatedAt: cur.updatedAt,
     reason: cur.reason,
     by: cur.by,
@@ -383,14 +408,19 @@ export function renderSection(state) {
   const others = MODE_NAMES.filter((n) => n !== state.mode)
     .map((n) => '`' + n + '`（' + MODES[n].label + '）')
     .join('、');
+  const isTeam = state.mode !== 'solo';
+  const isStandby = isTeam && state.standby === true;
   return [
     '【女仆·分工模式】现行=`' + state.mode + '`(' + m.label + '):' + m.who + ';' + m.rule,
-    '· 硬规则H0(长不执行):女仆长不做执行性改盘(写码/改配置/跑构建/批量替换/删文件);执行落女仆,长只做规划、派单、验收、汇报',
+    // 2026-12-08(Gemini 4 Neon): 仅非 solo 渲染 H0(长不执行),并在 standby=true 时明示「待命只读锁」
+    isTeam ? '· 硬规则H0(长不执行):女仆长不做执行性改盘(写码/改配置/跑构建/批量替换/删文件);执行落女仆,长只做规划、派单、验收、汇报' : '',
+    isStandby ? '· [待命只读锁] standby=true(待命/分工期):物理禁子格写盘改码,仅做纸面分工;等大人下开工令并由女仆长调 `maid_mode({ standby: false })` 解锁后再动盘' : '',
+    (isTeam && !isStandby) ? '· [执行态禁早退] 子格吐纯文本即刻休眠;收到派单后把单内能修的项一次性改完验绿再汇报,严禁每改一点就写「下一步…」停步交权;女仆长见一次骂一次' : '',
     '· 叫人三判据(**同时**成立才叫):①可切互不依赖的块 ②每块都改盘 ③单人串行明显更慢;全体≤6,**同文件禁双写**,缺验收标准不派',
     '· 三级链路:长定计划→助理拆解直派→女仆执行报账→长与助理共验;**长不直连女仆**,女仆不直报长',
     '· 桌面分工:`spawn_teammate`由长调;`team_task_create`/`send_message`可由助理执行;任务板为唯一进度真源;助理用`maid_board`汇总催办、派前核作用域与验收并做初验,不改源码且不对用户开口',
     '· 本窗名册(name仅用英文slug,中文名号进任务描述,禁自造代号):' + rosterLine() + '',
-    '· 切换与拉人票:`maid_mode`(读=无参,写=带mode;切duo/team须`confirm=true`发一次性拉人票,起满自动回摘`spawn_teammate`,复用空闲格优先;应急`MAID_NEW_SLOT=1`);可选:' + others + '',
+    '· 切换与拉人票:`maid_mode`(读=无参,写=带mode;切duo/team须`confirm=true`并默认进待命只读锁,开工调`maid_mode({ standby: false })`解锁;应急`MAID_NEW_SLOT=1`);可选:' + others + '',
     state.updatedAt ? '· 上次切换:' + state.updatedAt + (state.reason ? '(' + state.reason + ')' : '') + (state.by === 'model' ? '｜**本模式由模型自授,非大人点名**' : '') : '',
   ].filter(Boolean).join('\n');
 }

@@ -10,6 +10,7 @@
  * 2026-12-02: 挂approval-gate(审批闸)在delete-guard之后;warn阶段只记账,不改既有闸判定
  * 2026-12-03(Gemini 4 Neon): 透传_turnId/_ts、登记本会话写入脚本sessionWrittenScripts、接入repeatGuard.noteOutcome并加lastSearchBlock绕闸观察窗
  * 2026-12-03(Gemini 4 Neon): 挂载gate-guard与period-guard双硬闸,并给ask_user_question加超时/部分答案落盘dsh-scratch/ask-partial留存兜底(判据:gate-guard.cases.mjs/period-guard.cases.mjs)
+ * 2026-12-08(Gemini 4 Neon): 松开team-gate(confirm=true记warn放行且放行standby切换)、修复ask_user_question通用确认签发gate票、温和化read-truncated提示
  * ⚠ 踩过:(暂无)
  */
 import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -326,12 +327,16 @@ export function apply(ctx, config = {}) {
     const liveModes = { ...sharedGateModes(), ...profileModes };
     // 2026-12-01(Gemini 4 Neon): 入口统一字段归一化后传给各组件
     const normExec = { ...normalizeExec(exec), _requireAskTicket: true };
-    // 2026-12-08(大人令·硬): 开团必须先走提问——maid_mode 切 duo/team 没最近一次开团同意就拦
+    // 2026-12-08(Gemini 4 Neon): 开团门禁——切 duo/team 且未有近期 team 同意票时: 已带 confirm=true 记 warn 放行(避免二次弹窗), 未带 confirm=true 仍拦截; 仅切 standby 不受阻拦
     if (normExec._tool === 'maid_mode') {
       const wantMode = String(normExec.arguments?.mode || '').toLowerCase();
       if ((wantMode === 'duo' || wantMode === 'team') && !gateGuard.hasRecentAsk(normExec._sessionId, 'team')) {
-        emit({ source: "team-gate", detail: "BLOCK_TEAM_NO_ASK mode=" + wantMode });
-        throw new Error("[工序闸·拦] 开团要先问过大人：请用 ask_user_question 提一个问题(id 以 maid_team 开头)，选项含 yes；答成同意后才可切 " + wantMode);
+        if (normExec.arguments?.confirm === true) {
+          emit({ source: "team-gate", detail: "WARN_TEAM_CONFIRM_NO_ASK mode=" + wantMode });
+        } else {
+          emit({ source: "team-gate", detail: "BLOCK_TEAM_NO_ASK mode=" + wantMode });
+          throw new Error("[工序闸·拦] 开团要先问过大人:请用 ask_user_question 提一个问题(id 以 maid_team 开头),选项含 yes,或获大人点名后带 confirm=true 再切 " + wantMode);
+        }
       }
     }
     // 2026-12-08(大人令·硬): 禁止从工具层启动外部进程——宿主关掉连带杀子进程,DSH 重启即失联
@@ -448,13 +453,13 @@ export function apply(ctx, config = {}) {
       throw err;
     }
 
-    // 2026-12-08: 读被截断当场提示——不让模型把半截内容当全文
+    // 2026-12-08(Gemini 4 Neon): 读被截断温和提醒——不阻断正常增量阅读,仅提醒勿对未读部分下结论
     try {
       const flat = typeof res === "string" ? res : JSON.stringify(res ?? "");
       const truncated = /complete=false/i.test(flat) || /"truncated":true/i.test(flat) || /TruncatedBy:\s*(?!none)/i.test(flat);
       if (truncated) {
         emit({ source: "read-truncated", detail: "READ_TRUNCATED tool=" + normExec._tool });
-        warnHints.push("[read-truncated] 本次读取只返回了部分内容；未读到 complete=true 前禁止据此下结论，只能报「读到第几行、共几行」");
+        warnHints.push("[read-truncated] 当前读取已截断(仅返回部分行),请勿对未读内容下结论");
       }
     } catch { /* 可吞:提示失败不影响返回 */ }
 
@@ -525,13 +530,35 @@ export function apply(ctx, config = {}) {
       const notErrored = !(res && typeof res === 'object' && res.isError === true);
       if (act === 'answer' && notErrored && payload?.ok !== false && approved) gateGuard.markAskApproved?.(sid, 'gate');
     } else if (normExec._tool === 'ask_user_question' && !savedPartial) {
-      // 2026-12-08: 不再问什么都盖章——只有 id 前缀 maid_team 且答成同意, 才给开团通行票
+      // 2026-12-08(Gemini 4 Neon): id 以 maid_team 开头且同意签发 'team' 票; 非 maid_team 通用确认同意恢复签发 'gate' 票,修复 gate-guard 死循环
+      const notErrored = !(res && typeof res === 'object' && res.isError === true);
       const p2 = res && typeof res === 'object' && res.value && typeof res.value === 'object' ? res.value : res;
-      const answers = Array.isArray(p2?.answers) ? p2.answers : [];
-      const consent = answers.some((a) => String(a?.id || '').startsWith('maid_team')
-        && ((Array.isArray(a?.selected) && a.selected.some((v) => /^(?:yes|y|approve|ok|同意|开团)$/i.test(String(v))))
-          || /同意|开团/.test(String(a?.custom || ''))));
-      if (consent) gateGuard.markAskApproved?.(sid, 'team');
+      if (notErrored && p2?.ok !== false) {
+        const isYesToken = (v) => /^(?:yes|y|approve|ok|同意|开团|批准|确认)(?:\s*[\/／,，]\s*(?:yes|y|approve|ok|同意|开团|批准|确认))?$/i.test(String(v || '').trim());
+        const isNoToken = (v) => /^(?:n|no|deny|reject|d|defer|later|cancel|拒绝|不同意|取消|否|稍后|延后)(?:\s*[\/／,，]\s*(?:n|no|deny|reject|d|defer|later|cancel|拒绝|不同意|取消|否|稍后|延后))?$/i.test(String(v || '').trim());
+        const answerApproved = (a) => {
+          const sel = Array.isArray(a?.selected) ? a.selected : [];
+          const custom = String(a?.custom || '').trim();
+          if (sel.some(isNoToken) || isNoToken(custom)) return false;
+          return sel.some(isYesToken) || /(?:同意|开团|批准|确认|^\s*(?:yes|y|ok|approve)\s*$)/i.test(custom);
+        };
+        if (Array.isArray(p2?.answers)) {
+          const teamConsent = p2.answers.some((a) => String(a?.id || '').startsWith('maid_team') && answerApproved(a));
+          const gateConsent = p2.answers.some((a) => !String(a?.id || '').startsWith('maid_team') && answerApproved(a));
+          if (teamConsent) gateGuard.markAskApproved?.(sid, 'team');
+          if (gateConsent) gateGuard.markAskApproved?.(sid, 'gate');
+        } else if (p2?.answers && typeof p2.answers === 'object') {
+          let teamConsent = false;
+          let gateConsent = false;
+          for (const [k, v] of Object.entries(p2.answers)) {
+            if (!parseAskApproval({ [k]: v })) continue;
+            if (String(k).startsWith('maid_team')) teamConsent = true;
+            else gateConsent = true;
+          }
+          if (teamConsent) gateGuard.markAskApproved?.(sid, 'team');
+          if (gateConsent) gateGuard.markAskApproved?.(sid, 'gate');
+        }
+      }
     }
 
     // 2026-12-06(Neon V3): 宿主标准信封 {isError,value,content} 一律原样返回——

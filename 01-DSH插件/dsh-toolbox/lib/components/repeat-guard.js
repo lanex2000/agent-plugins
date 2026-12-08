@@ -8,6 +8,7 @@
  * 2026-12-01(Gemini 4 Neon): 第二阶段收口——LIMIT由3调至5(放行正常调试连跑3-4次,第5次刹死循环),支持入口归一化字段
  * 2026-12-03(Gemini 4 Neon): 新增B轨跨模型轮次碎步压缩(dsh_find合并|/短只读命令合并&&/read窄切片/edit连改)与job_output空轮询硬闸,并增noteOutcome回传结果
  * 2026-12-07(Gemini 4 Neon): analyzeJobOutcome先解包宿主信封res.value;decide防Track B warn吞Track A block;READ_TOOLS/EDIT_TOOLS补齐ops族
+ * 2026-12-08(Gemini 4 Neon): Track B 的 find-fragment/read-narrow/edit-fragment 改为 warn 不再硬拦多步重构;hasRepeatOk 兼容 args.REPEAT_OK/repeat_ok
  * ⚠ 踩过:计累计会把正常反复读文件误伤,故A轨只计连续同参,B轨严格区分模型轮次与阶段穿插重置
  */
 import { createHash } from 'node:crypto';
@@ -47,7 +48,13 @@ function tsOf(exec) {
 
 function hasRepeatOk(exec) {
   if (process.env.REPEAT_OK === '1') return true;
-  const _cmd = exec?._normalized ? exec._cmd : cmdText(exec?.arguments);
+  // 2026-12-08(Gemini 4 Neon): 兼容非 shell 工具通过 args.REPEAT_OK / args.repeat_ok 显式放行
+  const args = exec?.arguments;
+  if (args && typeof args === 'object') {
+    const flag = args.REPEAT_OK ?? args.repeat_ok;
+    if (flag === true || flag === 1 || String(flag || '').trim() === '1') return true;
+  }
+  const _cmd = exec?._normalized ? exec._cmd : cmdText(args);
   return /REPEAT_OK\s*=\s*1/.test(_cmd);
 }
 
@@ -264,19 +271,20 @@ function checkTrackB(st, exec, name, turnId, now) {
           count: prev.count,
           suggestion,
           detail: 'WARN find-fragment x2 ' + suggestion,
-          message: '[重复闸]同目录第2次拆查;下次请一次带上全部并列词:' + suggestion + '(第3次将硬拦)',
+          message: '[重复闸]同目录第2次拆查;下次建议一次带上全部并列词:' + suggestion,
         };
       }
       if (prev.count < 3) return null;
+      // 2026-12-08(Gemini 4 Neon): find-fragment 降为 warn 不再硬拦递进排障,真死循环由 Track A 同参连发第 5 次兜底
       return {
         track: 'B',
-        action: 'block',
+        action: 'warn',
         kind: 'find-fragment',
         name,
         count: prev.count,
         suggestion,
-        detail: 'BLOCK find-fragment x' + prev.count + ' ' + suggestion,
-        message: '[重复闸]同目录拆碎调用dsh_find(第' + prev.count + '次);请先列齐同义词并用|合并为一次调用:' + suggestion,
+        detail: 'WARN find-fragment x' + prev.count + ' ' + suggestion,
+        message: '[重复闸]同目录连续拆查dsh_find(第' + prev.count + '次);建议列齐同义词并用|合并为一次调用:' + suggestion,
       };
     }
     prev.lastTs = now;
@@ -353,15 +361,16 @@ function checkTrackB(st, exec, name, turnId, now) {
     prev.lastTurnId = turnId;
     prev.lastTs = now;
     st.lastUndo = () => { st.read = prevSnap; };
+    // 2026-12-08(Gemini 4 Neon): read-narrow 降为 warn 不再硬拦递进排障,真死循环由 Track A 同参连发第 5 次兜底
     if (prev.narrowCount >= 4) {
       return {
         track: 'B',
-        action: 'block',
+        action: 'warn',
         kind: 'read-narrow',
         name,
         count: prev.narrowCount,
-        detail: 'BLOCK read-narrow ' + target + ' x' + prev.narrowCount,
-        message: '[重复闸]跨轮第' + prev.narrowCount + '次对同一文件做<=20行极窄切片读取(' + target + ');请加大单次读取行数一次读完;确需窄读加REPEAT_OK=1',
+        detail: 'WARN read-narrow ' + target + ' x' + prev.narrowCount,
+        message: '[重复闸]跨轮第' + prev.narrowCount + '次对同一文件做<=20行极窄切片读取(' + target + ');建议加大单次读取行数减少往返',
       };
     }
     if (prev.smallCount >= 3) {
@@ -399,15 +408,16 @@ function checkTrackB(st, exec, name, turnId, now) {
     prev.lastTurnId = turnId;
     prev.lastTs = now;
     st.lastUndo = () => { st.edit = prevSnap; };
+    // 2026-12-08(Gemini 4 Neon): edit-fragment 降为 warn 不再硬拦正常多步重构,真死循环由 Track A 同参连发第 5 次兜底
     if (prev.count >= 5) {
       return {
         track: 'B',
-        action: 'block',
+        action: 'warn',
         kind: 'edit-fragment',
         name,
         count: prev.count,
-        detail: 'BLOCK edit-fragment ' + target + ' x' + prev.count,
-        message: '[重复闸]跨轮连续第' + prev.count + '次改同一文件(' + target + ')且未穿插校验;请整批梳理完再改或先跑校验命令;确需继续加REPEAT_OK=1',
+        detail: 'WARN edit-fragment ' + target + ' x' + prev.count,
+        message: '[重复闸]跨轮连续第' + prev.count + '次改同一文件(' + target + ')且未穿插校验;建议整批梳理完再改或先跑一次校验',
       };
     }
     if (prev.count >= 3) {
@@ -560,7 +570,7 @@ export function check(exec) {
     source: NAME,
     action: 'block',
     detail: 'BLOCK repeat ' + hit.name + ' x' + hit.count,
-    message: '[重复闸]同一调用已连续第' + hit.count + '次:' + hit.name + '。先读上次结果再决定;确实要重发就加REPEAT_OK=1',
+    message: '[重复闸]同一调用已连续第' + hit.count + '次:' + hit.name + ';先读上次结果再决定,确实要重发请加REPEAT_OK=1或传repeat_ok=true',
   };
 }
 

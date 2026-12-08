@@ -2,20 +2,21 @@
 # 挂点：由profile的bundles列表按包名整体挂入，宿主按order 5排在各预设之后；不插进别的预设条目内部
 # 开关：profile的cordis.yml里把本件enabled置false，或把包名从bundles列表移除，即整件不加载
 # 逃生口：从bundles列表删掉包名并重启宿主，BMPT预设即从预设表消失；本文件不写宿主状态，摘掉即回滚
-# 2026-10-31 大人令立档。要点：
+# 2026-10-31 大人令立档，要点：
 # 1) 工具走代码呈现(PTC)，一次run_code里可连调多件工具
 # 2) 不挂persona：女仆人设由maid-agent-team-dsh注入，它还会清掉所有persona段，
 # BMPT专属规矩由maid-agent-team-dsh里的bmpt-rules段补(只在agentPreset=bmpt时生效；2026-12-01 Gemini 4 Neon同步包名)
 # 3) 不挂skill/workflow/goal/schedule/present
 # 4) 压缩保留：触发线 0.7，摘要走flash且自带输出上限；工具结果裁剪收到插件默认档(8k/4k/1k)
 # 5) 挂dsh-tool-cordis只读运行时巡检：查活服务、槽位与主题token用；宿主已在web-app层provide(cordis-host-runner/cordis-inspect-providers)，本件只inject不provide
+# 2026-12-08(Gemini 4 Neon): 解除第18行与search-guard冲突，修正第52行过期注释，减轻第65行小改动模板要求并清除全角句号
 - insert:
     - id: preset-bmpt
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: bmpt
         name: BMPT模式
-        description: Bash · Minimal · PTC · Ops-Tool：工具代码化呈现，文件操作shell优先，回答与思考保持简短
+        description: Bash · Minimal · PTC · Ops-Tool：工具代码化呈现，文件读写改走宿主工具、本机检索走dsh_find，回答与思考保持简短
         order: 5
         plugins:
           # ── 呈现：PTC(需宿主已组合ptc-runtime)──
@@ -49,7 +50,7 @@
           # 工具面留着只会诱使模型去调然后被打回, 白烧往返(Neon 建议)
 
 
-          # ── 计划模式：提示词换成中文短版(2026-12-01 Gemini 4 Neon对齐tool-strip.js改为maid_ask) ──
+          # ── 计划模式：提示词换成中文短版(2026-12-08(Gemini 4 Neon): 修正旧注，计划模式提问按规模走maid_ask或ask_user_question) ──
           - id: planning
             name: cordis:group
             group: true
@@ -61,8 +62,8 @@
                 config:
                   section: |
                     你在计划模式. 批准之前只做只读探索:不改文件、不改配置、不提交、不跑会改写工作区的东西.
-                    先查清现状再写方案,能查到的事实不要问用户;只有用户才有权决定的选择才用maid_ask.
-                    方案要决策完整:目标与验收标准、按子系统分组的改动、公开接口与数据流变化、边界与失败处理、测试与验收、明确写出的假设.
+                    先查清现状再写方案,能查到的事实不要问用户;只有用户才有权决定的选择才用maid_ask或ask_user_question.
+                    方案按改动体量写:小改动写清目标、改动点、风险与验收即可;大改动再展开子系统拆解、公开接口与数据流变化、边界与失败处理、测试与假设.
                     写好就调用exit_plan_mode提交,且该回合只调它一个工具;不要把方案当正文贴出来,也不要用问句代替提交.
                     被打回就按意见改完再提交;通道不可用时留在计划模式,请用户手动切换.
 

@@ -4,6 +4,8 @@ description: Use when about to run tools one call at a time — batch searches, 
 ---
 # 工具调用手艺（PTC 批处理）
 
+> 2026-12-08(Gemini 4 Neon): 示例中的 `tools.edit` 对齐为 `tools.ops_edit_file`
+
 ## 何时用
 每次要动工具前先扫一眼：这一步里的搜、读、改、验，能不能塞进同一个 `run_code`
 
@@ -39,7 +41,7 @@ console.log(JSON.stringify({ a: a.data?.lineCount, b: b.data?.lineCount }))
 ## 范式 C 改完当场验
 
 ```ts
-await tools.edit({ file_path: f, old_string: "x", new_string: "y" })
+await tools.ops_edit_file({ file_path: f, old_string: "x", new_string: "y" })
 const chk = await tools.ops_bash({ command: "node --check " + f, description: "syntax check" })
 console.log(JSON.stringify({ exitCode: chk.exitCode }))
 ```

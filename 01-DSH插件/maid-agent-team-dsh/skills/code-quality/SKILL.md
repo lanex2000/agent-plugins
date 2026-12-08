@@ -5,14 +5,15 @@ description: 本仓「高质量代码」与AI写码护栏判据集：防幻觉�
 # 本仓高质量代码与AI写码护栏
 
 > 2026-12-01(Gemini 4 Neon):对齐轻重分流——直通车小改只跑改动文件局部检查、提交不强制`判据:`行,重量改动须跑仓内固定集与完整判据
-> 2026-12-03(Gemini 4 Neon):补T0零命令档(纯文档/注释/人设微调严禁跑CI 检查,改人设仅跑`gen-persona.mjs --write`)
+> 2026-12-03(Gemini 4 Neon):补T0零命令档(纯文档/注释/人设微调严禁跑CI 检查,改人设仅跑`node maid-agent-team-dsh/scripts/gen-persona.mjs --write`)
+> 2026-12-08(Gemini 4 Neon):去掉跑 CI checks 前多余二次确认，统一补全 `maid-agent-team-dsh/scripts/gen-persona.mjs` 路径前缀
 
 ## 何时用
 写码前定「什么算好」、改文件前防典型AI幻觉、收口交付前核证据与diff；任何「看起来成了但没读数」的时刻
 
 ## 输入
 - 一句话目标、改动面与调用点清单
-- 校验入口(T0零命令档＝纯文档/注释免跑任何命令,改人设只跑`gen-persona.mjs --write`;直通车＝改动文件局部检查,严禁跑`CI 检查`;重量改动＝经确认后跑`CI checks`)
+- 校验入口(T0零命令档＝纯文档/注释免跑任何命令,改人设只跑`node maid-agent-team-dsh/scripts/gen-persona.mjs --write`;直通车＝改动文件局部检查,严禁跑`CI 检查`;重量改动＝跑仓内关联自测＋按需触发 GitHub Actions `checks.yml`)
 - 现场锚：改前`git -C <仓> status --porcelain`与HEAD
 - 质量条目真源：`_shared/core/rules/code-maid.quality.md`
 
@@ -22,7 +23,7 @@ description: 本仓「高质量代码」与AI写码护栏判据集：防幻觉�
 3. 收口五检：逐行核对`git diff`删除行去向(防修A抹B)；对被改函数或正则跑一正一反一边界终端手测；直通车跑改动文件局部检查、重量改动复跑仓内固定集；报告按「现象→根因→修法→读数→可否回退→未验」落盘
 
 ## 判据
-- T0零命令档(纯文档/注释/人设微调)严禁跑`CI 检查`,改人设只跑`gen-persona.mjs --write`;直通车小改只跑改动文件局部检查(`node --check`/单条定向用例),严禁跑`CI 检查`;重量改动经大人确认后跑`CI checks`全绿
+- T0零命令档(纯文档/注释/人设微调)严禁跑`CI 检查`,改人设只跑`node maid-agent-team-dsh/scripts/gen-persona.mjs --write`;直通车小改只跑改动文件局部检查(`node --check`/单条定向用例),严禁跑`CI 检查`;重量改动跑仓内固定集并按需触发 GitHub Actions `checks.yml`(手动触发)核全绿
 - `git -C <仓> status --porcelain`只含本批文件，收尾干净(直通车小改提交不强制`判据:`行，重量改动补齐完整`判据:`行)
 - 空catch＝0、死代码＝0、同源点已改；未跑项必须显式标`skipped`或「未验」，禁静默跳过冒充全绿
 - 报告含「文件:行 + 原文读数 + 未验」

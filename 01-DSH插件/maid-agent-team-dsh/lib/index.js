@@ -10,6 +10,7 @@
  * 2026-12-01(Gemini 4 Neon): 对齐maid_mode动态刷新与maid_split分档阈值描述(判据:check-surface.mjs)
  * 2026-12-02(Gemini 4 Neon): 接入一次性拉人票(maid_mode confirm=true发slots张票,wireDesktopStrips与call-gate双向守门,起满自动回摘)
  * 2026-12-07(Gemini 4 Neon): spawnGate.reserve 复核 <=6 硬上限并从 division.json 回填 usedSlugs
+ * 2026-12-08(Gemini 4 Neon): maid_mode 接入 standby 待命只读锁与无损解锁;同步修正 session-bridge 注释与注册日志
  * 工具面数量不在此写死，以check-surface的输出为准(2026-11-26 D-2)。
  * ⚠ 踩过:v0.3.0→0.3.1 不写ctx属性(曾致装配中止、legacy四工具未注册 ⇒ maid_report报unknown tool)；
  * 日志不许先于事实说「已注册」，否则注册抛错时会谎报
@@ -290,12 +291,13 @@ export async function apply(ctx, config = {}) {
     if (typeof ctx.tools?.register === 'function') {
       ctx.tools.register(defineTool({
         name: 'maid_mode',
-        description: '桌面端分工模式：读或切 solo（单格，默认）/duo（长1+助理1+女仆1）/team（长1+助理1+女仆4，全体≤6）。切换写 <DATA_ROOT>/state/division.json 并同步发放一次性拉人票(切duo默认2张、team默认5张、solo清零，起满自动回摘spawn_teammate)；不传 mode 只读。返回 ok/mode/updatedAt/reason/spawnTickets/note。',
+        description: '桌面端分工模式:读或切 solo(单格,默认)/duo(长1+助理1+女仆1)/team(长1+助理1+女仆4,全体<=6);切入 duo/team 默认开启待命只读锁(standby=true,物理禁子格写盘改码,仅做纸面分工),大人下开工令后调 maid_mode({ standby: false }) 或 maid_mode({ mode: "team", standby: false, confirm: true }) 解锁写盘(不消耗额外拉人票也不清空已占名册);不传 mode 与 standby 时只读;返回 ok/mode/standby/updatedAt/reason/spawnTickets/note',
         parameters: {
-          mode: { type: 'string', description: 'solo / duo / team；不传＝只读；切换后动态刷新生效。' },
-          reason: { type: 'string', description: '切换理由（可选，记账用）。' },
-          confirm: { type: 'boolean', description: '开团确认：切到 duo/team 必须带 true，等价于大人点名。' },
-          slots: { type: 'integer', description: '一次性拉人票张数(0~5)：省略时duo发2张、team发5张、solo清零；仅复用现有格传0。' },
+          mode: { type: 'string', description: 'solo / duo / team;不传且不传 standby=只读;切换后动态刷新生效' },
+          standby: { type: 'boolean', description: '待命只读锁开关:切入 duo/team 默认 true(只读待命);大人下开工令后传 false 解锁子格写盘(不消耗拉人票也不清空 usedSlugs),solo 恒为 false' },
+          reason: { type: 'string', description: '切换理由(可选,记账用)' },
+          confirm: { type: 'boolean', description: '开团确认位:已获大人点名或提问同意后切到 duo/team 时传 true(仅作调用确认,不可替大人拍板)' },
+          slots: { type: 'integer', description: '一次性拉人票张数(0~5):省略时按模式默认发放,solo 清零,仅复用现有格传 0' },
         },
         output: {
           schema: {
@@ -304,40 +306,83 @@ export async function apply(ctx, config = {}) {
             properties: {
               ok: { type: 'boolean', required: true },
               mode: { type: 'string', required: true },
+              standby: { type: 'boolean', required: true },
               updatedAt: { type: 'string', required: true },
               reason: { type: 'string', required: true },
               spawnTickets: { type: 'number', required: true },
               note: { type: 'string', required: true },
             },
           },
-          render: (_args, value) => [{ type: 'text', text: 'maid_mode｜现行 ' + value.mode + '｜拉人票 ' + value.spawnTickets + '｜' + value.note }],
+          render: (_args, value) => [{ type: 'text', text: 'maid_mode｜现行 ' + value.mode + '｜待命锁 ' + (value.standby ? '开(只读)' : '关(可写)') + '｜拉人票 ' + value.spawnTickets + '｜' + value.note }],
         },
         execute(args) {
           const want = String(args.mode || '').trim().toLowerCase();
+          const hasStandbyArg = typeof args.standby === 'boolean';
           if (!want) {
+            // 2026-12-08(Gemini 4 Neon): 仅传 standby 时无损切换待命只读锁,不动拉人票也不清空 usedSlugs
+            if (hasStandbyArg) {
+              try {
+                const st = division.setStandby(DATA_ROOT, args.standby);
+                const tk = division.readSpawnTickets(DATA_ROOT);
+                try { LOGGER.info('maid_mode standby=' + String(st.standby) + ' mode=' + st.mode); } catch { /* 可吞:日志失败不影响切换 */ }
+                try { ctx.emit?.('system-prompt/change'); } catch { /* 可吞:通知刷新失败不影响落盘 */ }
+                return Promise.resolve({
+                  ok: true,
+                  mode: st.mode,
+                  standby: st.standby,
+                  updatedAt: st.updatedAt || '',
+                  reason: st.reason || '',
+                  spawnTickets: tk.remaining,
+                  note: (st.standby ? '已开启待命只读锁(standby=true,禁子格写盘)' : '已解锁开工(standby=false,子格可按写域写盘)') + '(保留拉人票=' + tk.remaining + '张与已占名册)',
+                });
+              } catch (e) {
+                const cur = division.readMode(DATA_ROOT);
+                const tk = division.readSpawnTickets(DATA_ROOT);
+                return Promise.resolve({ ok: false, mode: cur.mode, standby: cur.standby, updatedAt: '', reason: '', spawnTickets: tk.remaining, note: String((e && e.message) || e) });
+              }
+            }
             const st = division.readMode(DATA_ROOT);
             const tk = division.readSpawnTickets(DATA_ROOT);
-            return Promise.resolve({ ok: true, mode: st.mode, updatedAt: st.updatedAt || '', reason: st.reason || '', spawnTickets: tk.remaining, note: division.MODES[st.mode].label + '：' + division.MODES[st.mode].who + '（剩余拉人票 ' + tk.remaining + ' 张）' });
+            return Promise.resolve({ ok: true, mode: st.mode, standby: st.standby, updatedAt: st.updatedAt || '', reason: st.reason || '', spawnTickets: tk.remaining, note: division.MODES[st.mode].label + '：' + division.MODES[st.mode].who + '（待命锁=' + (st.standby ? '开' : '关') + '，剩余拉人票 ' + tk.remaining + ' 张）' });
           }
           // 2026-11-29:开团须大人点名——只靠提示词不够，切duo/team必须带confirm
           if (want !== 'solo' && args.confirm !== true) {
+            const cur = division.readMode(DATA_ROOT);
             const tk = division.readSpawnTickets(DATA_ROOT);
-            return Promise.resolve({ ok: false, mode: want, updatedAt: '', reason: '', spawnTickets: tk.remaining, note: '切到 ' + want + ' 须大人点名：带 confirm=true 才算授权，代码不替你开团' });
+            return Promise.resolve({ ok: false, mode: want, standby: cur.standby, updatedAt: '', reason: '', spawnTickets: tk.remaining, note: '切到 ' + want + ' 须大人点名：带 confirm=true 才算授权，代码不替你开团' });
           }
           try {
+            const cur = division.readMode(DATA_ROOT);
+            // 2026-12-08(Gemini 4 Neon): 已在目标团队模式且仅解锁/切换 standby(未显式重发 slots)时,无损更新 standby,不消耗额外拉人票也不清空 usedSlugs
+            if (cur.mode === want && want !== 'solo' && hasStandbyArg && args.slots == null) {
+              const st = division.setStandby(DATA_ROOT, args.standby);
+              const tk = division.readSpawnTickets(DATA_ROOT);
+              try { LOGGER.info('maid_mode standby=' + String(st.standby) + ' mode=' + st.mode + ' keepSlots=' + tk.remaining); } catch { /* 可吞:日志失败不影响切换 */ }
+              try { ctx.emit?.('system-prompt/change'); } catch { /* 可吞:通知刷新失败不影响落盘 */ }
+              return Promise.resolve({
+                ok: true,
+                mode: st.mode,
+                standby: st.standby,
+                updatedAt: st.updatedAt || '',
+                reason: st.reason || '',
+                spawnTickets: tk.remaining,
+                note: (st.standby ? '已开启待命只读锁(standby=true,禁子格写盘)' : '已解锁开工(standby=false,子格可按写域写盘)') + '(保留拉人票=' + tk.remaining + '张与已占名册)',
+              });
+            }
             // 2026-11-29:工具面自己切的记by=model，注入段会标注「非大人点名」；日志同时留一行
-            const st = division.writeMode(DATA_ROOT, want, args.reason || '', 'model');
+            const st = division.writeMode(DATA_ROOT, want, args.reason || '', 'model', [], hasStandbyArg ? args.standby : undefined);
             const wantSlots = want === 'solo'
               ? 0
               : (args.slots != null ? args.slots : (division.DEFAULT_SLOTS[want] ?? 0));
             spawnGate.resetSlugs();
             const tk = division.grantSpawnTickets(DATA_ROOT, wantSlots, args.reason || ('maid_mode ' + want), spawnGate.sessionId);
-            try { LOGGER.info('maid_mode self-grant ' + want + ' confirm=' + String(args.confirm === true) + ' slots=' + tk.remaining); } catch { /* 可吞:日志失败不影响切换 */ }
+            try { LOGGER.info('maid_mode self-grant ' + want + ' confirm=' + String(args.confirm === true) + ' standby=' + String(st.standby) + ' slots=' + tk.remaining); } catch { /* 可吞:日志失败不影响切换 */ }
             try { ctx.emit?.('system-prompt/change'); } catch { /* 可吞:通知刷新失败不影响落盘 */ }
-            return Promise.resolve({ ok: true, mode: st.mode, updatedAt: st.updatedAt, reason: st.reason, spawnTickets: tk.remaining, note: '已切到 ' + division.MODES[st.mode].label + '(已触发刷新;一次性拉人票=' + tk.remaining + '张)' });
+            return Promise.resolve({ ok: true, mode: st.mode, standby: st.standby, updatedAt: st.updatedAt, reason: st.reason, spawnTickets: tk.remaining, note: '已切到 ' + division.MODES[st.mode].label + '(已触发刷新;待命只读锁=' + (st.standby ? '开' : '关') + ';一次性拉人票=' + tk.remaining + '张)' });
           } catch (e) {
+            const cur = division.readMode(DATA_ROOT);
             const tk = division.readSpawnTickets(DATA_ROOT);
-            return Promise.resolve({ ok: false, mode: want, updatedAt: '', reason: '', spawnTickets: tk.remaining, note: String((e && e.message) || e) });
+            return Promise.resolve({ ok: false, mode: want, standby: cur.standby, updatedAt: '', reason: '', spawnTickets: tk.remaining, note: String((e && e.message) || e) });
           }
         },
       }));
@@ -445,12 +490,12 @@ export async function apply(ctx, config = {}) {
   } catch (e) { LOGGER.warn('Review 工具注册失败：' + String((e && e.message) || e)); }
 
   await registerToolFace(ctx, { LOGGER, DATA_ROOT, config });
-  // 2026-12-08: 跨会话互通——走宿主 sessionController.prompt，不走父子树那条
+  // 2026-12-08(Gemini 4 Neon): 跨会话互通——走本机 dsh-inbox MCP,不走父子树那条
   try {
     const offBridge = registerSessionBridge(ctx, { LOGGER });
-    // effect 会立刻执行回调并把返回值当卸载器；直接传卸载器等于当场注销两件工具
+    // effect 会立刻执行回调并把返回值当卸载器;直接传卸载器等于当场注销三件工具
     if (typeof ctx.effect === 'function' && typeof offBridge === 'function') ctx.effect(() => offBridge);
-    LOGGER.info('会话互通已注册：session_list／session_send');
+    LOGGER.info('会话互通已注册：session_list／session_send／session_read');
   } catch (e) { LOGGER.warn('会话互通挂载失败：' + String((e && e.message) || e)); }
   await _flow.apply(ctx);
 

@@ -19,6 +19,7 @@
  * 变更:2026-11-24 skill工具的summary改读frontmatter description(原找「做什么」行,SKILL.md里不存在,恒空)
  * 2026-11-28(Gemini 4 Neon): findSkill加白名单与resolve边界校验并支持references按需读取,补logger可选链与fold-fallback卸载清理(判据:check-surface.mjs)
  * 2026-12-01(Gemini 4 Neon): 精简技能路由表移除6项已归档旧技能并对齐dev-workflow现役三册references(判据:check-surface.mjs)
+ * 2026-12-08(Gemini 4 Neon): 技能路由引导补齐 maid-ask 与 tool-craft 并清除运行时注入串残留全角句号(判据:check-surface.mjs)
  * ⚠ 踩过:10-28 CJS→ESM合并时漏inject声明 ⇒ 整件activate失败；早先三处静默return/continue零日志，技能表空了没人知道(体检员原话)。
  * 入口:cordis插件lib/index.js；导出name/inject/apply/registerSkillsFrom/applyRulesOnly/
  * applyRouter/enumerateSkills/buildPointer/SKILL_ROOTS/RULE_GUARD_NAMES；配置config.rules/config.router。
@@ -177,7 +178,8 @@ export async function applyRulesOnly(ctx, config = {}) {
     hint: {
       name: "lane-rules:hint",
       order: base - 9,
-      text: "【纪律段】写码/调试前先读 " + RULES_DIR + " 下的 code-maid.*.md 与 dev-sop.*.md 并照做（同一会话读一次即可）。",
+      // 2026-12-08(Gemini 4 Neon): 清除注入 hint 里的残留全角句号
+      text: "【纪律段】写码/调试前先读 " + RULES_DIR + " 下的 code-maid.*.md 与 dev-sop.*.md 并照做（同一会话读一次即可）",
     },
   });
   if (folded?.installed === true && typeof folded.dispose === "function") {
@@ -235,14 +237,16 @@ export function buildPointer(roots = SKILL_ROOTS) {
   const list = groups.length
     ? "· " + groups.map((g) => g.names.join("／")).join("／") + "；名字现取，不在本轮注入"
     : "· （技能目录一个都没读到：检查本包根下是否有skills/，以及SKILL_ROOTS的路径）";
+  // 2026-12-08(Gemini 4 Neon): 补齐 maid-ask 与 tool-craft 路由引导并清除残留全角句号
   return [
     "【女仆 · 技能路由（按需自读，别凭记忆）】",
-    "· 先拆任务 ⇒ maid-brief；写码与收口护栏 ⇒ code-quality ＋ dev-workflow/references/01。",
-    "· 工程纪律与现役坐标 ⇒ dev-workflow 首屏；细则见 references 三册（按名取，01 写码与交付／02 现役坐标与坑／lessons 坑表）。",
-    "· 派单／台账／复核／清点 ⇒ maid-brief／maid-ledger／maid-review／maid-inventory；重启 ⇒ maid-ab-restart。",
-    "· 审计／缺陷排障 ⇒ audit／bug；其余未点名技能一律 skill 现取。",
+    "· 先拆任务 ⇒ maid-brief；写码与收口护栏 ⇒ code-quality ＋ dev-workflow/references/01",
+    "· 工程纪律与现役坐标 ⇒ dev-workflow 首屏；细则见 references 三册（按名取，01 写码与交付／02 现役坐标与坑／lessons 坑表）",
+    "· 派单／台账／复核／清点 ⇒ maid-brief／maid-ledger／maid-review／maid-inventory；重启 ⇒ maid-ab-restart",
+    "· 问询拍板 ⇒ maid-ask；自造工具／脚手架 ⇒ tool-craft",
+    "· 审计／缺陷排障 ⇒ audit／bug；其余未点名技能一律 skill 现取",
     "**技能清单（" + total + " 件）**：" + list,
-    "读法：一次只读当前这一步要用的那件（大件 30–40 KB ✗）。",
+    "读法：一次只读当前这一步要用的那件（大件 30–40 KB ✗）",
   ].join("\n");
 }
 
@@ -272,7 +276,8 @@ export async function applyRouter(ctx, config = {}) {
     hint: {
       name: "skill-router:hint",
       order,
-      text: "【技能路由】动手前先按需 " + BQ + "skill" + BQ + " / " + BQ + "skill_load" + BQ + " 取对应技能件（路由表见 " + SELF + " 的 buildPointer）。",
+      // 2026-12-08(Gemini 4 Neon): 清除注入 hint 里的残留全角句号
+      text: "【技能路由】动手前先按需 " + BQ + "skill" + BQ + " / " + BQ + "skill_load" + BQ + " 取对应技能件（路由表见 " + SELF + " 的 buildPointer）",
     },
   });
   if (folded?.installed === true && typeof folded.dispose === "function") {
@@ -353,7 +358,8 @@ export async function registerSkillTools(ctx, logger = console) {
 
   tools.register(defineTool({
     name: "skill",
-    description: "列出全部技能（按插件分组）；给 name 则返回该技能的 SKILL.md 绝对路径与首行说明。",
+    // 2026-12-08(Gemini 4 Neon): 清除工具描述里的残留全角句号
+    description: "列出全部技能（按插件分组）；给 name 则返回该技能的 SKILL.md 绝对路径与首行说明",
     // 2026-11-26(D-1补·P1):defineTool的parameters要「参数名→值schema」扁平表，不是JSON Schema；
     //   真机日志JsonSchemaError: parameters.type must be a value schema object(原写法每次载入都抛)。
     parameters: { name: { type: "string", description: "技能名，例如 code-quality；留空＝列全部" } },
@@ -394,7 +400,8 @@ export async function registerSkillTools(ctx, logger = console) {
 
   tools.register(defineTool({
     name: "skill_load",
-    description: "读某技能的 SKILL.md 正文（默认最多 400 行，防大件吃满上下文）。",
+    // 2026-12-08(Gemini 4 Neon): 清除工具描述里的残留全角句号
+    description: "读某技能的 SKILL.md 正文（默认最多 400 行，防大件吃满上下文）",
     // 同skill:扁平参数表；必填写在属性里(required:true)，不是外层required数组。
     parameters: {
       name: { type: "string", description: "技能名，例如 dev-workflow", required: true },

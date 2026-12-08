@@ -6,10 +6,12 @@
  * 变更：2026-11-02 T76 补头
  * 2026-11-27(C组):旧profile恒红的死拓扑判据改为读profile的dsh.profile.bundles＋各包patch＋profile patch现算;删RETIRED假绿
  * 2026-11-28(Gemini 4 Neon): 无本机profile目录时回退仓内patch顺序核验,实现离线自包含(判据:check-tool-hook-order --selftest)
+ * 2026-12-08(Gemini 4 Neon): 去除硬编码用户路径，默认profile目录改用 homedir() 推导
  * ⚠ 踩过：2026-11-06实测desktop已改bundles+patch，旧判据查cordis.yml恒为空⇒恒红;旧版又对缺条目RETIRED退出0⇒反向假绿
  * 2026-11-26实测bundle顺序:dsh-toolbox在maid-agent-team-dsh之前,maid patch注释写反
  */
 import { readFileSync, existsSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -18,7 +20,7 @@ const ROOT = join(HERE, '..');
 const MAID_ID = 'maid-agent-team';
 const OBS_ID = 'dsh-toolbox-obs';
 const GUARDS_ID = 'dsh-toolbox-guards';
-const DEFAULT_PROFILE = 'C:/Users/LANE/.dsh/profiles/desktop';
+const DEFAULT_PROFILE = join(homedir(), '.dsh', 'profiles', 'desktop');
 
 function unquote(s) {
   return String(s).trim().replace(/^['"]|['"]$/g, '');

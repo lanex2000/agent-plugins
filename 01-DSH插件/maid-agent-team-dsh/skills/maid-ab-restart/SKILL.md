@@ -4,13 +4,15 @@ description: AB侧(AstrBot)后端静默重启流程——含四条判据、一�
 ---
 # AB侧重启纪律
 
+> 2026-12-08(Gemini 4 Neon): 去除硬编码盘符与用户名路径，改用环境变量与占位符
+
 ## 何时用
 改完AB侧插件或回灌人设表后需要加载新码;或后端失活、内存快照需要清空时
 
 ## 输入
 - 重启理由与本轮改动清单(改前记旧pid)
 - NapCat HTTP配置(现读现用,token不落任何文档)
-- 启停入口:桌面AstrBot-WebUI图标,或大人明确指令「你来重启AB」时走`D:\AstrBot\.run-backend.cmd`
+- 启停入口:桌面AstrBot-WebUI图标,或大人明确指令「你来重启AB」时走`<ASTRBOT_DIR>\.run-backend.cmd`(由环境变量`%ASTRBOT_DIR%`指定)
 
 ## 步骤
 1. 若NapCat在线,先投「重启中」QQ通知;NapCat离线则记日志跳过
@@ -27,7 +29,7 @@ description: AB侧(AstrBot)后端静默重启流程——含四条判据、一�
 
 ## 常见坑
 - 只看端口不核J1–J4就宣布就绪
-- 忘切工作目录`C:\Users\LANE\.astrbot`导致直连python启动失败
+- 忘切工作目录`%USERPROFILE%\.astrbot`(或`%ASTRBOT_DATA_DIR%`)导致直连python启动失败
 - 验证兜底机制时拿线上后端反复重启(必须改用一次性`python -c`探测)
 
 ## 产出
