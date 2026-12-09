@@ -5,6 +5,7 @@
  * 变更:2026-11-01 新建;11-03转死闸;12-01瘦身;12-02补命令行;12-03补执行词与遍历API
  * 2026-12-03(大人令): 白名单化——判定改为“分段取程序名”:特殊用途命令整类放行,包装器剥壳递归,搜索程序按注册表拦
  * 2026-12-03(Gemini 4 Neon): 4层防绕过收口——抽出公共scanInlineCode同挂cmd/code两路、unwrap支持引号内多段命令递归、先stripSafeQuoted消git commit误杀、补临时脚本/本会话写入脚本(<=64KB)读盘扫描
+ * 2026-12-09(Gemini 4 Neon): 拦 ops_load_sdk 动态加载 glob/grep/ops_glob/ops_grep 防止禁用搜索工具回流工具面
  * ⚠ 踩过:前缀式字符类会误伤参数(ls规则曾误拦mkdir dir与git ls-files);只认命令位+注册表才治得住
  */
 
@@ -294,6 +295,25 @@ export function decide(exec) {
   const short = toolName(exec);
   if (ALLOWED_TOOLS.has(short) || ALLOWED_TOOLS.has(raw) || raw.endsWith("/dsh_find")) return null;
   if (short && SEARCH_TOOL_NAMES.has(short)) return { kind: "tool", reason: short, sample: SAMPLE };
+  // 2026-12-09(Gemini 4 Neon): 收紧 ops_load_sdk 白名单,拦截动态加载 glob/grep 类搜索工具回流工具面
+  if (short === "ops_load_sdk") {
+    const a = exec?.arguments && typeof exec.arguments === "object" ? exec.arguments : {};
+    const reqList = [];
+    for (const k of ["tools", "modules", "names", "sdk", "sdks", "targets"]) {
+      if (Array.isArray(a[k])) reqList.push(...a[k]);
+      else if (typeof a[k] === "string") reqList.push(...a[k].split(/[\s,;]+/));
+    }
+    for (const k of ["tool", "module", "name", "target"]) {
+      if (typeof a[k] === "string") reqList.push(a[k]);
+    }
+    for (const item of reqList) {
+      const n = String(item || "").trim().toLowerCase();
+      if (n && (SEARCH_TOOL_NAMES.has(n) || SEARCH_TOOL_NAMES.has("ops_" + n))) {
+        return { kind: "sdk", reason: "ops_load_sdk(" + n + ")", sample: SAMPLE };
+      }
+    }
+    return null;
+  }
   if (!EXEC_TOOLS.has(short)) return null;
 
   const writtenScripts = exec?._writtenScripts instanceof Set ? exec._writtenScripts : null;
@@ -321,7 +341,7 @@ export function check(exec) {
   return {
     source: NAME,
     detail: "BLOCK " + hit.kind + " " + JSON.stringify(hit.reason).slice(0, 140),
-    message: "[搜索闸]拦" + hit.reason + ";找文件/搜内容走dsh_find,读已知路径走read;严禁换语言或写临时脚本绕闸。模板:dsh_find({path:\"目录\",content:\"词1|词2\",literal:false}) 示例:" + hit.sample,
+    message: "[搜索闸]拦" + hit.reason + ";找文件/搜内容走dsh_find,读已知路径走read;严禁换语言或写临时脚本绕闸(禁python/node/pwsh遍历),模板:dsh_find({path:\"目录\",content:\"词1|词2\",literal:false}) 示例:" + hit.sample,
   };
 }
 

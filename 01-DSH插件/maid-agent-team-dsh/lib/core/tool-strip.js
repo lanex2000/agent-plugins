@@ -155,7 +155,10 @@ export function wireDesktopStrips(ctx, opts = {}) {
         const before = Array.isArray(out && out.tools) ? out.tools.length : 0;
         out = stripSearchTools(out);
         const after = Array.isArray(out && out.tools) ? out.tools.length : 0;
-        if (after < before) steps.push('摘搜索工具 ' + (before - after) + ' 件(只留dsh_find)');
+        if (after < before) {
+          steps.push('摘搜索工具 ' + (before - after) + ' 件(只留dsh_find)');
+          try { restrictSearchTools(ctx); } catch { /* 可吞:宿主restrict不可用时不阻断装配 */ }
+        }
       }
       note('root（只摘搜索工具）' + (steps.length ? '｜' + steps.join('；') : ''));
       return out;

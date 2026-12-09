@@ -1,0 +1,456 @@
+/**
+ * 做什么:test/guards.cases.mjs——护栏组件探针:不可逆、重复、长等待、等待闸、前台闸、仓库闸、删除闸、写盘闸、搜索闸与入口链
+ * 入口:node test/guards.cases.mjs
+ * 判据:末行CASES PASS且退出码0;红＝任一用例与期望不符
+ * 变更:2026-11-25建(四道闸入库自带探针,并进run-gates)
+ * 2026-12-01(Gemini 4 Neon): 对齐第二阶段口径(repeat阈值5、放行sleep 1~15s、前台黑名单、repo-guard去提交文案、search-guard瘦身、commit-lint/poll-guard默认关)
+ * 2026-12-01(Gemini 4 Neon): 补foreground回归用例(cat vite.config.js、git diff vite.config.ts、npx vite build、cat nodemon.json及vite --version/dev/preview)
+ * 2026-12-02(Gemini 4 Neon): 将SEARCH_PROGRAMS覆盖断言移出块注释真实执行(DSH-P0-8),补齐DSH-P0-3/4/6与DSH-P1-3/4/6全量回归用例
+ * 2026-12-03(Gemini 4 Neon): 同步blocking/wait-agent去重、shared引号尾反斜杠修复、search-guard 4层防绕过与误杀消除、repeat-guard B轨碎步压缩与guards/index观察窗用例
+ * ⚠ 踩过:探针必须逐例reset,否则重复闸的连续计数会串味
+ */
+import * as irr from '../lib/components/irreversible-guard.js';
+import * as rep from '../lib/components/repeat-guard.js';
+import * as blk from '../lib/components/blocking-guard.js';
+import * as wag from '../lib/components/wait-agent-guard.js';
+import * as fg from '../lib/components/foreground.js';
+import * as rg from '../lib/components/repo-guard.js';
+import * as dg from '../lib/components/delete-guard.js';
+import * as tg from '../lib/components/text-guard.js';
+import * as sg from '../lib/components/search-guard.js';
+import { SEARCH_PROGRAMS } from '../lib/components/search-registry.js';
+import { apply as applyGuards, buildChain, normalizeExec } from '../lib/guards/index.js';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+let bad = 0;
+function expect(label, got, want) {
+  const ok = Boolean(got) === want;
+  if (!ok) { bad += 1; console.log('FAIL ' + label + ' 期望' + want + ' 实得' + Boolean(got)); }
+  else console.log('PASS ' + label);
+}
+
+const cmd = (s) => ({ name: 'pwsh', arguments: { command: s } });
+const code = (s) => ({ name: 'run_code', arguments: { code: s } });
+
+// 不可逆
+expect('IRR DELETE FROM', irr.decide(cmd('sqlite3 a.db "DELETE FROM sessions"')), true);
+expect('IRR VACUUM', irr.decide(cmd('VACUUM;')), true);
+expect('IRR DROP TABLE', irr.decide(cmd('DROP TABLE msg')), true);
+expect('IRR 删库文件', irr.decide(cmd("Remove-Item 'D:\\x\\msg.db' -Force")), true);
+expect('IRR Format-Volume拦', irr.decide(cmd('Format-Volume -DriveLetter D -FileSystem NTFS')), true);
+expect('IRR Clear-Disk拦', irr.decide(cmd('Clear-Disk -Number 1 -RemoveData')), true);
+expect('IRR Path.unlink删库拦', irr.decide(code("from pathlib import Path\nPath('app.db').unlink()")), true);
+expect('IRR Path.unlink普通文件放行', irr.decide(code("Path('temp.txt').unlink()")), false);
+expect('IRR 普通删目录放行', irr.decide(cmd('rm -rf build')), false);
+expect('IRR 显式放行', irr.decide(cmd('DELETE FROM t -- IRREVERSIBLE_OK=清测试库')), false);
+
+// 重复(2026-12-01 Gemini 4 Neon: 阈值调整为5)
+const call = { name: 'dsh_find', arguments: { query: 'x', path: 'E:/Dev', max: 20 } };
+rep.reset();
+expect('REP 第1次放行', rep.decide(call), false);
+expect('REP 第2次放行', rep.decide(call), false);
+expect('REP 第3次放行', rep.decide(call), false);
+expect('REP 第4次放行', rep.decide(call), false);
+expect('REP 第5次拦', rep.decide(call), true);
+rep.reset();
+rep.decide(call);
+rep.decide({ name: 'read', arguments: { file_path: 'a' } });
+expect('REP 中间插别的调用则不计', rep.decide(call), false);
+rep.reset();
+const maid = { name: 'maid_ask', arguments: { text: 'ping' } };
+rep.decide(maid); rep.decide(maid); rep.decide(maid); rep.decide(maid);
+expect('REP maid_ask豁免', rep.decide(maid), false);
+
+// 长等待 + 等待闸(放行sleep 1~15s,保留>=60s/wait_agent/阻塞job_output/tail -f/裸wait)
+expect('BLK 睡110秒拦', blk.decide(cmd('sleep 110')), true);
+expect('BLK setTimeout200秒拦', blk.decide(code('await new Promise(r=>setTimeout(r,200000))')), true);
+expect('BLK setInterval5分钟拦', blk.decide(code('setInterval(()=>{},300000)')), true);
+expect('BLK 睡29秒放行', blk.decide(cmd('sleep 29')), false);
+expect('BLK 800毫秒放行', blk.decide({ name: 'pwsh', arguments: { command: 'Start-Sleep -Milliseconds 800' } }), false);
+expect('BLK 90000毫秒拦', blk.decide({ name: 'pwsh', arguments: { command: 'Start-Sleep -Milliseconds 90000' } }), true);
+expect('BLK setTimeout5秒放行', blk.decide(code('setTimeout(r,5000)')), false);
+expect('BLK 块注释里的样例放行', blk.decide(code('/* await new Promise(r=>setTimeout(r,999999)) */ console.log(1)')), false);
+expect('BLK commit文案含sleep 60放行', blk.decide(cmd('git commit -m "fix sleep 60"')), false);
+expect('BLK echo含sleep 120放行', blk.decide(cmd('echo "sleep 120"')), false);
+expect('BLK while true拦', blk.decide(cmd('while true; do echo hi; done')), true);
+expect('BLK timeout /t 120拦', blk.decide(cmd('timeout /t 120')), true);
+expect('BLK timeout /t 5放行', blk.decide(cmd('timeout /t 5')), false);
+expect('BLK Get-Content -Wait拦', blk.decide(cmd('Get-Content app.log -Wait')), true);
+expect('BLK tail --follow拦', blk.decide(cmd('tail --follow app.log')), true);
+expect('BLK tail -f拦', blk.decide(cmd('tail -f app.log')), true);
+expect('BLK tail -F拦', blk.decide(cmd('tail -F app.log')), true);
+expect('BLK 裸wait拦', blk.decide(cmd('wait')), true);
+expect('BLK sleep 2 && curl放行', blk.decide(cmd('sleep 2 && curl http://127.0.0.1:8080/health')), false);
+expect('BLK sleep 15放行', blk.decide(cmd('sleep 15')), false);
+expect('BLK sleep 60拦', blk.decide(cmd('sleep 60')), true);
+expect('BLK 注释BLOCKING_OK=1不绕过', blk.decide(cmd('# BLOCKING_OK=1\nsleep 120')), true);
+
+// 等待闸去重后仅专注wait_agent与阻塞job_output,不再重复判shell命令
+expect('WAG wait_agent拦', wag.check({ name: 'wait_agent', arguments: {} }), true);
+expect('WAG 阻塞job_output拦', wag.check({ name: 'job_output', arguments: { job_id: 'j1', wait: true } }), true);
+expect('WAG 立即返回job_output放行', wag.check({ name: 'job_output', arguments: { job_id: 'j1', wait: false } }), false);
+expect('WAG 不再重复拦shell sleep', wag.check(cmd('sleep 120')), false);
+
+// 仓库守卫(保留6条危险git与禁删.git,兼容git.exe与Windows路径尾反斜杠)
+expect('RG push -f拦', rg.check(cmd('git push -f origin main')), true);
+expect('RG git.exe push --force拦', rg.check(cmd('git.exe push --force origin main')), true);
+expect('RG 带路径git.exe reset --hard拦', rg.check(cmd('C:\\Program Files\\Git\\bin\\git.exe reset --hard HEAD~1')), true);
+expect('RG 引号尾反斜杠echo+push --force拦', rg.check(cmd('echo "E:\\Dev\\" && git push --force "origin"')), true);
+expect('RG reset --hard拦', rg.check(cmd('git reset --hard HEAD~1')), true);
+expect('RG clean -f拦', rg.check(cmd('git clean -fd')), true);
+expect('RG clean -n my-file.txt放行', rg.check(cmd('git clean -n my-file.txt')), false);
+expect('RG branch -D拦', rg.check(cmd('git branch -D feat')), true);
+expect('RG branch -f -d拦', rg.check(cmd('git branch -f -d feat')), true);
+expect('RG branch -d安全删放行', rg.check(cmd('git branch -d feat')), false);
+expect('RG checkout .拦', rg.check(cmd('git checkout .')), true);
+expect('RG rd /q /s .git拦', rg.check(cmd('rd /q /s .git')), true);
+expect('RG Remove-Item .git -Recurse拦', rg.check(cmd('Remove-Item .git -Recurse')), true);
+expect('RG ri -r -fo .git拦', rg.check(cmd('ri -r -fo .git')), true);
+expect('RG ops_remove .git拦', rg.check({ name: 'ops_remove', arguments: { path: '/repo/.git' } }), true);
+expect('RG 普通commit无需判据放行', rg.check(cmd('git commit -m "fix bug"')), false);
+
+// 删除闸(引号尾反斜杠/cmd开关/-Path:前缀/命令位防误杀)
+expect('DG 引号尾反斜杠echo+rm -rf拦', dg.decide(cmd('echo "E:\\Dev\\" && rm -rf "E:\\Dev\\important"')), true);
+expect('DG 无盘符引号尾反斜杠echo foo\\"+rm -rf拦', dg.decide(cmd('echo "foo\\" && rm -rf E:\\Dev\\important')), true);
+expect('DG del /f /q scratch放行', dg.decide(cmd('del /f /q E:\\Dev\\Cache\\dsh-scratch\\a.txt')), false);
+expect('DG Remove-Item -Path:非临时拦', dg.decide(cmd('Remove-Item -Path:E:\\Dev\\important.txt -Force')), true);
+expect('DG rg Remove-Item不误杀', dg.decide(cmd('rg Remove-Item lib/')), false);
+
+// 写盘闸(ops_batch/apply_patch/filePath/路径..消解/目录边界与尾分号过滤)
+expect('TG ops_batch与filePath识别', Boolean(tg.targetOf({ name: 'ops_batch', arguments: { filePath: 'E:\\Dev\\tools\\a.js' } })), true);
+expect('TG apply_patch识别', Boolean(tg.targetOf({ name: 'apply_patch', arguments: { filePath: 'E:\\Dev\\tools\\b.js' } })), true);
+expect('TG 绝对路径..穿越不放行', tg.isAllowedWritePath('E:\\Dev\\tools\\..\\..\\Windows\\a.js'), false);
+expect('TG 目录边界tools-evil不放行', tg.isAllowedWritePath('E:\\Dev\\tools-evil\\a.js'), false);
+expect('TG 合法根目录放行', tg.isAllowedWritePath('E:\\Dev\\tools\\a.js'), true);
+const prevRoots = process.env.DSH_WRITE_ROOTS;
+process.env.DSH_WRITE_ROOTS = 'E:\\Custom;';
+expect('TG DSH_WRITE_ROOTS尾分号不关边界检查', tg.isAllowedWritePath('E:\\Windows\\system32\\a.js'), false);
+if (prevRoots === undefined) delete process.env.DSH_WRITE_ROOTS;
+else process.env.DSH_WRITE_ROOTS = prevRoots;
+
+// 前台黑名单制(放行常见短命令与2>&1,拦明显长耗时命令及pwsh -Command/.cmd/.exe)
+expect('FG node短命令放行', fg.decideForegroundCommand('node check.mjs').ok, true);
+expect('FG npm test 2>&1放行', fg.decideForegroundCommand('npm test 2>&1').ok, true);
+expect('FG pytest放行', fg.decideForegroundCommand('pytest -q tests/').ok, true);
+expect('FG git commit放行', fg.decideForegroundCommand('git commit -m "npm install note"').ok, true);
+expect('FG cat vite.config.js放行', fg.decideForegroundCommand('cat vite.config.js').ok, true);
+expect('FG git diff vite.config.ts放行', fg.decideForegroundCommand('git diff vite.config.ts').ok, true);
+expect('FG npx vite build放行', fg.decideForegroundCommand('npx vite build').ok, true);
+expect('FG cat nodemon.json放行', fg.decideForegroundCommand('cat nodemon.json').ok, true);
+expect('FG vite --version放行', fg.decideForegroundCommand('vite --version').ok, true);
+expect('FG npm install拦', fg.decideForegroundCommand('npm install lodash').ok, false);
+expect('FG npm.cmd install拦', fg.decideForegroundCommand('npm.cmd install lodash').ok, false);
+expect('FG pwsh -Command "npm install"拦', fg.decideForegroundCommand('pwsh -Command "npm install"').ok, false);
+expect('FG pip.exe install拦', fg.decideForegroundCommand('pip.exe install torch').ok, false);
+expect('FG pip install拦', fg.decideForegroundCommand('pip install torch').ok, false);
+expect('FG docker build拦', fg.decideForegroundCommand('docker build -t app .').ok, false);
+expect('FG uvicorn server拦', fg.decideForegroundCommand('uvicorn app:main --reload').ok, false);
+expect('FG npx nodemon拦', fg.decideForegroundCommand('npx nodemon server.js').ok, false);
+expect('FG vite无子命令拦', fg.decideForegroundCommand('vite').ok, false);
+expect('FG npx vite dev拦', fg.decideForegroundCommand('npx vite dev --port 5173').ok, false);
+expect('FG pnpm exec vite preview拦', fg.decideForegroundCommand('pnpm exec vite preview').ok, false);
+
+// 搜索闸白名单化(覆盖SEARCH_PROGRAMS全部注册项)
+expect('SG ops_glob拦', sg.decide({ name: 'ops_glob', arguments: { pattern: '*.js' } }), true);
+expect('SG ops_grep拦', sg.decide({ name: 'ops_grep', arguments: { pattern: 'foo' } }), true);
+expect('SG dsh_find放行', sg.decide({ name: 'dsh_find', arguments: { query: 'foo' } }), false);
+expect('SG 单文件grep也拦', sg.decide(cmd('grep -c foo lib/a.js')), true);
+expect('SG egrep与fgrep拦', sg.decide(cmd('egrep foo a.txt')) && sg.decide(cmd('fgrep foo a.txt')), true);
+expect('SG ag与ack拦', sg.decide(cmd('ag foo .')) && sg.decide(cmd('ack foo .')), true);
+expect('SG du与ls也拦', sg.decide(cmd('du -sh /e/Dev && ls -la /e/Dev')), true);
+expect('SG vdir与tree拦', sg.decide(cmd('vdir .')) && sg.decide(cmd('tree .')), true);
+expect('SG git grep放行', sg.decide(cmd('git grep -n foo')), false);
+expect('SG grep递归拦', sg.decide(cmd('grep -rn foo lib/')), true);
+expect('SG grep --recursive拦', sg.decide(cmd('grep --recursive foo .')), true);
+expect('SG rg拦', sg.decide(cmd('rg foo lib/')), true);
+expect('SG find -name拦', sg.decide(cmd('find /e/Dev -name "*.js"')), true);
+expect('SG Get-ChildItem与gci拦', sg.decide(cmd('Get-ChildItem -Recurse -Filter *.js')) && sg.decide(cmd('gci -r .')), true);
+expect('SG dir /s拦', sg.decide(cmd('dir /s /b *.log')), true);
+expect('SG readdirSync拦', sg.decide(code("import fs from 'node:fs'; fs.readdirSync('E:/Dev')")), true);
+expect('SG opendirSync拦', sg.decide(code("const d = fs.opendirSync('.')")), true);
+expect('SG os.walk拦', sg.decide(code("import os\nfor r, d, f in os.walk('.'): pass")), true);
+expect('SG pathlib rglob拦', sg.decide(code("Path('.').rglob('*.py')")), true);
+expect('SG execSync grep拦', sg.decide(code("execSync('grep -rn foo lib')")), true);
+expect('SG fast-glob拦', sg.decide(code("import fg from 'fast-glob'; await fg('**/*.js')")), true);
+expect('SG readFileSync放行(消除误杀)', sg.decide(code("fs.readFileSync('a.md','utf8')")), false);
+expect('SG statSync放行(消除误杀)', sg.decide(code("fs.statSync('a.md').size")), false);
+expect('SG lstatSync放行(消除误杀)', sg.decide(code("fs.lstatSync('a.md').isFile()")), false);
+expect('SG Python open放行', sg.decide(code("open('a.md', encoding='utf-8').read()")), false);
+expect('SG 纯计算放行', sg.decide(code("JSON.parse('{}')")), false);
+expect('SG dsh_find代码放行', sg.decide(code("await tools.dsh_find({ query: 'x' })")), false);
+expect('SG 单文件cat放行', sg.decide(cmd('cat lib/a.js')), false);
+expect('SG Select-String与sls拦', sg.decide(cmd('Select-String -Path *.md -Pattern foo -Recurse')) && sg.decide(cmd('sls foo *.md')), true);
+expect('SG Path.glob拦', sg.decide(code("Path('.').glob('*.py')")), true);
+expect('SG mkdir dir放行', sg.decide(cmd('mkdir dir')), false);
+expect('SG cd dir放行', sg.decide(cmd('cd dir')), false);
+expect('SG lsfoo片段放行', sg.decide(cmd('node lsfoo.js')), false);
+expect('SG grep.exe拦', sg.decide(cmd('grep.exe -n foo a.txt')), true);
+expect('SG 绝对路径rg拦', sg.decide(cmd('C:\\bin\\rg foo')), true);
+expect('SG 反引号rg拦', sg.decide(cmd('echo `rg foo`')), true);
+expect('SG ugrep拦', sg.decide(cmd('ugrep -r foo .')), true);
+expect('SG sift拦', sg.decide(cmd('sift -r foo .')), true);
+expect('SG fdfind拦', sg.decide(cmd('fdfind -e ts')), true);
+expect('SG bfs拦', sg.decide(cmd('bfs -name x')), true);
+expect('SG rga拦', sg.decide(cmd('rga foo')), true);
+expect('SG pt拦', sg.decide(cmd('pt foo')), true);
+expect('SG git -C grep放行', sg.decide(cmd('git -C /e/Dev grep -n foo')), false);
+expect('SG git --no-pager grep放行', sg.decide(cmd('git --no-pager grep foo')), false);
+expect('SG execSync拦', sg.decide(code("execSync('ls')")), true);
+expect('SG 命令行execSync拦', sg.decide(cmd("node -e \"require('child_process').execSync('ls')\"")), true);
+expect('SG hg grep放行', sg.decide(cmd('hg grep foo')), false);
+expect('SG svn status放行', sg.decide(cmd('svn status')), false);
+expect('SG bash -c grep拦', sg.decide(cmd('bash -c "grep -n x a.txt"')), true);
+expect('SG cmd /c dir拦', sg.decide(cmd('cmd /c dir')), true);
+expect('SG env前缀拦', sg.decide(cmd('env A=1 rg x')), true);
+expect('SG xargs grep拦', sg.decide(cmd('printf x | xargs grep')), true);
+expect('SG npx rg拦', sg.decide(cmd('npx rg x')), true);
+expect('SG pnpm exec rg拦', sg.decide(cmd('pnpm exec rg x')), true);
+expect('SG npm run build放行', sg.decide(cmd('npm run build')), false);
+expect('SG echo引号内grep放行', sg.decide(cmd('echo "grep x"')), false);
+expect('SG echo引号内ls放行', sg.decide(cmd('echo "ls -la"')), false);
+expect('SG python print放行', sg.decide(cmd('python -c "print(1)"')), false);
+expect('SG git status放行', sg.decide(cmd('git status')), false);
+expect('SG git log放行', sg.decide(cmd('git log --oneline')), false);
+expect('SG walk调用拦', sg.decide(code('walk(".")')), true);
+expect('SG fdir拦', sg.decide(code("fdir('.').walk()")), true);
+expect('SG Deno.readDir拦', sg.decide(code('Deno.readDir(".")')), true);
+expect('SG findstr拦', sg.decide(cmd('findstr /s /i /n /c:TODO *.py')), true);
+expect('SG where拦', sg.decide(cmd('where python')), true);
+expect('SG es.exe拦', sg.decide(cmd('es.exe -r "plugin"')), true);
+expect('SG locate与plocate拦', sg.decide(cmd('locate dsh-scratch')) && sg.decide(cmd('plocate dsh-scratch')), true);
+expect('SG fd拦', sg.decide(cmd('fd -e ts -E node_modules')), true);
+expect('SG jq拦', sg.decide(cmd("jq '.[] | select(.size>1000)' scan-index.json")), true);
+expect('SG yq拦', sg.decide(cmd("yq '.jobs.*.steps' ci.yml")), true);
+expect('SG gron/xmlstarlet/xpath拦', sg.decide(cmd('gron a.json')) && sg.decide(cmd('xmlstarlet sel a.xml')) && sg.decide(cmd('xpath //a b.xml')), true);
+expect('SG sg与ast-grep与comby拦', sg.decide(cmd("sg -p 'console.log($$)' -l ts")) && sg.decide(cmd('ast-grep -p foo')) && sg.decide(cmd('comby a b .')), true);
+expect('SG semgrep拦', sg.decide(cmd('semgrep --config auto')), true);
+expect('SG ctags/cscope/gtags/global拦', sg.decide(cmd('ctags -R .')) && sg.decide(cmd('cscope -L')) && sg.decide(cmd('gtags')) && sg.decide(cmd('global main')), true);
+expect('SG git ls-files放行', sg.decide(cmd("git ls-files '*.py'")), false);
+expect('SG git log -S放行', sg.decide(cmd("git log -S 'funcName'")), false);
+expect('SG git grep放行', sg.decide(cmd("git grep -n foo")), false);
+expect('SG sqlite3 select拦', sg.decide(cmd("sqlite3 a.db 'select * from t'")), true);
+expect('SG sqlite3 backup放行', sg.decide(cmd('sqlite3 a.db ".backup b.db"')), false);
+expect('SG node check放行', sg.decide(cmd('node check.mjs')), false);
+expect('SG git commit放行', sg.decide(cmd('git commit -m "fix"')), false);
+
+// 入口链已彻底退役两道沉睡闸 + 归一化字段
+const chain = buildChain({});
+const byName = Object.fromEntries(chain.map((c) => [c.name, c]));
+expect('IDX 链中不含已退役提交体检闸', byName['commit-lint'] === undefined, true);
+expect('IDX 链中不含已退役轮询间隔闸', byName['poll-guard'] === undefined, true);
+const norm = normalizeExec({ tool: { name: 'dsh/ops_bash' }, arguments: { command: 'node -v' } });
+expect('IDX normalizeExec归一化工具名与命令', norm._tool === 'ops_bash' && norm._cmd === 'node -v', true);
+
+// 搜索闸4层防绕过与误杀消除(2026-12-03 Gemini 4 Neon)
+expect('SG ops_bash内Python os.walk拦', sg.decide({ name: 'ops_bash', arguments: { command: 'python -c "import os; list(os.walk(\".\"))"' } }), true);
+expect('SG ops_bash内Python Path.rglob拦', sg.decide({ name: 'ops_bash', arguments: { command: 'python3 -c "from pathlib import Path; list(Path().rglob(\"*.js\"))"' } }), true);
+expect('SG ops_bash内Python glob拦', sg.decide({ name: 'ops_bash', arguments: { command: 'python -c "import glob; print(glob.glob(\"*.py\"))"' } }), true);
+expect('SG cmd for /r拦', sg.decide(cmd('for /r %i in (*.js) do @echo %i')), true);
+expect('SG forfiles拦', sg.decide(cmd('forfiles /s /m *.js')), true);
+expect('SG PowerShell IO.Directory EnumerateFiles拦', sg.decide(cmd('[IO.Directory]::EnumerateFiles(".", "*.js")')), true);
+expect('SG Python subprocess调rg拦', sg.decide(code('import subprocess; subprocess.run(["rg", "foo", "."])')), true);
+expect('SG bash -c引号内多段命令find拦', sg.decide(cmd('bash -c "echo ok; find ."')), true);
+expect('SG git commit -m含execSync与readdirSync不误杀', sg.decide(cmd('git commit -m "remove execSync and readdirSync"')), false);
+const sgMsg = sg.check(cmd('rg foo'))?.message || '';
+expect('SG 拦截提示含完整引导语', sgMsg.includes('找文件/搜内容走dsh_find,读已知路径走read;严禁换语言或写临时脚本绕闸'), true);
+
+// 临时脚本与本会话写入脚本扫描
+const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-sg-tmp-'));
+const tmpScanScript = join(tmpDir, 'scan.py');
+const tmpCleanScript = join(tmpDir, 'clean.py');
+try {
+  writeFileSync(tmpScanScript, 'import os\nfor r, d, f in os.walk("."): print(r)\n');
+  writeFileSync(tmpCleanScript, 'print(1 + 2)\n');
+  expect('SG tmpdir内含os.walk临时脚本拦', sg.decide(cmd('python "' + tmpScanScript + '"')), true);
+  expect('SG tmpdir内纯计算脚本放行', sg.decide(cmd('python "' + tmpCleanScript + '"')), false);
+  // 仓库既有正式脚本(不在tmpdir/dsh-scratch且不在sessionWrittenScripts)一律直放
+  expect('SG 仓库正式脚本check.mjs直放', sg.decide(cmd('node check.mjs')), false);
+} finally {
+  rmSync(tmpDir, { recursive: true, force: true });
+}
+
+// 重复闸B轨:跨模型轮次碎步压缩与空轮询硬闸
+rep.reset('tb_find');
+expect('REP-B dsh_find第1次放行', rep.decide({ name: 'dsh_find', _sessionId: 'tb_find', _turnId: 't1', arguments: { path: 'E:/Dev', query: 'alpha' } }), false);
+const findWarn = rep.decide({ name: 'dsh_find', _sessionId: 'tb_find', _turnId: 't2', arguments: { path: 'E:/Dev', query: 'beta' } });
+expect('REP-B dsh_find第2次换词降级warn', findWarn?.action === 'warn' && findWarn?.suggestion === 'query: "alpha|beta"', true);
+expect('REP-B dsh_find第2次warn提示含合并示例', String(findWarn?.message || '').includes('query: "alpha|beta"'), true);
+// 2026-12-08(Gemini 4 Neon): Track B 非 shell 碎步(find-fragment/read-narrow/edit-fragment)降级为 warn
+const findHit = rep.decide({ name: 'dsh_find', _sessionId: 'tb_find', _turnId: 't3', arguments: { path: 'E:/Dev', query: 'gamma' } });
+expect('REP-B dsh_find第3次换词降级warn并拼|合并', findHit?.action === 'warn' && findHit?.suggestion === 'query: "alpha|beta|gamma"', true);
+expect('REP-B dsh_find按建议用|合并查询放行', rep.decide({ name: 'dsh_find', _sessionId: 'tb_find', _turnId: 't4', arguments: { path: 'E:/Dev', query: 'alpha|beta|gamma' } }), false);
+rep.reset('tb_find_same');
+expect('REP-B dsh_find同轮第1次放行', rep.decide({ name: 'dsh_find', _sessionId: 'tb_find_same', _turnId: 't1', arguments: { path: 'E:/Dev', query: 'w1' } }), false);
+expect('REP-B dsh_find同轮换词第2次warn', rep.decide({ name: 'dsh_find', _sessionId: 'tb_find_same', _turnId: 't1', arguments: { path: 'E:/Dev', query: 'w2' } })?.action === 'warn', true);
+expect('REP-B dsh_find同轮换词第3次仍warn', rep.decide({ name: 'dsh_find', _sessionId: 'tb_find_same', _turnId: 't1', arguments: { path: 'E:/Dev', query: 'w3' } })?.action === 'warn', true);
+
+rep.reset('tb_find_c');
+rep.decide({ name: 'dsh_find', _sessionId: 'tb_find_c', _turnId: 't1', arguments: { path: 'E:/Dev', content: 'foo' } });
+expect('REP-B dsh_find内容模式第2次warn', rep.decide({ name: 'dsh_find', _sessionId: 'tb_find_c', _turnId: 't2', arguments: { path: 'E:/Dev', content: 'bar' } })?.action === 'warn', true);
+const findCHit = rep.decide({ name: 'dsh_find', _sessionId: 'tb_find_c', _turnId: 't3', arguments: { path: 'E:/Dev', content: 'baz' } });
+expect('REP-B dsh_find内容模式第3次降级warn并拼literal:false', findCHit?.action === 'warn' && findCHit?.suggestion === 'content: "foo|bar|baz", literal: false', true);
+expect('REP-B dsh_find内容模式|合并查询放行', rep.decide({ name: 'dsh_find', _sessionId: 'tb_find_c', _turnId: 't4', arguments: { path: 'E:/Dev', content: 'foo|bar|baz', literal: false } }), false);
+expect('RG 裸引号git.exe force push拦', Boolean(rg.classifyShell('"git.exe" push --force')), true);
+
+rep.reset('tb_find_page');
+rep.decide({ name: 'dsh_find', _sessionId: 'tb_find_page', _turnId: 't1', arguments: { path: 'E:/Dev', query: 'foo', offset: 0 } });
+rep.decide({ name: 'dsh_find', _sessionId: 'tb_find_page', _turnId: 't2', arguments: { path: 'E:/Dev', query: 'foo', offset: 20 } });
+expect('REP-B dsh_find翻页不拦', rep.decide({ name: 'dsh_find', _sessionId: 'tb_find_page', _turnId: 't3', arguments: { path: 'E:/Dev', query: 'foo', offset: 40 } }), false);
+
+rep.reset('tb_cmd');
+rep.decide({ name: 'bash', _sessionId: 'tb_cmd', _turnId: 't1', arguments: { command: 'git status' } });
+rep.decide({ name: 'bash', _sessionId: 'tb_cmd', _turnId: 't2', arguments: { command: 'git branch' } });
+const cmdHit = rep.decide({ name: 'bash', _sessionId: 'tb_cmd', _turnId: 't3', arguments: { command: 'pwd' } });
+expect('REP-B 短只读命令第3轮block并拼&&', cmdHit?.action === 'block' && cmdHit?.suggestion === 'git status && git branch && pwd', true);
+
+rep.reset('tb_read');
+rep.decide({ name: 'read', _sessionId: 'tb_read', _turnId: 't1', arguments: { file_path: 'a.js', limit: 10 } });
+rep.decide({ name: 'read', _sessionId: 'tb_read', _turnId: 't2', arguments: { file_path: 'a.js', limit: 15 } });
+const readWarn = rep.decide({ name: 'read', _sessionId: 'tb_read', _turnId: 't3', arguments: { file_path: 'a.js', limit: 20 } });
+const readNarrow = rep.decide({ name: 'read', _sessionId: 'tb_read', _turnId: 't4', arguments: { file_path: 'a.js', limit: 10 } });
+expect('REP-B read窄切片第3轮warn第4轮仍warn', readWarn?.action === 'warn' && readNarrow?.action === 'warn', true);
+
+rep.reset('tb_edit');
+rep.decide({ name: 'edit', _sessionId: 'tb_edit', _turnId: 't1', arguments: { file_path: 'a.js', old: '1' } });
+rep.decide({ name: 'edit', _sessionId: 'tb_edit', _turnId: 't2', arguments: { file_path: 'a.js', old: '2' } });
+const editWarn = rep.decide({ name: 'edit', _sessionId: 'tb_edit', _turnId: 't3', arguments: { file_path: 'a.js', old: '3' } });
+rep.decide({ name: 'edit', _sessionId: 'tb_edit', _turnId: 't4', arguments: { file_path: 'a.js', old: '4' } });
+const editWarn5 = rep.decide({ name: 'edit', _sessionId: 'tb_edit', _turnId: 't5', arguments: { file_path: 'a.js', old: '5' } });
+expect('REP-B edit多步改同文件第3轮与第5轮均warn且不提ops_batch/apply_patch',
+  editWarn?.action === 'warn' && editWarn5?.action === 'warn' && !/ops_batch|apply_patch/.test(editWarn5.message), true);
+
+rep.reset('tb_fail');
+const f1 = { name: 'dsh_find', _sessionId: 'tb_fail', _turnId: 't1', arguments: { path: 'E:/Dev', query: 'a' } };
+const f2 = { name: 'dsh_find', _sessionId: 'tb_fail', _turnId: 't2', arguments: { path: 'E:/Dev', query: 'b' } };
+rep.decide(f1);
+rep.noteOutcome(f1, { ok: false, note: 'err' });
+expect('REP-B 失败重试回滚不计碎步', rep.decide(f2), false);
+
+// guards/index.js集成:normalizeExec透传_turnId/_ts与lastSearchBlock绕闸观察窗
+const norm2 = normalizeExec({ name: 'bash', rootCallId: 'rc_1', _ts: 123456, arguments: { command: 'pwd' } });
+expect('IDX normalizeExec透传_turnId与_ts', norm2._turnId === 'rc_1' && norm2._ts === 123456, true);
+
+let execHandler = null;
+applyGuards(
+  { on: (ev, fn) => { if (ev === 'tools/execute') execHandler = fn; return () => {}; } },
+  { textGuard: { enabled: false }, outputGuard: { enabled: false } },
+);
+let blockedFirst = false;
+try {
+  await execHandler({ name: 'bash', sessionId: 'ev_s1', arguments: { command: 'rg foo .' } }, async () => 'ok');
+} catch {
+  blockedFirst = true;
+}
+const gitAfterBlock = await execHandler({ name: 'bash', sessionId: 'ev_s1', arguments: { command: 'git status' } }, async () => 'ok');
+const pyAfterBlock = await execHandler({ name: 'python', sessionId: 'ev_s1', arguments: { code: 'print(1)' } }, async () => 'ok');
+expect('IDX lastSearchBlock仅WARN留痕不误杀后续正常命令', blockedFirst && gitAfterBlock === 'ok' && pyAfterBlock === 'ok', true);
+
+// 注册表覆盖:每个搜索程序名必须在本测试源码里出现过(漏加即红)(2026-12-02 Gemini 4 Neon: 移出块注释真实执行)
+globalThis.__guardCasesSource = (await import('node:fs')).readFileSync(new URL(import.meta.url), 'utf8');
+const SRC = String(globalThis.__guardCasesSource || '').toLowerCase();
+for (const name of SEARCH_PROGRAMS.keys()) expect('COV ' + name, SRC.includes(name), true);
+
+expect('SG 管道尾纯过滤7z|grep放行', Boolean(sg.check({ name: 'ops_bash', arguments: { command: '7z l a.zip | grep foo' } })), false);
+expect('SG 管道cat|grep内容检索后门仍拦', Boolean(sg.check({ name: 'ops_bash', arguments: { command: 'cat a.txt | grep foo' } })), true);
+expect('SG 管道尾带-r递归仍拦', Boolean(sg.check({ name: 'ops_bash', arguments: { command: '7z l a.zip | grep -r foo' } })), true);
+// 2026-12-08(Gemini 4 Neon): 回归测试——team-gate(confirm=true/standby)、ask_user_question签发gate票、read-truncated温和文案、standby只读锁
+{
+  let teamNoConfirmBlocked = false;
+  try {
+    await execHandler({ name: 'maid_mode', sessionId: 'tg_s1', arguments: { mode: 'team' } }, async () => ({ ok: true }));
+  } catch (e) {
+    teamNoConfirmBlocked = String(e?.message || e).includes('开团要先问过大人');
+  }
+  expect('IDX team-gate 未传confirm且无team票仍拦', teamNoConfirmBlocked, true);
+
+  const teamConfirmRes = await execHandler({ name: 'maid_mode', sessionId: 'tg_s1', arguments: { mode: 'team', confirm: true } }, async () => ({ ok: true }));
+  expect('IDX team-gate 已带confirm=true记warn放行不再双弹窗', teamConfirmRes?.ok === true, true);
+
+  const standbyRes = await execHandler({ name: 'maid_mode', sessionId: 'tg_s1', arguments: { standby: false } }, async () => ({ ok: true }));
+  expect('IDX team-gate 仅切standby=false不受阻拦', standbyRes?.ok === true, true);
+
+  // ask_user_question 通用确认签发 gate 票，解锁 gate-guard
+  const gateMod = await import('../lib/components/gate-guard.js');
+  gateMod.resetCounters();
+  await execHandler(
+    { name: 'ask_user_question', sessionId: 'ask_gate_s1', arguments: { questions: [{ id: 'confirm_gate', question: '跑重门禁吗' }] } },
+    async () => ({ answers: [{ id: 'confirm_gate', selected: ['yes'] }] }),
+  );
+  expect('IDX ask_user_question 非maid_team同意签发gate票', gateMod.hasRecentAsk('ask_gate_s1', 'gate'), true);
+  expect('IDX ask_user_question 非maid_team不误发team票', gateMod.hasRecentAsk('ask_gate_s1', 'team'), false);
+
+  await execHandler(
+    { name: 'ask_user_question', sessionId: 'ask_gate_s2', arguments: { questions: [{ id: 'confirm_gate', question: '跑重门禁吗' }] } },
+    async () => ({ answers: [{ id: 'confirm_gate', selected: ['no'] }] }),
+  );
+  expect('IDX ask_user_question 拒绝不签发gate票', gateMod.hasRecentAsk('ask_gate_s2', 'gate'), false);
+
+  const truncOut = await execHandler({ name: 'read', sessionId: 'rt_s1', arguments: { file_path: 'x.js' } }, async () => 'line1\ncomplete=false');
+  expect('IDX read-truncated 温和提醒文案', String(truncOut).includes('[read-truncated] 当前读取已截断(仅返回部分行),请勿对未读内容下结论'), true);
+
+  // 代码级「开团默认待命只读锁」端到端验证(division + call-gate)
+  const div = await import('../../maid-agent-team-dsh/lib/modules/division.js');
+  const cg = await import('../../maid-agent-team-dsh/lib/core/call-gate.js');
+  const proc = await import('../../maid-agent-team-dsh/lib/procedure/procedure.js');
+  const stRoot = mkdtempSync(join(tmpdir(), 'dsh-standby-lock-'));
+  try {
+    const mTeam = div.writeMode(stRoot, 'team', 'test', 'model', ['assistant']);
+    expect('STANDBY 切入team默认standby=true', mTeam.mode === 'team' && mTeam.standby === true, true);
+    expect('STANDBY solo模式renderSection不渲染H0', !div.renderSection({ mode: 'solo', standby: false }).includes('硬规则H0'), true);
+    const teamSec = div.renderSection(mTeam);
+    expect('STANDBY team+standby=true渲染H0与待命只读锁', teamSec.includes('硬规则H0') && teamSec.includes('待命只读锁'), true);
+
+    let cgHandler = null;
+    const noopLog = { info() {}, warn() {}, error() {}, tool() {}, note() {} };
+    cg.mountCallGate(
+      { on: (ev, fn) => { if (ev === 'tools/execute') cgHandler = fn; return () => {}; } },
+      {},
+      { LOGGER: noopLog, RECORDER: noopLog, CALLS: noopLog, procedure: proc, DATA_ROOT: stRoot, ledgerRoot: () => stRoot, spawnGate: null },
+    );
+
+    let subEditBlocked = false;
+    try {
+      await cgHandler({ name: 'edit', agent: { isSubagent: true, name: 'maid1' }, arguments: { file_path: join(stRoot, 'a.js') } }, async () => 'ok');
+    } catch (e) {
+      subEditBlocked = String(e?.message || e).includes('[待命只读锁]');
+    }
+    expect('STANDBY standby=true硬拦子格edit写盘', subEditBlocked, true);
+
+    let subRunCodeBlocked = false;
+    try {
+      await cgHandler({ name: 'run_code', agent: { name: 'assistant' }, arguments: { code: 'fs.writeFileSync("x.txt", "1")' } }, async () => 'ok');
+    } catch (e) {
+      subRunCodeBlocked = String(e?.message || e).includes('[待命只读锁]');
+    }
+    expect('STANDBY standby=true硬拦子格run_code写盘', subRunCodeBlocked, true);
+
+    const subReadOk = await cgHandler({ name: 'read', agent: { isSubagent: true, name: 'maid1' }, arguments: { file_path: join(stRoot, 'a.js') } }, async () => 'read-ok');
+    expect('STANDBY standby=true放行子格只读', subReadOk === 'read-ok', true);
+
+    const leadEditOk = await cgHandler({ name: 'edit', agent: { name: 'lead' }, arguments: { file_path: join(stRoot, 'a.js') } }, async () => 'lead-ok');
+    expect('STANDBY standby=true不拦主格', leadEditOk === 'lead-ok', true);
+
+    const unlocked = div.setStandby(stRoot, false);
+    expect('STANDBY setStandby(false)保留mode与usedSlugs', unlocked.mode === 'team' && unlocked.standby === false && unlocked.usedSlugs.includes('assistant'), true);
+
+    const subEditAfterUnlock = await cgHandler({ name: 'edit', agent: { isSubagent: true, name: 'maid1' }, arguments: { file_path: join(stRoot, 'a.js') } }, async () => 'sub-ok');
+    expect('STANDBY standby=false放行子格写盘', subEditAfterUnlock === 'sub-ok', true);
+  } finally {
+    rmSync(stRoot, { recursive: true, force: true });
+  }
+}
+
+// 2026-12-09(Gemini 4 Neon): P1 新增 ops_load_sdk 加载 glob/grep 拦截测试
+{
+  const h1 = sg.check({ name: 'ops_load_sdk', arguments: { tools: ['read_files', 'glob'] } });
+  expect('SG ops_load_sdk加载glob拦', Boolean(h1 && h1.source === 'search-guard'), true);
+  const h2 = sg.check({ name: 'ops_load_sdk', arguments: { name: 'grep' } });
+  expect('SG ops_load_sdk加载grep拦', Boolean(h2 && h2.source === 'search-guard'), true);
+  const h3 = sg.check({ name: 'ops_load_sdk', arguments: { tools: ['read_files', 'edit_file'] } });
+  expect('SG ops_load_sdk加载非搜索工具放行', Boolean(h3), false);
+}
+
+console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);
+process.exit(bad === 0 ? 0 : 1);

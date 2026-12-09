@@ -9,6 +9,7 @@
  * 变更:2026-12-03(Gemini 4 Neon): 清零全文件全角句号,统一标点口径(判据:node --check)
  * 变更:2026-12-07(Gemini 4 Neon): division.json 持久化 usedSlugs 并提供 writeUsedSlugs 防重启重名
  * 变更:2026-12-08(Gemini 4 Neon): division.json 持久化 standby(待命只读锁)并导出 setStandby;renderSection 仅非 solo 渲染 H0 且明示待命只读锁
+ * 变更:2026-12-09(Gemini 4 Neon): 新增按会话用户轮次指纹与 spawn 被拦同回合锁(extractLastUserFp/noteUserTurn/markSpawnBlocked/isSelfGrantLocked/resetTurnAuth)
  * ⚠ 踩过:(暂无)
  *
  * 背景(2026-10-23 大人令):TUI侧有pane多格的分工(长/助理/女仆1-4)，
@@ -28,6 +29,7 @@
  * (2026-10-25 大人令:桌面端上限由 2 提到 5 位女仆，全体含女仆长/助理 ≤6)
  * 不叫＝自己动手(2026-11-23 大人令):判据未过只说明不值得开团，动手仍由本人做;开团须大人点名，齐了也只报「可以叫」
  */
+import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { rosterLine } from '../persona/naming.js';
 import { join } from 'node:path';
@@ -423,4 +425,139 @@ export function renderSection(state) {
     '· 切换与拉人票:`maid_mode`(读=无参,写=带mode;切duo/team须`confirm=true`并默认进待命只读锁,开工调`maid_mode({ standby: false })`解锁;应急`MAID_NEW_SLOT=1`);可选:' + others + '',
     state.updatedAt ? '· 上次切换:' + state.updatedAt + (state.reason ? '(' + state.reason + ')' : '') + (state.by === 'model' ? '｜**本模式由模型自授,非大人点名**' : '') : '',
   ].filter(Boolean).join('\n');
+}
+
+
+// 2026-12-09(Gemini 4 Neon): P0 越权硬闸——按会话追踪真实用户消息指纹与 spawn 被拦轮次,物理阻断同回合自助补票/开团/解锁
+const TURN_AUTH = new Map();
+const MAX_TURN_AUTH_SESSIONS = 64;
+
+function normSid(sessionId) {
+  return String(sessionId || 'global').trim() || 'global';
+}
+
+function getTurnAuth(sessionId) {
+  const sid = normSid(sessionId);
+  let st = TURN_AUTH.get(sid);
+  if (!st) {
+    st = { userTurnSeq: 0, userFp: '', blockedAtSeq: null, blockedAtTs: 0 };
+    TURN_AUTH.set(sid, st);
+    if (TURN_AUTH.size > MAX_TURN_AUTH_SESSIONS) {
+      const oldest = TURN_AUTH.keys().next().value;
+      if (oldest !== undefined) TURN_AUTH.delete(oldest);
+    }
+  } else {
+    TURN_AUTH.delete(sid);
+    TURN_AUTH.set(sid, st);
+  }
+  return st;
+}
+
+function isToolResultOnlyUserMsg(msg) {
+  if (!msg || typeof msg !== 'object') return false;
+  if (!Array.isArray(msg.content)) return false;
+  if (msg.content.length === 0) return true;
+  return msg.content.every((b) => b && typeof b === 'object' && (b.type === 'tool_result' || b.type === 'tool-result'));
+}
+
+function userMsgTextOf(msg) {
+  if (!msg || typeof msg !== 'object') return '';
+  if (typeof msg.content === 'string') return msg.content;
+  if (Array.isArray(msg.content)) {
+    const parts = [];
+    for (const b of msg.content) {
+      if (typeof b === 'string') { parts.push(b); continue; }
+      if (!b || typeof b !== 'object') continue;
+      if (b.type === 'tool_result' || b.type === 'tool-result') continue;
+      if (typeof b.text === 'string') parts.push(b.text);
+      else if (typeof b.content === 'string') parts.push(b.content);
+    }
+    return parts.join('\n');
+  }
+  return '';
+}
+
+/** 从 llm/stream 的 messages 提取末条真实 user 消息指纹(跳过纯 tool_result 包装) */
+export function extractLastUserFp(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return '';
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (!m || m.role !== 'user') continue;
+    if (isToolResultOnlyUserMsg(m)) continue;
+    const text = userMsgTextOf(m).trim();
+    if (!text) continue;
+    const h = createHash('sha256').update(text).digest('hex').slice(0, 16);
+    return `${i}:${text.length}:${h}`;
+  }
+  return '';
+}
+
+/** 记录真实用户消息到达:指纹变化(或无指纹显式递增)时推进 userTurnSeq,自动解除上回合被拦锁 */
+export function noteUserTurn(sessionId, fp = '') {
+  const st = getTurnAuth(sessionId);
+  const cleanFp = String(fp || '').trim();
+  if (!cleanFp) {
+    st.userTurnSeq += 1;
+    st.userFp = 'manual:' + st.userTurnSeq;
+    return { advanced: true, userTurnSeq: st.userTurnSeq, userFp: st.userFp };
+  }
+  if (cleanFp !== st.userFp) {
+    st.userTurnSeq += 1;
+    st.userFp = cleanFp;
+    return { advanced: true, userTurnSeq: st.userTurnSeq, userFp: st.userFp };
+  }
+  return { advanced: false, userTurnSeq: st.userTurnSeq, userFp: st.userFp };
+}
+
+/** 标记本回合发生过 spawn_teammate 闸拦:在下一条真实用户消息到来前锁死 maid_mode 自助授权 */
+export function markSpawnBlocked(sessionId) {
+  const st = getTurnAuth(sessionId);
+  st.blockedAtSeq = st.userTurnSeq;
+  st.blockedAtTs = Date.now();
+  return { blockedAtSeq: st.blockedAtSeq, userTurnSeq: st.userTurnSeq };
+}
+
+/** 判定本会话当前是否处于「spawn 被拦后同回合禁止 maid_mode 自助授权」状态 */
+export function isSelfGrantLocked(sessionId) {
+  const st = TURN_AUTH.get(normSid(sessionId));
+  if (!st || st.blockedAtSeq === null) return { locked: false, reason: '' };
+  if (st.userTurnSeq <= st.blockedAtSeq) {
+    return {
+      locked: true,
+      reason: '本回合已有 spawn_teammate 被闸拦下且期间无大人新消息',
+      blockedAtSeq: st.blockedAtSeq,
+      userTurnSeq: st.userTurnSeq,
+    };
+  }
+  return { locked: false, reason: '' };
+}
+
+/** 重置轮次授权态(单测与会话清理用) */
+export function resetTurnAuth(sessionId = null) {
+  if (sessionId == null) TURN_AUTH.clear();
+  else TURN_AUTH.delete(normSid(sessionId));
+}
+
+/** P0 越权物理硬闸判定(单一真源,供 lib/index.js 与离线自检共用) */
+export function checkMaidModeGate({ curMode, want, hasStandbyArg, standby, sessionId }) {
+  const normWant = String(want || '').trim().toLowerCase();
+  const isPrivilegedGrant = (normWant && normWant !== 'solo') || (Boolean(hasStandbyArg) && standby === false);
+  if (isPrivilegedGrant) {
+    const lock = isSelfGrantLocked(sessionId);
+    if (lock.locked) {
+      return {
+        ok: false,
+        code: 'spawn-blocked-same-turn',
+        note: '[越权硬闸] ' + lock.reason + ',禁止同回合自助开团、补票或解锁写盘;请先向大人汇报并等待新指令',
+      };
+    }
+  }
+  if (String(curMode || 'solo') === 'solo' && normWant && normWant !== 'solo' && Boolean(hasStandbyArg) && standby === false) {
+    return {
+      ok: false,
+      code: 'solo-to-team-standby-false',
+      note: '[越权硬闸] 首次从 solo 切入 ' + normWant + ' 禁止同次传 standby=false;必须先以 standby=true(只读待命) 进团,等大人下开工令后再单独调 maid_mode({ standby: false }) 解锁',
+    };
+  }
+  return { ok: true, code: '', note: '' };
 }

@@ -113,7 +113,7 @@ export function check(exec) {
   return {
     source: NAME,
     detail: 'BLOCK wait ' + hit.reason + ' :: ' + hit.sample,
-    message: '[长等待闸]拦下:' + hit.reason + '。改后台作业:起作业后立即返回,每次只取结果,进度落文件;确需同步等就加BLOCKING_OK=1',
+    message: '[长等待闸]拦下:' + hit.reason + ';长任务改走ops_run_background后台跑,起作业后立即返回,禁止拆成多段sleep或循环等待;确需同步等就加BLOCKING_OK=1',
   };
 }
 

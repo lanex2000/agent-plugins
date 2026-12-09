@@ -8,6 +8,7 @@
  * 2026-12-02(Gemini 4 Neon): 依实测反馈修四边角(空串/null纯思考补占位、锚点防宿主前裁错位、数组tool_result保块结构、首条user被裁不断链)
  * 2026-12-03(Gemini 4 Neon): 修空数组/纯空白text纯思考补占位、AI SDK非text对象型output保对象形态、配置Number.isFinite校验、热区首条tool配对assistant保护与跨回合清思考记账
  * 2026-12-07(Gemini 4 Neon): dedupeMessages改为正序保留首次出现防打穿KV Prefix Cache;sessionStates记lastStrippedUserIdx防同回合重复记账与写jsonl
+ * 2026-12-09(Gemini 4 Neon): stepToolTurns温和调至120,并在水位线推进时折叠热区外assistant中超长run_code的code入参(>1200字)保留description
  * ⚠ 踩过:见文内带 ⚠ 的段落(逐条都在注释里)
  *
  * 依赖:../stream-hook.js(只此一份)
@@ -28,7 +29,8 @@ export const NAME = 'ctx-dedupe-dsh'
 
 const DEFAULT_COMPACT = Object.freeze({
   hotToolTurns: 24,
-  stepToolTurns: 180,
+  stepToolTurns: 120,
+  runCodeFoldMinChars: 1200,
   minWatermarkStep: 120,
   watermarkChars: 1_800_000,
   foldMinChars: 1_200,
@@ -474,6 +476,67 @@ function pairedAssistantIndex(messages, toolIdx) {
   return toolIdx
 }
 
+
+// 2026-12-09(Gemini 4 Neon): 折叠热区外 assistant 中超长 run_code 的 code 入参,保留 description 与 tool_use 配对结构
+function foldRunCodeArgs(msg, minChars = 1200) {
+  if (!msg || msg.role !== 'assistant') return { changed: false, savedChars: 0, msg }
+  let changed = false
+  let savedChars = 0
+  let next = msg
+
+  const foldArgObj = (obj) => {
+    if (!obj || typeof obj !== 'object' || typeof obj.code !== 'string') return null
+    if (obj.code.length <= minChars || obj.code.startsWith('/* [ctx-compact已折旧|run_code|')) return null
+    const desc = String(obj.description || '').replace(/\s+/g, ' ').slice(0, 80)
+    const ph = '/* [ctx-compact已折旧|run_code|原' + obj.code.length + '字]' + (desc ? ' ' + desc : '') + ' */'
+    const saved = Math.max(0, obj.code.length - ph.length)
+    return { nextObj: { ...obj, code: ph }, saved }
+  }
+
+  if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+    const nextCalls = msg.tool_calls.map((tc) => {
+      const fnName = String(tc?.function?.name || tc?.name || '')
+      if (fnName !== 'run_code') return tc
+      const rawArgs = tc?.function?.arguments
+      if (typeof rawArgs === 'string' && rawArgs.length > minChars) {
+        try {
+          const parsed = JSON.parse(rawArgs)
+          const r = foldArgObj(parsed)
+          if (r) {
+            changed = true
+            savedChars += r.saved
+            return { ...tc, function: { ...tc.function, arguments: JSON.stringify(r.nextObj) } }
+          }
+        } catch { /* 可吞:非合法JSON参数原样保留 */ }
+      }
+      return tc
+    })
+    if (changed) next = { ...next, tool_calls: nextCalls }
+  }
+
+  if (Array.isArray(next.content)) {
+    let blockChanged = false
+    const nextContent = next.content.map((b) => {
+      if (!b || typeof b !== 'object') return b
+      if ((b.type === 'tool-call' || b.type === 'tool_use') && (b.toolName === 'run_code' || b.name === 'run_code')) {
+        const key = 'input' in b ? 'input' : ('args' in b ? 'args' : null)
+        if (!key) return b
+        const r = foldArgObj(b[key])
+        if (r) {
+          blockChanged = true
+          changed = true
+          savedChars += r.saved
+          return { ...b, [key]: r.nextObj }
+        }
+      }
+      return b
+    })
+    if (blockChanged) next = { ...next, content: nextContent }
+  }
+
+  return { changed, savedChars, msg: changed ? next : msg }
+}
+
 export function compactHistory(messages, state = { foldedBefore: 0, foldedAnchor: '', epochs: 0 }, cfg = {}) {
   const stats = {
     thinkingStripped: 0,
@@ -542,15 +605,32 @@ export function compactHistory(messages, state = { foldedBefore: 0, foldedAnchor
   const out = new Array(messages.length)
   let changed = false
 
+  const runCodeMinChars = cfgNum(cfg.runCodeFoldMinChars, DEFAULT_COMPACT.runCodeFoldMinChars, 200)
   for (let i = 0; i < messages.length; i += 1) {
-    const m = messages[i]
-    if (i < thinkCut && m?.role === 'assistant') {
-      const r = stripThinkingFromAssistant(m)
-      if (r.changed) {
+    let m = messages[i]
+    if (m?.role === 'assistant' && (i < thinkCut || i < cut)) {
+      let localChanged = false
+      if (i < thinkCut) {
+        const r = stripThinkingFromAssistant(m)
+        if (r.changed) {
+          localChanged = true
+          stats.thinkingStripped += 1
+          stats.savedChars += r.savedChars
+          m = r.msg
+        }
+      }
+      if (i < cut) {
+        const rf = foldRunCodeArgs(m, runCodeMinChars)
+        if (rf.changed) {
+          localChanged = true
+          stats.toolsFolded += 1
+          stats.savedChars += rf.savedChars
+          m = rf.msg
+        }
+      }
+      if (localChanged) {
         changed = true
-        stats.thinkingStripped += 1
-        stats.savedChars += r.savedChars
-        out[i] = r.msg
+        out[i] = m
         continue
       }
     }

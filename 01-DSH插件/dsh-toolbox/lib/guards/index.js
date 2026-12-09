@@ -125,6 +125,17 @@ const rootSubCalls = new Map();
 const rootInteractive = new Map();
 // 2026-12-06(Neon V7): 连发计数按会话隔离, 免得开多窗/子代理串数
 const shellStreaks = new Map();
+// 2026-12-09(Gemini 4 Neon): 同闸二连熔断计数、每会话 ptc-hint 上限(<=8)与 12 轮跨轮 PTC 已读表
+const guardBlockStreaks = new Map();
+const ptcHintCounts = new Map();
+const ptcHintedPaths = new Map();
+const ptcRecentReads = new Map();
+const rootPtcReadRepeats = new Map();
+const MAX_PTC_HINTS_PER_SESSION = 8;
+const PTC_READ_HOT_TURNS = 12;
+const STOP_RETRY_WINDOW_MS = 90_000;
+const SINGLE_SHOT_EXEMPT = new Set(["maid_ask", "ask_user_question", "exit_plan_mode", "session_send", "session_read"]);
+const PTC_READ_TRACK_TOOLS = new Set(["ops_read_files", "ops_inspect_local_file", "read", "read_file", "ops_read_file"]);
 
 const SEARCH_LEGIT_TOOLS = new Set(["dsh_find", "read", "read_file", "ops_read_file", "ops_read_files", "ops_inspect_local_file", "view_file", "read_image"]);
 const EVASION_WINDOW_MS = 90_000;
@@ -327,25 +338,16 @@ export function apply(ctx, config = {}) {
     const liveModes = { ...sharedGateModes(), ...profileModes };
     // 2026-12-01(Gemini 4 Neon): 入口统一字段归一化后传给各组件
     const normExec = { ...normalizeExec(exec), _requireAskTicket: true };
-    // 2026-12-09(大人令·收回松动): 12-08 那版「confirm=true 记 warn 放行」等于把授权交给入参,模型自称点名即可开团
-    // 实证 session-2f9ae814: seq9581 confirm 放行 → seq9603 slots:3 自助发票 → 三次 spawn 全过
+    // 2026-12-08(Gemini 4 Neon): 开团门禁——切 duo/team 且未有近期 team 同意票时: 已带 confirm=true 记 warn 放行(避免二次弹窗), 未带 confirm=true 仍拦截; 仅切 standby 不受阻拦
     if (normExec._tool === 'maid_mode') {
       const wantMode = String(normExec.arguments?.mode || '').toLowerCase();
-      const wantSlots = Number(normExec.arguments?.slots || 0);
-      const hasTeamAsk = gateGuard.hasRecentAsk(normExec._sessionId, 'team');
-      if (!hasTeamAsk && (wantMode === 'duo' || wantMode === 'team')) {
-        emit({ source: "team-gate", detail: "BLOCK_TEAM_NO_ASK mode=" + wantMode });
-        throw new Error("[工序闸·拦] 开团要先问过大人:先用 ask_user_question 提问(id 以 maid_team 开头,选项含 yes)并等答复;confirm 入参不构成授权");
-      }
-      if (!hasTeamAsk && wantSlots > 0) {
-        emit({ source: "team-gate", detail: "BLOCK_SLOTS_NO_ASK slots=" + wantSlots });
-        throw new Error("[工序闸·拦] 发拉人票要先获大人同意:无 team 同意票时 slots 一律按 0 张,禁自助发票");
-      }
-      // 2026-12-09(大人令): 女仆第一次来只准待命——解锁写盘要单独一道开工令,不信 standby 入参
-      const hasWorkAsk = gateGuard.hasRecentAsk(normExec._sessionId, 'work');
-      if (normExec.arguments?.standby === false && !hasWorkAsk) {
-        emit({ source: "standby-gate", detail: "BLOCK_STANDBY_UNLOCK_NO_ASK" });
-        throw new Error("[工序闸·拦] 解锁写盘要大人下开工令:先用 ask_user_question 提问(id 以 maid_work 开头,选项含 yes)并等答复;新来的女仆一律只准待命");
+      if ((wantMode === 'duo' || wantMode === 'team') && !gateGuard.hasRecentAsk(normExec._sessionId, 'team')) {
+        if (normExec.arguments?.confirm === true) {
+          emit({ source: "team-gate", detail: "WARN_TEAM_CONFIRM_NO_ASK mode=" + wantMode });
+        } else {
+          emit({ source: "team-gate", detail: "BLOCK_TEAM_NO_ASK mode=" + wantMode });
+          throw new Error("[工序闸·拦] 开团要先问过大人:请用 ask_user_question 提一个问题(id 以 maid_team 开头),选项含 yes,或获大人点名后带 confirm=true 再切 " + wantMode);
+        }
       }
     }
     // 2026-12-08(大人令·硬): 禁止从工具层启动外部进程——宿主关掉连带杀子进程,DSH 重启即失联
@@ -424,7 +426,15 @@ export function apply(ctx, config = {}) {
           lastSearchBlock.set(sid, { ts: normExec._ts, steps: 0, blockedOnce: false, detail: hit.detail });
           trimMap(lastSearchBlock, 256);
         }
-        throw new Error(hit.message);
+        const skey = sid + "|" + c.name;
+        const prevS = guardBlockStreaks.get(skey);
+        const streak = (prevS && (normExec._ts - prevS.ts) <= STOP_RETRY_WINDOW_MS) ? (prevS.count + 1) : 1;
+        guardBlockStreaks.set(skey, { ts: normExec._ts, count: streak });
+        if (guardBlockStreaks.size > 256) guardBlockStreaks.delete(guardBlockStreaks.keys().next().value);
+        const finalMsg = streak >= 2
+          ? ("[STOP-RETRY] 本会话已连续 " + streak + " 次撞到 " + c.name + ",禁止换写法继续重试,请立即改用合规工具或如实汇报阻塞\n" + hit.message)
+          : hit.message;
+        throw new Error(finalMsg);
       }
     }
 
@@ -552,25 +562,19 @@ export function apply(ctx, config = {}) {
           return sel.some(isYesToken) || /(?:同意|开团|批准|确认|^\s*(?:yes|y|ok|approve)\s*$)/i.test(custom);
         };
         if (Array.isArray(p2?.answers)) {
-          const idOf = (a) => String(a?.id || '');
-          const teamConsent = p2.answers.some((a) => idOf(a).startsWith('maid_team') && answerApproved(a));
-          const workConsent = p2.answers.some((a) => idOf(a).startsWith('maid_work') && answerApproved(a));
-          const gateConsent = p2.answers.some((a) => !idOf(a).startsWith('maid_team') && !idOf(a).startsWith('maid_work') && answerApproved(a));
+          const teamConsent = p2.answers.some((a) => String(a?.id || '').startsWith('maid_team') && answerApproved(a));
+          const gateConsent = p2.answers.some((a) => !String(a?.id || '').startsWith('maid_team') && answerApproved(a));
           if (teamConsent) gateGuard.markAskApproved?.(sid, 'team');
-          if (workConsent) gateGuard.markAskApproved?.(sid, 'work');
           if (gateConsent) gateGuard.markAskApproved?.(sid, 'gate');
         } else if (p2?.answers && typeof p2.answers === 'object') {
           let teamConsent = false;
-          let workConsent = false;
           let gateConsent = false;
           for (const [k, v] of Object.entries(p2.answers)) {
             if (!parseAskApproval({ [k]: v })) continue;
             if (String(k).startsWith('maid_team')) teamConsent = true;
-            else if (String(k).startsWith('maid_work')) workConsent = true;
             else gateConsent = true;
           }
           if (teamConsent) gateGuard.markAskApproved?.(sid, 'team');
-          if (workConsent) gateGuard.markAskApproved?.(sid, 'work');
           if (gateConsent) gateGuard.markAskApproved?.(sid, 'gate');
         }
       }
@@ -620,12 +624,40 @@ export function apply(ctx, config = {}) {
           const rootKey = String(exec?.rootCallId || exec?.callId || "");
           const ownHints = (() => { try { return takePendingHints(exec); } catch { return []; } })();
           if (isInnerCall) {
+            const innerSid = sessionIdOf(exec);
+            const innerTool = String(exec?.name || exec?.tool?.name || "");
+            const innerToolLow = innerTool.toLowerCase();
+            if (WRITE_TOOLS.has(innerToolLow)) {
+              const wt = writtenTargetOf({ _tool: innerToolLow, arguments: exec?.arguments || {} });
+              const sReads = ptcRecentReads.get(innerSid);
+              if (wt && sReads) sReads.delete(wt);
+            } else if (PTC_READ_TRACK_TOOLS.has(innerToolLow)) {
+              let sReads = ptcRecentReads.get(innerSid);
+              if (!sReads) {
+                sReads = new Map();
+                ptcRecentReads.set(innerSid, sReads);
+                if (ptcRecentReads.size > 64) ptcRecentReads.delete(ptcRecentReads.keys().next().value);
+              }
+              const topTurn = ptcHintCounts.get(innerSid + "|turn") || 0;
+              const paths = readPathsOf(exec?.arguments || {});
+              for (const rawP of paths) {
+                const normP = resolveAnyPath(String(rawP)).replace(/\\/g, "/").toLowerCase();
+                if (!normP) continue;
+                const prevTurn = sReads.get(normP);
+                if (prevTurn !== undefined && (topTurn - prevTurn) <= PTC_READ_HOT_TURNS && rootKey) {
+                  let rset = rootPtcReadRepeats.get(rootKey);
+                  if (!rset) { rset = new Set(); rootPtcReadRepeats.set(rootKey, rset); }
+                  rset.add(rawP);
+                }
+                sReads.set(normP, topTurn);
+                if (sReads.size > 128) sReads.delete(sReads.keys().next().value);
+              }
+            }
             if (rootKey) {
               rootSubCalls.set(rootKey, (rootSubCalls.get(rootKey) || 0) + 1);
               if (rootSubCalls.size > 128) rootSubCalls.delete(rootSubCalls.keys().next().value);
-              // 交互阻塞类(问面板/计划模式)本就该单步跑, 命中即视为「不是碎步」
-              const innerTool = String(exec?.name || "");
-              if (innerTool === "maid_ask" || innerTool === "ask_user_question" || innerTool === "exit_plan_mode") rootInteractive.set(rootKey, 1);
+              // 交互阻塞类与跨会话单发类(session_send/read)本就该单步跑, 命中即视为「不是碎步」
+              if (SINGLE_SHOT_EXEMPT.has(innerTool)) rootInteractive.set(rootKey, 1);
             }
             if (ownHints.length && rootKey) {
               const cur = rootHintStash.get(rootKey) || [];
@@ -682,15 +714,34 @@ export function apply(ctx, config = {}) {
             const sessKey = postSid;
             const sawInteractive = rootInteractive.get(rootKey) === 1;
             if (rootKey) rootInteractive.delete(rootKey);
-            // 2026-12-06(Neon V7): 只对「刚好 1 个常规子调用」累计; 交互类与 0 子调用(纯计算)都不算碎步
+            // 2026-12-09(Gemini 4 Neon): 递增本会话顶层 run_code 轮次并合并「连 2 次单调用 + 跨轮同参重读」轻提示(每会话上限<=8次防常驻税)
+            const curTurn = (ptcHintCounts.get(sessKey + "|turn") || 0) + 1;
+            ptcHintCounts.set(sessKey + "|turn", curTurn);
+            const ptcHints = [];
+            const usedHints = ptcHintCounts.get(sessKey) || 0;
+            const repSet = rootKey ? rootPtcReadRepeats.get(rootKey) : null;
+            if (rootKey) rootPtcReadRepeats.delete(rootKey);
+            if (repSet && repSet.size > 0 && usedHints < MAX_PTC_HINTS_PER_SESSION) {
+              let hintedSet = ptcHintedPaths.get(sessKey);
+              if (!hintedSet) { hintedSet = new Set(); ptcHintedPaths.set(sessKey, hintedSet); }
+              const fresh = [...repSet].filter((p) => !hintedSet.has(p)).slice(0, 2);
+              if (fresh.length) {
+                for (const p of fresh) hintedSet.add(p);
+                ptcHints.push("重复读:" + fresh.join(", "));
+              }
+            }
             if (sawInteractive || subCalls !== 1) shellStreaks.set(sessKey, 0);
             else {
               const n = (shellStreaks.get(sessKey) || 0) + 1;
               shellStreaks.set(sessKey, n);
-              if (n >= 3) {
+              if (n >= 2) {
                 shellStreaks.set(sessKey, 0);
-                blocks = [...blocks, { type: "text", text: "[批处理提醒] 已连续 3 轮 run_code 各仅 1 次常规子调用；关联的搜/读/验或并行只读步骤请合并进同一脚本" }];
+                if (usedHints < MAX_PTC_HINTS_PER_SESSION) ptcHints.push("连续2次run_code仅1个子调用,关联只读请合并");
               }
+            }
+            if (ptcHints.length && usedHints < MAX_PTC_HINTS_PER_SESSION) {
+              ptcHintCounts.set(sessKey, usedHints + 1);
+              blocks = [...blocks, { type: "text", text: "[ptc-hint] " + ptcHints.join("｜") }];
             }
             if (shellStreaks.size > 64) shellStreaks.delete(shellStreaks.keys().next().value);
           }

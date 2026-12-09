@@ -8,6 +8,7 @@
  * 2026-12-02(Gemini 4 Neon): 接入spawn_teammate一次性拉人票运行期硬扣减;vNext第2剪彻底移除P6旧台账、P12与gitGate死分支,死守P1/P2/F3/A1改件台账与脱敏日志
  * 2026-12-02(Gemini 4 Neon): 抽safeRun/safeNote/safeCallLog消除旁路重复try,修复改件留痕catch里漏包try的RECORDER.note(判据:node --check)
  * 2026-12-08(Gemini 4 Neon): 接入待命只读锁(standby=true硬拦子格写盘/改码/git写操作/run_code写盘);writeGate缺省兜底改为warn防误杀PTC内层写盘
+ * 2026-12-09(Gemini 4 Neon): spawn_teammate 被拦时调用 division.markSpawnBlocked(sid) 锁定同回合 maid_mode 自助授权
  * ⚠ 踩过:钩子里的日志/审计失败可以吞，但不许反过来拦活；只有「工序闸·拦」向外抛
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -196,6 +197,7 @@ export function mountCallGate(ctx, config, deps) {
           const ticketRes = spawnGate.reserve(tn);
           if (ticketRes && ticketRes.ok === false) {
             const why = String(ticketRes.why || '一次性拉人票已耗尽(剩余0张)，禁止继续拉新女仆');
+            safeRun(() => division.markSpawnBlocked(exec?.agent?.session?.id ?? exec?.session?.id ?? exec?.sessionId ?? spawnGate?.sessionId ?? 'global'));
             safeNote(`工序闸｜block｜spawn-ticket｜${why}`);
             safeCallLog(tn, '拦下', 'spawn-ticket ' + summarizeArgs(args));
             throw new Error('[工序闸·拦] ' + why);

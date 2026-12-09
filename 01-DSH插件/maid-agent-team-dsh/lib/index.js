@@ -11,6 +11,7 @@
  * 2026-12-02(Gemini 4 Neon): 接入一次性拉人票(maid_mode confirm=true发slots张票,wireDesktopStrips与call-gate双向守门,起满自动回摘)
  * 2026-12-07(Gemini 4 Neon): spawnGate.reserve 复核 <=6 硬上限并从 division.json 回填 usedSlugs
  * 2026-12-08(Gemini 4 Neon): maid_mode 接入 standby 待命只读锁与无损解锁;同步修正 session-bridge 注释与注册日志
+ * 2026-12-09(Gemini 4 Neon): P0 越权物理硬闸——挂 llm/stream 记用户消息指纹,硬拒 solo->duo/team 同次 standby=false 与 spawn 被拦同回合自助补票解锁
  * 工具面数量不在此写死，以check-surface的输出为准(2026-11-26 D-2)。
  * ⚠ 踩过:v0.3.0→0.3.1 不写ctx属性(曾致装配中止、legacy四工具未注册 ⇒ maid_report报unknown tool)；
  * 日志不许先于事实说「已注册」，否则注册抛错时会谎报
@@ -233,6 +234,19 @@ export async function apply(ctx, config = {}) {
       return out;
     });
     if (typeof ctx.effect === 'function' && typeof offMode === 'function') ctx.effect(() => offMode);
+    // 2026-12-09(Gemini 4 Neon): 只读透传观察 llm/stream 末条真实 user 消息指纹,不改 options 与 chunk,用于 P0 防同回合自助补票
+    const offTurnAuth = ctx.on('llm/stream', (options, next) => {
+      try {
+        const msgs = options && Array.isArray(options.messages) ? options.messages : null;
+        if (msgs && msgs.length > 0) {
+          const sid = String(options?.sessionId || options?.session?.id || spawnGate.sessionId || 'global');
+          const fp = division.extractLastUserFp(msgs);
+          if (fp) division.noteUserTurn(sid, fp);
+        }
+      } catch { /* 可吞:用户轮次指纹记录失败不拦流 */ }
+      return typeof next === 'function' ? next() : undefined;
+    });
+    if (typeof ctx.effect === 'function' && typeof offTurnAuth === 'function') ctx.effect(() => offTurnAuth);
   }
 
  // 名册:写 <DATA_ROOT>/state/members.json，供人数闸与复用判定读取
@@ -291,7 +305,7 @@ export async function apply(ctx, config = {}) {
     if (typeof ctx.tools?.register === 'function') {
       ctx.tools.register(defineTool({
         name: 'maid_mode',
-        description: '桌面端分工模式:读或切 solo(单格,默认)/duo(长1+助理1+女仆1)/team(长1+助理1+女仆4,全体<=6);切入 duo/team 默认开启待命只读锁(standby=true,物理禁子格写盘改码,仅做纸面分工),大人下开工令后调 maid_mode({ standby: false }) 或 maid_mode({ mode: "team", standby: false, confirm: true }) 解锁写盘(不消耗额外拉人票也不清空已占名册);不传 mode 与 standby 时只读;返回 ok/mode/standby/updatedAt/reason/spawnTickets/note',
+        description: '桌面端分工模式:读或切 solo(单格,默认)/duo(长1+助理1+女仆1)/team(长1+助理1+女仆4,全体<=6);切入 duo/team 默认开启待命只读锁(standby=true,物理禁子格写盘改码,仅做纸面分工),首次进团强制 standby=true(硬拒同次传 standby=false),大人下开工令后再单独调 maid_mode({ standby: false }) 解锁写盘(不消耗额外拉人票也不清空已占名册);不传 mode 与 standby 时只读;返回 ok/mode/standby/updatedAt/reason/spawnTickets/note',
         parameters: {
           mode: { type: 'string', description: 'solo / duo / team;不传且不传 standby=只读;切换后动态刷新生效' },
           standby: { type: 'boolean', description: '待命只读锁开关:切入 duo/team 默认 true(只读待命);大人下开工令后传 false 解锁子格写盘(不消耗拉人票也不清空 usedSlugs),solo 恒为 false' },
@@ -315,9 +329,32 @@ export async function apply(ctx, config = {}) {
           },
           render: (_args, value) => [{ type: 'text', text: 'maid_mode｜现行 ' + value.mode + '｜待命锁 ' + (value.standby ? '开(只读)' : '关(可写)') + '｜拉人票 ' + value.spawnTickets + '｜' + value.note }],
         },
-        execute(args) {
+        execute(args, context) {
           const want = String(args.mode || '').trim().toLowerCase();
           const hasStandbyArg = typeof args.standby === 'boolean';
+          const sid = String(context?.agent?.session?.id || context?.session?.id || context?.sessionId || spawnGate.sessionId || 'global');
+          // 2026-12-09(Gemini 4 Neon): P0 越权硬闸(单一真源 division.checkMaidModeGate)——统一拦 spawn 被拦同回合自助授权与 solo->duo/team 同次 standby=false
+          const preCur = division.readMode(DATA_ROOT);
+          const gateCheck = division.checkMaidModeGate({
+            curMode: preCur.mode,
+            want,
+            hasStandbyArg,
+            standby: args.standby,
+            sessionId: sid,
+          });
+          if (!gateCheck.ok) {
+            const tk = division.readSpawnTickets(DATA_ROOT, sid);
+            try { LOGGER.warn('maid_mode blocked ' + gateCheck.code + ' sid=' + sid + ' want=' + (want || '-') + ' standby=' + String(args.standby)); } catch { /* 可吞:日志失败不影响拦截 */ }
+            return Promise.resolve({
+              ok: false,
+              mode: preCur.mode,
+              standby: preCur.standby,
+              updatedAt: preCur.updatedAt || '',
+              reason: '',
+              spawnTickets: tk.remaining,
+              note: gateCheck.note,
+            });
+          }
           if (!want) {
             // 2026-12-08(Gemini 4 Neon): 仅传 standby 时无损切换待命只读锁,不动拉人票也不清空 usedSlugs
             if (hasStandbyArg) {
@@ -370,7 +407,8 @@ export async function apply(ctx, config = {}) {
               });
             }
             // 2026-11-29:工具面自己切的记by=model，注入段会标注「非大人点名」；日志同时留一行
-            const st = division.writeMode(DATA_ROOT, want, args.reason || '', 'model', [], hasStandbyArg ? args.standby : undefined);
+            const nextStandby = want === 'solo' ? false : (cur.mode === 'solo' ? true : (hasStandbyArg ? args.standby : undefined));
+            const st = division.writeMode(DATA_ROOT, want, args.reason || '', 'model', [], nextStandby);
             const wantSlots = want === 'solo'
               ? 0
               : (args.slots != null ? args.slots : (division.DEFAULT_SLOTS[want] ?? 0));
