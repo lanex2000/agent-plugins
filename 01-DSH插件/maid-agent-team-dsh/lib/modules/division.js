@@ -440,7 +440,7 @@ function getTurnAuth(sessionId) {
   const sid = normSid(sessionId);
   let st = TURN_AUTH.get(sid);
   if (!st) {
-    st = { userTurnSeq: 0, userFp: '', blockedAtSeq: null, blockedAtTs: 0 };
+    st = { userTurnSeq: 0, userFp: '', blockedAtSeq: null, blockedAtTs: 0, grant: false };
     TURN_AUTH.set(sid, st);
     if (TURN_AUTH.size > MAX_TURN_AUTH_SESSIONS) {
       const oldest = TURN_AUTH.keys().next().value;
@@ -492,19 +492,48 @@ export function extractLastUserFp(messages) {
   return '';
 }
 
+/** 判定一条用户原话是否构成「可以叫女仆」的授权(大人惯用极短语:叫呗 / 点名 / 派 / 开票 / 开工) */
+export function isSpawnGrantText(text) {
+  const s = String(text || '');
+  if (!s) return false;
+  if (/叫(?!什么)/.test(s)) return true;
+  return /点名|开.{0,2}票|派格|派个|派下去|子代理|分工|开团|加一格|多叫|开工|上工|上工令|解锁写盘/.test(s);
+}
+
+/** 取 llm/stream 里末条真实用户消息的原文(供授权词判定) */
+export function extractLastUserText(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return '';
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (!m || m.role !== 'user') continue;
+    if (isToolResultOnlyUserMsg(m)) continue;
+    const text = userMsgTextOf(m).trim();
+    if (text) return text;
+  }
+  return '';
+}
+
+/** 本回合大人原话是否含授权词 */
+export function isUserGranted(sessionId) {
+  const st2 = TURN_AUTH.get(normSid(sessionId));
+  return Boolean(st2 && st2.grant);
+}
+
 /** 记录真实用户消息到达:指纹变化(或无指纹显式递增)时推进 userTurnSeq,自动解除上回合被拦锁 */
-export function noteUserTurn(sessionId, fp = '') {
+export function noteUserTurn(sessionId, fp = '', text = '') {
   const st = getTurnAuth(sessionId);
   const cleanFp = String(fp || '').trim();
   if (!cleanFp) {
     st.userTurnSeq += 1;
     st.userFp = 'manual:' + st.userTurnSeq;
-    return { advanced: true, userTurnSeq: st.userTurnSeq, userFp: st.userFp };
+    st.grant = isSpawnGrantText(text);
+    return { advanced: true, userTurnSeq: st.userTurnSeq, userFp: st.userFp, grant: st.grant };
   }
   if (cleanFp !== st.userFp) {
     st.userTurnSeq += 1;
     st.userFp = cleanFp;
-    return { advanced: true, userTurnSeq: st.userTurnSeq, userFp: st.userFp };
+    st.grant = isSpawnGrantText(text);
+    return { advanced: true, userTurnSeq: st.userTurnSeq, userFp: st.userFp, grant: st.grant };
   }
   return { advanced: false, userTurnSeq: st.userTurnSeq, userFp: st.userFp };
 }
@@ -557,6 +586,13 @@ export function checkMaidModeGate({ curMode, want, hasStandbyArg, standby, sessi
       ok: false,
       code: 'solo-to-team-standby-false',
       note: '[越权硬闸] 首次从 solo 切入 ' + normWant + ' 禁止同次传 standby=false;必须先以 standby=true(只读待命) 进团,等大人下开工令后再单独调 maid_mode({ standby: false }) 解锁',
+    };
+  }
+  if (isPrivilegedGrant && !isUserGranted(sessionId)) {
+    return {
+      ok: false,
+      code: 'no-user-grant',
+      note: '[越权硬闸] 本回合大人原话里没有「点名/叫/开票/开工」一类授权词,禁止自助开团、补票或解锁写盘;先把方案与读数报给大人,等他一句话',
     };
   }
   return { ok: true, code: '', note: '' };

@@ -60,14 +60,28 @@ try {
 
   // 用例 1: 真实用户消息到来 -> 首次从 solo 切 team 同次传 standby=false 必须硬拒
   division.resetTurnAuth();
-  const fp1 = division.extractLastUserFp([{ role: 'user', content: '看下这两个模块' }]);
+  const fp1 = division.extractLastUserFp([{ role: 'user', content: '就叫一格来干这活' }]);
   assert.ok(fp1, '应提取出首条用户消息指纹');
-  division.noteUserTurn(sid, fp1);
+  division.noteUserTurn(sid, fp1, '就叫一格来干这活');
 
   const g1 = division.checkMaidModeGate({ curMode: 'solo', want: 'team', hasStandbyArg: true, standby: false, sessionId: sid });
   assert.equal(g1.ok, false, 'solo->team 同次 standby=false 必须被拒');
   assert.equal(g1.code, 'solo-to-team-standby-false');
   assert.ok(g1.note.includes('[越权硬闸]'));
+
+  // 用例 1b: 大人原话里没有授权词 -> 任何特权 maid_mode(开团/补票/解锁)一律硬拒(堵「先补票再派格」的空子)
+  const sidNoGrant = sid + '-nogrant';
+  division.resetTurnAuth(sidNoGrant);
+  const fpNg = division.extractLastUserFp([{ role: 'user', content: '看下这两个模块' }]);
+  division.noteUserTurn(sidNoGrant, fpNg, '看下这两个模块');
+  const g1b = division.checkMaidModeGate({ curMode: 'team', want: 'team', hasStandbyArg: false, standby: undefined, sessionId: sidNoGrant });
+  assert.equal(g1b.ok, false, '无授权词时禁止自助补票');
+  assert.equal(g1b.code, 'no-user-grant');
+  const g1c = division.checkMaidModeGate({ curMode: 'team', want: '', hasStandbyArg: true, standby: false, sessionId: sidNoGrant });
+  assert.equal(g1c.code, 'no-user-grant', '无授权词时禁止自助解锁写盘');
+  division.noteUserTurn(sidNoGrant, 'fp-2:4:x', '叫呗');
+  const g1d = division.checkMaidModeGate({ curMode: 'team', want: 'team', hasStandbyArg: false, standby: undefined, sessionId: sidNoGrant });
+  assert.equal(g1d.ok, true, '大人说「叫呗」后放行');
 
   // 用例 2: solo 正常切 team(不传 standby) -> 放行并强制落 standby=true
   const g2 = division.checkMaidModeGate({ curMode: 'solo', want: 'team', hasStandbyArg: false, standby: undefined, sessionId: sid });
@@ -101,7 +115,7 @@ try {
 
   // 用例 4: 纯 tool_result 包装的 user 消息 -> 指纹不变,不得解除同回合锁
   const fpToolOnly = division.extractLastUserFp([
-    { role: 'user', content: '看下这两个模块' },
+    { role: 'user', content: '就叫一格来干这活' },
     { role: 'assistant', content: '调用工具' },
     { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'blocked' }] },
   ]);
@@ -118,7 +132,7 @@ try {
     { role: 'user', content: '同意开团,开工' },
   ]);
   assert.notEqual(fp2, fp1, '新用户消息应生成新指纹');
-  const adv5 = division.noteUserTurn(sid, fp2);
+  const adv5 = division.noteUserTurn(sid, fp2, '同意开团,开工');
   assert.equal(adv5.advanced, true, '新用户消息应推进轮次');
 
   const g5a = division.checkMaidModeGate({ curMode: 'team', want: '', hasStandbyArg: true, standby: false, sessionId: sid });

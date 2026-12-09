@@ -241,7 +241,8 @@ export async function apply(ctx, config = {}) {
         if (msgs && msgs.length > 0) {
           const sid = String(options?.sessionId || options?.session?.id || spawnGate.sessionId || 'global');
           const fp = division.extractLastUserFp(msgs);
-          if (fp) division.noteUserTurn(sid, fp);
+          const utext = division.extractLastUserText(msgs);
+          if (fp) division.noteUserTurn(sid, fp, utext);
         }
       } catch { /* 可吞:用户轮次指纹记录失败不拦流 */ }
       return typeof next === 'function' ? next() : undefined;
