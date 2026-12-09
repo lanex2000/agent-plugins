@@ -23,7 +23,8 @@ if TICK_BASE_SECONDS % TICK_SECONDS:
 
 # 原 pulse_const.py:146-153 独占的 6 个运行期常量
 MODEL_TIMEOUT_S = 20       # seconds：模型 HTTP（DS 直连）单次超时
-BEAT_TIMEOUT_S = 30        # seconds：_beat 整拍上限（超时 WARN 后抛出）
+# 2026-12-07(Gemini 4 Neon): 放宽单拍超时上限至 70s，避免双模型+外发链路超时取消击穿发送记账
+BEAT_TIMEOUT_S = 70        # seconds：_beat 整拍上限（超时 WARN 后抛出）
 DAILY_SEND_CAP = 6         # 全天主动消息封顶 6 条
 DECIDE_GAP_S = 600         # 两次决策尝试的最小间隔(秒)
 SHAPE_SILENT_S = 3600      # 连拒三次静默(秒)

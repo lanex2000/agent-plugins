@@ -58,8 +58,22 @@ def emit(kind, payload, path):
     return out
 
 
+# 2026-12-07(Gemini 4 Neon): 缓存上次写入的 (path, mood, until)，未变化时跳过冗余 mood_state.json fsync
+_LAST_MOOD_KEY = None
+_LAST_MOOD_OUT = None
+
+
 def publish_mood(tier, hint="", until="", drives=None):
     """写心情快照并叫回调；返回写下的 payload（写失败抛给调用方，不吞）。"""
-    return emit("mood", {"tier": str(tier or ""), "hint": str(hint or ""),
-                         "until": str(until or ""), "drives": dict(drives or {})},
-                MOOD_STATE_PATH)
+    global _LAST_MOOD_KEY, _LAST_MOOD_OUT
+    t = str(tier or "")
+    u = str(until or "")
+    key = (MOOD_STATE_PATH, t, u)
+    if _LAST_MOOD_KEY == key and _LAST_MOOD_OUT is not None and os.path.exists(MOOD_STATE_PATH):
+        return dict(_LAST_MOOD_OUT)
+    out = emit("mood", {"tier": t, "hint": str(hint or ""),
+                        "until": u, "drives": dict(drives or {})},
+               MOOD_STATE_PATH)
+    _LAST_MOOD_KEY = key
+    _LAST_MOOD_OUT = dict(out)
+    return out

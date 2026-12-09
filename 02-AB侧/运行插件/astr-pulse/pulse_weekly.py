@@ -12,6 +12,7 @@
 # 不许做:不写归档库、不改 core、不发消息(发由上游做)
 import os
 import sqlite3
+import urllib.parse
 from datetime import timedelta
 
 from .abshared import archive_db_path as _ab_archive_db_path, now_bj
@@ -35,7 +36,11 @@ WEEKLY_MIN_LINES = 3
 
 def _conn_ro(path):
     """只读连接：core 随时在写这张库，读写模式会抢锁。"""
-    return sqlite3.connect("file:%s?mode=ro" % path.replace("\\", "/"), uri=True, timeout=1.0)
+    # 2026-12-07(Gemini 4 Neon): 只读 SQLite file: URI 路径转义
+    return sqlite3.connect(
+        "file:%s?mode=ro" % urllib.parse.quote(str(path).replace("\\", "/"), safe="/:"),
+        uri=True, timeout=1.0,
+    )
 
 
 def build_weekly(db_path=None, days=WEEKLY_DAYS, now=None, umo=""):

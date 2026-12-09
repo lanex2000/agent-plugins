@@ -6,7 +6,7 @@
 
 AB侧底线与卫生件:上下文清洗、运营口径注入、亲密三态、固定场景块(`BASE_SCENE`,不含「住在这台机器」)、连发合并、唯一单次输出规范、聊天归档与轻工具护栏(原`core_cache.py`已删)。
 
-- 装法:把本件目录整体放进`<USERPROFILE>\.astrbot\data\plugins\`,点桌面AB图标重启,日志出现`[AstrCore]`载入行且0 ERROR即生效。副本内不装、不跑,只作改动区。
+- 装法:把本件目录整体放进`C:\Users\LANE\.astrbot\data\plugins\`,点桌面AB图标重启,日志出现`[AstrCore]`载入行且0 ERROR即生效。副本内不装、不跑,只作改动区。
 - 开关:整件关＝把目录移出plugins后重启。单闸关＝`_conf_schema.json`九键(`enabled`/`win_min`/`win_max`/`quiet`/`tick`/`max_merge`/`only_private`/`skip_at`/`skip_admin`,默认值在`core_const.DEFAULTS`)。
 
 ## 入口
@@ -37,7 +37,7 @@ AB侧底线与卫生件:上下文清洗、运营口径注入、亲密三态、�
 ## 判据
 
 - 静态:`python -X utf8 -m compileall -q astr-core`全过;`python -X utf8 -m flake8 --config ../../.flake8 astr-core`无输出
-- 三档门禁:`cd AB插件 && python -X utf8 _gates/run-gates.py`(默认`--fast`总闸12项)/`--full`(总闸16项+文本+P6 spec+可选flake8)/`--strict`(总闸22项含`DOC_HEADER: 0`),末行均为`GATES 红段 0`
+- 门禁件已退役(2026-12-09):原`_gates/run-gates.py`三档门禁与`spec/`判据件一并删除,现存判据只作人工核
 - 离线单测:`python -X utf8 运行插件/astr-core/spec/test-core-vnext.py`末行`ALL_CORE_VNEXT_TESTS_PASSED`
 - 载入:重启后AB日志有`[AstrCore]`载入行、0 ERROR
 

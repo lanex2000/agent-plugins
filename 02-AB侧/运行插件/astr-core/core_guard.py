@@ -62,11 +62,13 @@ _SYS_BLOCK_LINE_RE = re.compile(
     r"【余韵】|【衔接】|【强制载入】|【本轮节奏避让】|【此刻状态】|【你还记得】)[^\n]*\n?"
 )
 _CODE_SAFE_SECRET_NAMES = frozenset(("进程号", "端口号", "进程号-中文语境"))
+# 2026-12-07(Gemini 4 Neon): 优先保护含中文/参数 URL，避免 ?/, 被改全角或前后空格粘连
+_URL_RE = re.compile(r"https?://[^\s<>\"'，。；：！？（）【】「」]+")
 
 
 def _with_fences_masked(text: str, fn):
-    """2026-12-02(Gemini 4 Neon): 统一围栏代码块拆装，保护 ```...``` 内部不被 fn 改写。"""
-    if not isinstance(text, str) or text.count("```") < 2 or text.count("```") % 2 != 0:
+    """2026-12-07(Gemini 4 Neon): 统一围栏代码块拆装，偶数个保护完整块，奇数个额外保护最后一个 ``` 到文末半截代码块。"""
+    if not isinstance(text, str) or "```" not in text:
         return fn(text)
     fences = []
 
@@ -75,6 +77,8 @@ def _with_fences_masked(text: str, fn):
         return "\x00FENCE%d\x00" % (len(fences) - 1)
 
     masked = re.sub(r"```[\s\S]*?```", _hold, text)
+    if "```" in masked:
+        masked = re.sub(r"```[\s\S]*$", _hold, masked)
     out = fn(masked)
     if isinstance(out, tuple):
         head, *rest = out
@@ -219,15 +223,21 @@ def _recent_sent_texts(event) -> list:
 
 
 def _protect(text: str):
-    """抽出受保护片段（围栏代码块、行内代码、路径、专有术语），返回 (占位后文本, 原表)。"""
+    """抽出受保护片段（行内代码、URL、路径、专有术语），返回 (占位后文本, 原表)。"""
     holds = []
 
     def _stash(m):
         holds.append(m.group(0))
         return f"@@C{len(holds) - 1}@@"
 
-    t = text.replace("@@C", "@@CC")
+    def _stash_url(m):
+        holds.append(m.group(0))
+        return f"@@U{len(holds) - 1}U@@"
+
+    t = text.replace("@@C", "@@CC").replace("@@U", "@@UU")
     t = re.sub(r"`[^`]*`", _stash, t)
+    # 2026-12-07(Gemini 4 Neon): _URL_RE 优先于 _PATH_RE，独立占位符防前后空格被删粘连
+    t = _URL_RE.sub(_stash_url, t)
     t = _PATH_RE.sub(_stash, t)
     for term in _TERMS_SORTED:
         if term in t:
@@ -238,11 +248,15 @@ def _protect(text: str):
 
 def _restore(text: str, holds) -> str:
     out = re.sub(
-        r"@@C(\d+)@@",
-        lambda m: holds[int(m.group(1))] if int(m.group(1)) < len(holds) else m.group(0),
+        r"@@(?:C(\d+)|U(\d+)U)@@",
+        lambda m: (
+            holds[int(m.group(1) or m.group(2))]
+            if int(m.group(1) or m.group(2)) < len(holds)
+            else m.group(0)
+        ),
         text,
     )
-    return out.replace("@@CC", "@@C")
+    return out.replace("@@UU", "@@U").replace("@@CC", "@@C")
 
 
 def _last_nonspace_idx(text: str, i: int) -> int:
@@ -356,6 +370,9 @@ def normalize(text: str, intimate: bool = False) -> tuple[str, list[str]]:
             hits.append("全角括号")
         body = body.replace("／", "/").replace("（", "(").replace("）", ")")
 
+        # 2026-12-07(Gemini 4 Neon): 先将 3 个及以上连续全角句号转为省略号 "…"，再清句末与句中句号
+        if re.search(r"。{3,}", body):
+            body = re.sub(r"。{3,}", "…", body)
         if re.search(r"。[ \t]*$", body, re.M):
             hits.append("句末句号")
         body = re.sub(r"。([ \t]*)$", r"\1", body, flags=re.M)
@@ -382,10 +399,11 @@ def normalize(text: str, intimate: bool = False) -> tuple[str, list[str]]:
                 hits.append("尾巴邀请问句")
                 body = cand
 
-        body = re.sub(r"([\u4e00-\u9fff，。、；：？！（）「」《》【】])[ \t]+", r"\1", body)
-        body = re.sub(r"[ \t]+([\u4e00-\u9fff，。、；：？！（）「」《》【】])", r"\1", body)
-        body = re.sub(r"[ \t]+(\([^()\n]*[\u4e00-\u9fff][^()\n]*\)|\[[^\[\]\n]*[\u4e00-\u9fff][^\[\]\n]*\])", r"\1", body)
-        body = re.sub(r"(\([^()\n]*[\u4e00-\u9fff][^()\n]*\)|\[[^\[\]\n]*[\u4e00-\u9fff][^\[\]\n]*\])[ \t]+", r"\1", body)
+        # 2026-12-07(Gemini 4 Neon): 保留 URL 占位符 @@U<n>U@@ 前后空格，防正文与链接粘连
+        body = re.sub(r"([\u4e00-\u9fff，。、；：？！（）「」《》【】])[ \t]+(?!@@U\d+U@@)", r"\1", body)
+        body = re.sub(r"(?<!U@@)[ \t]+([\u4e00-\u9fff，。、；：？！（）「」《》【】])", r"\1", body)
+        body = re.sub(r"(?<!U@@)[ \t]+(\([^()\n]*[\u4e00-\u9fff][^()\n]*\)|\[[^\[\]\n]*[\u4e00-\u9fff][^\[\]\n]*\])", r"\1", body)
+        body = re.sub(r"(\([^()\n]*[\u4e00-\u9fff][^()\n]*\)|\[[^\[\]\n]*[\u4e00-\u9fff][^\[\]\n]*\])[ \t]+(?!@@U\d+U@@)", r"\1", body)
         body = re.sub(r"[ \t]{2,}", " ", body)
 
         # 仅清非保护段的散落反引号，保护段（代码块/行内码）经 _restore 原样保留

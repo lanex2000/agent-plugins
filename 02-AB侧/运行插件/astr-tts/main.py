@@ -213,10 +213,10 @@ class ProviderDeepSeekTTS(TTSProvider):
         }
         timeout = aiohttp.ClientTimeout(total=self.timeout)
         audio = b""
-        # 2026-12-03(Gemini 4 Neon): 网络瞬断/429/5xx 自动轻量重试 1 次
-        for _attempt in range(2):
-            try:
-                async with aiohttp.ClientSession(timeout=timeout) as session:
+        # 2026-12-07(Gemini 4 Neon): ClientSession 提至重试循环外层复用；HTTP 429 优先尊重 Retry-After（上限 2s）
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            for _attempt in range(2):
+                try:
                     async with session.post(self.api_base + "/v1/tools/tts", headers=headers, json=body) as resp:
                         if resp.status != 200:
                             raw = await _read_bounded(resp.content, MAX_ERROR_BYTES)
@@ -224,7 +224,15 @@ class ProviderDeepSeekTTS(TTSProvider):
                             if len(raw) > MAX_ERROR_BYTES:
                                 detail += "…（错误体已截断）"
                             if _attempt == 0 and (resp.status == 429 or resp.status >= 500):
-                                await asyncio.sleep(0.3)
+                                delay = 0.3
+                                if resp.status == 429:
+                                    ra = str((resp.headers or {}).get("Retry-After") or "").strip()
+                                    if ra:
+                                        with contextlib.suppress(ValueError):
+                                            sec = float(ra)
+                                            if math.isfinite(sec) and sec >= 0:
+                                                delay = min(2.0, sec)
+                                await asyncio.sleep(delay)
                                 continue
                             raise RuntimeError("DeepSeek TTS 失败(%s) HTTP %s：%s"
                                              % (http_hint(resp.status), resp.status, detail))
@@ -240,11 +248,11 @@ class ProviderDeepSeekTTS(TTSProvider):
                                              % (declared, MAX_AUDIO_BYTES))
                         audio = await _read_bounded(resp.content, MAX_AUDIO_BYTES)
                         break
-            except (getattr(aiohttp, "ClientError", OSError), asyncio.TimeoutError):
-                if _attempt == 0:
-                    await asyncio.sleep(0.3)
-                    continue
-                raise
+                except (getattr(aiohttp, "ClientError", OSError), asyncio.TimeoutError):
+                    if _attempt == 0:
+                        await asyncio.sleep(0.3)
+                        continue
+                    raise
         if not audio:
             raise RuntimeError("DeepSeek TTS 返回空音频")
         if len(audio) > MAX_AUDIO_BYTES:

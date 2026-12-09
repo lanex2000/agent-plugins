@@ -1,17 +1,22 @@
-# CHANGELOG(AB四件)
+# CHANGELOG(AB五件)
 
-> 只收feat/fix/perf。
+> 只收feat/fix/perf
 
 ## [未发布]
 
-- 2026-10-27 `refactor`: 四件统一结构(core 97/memory 94/tools 147/pulse 484 行main.py)，依赖图无环，夹具逐字一致
+- 2026-12-09 `chore`: 门禁件退役——删`_gates/run-gates.py`、`_gates/textlint.mjs`、`scripts/check-*.py`、`scripts/run-all-gates.py`与各包`spec/`;文档同步改口径
+- 2026-12-09 `chore`: 接入CI——`.github/workflows/checks.yml`手动触发,跑全仓`.py`语法+`shared-sync --check`+`prune-logs --selftest`;本机实跑:59件语法全过、`SHARED_SYNC: 2/2 同源`、`PRUNE_LOGS: OK`
+- 2026-12-07 `fix(memory)`: 极性覆写限定同组+英文整词+高重叠阈值防跨组误杀;调整为先原子落盘`memory.md`再写`assertions.jsonl`;低DF 2字实体词2分召回;短追问`_LAST_KEYS`加600s TTL与长句刷新;`facts`遍历移至过滤后截断;收窄`_MECH_RE`分数误杀
+- 2026-12-07 `fix(core)`: `_protect`优先保护含中文URL并豁免前后空格;连续三全角句号先转`…`与奇数未闭合代码块保护;清亲密规则/场景注入文本全角句号;图片归档改为后台异步任务不阻塞主链;清理硬编码盘符路径并补全预算统计
+- 2026-12-07 `fix(pulse)`: `BEAT_TIMEOUT_S`放宽至70s并在`_send`显式处理`asyncio.CancelledError`防止配额泄漏与重发;提醒解析前缀回看扩至12字并补相对时间;`/pulse unknown`默认过滤已结案记录;`provider.text_chat`加超时;到点提醒提前至开机自报前;补`peaks-*.jsonl` 30天清理、异步归档与SQLite URI转义
+- 2026-12-07 `fix(tools,tts,scripts)`: 统一`now_bj()`/`BJ_TZ`时区、`archive_direct`异步化、SQLite URI转义、撤回schema缓存与`str`比对、2MB有界读取;`astr-tts`复用`ClientSession`并尊重429 `Retry-After`;修复`prune-logs.py`默认路径字面量`<USERPROFILE>`
+- 2026-10-27 `refactor`: 四件统一结构(core 97/memory 94/tools 147/pulse 484 行main.py),依赖图无环,夹具逐字一致
 - 2026-10-27 `fix`: pulse deep链补deep_ok、频率闸单边收敛、欠账按命中清理、peaks改越阈事件(1440→3 行/日)
-- 2026-10-27 `chore`: 清除 12 份手抄副本；pluginlog统一日志四件落地
-
-- 2026-10-27 `refactor`: pulse拆五模块 + 引擎表化(双轨，diff空 51840 拍)；core拆七模块(main 97 行)；tools拆四模块；memory拆四模块
-- 2026-10-27 `refactor`: 日志统一(pluginlog四件同份，落data/logs/plugins/ 留 14 天)；logger调用归零
-- 2026-10-27 `fix(pulse)`: deep链补deep_ok；频率闸抽 _taste_action两处共用；欠账按命中清理；peaks改越阈事件(1440→3 行/日)；18 维改分档词
-- 2026-10-27 `fix(tools)`: S8 去「您」与转发体递归；闸开关走metadata+env；onebot换白名单(默认拒)；STATE_NUM收紧
-- 2026-10-27 `refactor(core)`: 条件段拆独立块priority=-10 挪末段；尺度/报时口径与pulse对齐
-- 2026-10-27 `refactor(pulse)`: 尺度按档位(DEEP_ALLOWED)；措辞改「这一档到这儿」
-- 2026-10-27 `chore`: 清剿死件(core/memory 4 处)；加abshared.py共用纯函数；清 12 份手抄副本
+- 2026-10-27 `chore`: 清除 12 份手抄副本;pluginlog统一日志四件落地
+- 2026-10-27 `refactor`: pulse拆五模块 + 引擎表化(双轨,diff空 51840 拍);core拆七模块(main 97 行);tools拆四模块;memory拆四模块
+- 2026-10-27 `refactor`: 日志统一(pluginlog四件同份,落data/logs/plugins/ 留 14 天);logger调用归零
+- 2026-10-27 `fix(pulse)`: deep链补deep_ok;频率闸抽 _taste_action两处共用;欠账按命中清理;peaks改越阈事件(1440→3 行/日);18 维改分档词
+- 2026-10-27 `fix(tools)`: S8 去「您」与转发体递归;闸开关走metadata+env;onebot换白名单(默认拒);STATE_NUM收紧
+- 2026-10-27 `refactor(core)`: 条件段拆独立块priority=-10 挪末段;尺度/报时口径与pulse对齐
+- 2026-10-27 `refactor(pulse)`: 尺度按档位(DEEP_ALLOWED);措辞改「这一档到这儿」
+- 2026-10-27 `chore`: 清剿死件(core/memory 4 处);加abshared.py共用纯函数;清 12 份手抄副本

@@ -300,7 +300,8 @@ class AstrPulse(StoreMixin, EngineMixin, ComposeMixin, star.Star):
             await event.send(MessageChain([Plain("撤了。" if _ok else "没撤成：" + _why)]))
             return
         if a in ("unknown", "待对账"):
-            _rows_u = self._list_unknown()
+            # 2026-12-07(Gemini 4 Neon): /pulse unknown 仅列未结案挂账
+            _rows_u = self._list_unknown(only_pending=True)
             _rows_r = self._list_reminder_unknown(limit=200)
             if not _rows_u and not _rows_r:
                 await event.send(MessageChain([Plain(

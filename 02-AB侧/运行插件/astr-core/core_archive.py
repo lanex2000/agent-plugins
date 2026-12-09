@@ -262,6 +262,18 @@ def _arch_write(umo: str, role: str, text: str, msg_id: str = "", sender: str = 
 class ChatArchive:
     def __init__(self, context, config=None) -> None:
         self.context = context
+        self._media_tasks: set[asyncio.Task] = set()
+
+    def _spawn_media_save(self, url: str, fname: str) -> None:
+        """2026-12-07(Gemini 4 Neon): 后台异步落盘图片，挂载任务集合并在完成回调自动移除，不阻塞收发主链。"""
+        if not url.startswith("http"):
+            return
+        try:
+            task = asyncio.create_task(asyncio.to_thread(_arch_media_save, url, fname))
+            self._media_tasks.add(task)
+            task.add_done_callback(self._media_tasks.discard)
+        except Exception as e:  # noqa: BLE001
+            exc("ChatArchive._spawn_media_save", e)
 
     async def archive_in(self, event: AstrMessageEvent) -> None:
         """入站归档：文本 + 图片异步落盘。"""
@@ -276,8 +288,9 @@ class ChatArchive:
                     if "image" in type(c).__name__.lower():
                         url = str(getattr(c, "url", "") or getattr(c, "file", "") or "")
                         fname = str(getattr(c, "file", "") or "")
-                        local = await asyncio.to_thread(_arch_media_save, url, fname) if url.startswith("http") else ""
-                        media.append({"type": "image", "url": url, "file": fname, "local": local})
+                        # 2026-12-07(Gemini 4 Neon): 图片下载改为后台任务，不阻塞聊天收发主链
+                        self._spawn_media_save(url, fname)
+                        media.append({"type": "image", "url": url, "file": fname, "local": ""})
             except Exception as e:  # noqa: BLE001
                 exc("ChatArchive.archive_in", e)
             if txt or media:
@@ -306,8 +319,9 @@ class ChatArchive:
                 if "image" in type(c).__name__.lower():
                     url = str(getattr(c, "url", "") or getattr(c, "file", "") or "")
                     fname = str(getattr(c, "file", "") or "")
-                    local = await asyncio.to_thread(_arch_media_save, url, fname) if url.startswith("http") else ""
-                    media.append({"type": "image", "url": url, "file": fname, "local": local})
+                    # 2026-12-07(Gemini 4 Neon): 图片下载改为后台任务，不阻塞聊天收发主链
+                    self._spawn_media_save(url, fname)
+                    media.append({"type": "image", "url": url, "file": fname, "local": ""})
             umo = str(getattr(event, "unified_msg_origin", "") or "")
             if txt or media:
                 await asyncio.to_thread(

@@ -73,7 +73,15 @@ class MemoCache:
 _memo_cache = MemoCache(64)
 _READ_ERR_LOGGED = {"done": False}
 _HEALTH_DONE = {"done": False}
-_LAST_KEYS = {}  # umo -> 上一轮用户关键词(上限64,供短追问接话)
+# 2026-12-07(Gemini 4 Neon): _LAST_KEYS 存 (ts, keys)，超 600s 过期不借词
+_LAST_KEYS = {}  # umo -> (ts, set[str])
+_LAST_KEYS_TTL = 600.0
+_KEYS_STOP_BASE = {
+    "什么", "怎么", "这个", "那个", "我们", "你们", "他们", "可以", "现在",
+    "时候", "一个", "没有", "就是", "还是", "因为", "所以", "但是", "如果",
+    "大人", "一下", "有点", "觉得", "知道", "这件", "那件", "事情",
+}
+_KEYS_STOP = _KEYS_STOP_BASE | _KEYS_STOP_EXTRA
 
 
 def _memo_sig(keys) -> str:
@@ -94,6 +102,10 @@ def pick_memo_block(keys, private, allow_meta=False, is_task=False):
         return "", 0
     _dead = superseded_ids()
     items = [x for x in items if str(mid(x[1])) not in _dead]
+    # 2026-12-07(Gemini 4 Neon): 统计 2 字词在全库文档频次(DF)，非虚词且 DF<=3 的高区分度实体计 2 分
+    _keys_2 = [k for k in keys if len(k) == 2 and k not in _KEYS_STOP]
+    _low_all = [b.lower() for _, b in items]
+    _df_2 = {k: sum(1 for lb in _low_all if k in lb) for k in _keys_2}
     scored = []
     for group, body in items:
         if not private and not body.startswith(PUB_MARK):
@@ -103,7 +115,10 @@ def pick_memo_block(keys, private, allow_meta=False, is_task=False):
         low = body.lower()
         # 2026-12-03(Gemini 4 Neon): 分层计分(>=3字词/英文词2分,2字词1分),门槛>=2分压低单2字滑窗误召回
         hit_keys = [k for k in keys if k in low]
-        score = sum(2 if len(k) >= 3 else 1 for k in hit_keys)
+        score = sum(
+            2 if (len(k) >= 3 or (len(k) == 2 and k not in _KEYS_STOP and 0 < _df_2.get(k, 0) <= 3)) else 1
+            for k in hit_keys
+        )
         if score >= 2:
             scored.append((score, group, body))
     if not scored:
@@ -228,12 +243,7 @@ def _keys(msg):
         keys.add(zh[i] + zh[i + 1])
     for i in range(len(zh) - 2):
         keys.add(zh[i] + zh[i + 1] + zh[i + 2])
-    stop = {
-        "什么", "怎么", "这个", "那个", "我们", "你们", "他们", "可以", "现在",
-        "时候", "一个", "没有", "就是", "还是", "因为", "所以", "但是", "如果",
-        "大人", "一下", "有点", "觉得", "知道", "这件", "那件", "事情",
-    }
-    return {k for k in keys if k not in stop and k not in _KEYS_STOP_EXTRA}
+    return {k for k in keys if k not in _KEYS_STOP}
 
 
 def _health_once():
@@ -270,15 +280,21 @@ async def apply_inject(event, req) -> None:
         text = str(msg or "").strip()
         if not text:
             return
-        keys = _keys(msg)
-        # 2026-12-03(Gemini 4 Neon): 短追问(<8字或含指代词)借上一轮用户关键词防接话断忆
+        raw_keys = _keys(msg)
+        keys = set(raw_keys)
+        now_ts = time.time()
+        # 2026-12-07(Gemini 4 Neon): 短追问借词加 600s TTL 防跨时段串台；长句(>=10字)借完仍用新词刷新
         is_followup = len(text) < 8 or any(w in text for w in ("那个", "上次", "后来", "然后呢", "结果呢", "怎么了"))
         if is_followup and umo:
-            prev_k = _LAST_KEYS.get(umo)
-            if prev_k:
-                keys = set(keys) | set(prev_k)
-        elif len(text) >= 4 and keys and umo:
-            _LAST_KEYS[umo] = set(keys)
+            prev = _LAST_KEYS.get(umo)
+            if isinstance(prev, tuple) and len(prev) == 2:
+                prev_ts, prev_k = prev
+                if (now_ts - float(prev_ts)) <= _LAST_KEYS_TTL and prev_k:
+                    keys = keys | set(prev_k)
+                else:
+                    _LAST_KEYS.pop(umo, None)
+        if umo and raw_keys and ((not is_followup and len(text) >= 4) or len(text) >= 10):
+            _LAST_KEYS[umo] = (now_ts, set(raw_keys))
             while len(_LAST_KEYS) > 64:
                 _LAST_KEYS.pop(next(iter(_LAST_KEYS)))
         if len(text) < 4 and not keys:
@@ -293,7 +309,7 @@ async def apply_inject(event, req) -> None:
             _private = False
         _allow_meta = any(w in text for w in _META_ASK_WORDS) or bool(_META_AI_RE.search(text))
         _is_task = "【条件口径】" in str(getattr(req, "system_prompt", "") or "")
-        block, n = _memo_block(keys, _private, umo, time.time(), allow_meta=_allow_meta, is_task=_is_task)
+        block, n = _memo_block(keys, _private, umo, now_ts, allow_meta=_allow_meta, is_task=_is_task)
         if block and _push_turn(req, block, umo=umo):
             logger.info(f"[astr-memory] 注入 {n} 条记忆")
             _usage("inject", count=n, keys=sorted(keys)[:5])

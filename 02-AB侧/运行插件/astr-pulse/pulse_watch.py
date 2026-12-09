@@ -157,7 +157,8 @@ def note_offline() -> str:
     want_at = event_at.isoformat(timespec="seconds") if event_at else ""
     prev = load_state()
     # 同一行且已存的是「事件时刻」才直接复用；旧版写的发现时间会被重算覆盖
-    if prev.get("line") == line and str(prev.get("last_offline_at") or "") == want_at:
+    # 2026-12-07(Gemini 4 Neon): 写盘已截断 line[:200]，去重比对同步截断，避免长日志行重复 fsync
+    if prev.get("line") == line[:200] and str(prev.get("last_offline_at") or "") == want_at:
         return want_at
     if event_at is None:
         note("watch.time_parse", "offline_line_unparsed", line=line[:80])

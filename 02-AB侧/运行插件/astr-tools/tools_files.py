@@ -19,6 +19,7 @@ import subprocess
 
 from astrbot.api.event import AstrMessageEvent
 
+from .abshared import BJ_TZ
 from .pluginlog import exc, warn
 from .tools_gates import safe_int
 
@@ -81,7 +82,8 @@ def _filetime_to_dt(v) -> str:
         return ""
     ts = (n - FILETIME_EPOCH) / 1e7
     try:
-        return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+        # 2026-12-07(Gemini 4 Neon): 显式传入 UTC+8 时区 BJ_TZ
+        return datetime.datetime.fromtimestamp(ts, tz=BJ_TZ).strftime("%Y-%m-%d %H:%M")
     except (OverflowError, OSError, ValueError):
         # 可吞:时间戳超出可表示范围，列留空
         return ""

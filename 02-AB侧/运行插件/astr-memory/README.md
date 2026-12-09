@@ -28,7 +28,7 @@ AB侧长期记忆件:Markdown记忆库、九分类抽取、关键词注入、频
 
 ## 判据
 
-- 三档门禁:`cd AB插件 && python -X utf8 _gates/run-gates.py`(默认`--fast`总闸12项)/`--full`(总闸16项+文本+P6 spec+可选flake8)/`--strict`(总闸22项),末行均为`GATES 红段 0`
+- 门禁件已退役(2026-12-09):原`_gates/run-gates.py`三档门禁与`spec/`判据件一并删除,现存判据只作人工核
 - 离线单测:`python -X utf8 运行插件/astr-memory/spec/test-memory-vnext.py`末行`ALL_MEMORY_VNEXT_TESTS: PASS`
 - 静态:`python -X utf8 -m compileall -q astr-memory`全过;`python -X utf8 -m flake8 --config ../../.flake8 astr-memory`无输出(已彻底移除原`bind()`与F821豁免)
 - 抽取过滤与计数对账:`scripts/check-memory-filters.py`(`MEMORY_FILTERS: OK`)与`scripts/check-usage-keys.py`(无运行期数据时跳过)

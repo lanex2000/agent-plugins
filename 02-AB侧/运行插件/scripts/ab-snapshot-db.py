@@ -7,7 +7,7 @@ import os
 import sqlite3
 import sys
 
-DATA = r"<USERPROFILE>/.astrbot/data"
+DATA = r"C:/Users/LANE/.astrbot/data"
 PLUG = os.path.join(DATA, "plugins")
 
 

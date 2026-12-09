@@ -1,6 +1,8 @@
 # scripts/sync-persona-db.py —— 将 人格/烟青.md 与 烟青-群聊.md 安全回灌 data_v4.db 的 personas 表
 # 做什么:更新烟青与烟青-群聊两条 system_prompt 与 updated_at；支持 --dry-run
 # 变更:2026-12-04 去掉 .bak 副本(违房规) —— 回退靠 ab-snapshot 的 7z 快照或 git diff,不再就地搓备份
+# 判据:--dry-run 只打印 old_len->new_len 末行 DRY_RUN_OK 不落盘;缺库或缺 md 返 2;
+#      真跑末行 SYNC_OK,回退走 ab-snapshot 的 7z 快照
 # 依赖:仅标准库
 import argparse
 from datetime import datetime, timezone, timedelta

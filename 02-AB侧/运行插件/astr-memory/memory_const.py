@@ -76,7 +76,10 @@ _SENSITIVE_RE = re.compile(
 
 # 2026-12-02(Gemini 4 Neon): 自 memory_extract 下沉至 Layer 0，供 extract 与 pack 共同复用
 _SELF_LOOK_RE = re.compile(r"一米七|偏瘦|女仆装|罩杯|腰细|住在这台机器|来历|十九岁|短发|疤")
-_MECH_RE = re.compile(r"数值|档位|维度|阈值|闷气\s*\d|安稳\s*\d|\d+\s*分\b|prompt|token")
+# 2026-12-07(Gemini 4 Neon): 收窄 \d+\s*分 为明确机制词搭配，避免误杀「电影打了9分」「7点30分」
+_MECH_RE = re.compile(
+    r"数值|档位|维度|阈值|闷气\s*\d|安稳\s*\d|(?:情绪|驱动|心情|评分|好感)\s*\d+\s*分|prompt|token"
+)
 # 2026-12-03(Gemini 4 Neon): 收窄 _LIMIT_RE 至真实敏感边界语境，放行「坚持早起/不接受香菜/拒绝加班」等日常偏好
 _LIMIT_RE = re.compile(
     r"底线|露骨|分寸|边界|守住|"

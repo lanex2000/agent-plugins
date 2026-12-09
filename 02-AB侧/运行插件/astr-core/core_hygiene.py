@@ -196,7 +196,11 @@ def _budget_check(req):
     for t in (sp, pr):
         for m in ("【此刻】", "【此刻状态】", "【本轮节奏避让】"):
             pulse += _block_len(t, m)
-    persona = sum(_block_len(sp, m) for m in (_SYS_MARK_RULES, _SYS_MARK_SCENE))
+    # 2026-12-07(Gemini 4 Neon): 补计 _SYS_MARK_COND / _SYS_MARK_INTIMATE / 【衔接】，避免预算统计漏算
+    persona = sum(
+        _block_len(sp, m)
+        for m in (_SYS_MARK_RULES, _SYS_MARK_SCENE, _SYS_MARK_COND, _SYS_MARK_INTIMATE, "【衔接】")
+    )
     total = persona + mem + pulse
     over = (
         total > _INJ_TOTAL_BUDGET
@@ -273,16 +277,15 @@ def _drop_history_images(contexts, keep=_KEEP_LIVE, private=True):
         new = []
         hit = 0
         near = (len(contexts) - i) <= 6
+        # 2026-12-07(Gemini 4 Neon): 去掉本机硬编码路径 E:/Dev/AI/作品，并统一清全角句号
         if private:
             ph = (
-                "[图：刚才那张原图已从上下文移出。要看就让大人重发，或用 find_files 按修改时间到 "
-                "E:/Dev/AI/作品 里找最近的 PNG/JPEG。]"
+                "[图：刚才那张原图已从上下文移出，需要看就让大人重发]"
                 if near else
-                "[图：早先的一张图，原图已从上下文移出。需要时让大人重发，或按她说的那个时间到 "
-                "E:/Dev/AI/作品 里翻。]"
+                "[图：早先的一张图，原图已从上下文移出，需要看时让大人重发]"
             )
         else:
-            ph = "[图：早先的一张图，原图已从上下文移出，需要看请对方重发。]"
+            ph = "[图：早先的一张图，原图已从上下文移出，需要看请对方重发]"
         for blk in c:
             if isinstance(blk, dict) and str(blk.get("type") or "").lower() in ("image_url", "image"):
                 u = blk.get("image_url")

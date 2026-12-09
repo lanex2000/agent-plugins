@@ -559,8 +559,20 @@ def _append_if_absent(secs: dict, group: str, body: str) -> bool:
     return True
 
 
-def _put(secs: dict, group: str, body: str, ev: dict = None) -> bool:
-    """写入一条：同主题/相反极性旧条按过去时保留，新条追加并落 assertions.jsonl；复活不重复追加。"""
+def _put_features(text: str) -> set:
+    """2026-12-07(Gemini 4 Neon): 提取极性覆写重叠特征——中文取 2 字滑窗去停用词，连续英文/数字按整词计 1 token。"""
+    s = str(text or "").lower()
+    feats = set(re.findall(r"[a-z0-9_]+", s))
+    for run in re.findall(r"[\u4e00-\u9fff]+", s):
+        for idx in range(len(run) - 1):
+            bg = run[idx:idx + 2]
+            if bg not in _PUT_STOP_BIGRAM:
+                feats.add(bg)
+    return feats
+
+
+def _put(secs: dict, group: str, body: str, ev: dict = None, defer_assertions: list = None) -> bool:
+    """写入一条：同主题/同组相反极性旧条按过去时保留，新条追加并落 assertions.jsonl；复活不重复追加。"""
     if WRITE_OFF:
         _write_off_skip("_put")
         return False
@@ -568,7 +580,21 @@ def _put(secs: dict, group: str, body: str, ev: dict = None) -> bool:
     body = _stamp_body(group, body)
     global_list = [(g, i) for g, items in secs.items() for i in range(len(items))]
     key = topic_key(body)
-    _sup = superseded_ids()
+    _sup = set(superseded_ids())
+    if defer_assertions:
+        for _r in defer_assertions:
+            if _r.get("ev") == "supersede" and _r.get("supersedes"):
+                _sup.add(str(_r["supersedes"]))
+            elif _r.get("ev") == "add" and _r.get("id"):
+                _sup.discard(str(_r["id"]))
+
+    def _emit(rec: dict) -> None:
+        # 2026-12-07(Gemini 4 Neon): 支持 defer_assertions 延迟追加，确保 memory.md 先落盘再写 assertions.jsonl
+        if defer_assertions is not None:
+            defer_assertions.append(rec)
+        else:
+            _assertion(rec)
+
     # 先去重（跳过已作废旧条，允许改口后复活）
     for g, i in global_list:
         old = secs[g][i]
@@ -576,18 +602,19 @@ def _put(secs: dict, group: str, body: str, ev: dict = None) -> bool:
             continue
         if similar(body, old):
             return False
-    # 极性覆写
+    # 2026-12-07(Gemini 4 Neon): 极性覆写仅限同组触发，整词英文 + shared>=3 且覆盖较短句特征 >=50%
     new_neg = has_neg(body)
-    new_bg = bigrams(squeeze_punct(body)) - _PUT_STOP_BIGRAM
-    for g, i in global_list:
-        old = secs[g][i]
+    new_feats = _put_features(body)
+    for old in secs.get(group) or ():
         if mid(old) in _sup:
             continue
         if new_neg != has_neg(old):
-            shared = new_bg & (bigrams(squeeze_punct(old)) - _PUT_STOP_BIGRAM)
-            if len(shared) >= 2:
+            old_feats = _put_features(old)
+            shared = new_feats & old_feats
+            min_len = min(len(new_feats), len(old_feats))
+            if len(shared) >= 3 and min_len > 0 and len(shared) * 2 >= min_len:
                 _append_if_absent(secs, group, body)
-                _assertion(dict(ev, ev="supersede", id=mid(body), supersedes=mid(old), group=group, old=old[:60]))
+                _emit(dict(ev, ev="supersede", id=mid(body), supersedes=mid(old), group=group, old=old[:60]))
                 _stale_touch([body])
                 return True
     # 同主题取代（与极性覆写保持落组一致，统一落入 group）
@@ -597,11 +624,11 @@ def _put(secs: dict, group: str, body: str, ev: dict = None) -> bool:
             continue
         if key and topic_key(old) == key:
             _append_if_absent(secs, group, body)
-            _assertion(dict(ev, ev="supersede", id=mid(body), supersedes=mid(old), group=group, old=old[:60]))
+            _emit(dict(ev, ev="supersede", id=mid(body), supersedes=mid(old), group=group, old=old[:60]))
             _stale_touch([body])
             return True
     _append_if_absent(secs, group, body)
-    _assertion(dict(ev, ev="add", id=mid(body), group=group, body=body[:80]))
+    _emit(dict(ev, ev="add", id=mid(body), group=group, body=body[:80]))
     _stale_touch([body])
     return True
 
@@ -715,11 +742,12 @@ def mem_cmd_text(arg: str) -> str:
                 if appended:
                     secs[group].pop()
                 return "记忆已满（%d 条），先删几条再记。" % MAX_ENTRIES
+            # 2026-12-07(Gemini 4 Neon): 先落盘 memory.md 再写 assertions.jsonl
+            if appended:
+                _save(secs)
             if was_dead:
                 _assertion({"ev": "add", "id": mid(rest), "group": group, "body": rest[:80], "src": "mem_cmd"})
             _stale_touch([rest])
-            if appended:
-                _save(secs)
         return "记到「%s」：%s" % (group, rest[:30])
     if a.startswith("del "):
         try:

@@ -14,6 +14,7 @@ import re
 import sqlite3
 import tempfile
 import time
+import urllib.parse
 import uuid
 
 from . import pulse_memory
@@ -43,6 +44,16 @@ _CN_DIGIT = {
     "零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
     "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
 }
+# 2026-12-07(Gemini 4 Neon): 提醒前缀标点切分与相对时间正则（「半小时后」「N分钟后」「N小时后」）
+_REMIND_PUNCT_RE = re.compile(r"[，。！？；：、,.!?;:\n\r]")
+_REL_HR_RE = re.compile(
+    r"(\d{1,2}(?:\.5)?|[一二两三四五六七八九]?十[一二三四五六七八九]?|[一两二三四五六七八九])"
+    r"\s*(?:个)?(半)?\s*小时(?:(半))?(?:以|之)?后"
+)
+_REL_HALF_HR_RE = re.compile(r"半(?:个)?小时(?:以|之)?后")
+_REL_MIN_RE = re.compile(
+    r"(\d{1,3}|[一二两三四五六七八九]?十[一二三四五六七八九]?|[一两二三四五六七八九])\s*分钟(?:以|之)?后"
+)
 
 
 def _parse_cn_num(tok):
@@ -101,6 +112,30 @@ def parse_reminder_time(text: str, now: datetime):
             return None
         t_pos = m_pt.start()
     else:
+        # 2026-12-07(Gemini 4 Neon): 补支持相对时间（「半小时后」「N分钟后」「N小时后」）
+        m_rh = _REL_HR_RE.search(s)
+        if m_rh:
+            tok = m_rh.group(1)
+            if "." in tok:
+                hrs = float(tok)
+            else:
+                v = _parse_cn_num(tok)
+                if v is None:
+                    return None
+                hrs = float(v)
+            if m_rh.group(2) or m_rh.group(3):
+                hrs += 0.5
+            mins = int(round(hrs * 60))
+            if 0 < mins <= 7 * 24 * 60:
+                return (now + timedelta(minutes=mins)).replace(microsecond=0)
+            return None
+        if _REL_HALF_HR_RE.search(s):
+            return (now + timedelta(minutes=30)).replace(microsecond=0)
+        m_rm = _REL_MIN_RE.search(s)
+        if m_rm:
+            mins = _parse_cn_num(m_rm.group(1))
+            if mins is not None and 0 < mins <= 7 * 24 * 60:
+                return (now + timedelta(minutes=mins)).replace(microsecond=0)
         return None
     _is_24 = (hour == 24 and minute == 0)
     if not (_is_24 or (0 <= hour <= 23 and 0 <= minute <= 59)):
@@ -116,7 +151,10 @@ def parse_reminder_time(text: str, now: datetime):
     if _is_24:
         hour = 0
         base = base + timedelta(days=1)
-    prefix = s[max(0, t_pos - 4):t_pos]
+    # 2026-12-07(Gemini 4 Neon): prefix 回看窗口扩大到「上一个中英文标点（最多回看 12 字）到 t_pos」
+    _win_pre = s[max(0, t_pos - 12):t_pos]
+    _p_hits = list(_REMIND_PUNCT_RE.finditer(_win_pre))
+    prefix = _win_pre[_p_hits[-1].end():] if _p_hits else _win_pre
     if "凌晨" in prefix:
         # 凌晨独立分支：6..11 点不加 12；12 点仅在 _day_off == 0 时跨天
         if hour == 12:
@@ -189,7 +227,8 @@ def _dump_schema_before_migrate(db_path):
     if not os.path.exists(db_path):
         return ""
     try:
-        uri = "file:%s?mode=ro" % str(db_path).replace("\\", "/")
+        # 2026-12-07(Gemini 4 Neon): 只读 SQLite file: URI 路径转义
+        uri = "file:%s?mode=ro" % urllib.parse.quote(str(db_path).replace("\\", "/"), safe="/:")
         con = sqlite3.connect(uri, uri=True, timeout=1.0)
         try:
             schema = [r[0] for r in con.execute(
@@ -626,12 +665,26 @@ class StoreMixin:
             if not risen:
                 return
             day = _now().strftime("%Y-%m-%d")
-            spot = os.path.join(DATA_DIR, "peaks-%s.jsonl" % day.replace("-", ""))
+            day_compact = day.replace("-", "")
+            spot = os.path.join(DATA_DIR, "peaks-%s.jsonl" % day_compact)
             rec = {"ts": _now().isoformat(timespec="seconds"),
                    "peaks": {k: round(v, 1) for k, v in drives.items()},
                    "overdrive": risen}
             with io.open(spot, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            # 2026-12-07(Gemini 4 Neon): 跨日写 peaks-*.jsonl 时顺手清理 30 天前旧文件
+            if getattr(self, "_last_peaks_day", "") != day_compact:
+                self._last_peaks_day = day_compact
+                _cutoff_day = (_now() - timedelta(days=30)).strftime("%Y%m%d")
+                try:
+                    for _fn in os.listdir(DATA_DIR):
+                        if _fn.startswith("peaks-") and _fn.endswith(".jsonl") and len(_fn) == 20:
+                            _d = _fn[6:14]
+                            if _d.isdigit() and _d < _cutoff_day:
+                                with contextlib.suppress(OSError):
+                                    os.remove(os.path.join(DATA_DIR, _fn))
+                except OSError:
+                    swallow("pulse_store._log_peaks.prune")
         except Exception as e:  # noqa: BLE001
             exc("_log_peaks", e)
 
@@ -676,12 +729,16 @@ class StoreMixin:
             exc("_add_unknown", e)
             return ""
 
-    def _list_unknown(self, limit=0):
+    # 2026-12-07(Gemini 4 Neon): 新增 only_pending=False 参数，供 /pulse unknown 过滤已结案记录同时保持默认兼容
+    def _list_unknown(self, limit=0, only_pending=False):
         try:
             with self._conn() as c:
                 self._unknown_schema(c)
                 sql = ("SELECT id,request_id,umo,reason,text_hash,channel,created_at,resolution,"
-                       "quota_day,quota_win FROM pulse_unknown ORDER BY id")
+                       "quota_day,quota_win FROM pulse_unknown")
+                if only_pending:
+                    sql += " WHERE (resolution IS NULL OR resolution='')"
+                sql += " ORDER BY id"
                 args = ()
                 if int(limit or 0) > 0:
                     sql += " LIMIT ?"

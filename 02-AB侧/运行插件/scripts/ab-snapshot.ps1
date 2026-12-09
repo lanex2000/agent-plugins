@@ -12,7 +12,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$Data = "<USERPROFILE>/.astrbot/data"
+$Data = "C:/Users/LANE/.astrbot/data"
 $Plug = Join-Path $Data "plugins"
 
 if (-not (Test-Path -LiteralPath $SevenZip)) { Write-Output ("MISS-7Z " + $SevenZip); exit 1 }

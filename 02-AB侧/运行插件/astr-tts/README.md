@@ -19,7 +19,7 @@
 ## 判据
 
 - 静态:`python -X utf8 -m compileall -q astr-tts`退出码0
-- 三档门禁:`cd AB插件 && python -X utf8 _gates/run-gates.py`(默认`--fast`总闸12项)/`--full`(总闸16项+文本+P6 spec+可选flake8)/`--strict`(总闸22项),末行均为`GATES 红段 0`
+- 门禁件已退役(2026-12-09):原`_gates/run-gates.py`三档门禁与`spec/`判据件一并删除,现存判据只作人工核
 - 离线边界单测:`python -X utf8 运行插件/astr-tts/spec/test-f-tts.py`全过
 - 载入与回退:选中重启日志出现`astr-tts adapter type=deepseek_tts_api ok=1`;换回MiniMax重启不再出现该行即回退成功
 

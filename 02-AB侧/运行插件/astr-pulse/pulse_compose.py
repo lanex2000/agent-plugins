@@ -246,8 +246,13 @@ class ComposeMixin:
             headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
         )
         try:
+            # 2026-12-07(Gemini 4 Neon): HTTP 响应有界读取上限 2MB，防异常大包撑爆内存
+            _max_bytes = 2 * 1024 * 1024
             with urllib.request.urlopen(req, timeout=MODEL_TIMEOUT_S) as r:
-                body = json.loads(r.read().decode("utf-8", "replace"))
+                _raw = r.read(_max_bytes + 1)
+                if len(_raw) > _max_bytes:
+                    raise ValueError("LLM 响应体超过上限 %d 字节" % _max_bytes)
+                body = json.loads(_raw.decode("utf-8", "replace"))
             text = (body.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
             text = text.replace("！", "。").replace("~", "").replace("～", "").strip()
             return (text or None), ("" if text else "empty")
@@ -282,10 +287,14 @@ class ComposeMixin:
                 provider = ctx.get_using_provider()
             if not provider:
                 return None, "no_provider"
-            resp = await provider.text_chat(
-                prompt=user_prompt,
-                session_id=self._umo or "",
-                system_prompt=system_prompt,
+            # 2026-12-07(Gemini 4 Neon): 宿主 provider.text_chat 套 MODEL_TIMEOUT_S 超时
+            resp = await asyncio.wait_for(
+                provider.text_chat(
+                    prompt=user_prompt,
+                    session_id=self._umo or "",
+                    system_prompt=system_prompt,
+                ),
+                timeout=MODEL_TIMEOUT_S,
             )
             out = (getattr(resp, "completion_text", "") or "").strip()
             out = out.replace("！", "。").replace("~", "").replace("～", "").strip()
@@ -574,8 +583,11 @@ class ComposeMixin:
             return None, ("unknown:" + _why) if _kind == SEND_UNKNOWN else _why
         _sent_body = last_napcat_sent_text(mid) or str(text)
         try:
-            archive_direct(_umo_s, "assistant", _sent_body, receipt=str(mid or ""),
-                           src="ab-pulse-direct")
+            # 2026-12-07(Gemini 4 Neon): archive_direct 放线程池执行，避免阻塞事件循环
+            await asyncio.to_thread(
+                archive_direct, _umo_s, "assistant", _sent_body,
+                receipt=str(mid or ""), src="ab-pulse-direct",
+            )
         except Exception as e:  # noqa: BLE001
             exc("_send_via_napcat.archive", e)
         return int(mid), ""
@@ -788,8 +800,12 @@ class ComposeMixin:
                     return False
             _sent_ok = False
             _uncertain = False
+            _in_flight = ""
             try:
+                # 2026-12-07(Gemini 4 Neon): 标记已进入 NapCat 外发，供 CancelledError 区分未发/未确认
+                _in_flight = "napcat"
                 _mid, _why = await self._send_via_napcat(text, target_umo)
+                _in_flight = ""
                 if _mid is not None:
                     _sent_ok = True
                     _actual = last_napcat_sent_text(_mid)
@@ -823,14 +839,19 @@ class ComposeMixin:
                     warn("send", via="napcat", why=_why, umo=target_umo)
                     try:
                         _fb_text = outgoing_text(str(text), umo_kind=self._umo_kind(target_umo), umo=target_umo)
+                        _in_flight = "context"
                         await self.context.send_message(target_umo, MessageChain([Plain(_fb_text)]))
                         _sent_ok = True
+                        _in_flight = ""
                         text = _fb_text
                         self._last_sent_text = text
                         info("send", via="context_fallback", umo=target_umo, chars=len(text))
                         try:
-                            archive_direct(target_umo, "assistant", str(_fb_text), receipt="",
-                                           src="ab-pulse-fallback")
+                            # 2026-12-07(Gemini 4 Neon): archive_direct 放线程池执行，避免阻塞事件循环
+                            await asyncio.to_thread(
+                                archive_direct, target_umo, "assistant", str(_fb_text),
+                                receipt="", src="ab-pulse-fallback",
+                            )
                         except Exception as _e_ar:  # noqa: BLE001
                             exc("_send.context_archive", _e_ar)
                         if not _exempt:
@@ -956,6 +977,17 @@ class ComposeMixin:
                             self._abandoned_hint_used = _ab_used
                             _abshared.consume_intimate_abandoned(target_umo)
                 return SEND_UNKNOWN if _uncertain else SEND_OK
+            except asyncio.CancelledError:
+                # 2026-12-07(Gemini 4 Neon): 显式处理单拍超时取消：未进外发释放配额；已进外发未确认按 SEND_UNKNOWN 挂账后再 raise
+                if not _sent_ok:
+                    if _in_flight:
+                        warn("send", via="%s_cancelled" % _in_flight, umo=target_umo)
+                        if str(reason) != "reminder":
+                            self._add_unknown(str(reason), target_umo, text, _in_flight, reserved=_reserved)
+                        self._log_decision(reason, _cur_tier, target_umo, "unknown", text, drives)
+                    else:
+                        self._release_quota(_reserved)
+                raise
             except Exception as e:  # noqa: BLE001
                 if _sent_ok:
                     exc("_send.bookkeeping", e)

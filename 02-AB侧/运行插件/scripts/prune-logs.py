@@ -7,6 +7,7 @@
 # 踩过：删除一律先列清单再删；--apply 交给大人点，脚本自己不做默认删除
 import argparse
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -35,34 +36,40 @@ def pick(root, keep_days, archive_days, now=None):
 
 def selftest():
     root = tempfile.mkdtemp(prefix="prunelogs-")
-    os.makedirs(os.path.join(root, "archive"))
-    now = time.time()
-    fresh = os.path.join(root, "fresh.log")
-    old = os.path.join(root, "old.log")
-    arch_old = os.path.join(root, "archive", "day-9.log")
-    for p, age_days in ((fresh, 1), (old, 20), (arch_old, 9)):
-        open(p, "w", encoding="utf-8").write("x")
-        os.utime(p, (now - age_days * DAYS, now - age_days * DAYS))
-    dead, alive = pick(root, 7, 14, now)
-    fails = []
-    if old not in dead:
-        fails.append("20 天的活区日志没被选中")
-    if arch_old in dead:
-        fails.append("9 天的归档件被误选（归档留 14 天）")
-    if fresh in dead:
-        fails.append("1 天的日志被误选")
-    if len(alive) != 2:
-        fails.append("保留数应为 2，实际 %d" % len(alive))
-    before = len(os.listdir(root))
-    print("SELFTEST 待删 %d｜保留 %d｜根目录件数 %d" % (len(dead), len(alive), before))
-    print("\n".join(fails) if fails else "无问题")
-    print("PRUNE_LOGS: %s" % ("OK" if not fails else "RED"))
-    return 1 if fails else 0
+    # 2026-12-07(Gemini 4 Neon): try/finally 清理临时目录，避免自检残留
+    try:
+        os.makedirs(os.path.join(root, "archive"))
+        now = time.time()
+        fresh = os.path.join(root, "fresh.log")
+        old = os.path.join(root, "old.log")
+        arch_old = os.path.join(root, "archive", "day-9.log")
+        for p, age_days in ((fresh, 1), (old, 20), (arch_old, 9)):
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write("x")
+            os.utime(p, (now - age_days * DAYS, now - age_days * DAYS))
+        dead, alive = pick(root, 7, 14, now)
+        fails = []
+        if old not in dead:
+            fails.append("20 天的活区日志没被选中")
+        if arch_old in dead:
+            fails.append("9 天的归档件被误选（归档留 14 天）")
+        if fresh in dead:
+            fails.append("1 天的日志被误选")
+        if len(alive) != 2:
+            fails.append("保留数应为 2，实际 %d" % len(alive))
+        before = len(os.listdir(root))
+        print("SELFTEST 待删 %d｜保留 %d｜根目录件数 %d" % (len(dead), len(alive), before))
+        print("\n".join(fails) if fails else "无问题")
+        print("PRUNE_LOGS: %s" % ("OK" if not fails else "RED"))
+        return 1 if fails else 0
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--root", default=r"<USERPROFILE>/.astrbot/data/logs")
+    # 2026-12-07(Gemini 4 Neon): 默认 --root 改为基于用户主目录动态拼接
+    ap.add_argument("--root", default=os.path.join(os.path.expanduser("~"), ".astrbot", "data", "logs"))
     ap.add_argument("--keep-days", type=float, default=7)
     ap.add_argument("--archive-days", type=float, default=14)
     ap.add_argument("--apply", action="store_true")

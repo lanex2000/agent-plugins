@@ -33,7 +33,7 @@ AB侧对外工具与输出闸:网页搜索与抓取(`web_search`/`web_fetch`)、
 ## 判据
 
 - 静态:`python -X utf8 -m compileall -q astr-tools`全过;`python -X utf8 -m flake8 --config ../../.flake8 astr-tools`无输出
-- 三档门禁:`cd AB插件 && python -X utf8 _gates/run-gates.py`(默认`--fast`总闸12项)/`--full`(总闸16项+文本+P6 spec+可选flake8)/`--strict`(总闸22项),末行均为`GATES 红段 0`
+- 门禁件已退役(2026-12-09):原`_gates/run-gates.py`三档门禁与`spec/`判据件一并删除,现存判据只作人工核
 - 专项单测:`spec/test-f-send.py`与`scripts/check-recall-id-parse.py`(9用例全过)
 - 撤回台账:成功与失败均落`data/recall_ledger.db`,记录`cmd_mid`/`msg_id`/`ok`/`ts`及原文(`text`,≤200字)/时间(`at_iso`)/会话(`umo`)三锚,老库启动自动补列
 

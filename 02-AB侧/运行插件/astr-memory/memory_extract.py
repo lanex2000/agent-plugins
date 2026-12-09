@@ -20,7 +20,7 @@ from .memory_const import (
 )
 from .memory_store import mid, superseded_ids
 from .memory_store import (
-    _active_count, _load_sections, _put, _route, _save, _usage, _worth_recording, write_lock,
+    _active_count, _assertion, _load_sections, _put, _route, _save, _usage, _worth_recording, write_lock,
 )
 
 
@@ -143,10 +143,12 @@ async def run_extract(pairs, umo="", chat_fn=None) -> None:
     with write_lock():
         secs = _load_sections()
         added = []
+        pending_assertions = []
         if _active_count(secs) >= MAX_ENTRIES:
             logger.info(f"[astr-memory] 已达上限 {MAX_ENTRIES} 条，本轮不记")
             return
-        for f in facts[:MAX_NEW_PER_RUN]:
+        # 2026-12-07(Gemini 4 Neon): 遍历全部 facts，成功写入达 MAX_NEW_PER_RUN 再 break，不在过滤前截断
+        for f in facts:
             if _active_count(secs) >= MAX_ENTRIES:
                 logger.info(f"[astr-memory] 本轮中途到上限 {MAX_ENTRIES} 条，余下不记")
                 break
@@ -187,10 +189,15 @@ async def run_extract(pairs, umo="", chat_fn=None) -> None:
                 continue
             _ev = {"turn": len(pairs), "src": _src_hash(pairs), "umo": umo_hash(umo)}
             # 日期戳统一交由 memory_store._stamp_body 单口处理
-            if _put(secs, group, f, ev=_ev):
+            if _put(secs, group, f, ev=_ev, defer_assertions=pending_assertions):
                 added.append(f)
+                if len(added) >= MAX_NEW_PER_RUN:
+                    break
         if not added:
             return
+        # 2026-12-07(Gemini 4 Neon): 先原子替换 memory.md，成功后再在锁内统一追加 assertions.jsonl
         _save(secs)
+        for _rec in pending_assertions:
+            _assertion(_rec)
     logger.info(f"[astr-memory] 自动记下 {len(added)} 条")
     _usage("extract", added=len(added))

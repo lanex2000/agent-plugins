@@ -99,6 +99,9 @@ def resolve_bot_id() -> int:
     return bid
 
 
+_MAX_HTTP_BYTES = 2 * 1024 * 1024  # 2MB：OneBot 响应有界上限
+
+
 def _call(ep: str, payload: dict, timeout: int = 8) -> dict:
     req = urllib.request.Request(
         napcat_base() + ep,
@@ -106,7 +109,11 @@ def _call(ep: str, payload: dict, timeout: int = 8) -> dict:
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + _token()},
     )
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8", "replace"))
+        # 2026-12-07(Gemini 4 Neon): 有界读取上限 2MB，防异常大包撑爆内存
+        raw = r.read(_MAX_HTTP_BYTES + 1)
+        if len(raw) > _MAX_HTTP_BYTES:
+            raise ValueError("NapCat 响应体超过上限 %d 字节" % _MAX_HTTP_BYTES)
+        return json.loads(raw.decode("utf-8", "replace"))
 
 
 def _ctx(event):

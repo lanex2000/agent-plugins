@@ -144,6 +144,9 @@ class BeatMixin:
         drives = json.loads(st["drives"])
         _prev_drives = dict(drives)
         last_msg = _parse(st.get("last_user_msg") or "")
+        # 2026-12-07(Gemini 4 Neon): 到点提醒优先于 _boot_notice，避免开机报平安慢调用阻塞/挤占超时预算
+        if await self._beat_preempt(st, drives):
+            return
         await self._boot_notice(st, drives)
         quiet_hours = ((_now() - last_msg).total_seconds() / 3600) if last_msg else 99.0
         self._stage_update(st)
@@ -155,8 +158,6 @@ class BeatMixin:
                               bias=_bias),
             st, dt_hours), dt_hours)
         drives = self._beat_penalize_ignored(st, drives, _prev_drives, dt_hours)
-        if await self._beat_preempt(st, drives):
-            return
         win = _window()
         if await self._beat_night_gate(st, drives, win, force, quiet_hours):
             return

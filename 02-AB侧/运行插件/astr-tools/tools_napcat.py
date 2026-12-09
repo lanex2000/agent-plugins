@@ -17,7 +17,7 @@ import time
 
 from astrbot.api.event import AstrMessageEvent
 
-from .abshared import archive_direct, last_napcat_sent_text, napcat_send, outgoing_text
+from .abshared import archive_direct, last_napcat_sent_text, napcat_send, now_bj, outgoing_text
 from .napcat_api import _call, _ctx, _pull, resolve_bot_id
 from .pluginlog import exc, info, warn
 from .tools_const import (
@@ -434,7 +434,8 @@ async def recall_messages(self, event: AstrMessageEvent,
             break
 
     _text_by_mid = {str(_x[1]): str(_x[2] or "") for _x in todo}
-    _at_iso = time.strftime("%Y-%m-%dT%H:%M:%S")
+    # 2026-12-07(Gemini 4 Neon): 统一使用 UTC+8 北京时间
+    _at_iso = now_bj().isoformat(timespec="seconds")
     for _mid_r, _age_r, _ok_r, _why_r, _att_r in results:
         await asyncio.to_thread(ledger_record, _cmid_led, _mid_r, _ok_r,
                                 text=_text_by_mid.get(str(_mid_r), ""), at_iso=_at_iso, umo=umo)
@@ -582,7 +583,8 @@ async def onebot_action(self, event: AstrMessageEvent,
             warn("tool", name="send_private_msg", ok=0, err=str(e)[:120])
             return "发送失败：%s" % e
         _arch_txt = last_napcat_sent_text(_mid) or _visible_text(payload)
-        _archive_tool_send(umo, _arch_txt, _mid, "ab-tools-direct")
+        # 2026-12-07(Gemini 4 Neon): archive_direct 放线程池执行，避免阻塞事件循环
+        await asyncio.to_thread(_archive_tool_send, umo, _arch_txt, _mid, "ab-tools-direct")
         info("tool", name="send_private_msg", ok=1, message_id=_mid)
         return "已发送（私聊 user_id=%s，message_id=%s）" % (_priv_uid, _mid)
 
@@ -599,8 +601,11 @@ async def onebot_action(self, event: AstrMessageEvent,
         info("tool", name="onebot_action", ok=1, ms=_ms, err="")
         if act in _SEND_ACTS:
             _mid = (res.get("data") or {}).get("message_id")
-            _archive_tool_send(umo, _guarded_text or _visible_text(payload), _mid,
-                               "ab-tools-onebot")
+            # 2026-12-07(Gemini 4 Neon): archive_direct 放线程池执行，避免阻塞事件循环
+            await asyncio.to_thread(
+                _archive_tool_send, umo, _guarded_text or _visible_text(payload), _mid,
+                "ab-tools-onebot",
+            )
     else:
         warn("tool", name="onebot_action", ok=0, ms=_ms,
              err=str(res.get("retcode") or res.get("message") or "status!=ok")[:80])

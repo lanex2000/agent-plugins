@@ -28,23 +28,31 @@ from .tools_gates import safe_int
 RECALL_LEDGER_DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "recall_ledger.db")
 
 
+# 2026-12-07(Gemini 4 Neon): 模块级 _SCHEMA_READY 缓存，避免批量撤回重复跑 ALTER TABLE
+_SCHEMA_READY = set()
+
+
 def _ledger_conn():
-    os.makedirs(os.path.dirname(RECALL_LEDGER_DB), exist_ok=True)
-    con = sqlite3.connect(RECALL_LEDGER_DB, timeout=5)
+    db_abs = os.path.abspath(RECALL_LEDGER_DB)
+    existed = os.path.exists(db_abs)
+    os.makedirs(os.path.dirname(db_abs), exist_ok=True)
+    con = sqlite3.connect(db_abs, timeout=5)
     try:
         # 2026-12-02(Gemini 4 Neon): 开启 WAL 模式并在初始化异常时显式关闭连接防泄漏
         con.execute("PRAGMA journal_mode=WAL")
         con.execute("PRAGMA busy_timeout=5000")
-        con.execute("CREATE TABLE IF NOT EXISTS recall_ledger("
-                    "cmd_mid TEXT NOT NULL, msg_id TEXT NOT NULL, ok INTEGER NOT NULL, ts REAL NOT NULL,"
-                    "text TEXT, at_iso TEXT, umo TEXT,"
-                    "PRIMARY KEY(cmd_mid, msg_id))")
-        for _col, _typ in (("text", "TEXT"), ("at_iso", "TEXT"), ("umo", "TEXT")):
-            try:
-                con.execute("ALTER TABLE recall_ledger ADD COLUMN %s %s" % (_col, _typ))
-            except sqlite3.OperationalError as _e:
-                if "duplicate column" not in str(_e).lower():
-                    raise
+        if not existed or db_abs not in _SCHEMA_READY:
+            con.execute("CREATE TABLE IF NOT EXISTS recall_ledger("
+                        "cmd_mid TEXT NOT NULL, msg_id TEXT NOT NULL, ok INTEGER NOT NULL, ts REAL NOT NULL,"
+                        "text TEXT, at_iso TEXT, umo TEXT,"
+                        "PRIMARY KEY(cmd_mid, msg_id))")
+            for _col, _typ in (("text", "TEXT"), ("at_iso", "TEXT"), ("umo", "TEXT")):
+                try:
+                    con.execute("ALTER TABLE recall_ledger ADD COLUMN %s %s" % (_col, _typ))
+                except sqlite3.OperationalError as _e:
+                    if "duplicate column" not in str(_e).lower():
+                        raise
+            _SCHEMA_READY.add(db_abs)
         return con
     except Exception:
         con.close()
@@ -265,13 +273,16 @@ def collect_recall_candidates(msgs, cmd_mid, now, win, bot_id, cap=None):
     return cands, skip
 
 
+# 2026-12-07(Gemini 4 Neon): parse_judge_ids 与候选 message_id 统一按 str 比对，兼容 str/int 混用
 def parse_judge_ids(reply, valid_ids):
     """从模型回复里抠 id，只保留候选内 id；抠不出/越界 ⇒ 空。"""
-    out = []
+    valid_map = {str(v): v for v in (valid_ids or ())}
+    out, seen = [], set()
     for x in re.findall(r"\d{3,}", str(reply or "")):
-        v = int(x)
-        if v in valid_ids and v not in out:
-            out.append(v)
+        k = x if x in valid_map else str(int(x))
+        if k in valid_map and k not in seen:
+            seen.add(k)
+            out.append(valid_map[k])
     return out
 
 
@@ -377,10 +388,11 @@ async def judge_recall(user_text, cands, model_call=None, timeout=JUDGE_TIMEOUT_
 
 def execute_recheck(ids, cands, win):
     """第二段·执行前的硬守卫复检。返回 (通过 [(age, id)], [{"id","why"}])。"""
-    by_id = {c["id"]: c for c in cands}
+    # 2026-12-07(Gemini 4 Neon): 候选 message_id 统一按 str 索引比对
+    by_id = {str(c["id"]): c for c in cands}
     ok, bad = [], []
     for i in ids:
-        c = by_id.get(i)
+        c = by_id.get(str(i))
         if c is None:
             bad.append({"id": i, "why": "不在候选内"})
             continue

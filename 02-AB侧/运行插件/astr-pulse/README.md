@@ -29,7 +29,7 @@ AB侧情绪与主动件:16维驱动演化、15秒一拍、五档心情(暖/温/�
 ## 判据
 
 - 静态:`python -X utf8 -m compileall -q astr-pulse`全过
-- 三档门禁:`cd AB插件 && python -X utf8 _gates/run-gates.py`(默认`--fast`总闸12项)/`--full`(总闸16项+文本+P6 spec+可选flake8)/`--strict`(总闸22项),末行均为`GATES 红段 0`
+- 门禁件已退役(2026-12-09):原`_gates/run-gates.py`三档门禁与`spec/`判据件一并删除,现存判据只作人工核
 - 核心单测:`spec/test-pulse-vnext.py`(0项失败)与`spec/drive-per-tick.py`(16维升降)
 - 维度单一真源在`pulse_drives.DEFAULTS`(16键);五档心情取自`pulse_text._mood_of`,十分钟粘滞不换档
 

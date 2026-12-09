@@ -13,6 +13,7 @@
 from datetime import timedelta
 import os
 import sqlite3
+import urllib.parse
 
 if __package__:
     from .abshared import archive_db_path, now_bj
@@ -32,7 +33,8 @@ def _ro(path):
     """只读打开（mode=ro）：不锁写、不改库；路径不存在时抛 OSError 由调用方转成人话。"""
     if not os.path.exists(path):
         raise OSError("库不存在：%s" % path)
-    uri = "file:" + path.replace("\\", "/") + "?mode=ro"
+    # 2026-12-07(Gemini 4 Neon): 只读 SQLite file: URI 路径转义
+    uri = "file:" + urllib.parse.quote(str(path).replace("\\", "/"), safe="/:") + "?mode=ro"
     return sqlite3.connect(uri, uri=True, timeout=3)
 
 
