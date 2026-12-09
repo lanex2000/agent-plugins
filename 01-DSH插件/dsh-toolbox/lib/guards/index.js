@@ -327,16 +327,25 @@ export function apply(ctx, config = {}) {
     const liveModes = { ...sharedGateModes(), ...profileModes };
     // 2026-12-01(Gemini 4 Neon): 入口统一字段归一化后传给各组件
     const normExec = { ...normalizeExec(exec), _requireAskTicket: true };
-    // 2026-12-08(Gemini 4 Neon): 开团门禁——切 duo/team 且未有近期 team 同意票时: 已带 confirm=true 记 warn 放行(避免二次弹窗), 未带 confirm=true 仍拦截; 仅切 standby 不受阻拦
+    // 2026-12-09(大人令·收回松动): 12-08 那版「confirm=true 记 warn 放行」等于把授权交给入参,模型自称点名即可开团
+    // 实证 session-2f9ae814: seq9581 confirm 放行 → seq9603 slots:3 自助发票 → 三次 spawn 全过
     if (normExec._tool === 'maid_mode') {
       const wantMode = String(normExec.arguments?.mode || '').toLowerCase();
-      if ((wantMode === 'duo' || wantMode === 'team') && !gateGuard.hasRecentAsk(normExec._sessionId, 'team')) {
-        if (normExec.arguments?.confirm === true) {
-          emit({ source: "team-gate", detail: "WARN_TEAM_CONFIRM_NO_ASK mode=" + wantMode });
-        } else {
-          emit({ source: "team-gate", detail: "BLOCK_TEAM_NO_ASK mode=" + wantMode });
-          throw new Error("[工序闸·拦] 开团要先问过大人:请用 ask_user_question 提一个问题(id 以 maid_team 开头),选项含 yes,或获大人点名后带 confirm=true 再切 " + wantMode);
-        }
+      const wantSlots = Number(normExec.arguments?.slots || 0);
+      const hasTeamAsk = gateGuard.hasRecentAsk(normExec._sessionId, 'team');
+      if (!hasTeamAsk && (wantMode === 'duo' || wantMode === 'team')) {
+        emit({ source: "team-gate", detail: "BLOCK_TEAM_NO_ASK mode=" + wantMode });
+        throw new Error("[工序闸·拦] 开团要先问过大人:先用 ask_user_question 提问(id 以 maid_team 开头,选项含 yes)并等答复;confirm 入参不构成授权");
+      }
+      if (!hasTeamAsk && wantSlots > 0) {
+        emit({ source: "team-gate", detail: "BLOCK_SLOTS_NO_ASK slots=" + wantSlots });
+        throw new Error("[工序闸·拦] 发拉人票要先获大人同意:无 team 同意票时 slots 一律按 0 张,禁自助发票");
+      }
+      // 2026-12-09(大人令): 女仆第一次来只准待命——解锁写盘要单独一道开工令,不信 standby 入参
+      const hasWorkAsk = gateGuard.hasRecentAsk(normExec._sessionId, 'work');
+      if (normExec.arguments?.standby === false && !hasWorkAsk) {
+        emit({ source: "standby-gate", detail: "BLOCK_STANDBY_UNLOCK_NO_ASK" });
+        throw new Error("[工序闸·拦] 解锁写盘要大人下开工令:先用 ask_user_question 提问(id 以 maid_work 开头,选项含 yes)并等答复;新来的女仆一律只准待命");
       }
     }
     // 2026-12-08(大人令·硬): 禁止从工具层启动外部进程——宿主关掉连带杀子进程,DSH 重启即失联
@@ -543,19 +552,25 @@ export function apply(ctx, config = {}) {
           return sel.some(isYesToken) || /(?:同意|开团|批准|确认|^\s*(?:yes|y|ok|approve)\s*$)/i.test(custom);
         };
         if (Array.isArray(p2?.answers)) {
-          const teamConsent = p2.answers.some((a) => String(a?.id || '').startsWith('maid_team') && answerApproved(a));
-          const gateConsent = p2.answers.some((a) => !String(a?.id || '').startsWith('maid_team') && answerApproved(a));
+          const idOf = (a) => String(a?.id || '');
+          const teamConsent = p2.answers.some((a) => idOf(a).startsWith('maid_team') && answerApproved(a));
+          const workConsent = p2.answers.some((a) => idOf(a).startsWith('maid_work') && answerApproved(a));
+          const gateConsent = p2.answers.some((a) => !idOf(a).startsWith('maid_team') && !idOf(a).startsWith('maid_work') && answerApproved(a));
           if (teamConsent) gateGuard.markAskApproved?.(sid, 'team');
+          if (workConsent) gateGuard.markAskApproved?.(sid, 'work');
           if (gateConsent) gateGuard.markAskApproved?.(sid, 'gate');
         } else if (p2?.answers && typeof p2.answers === 'object') {
           let teamConsent = false;
+          let workConsent = false;
           let gateConsent = false;
           for (const [k, v] of Object.entries(p2.answers)) {
             if (!parseAskApproval({ [k]: v })) continue;
             if (String(k).startsWith('maid_team')) teamConsent = true;
+            else if (String(k).startsWith('maid_work')) workConsent = true;
             else gateConsent = true;
           }
           if (teamConsent) gateGuard.markAskApproved?.(sid, 'team');
+          if (workConsent) gateGuard.markAskApproved?.(sid, 'work');
           if (gateConsent) gateGuard.markAskApproved?.(sid, 'gate');
         }
       }

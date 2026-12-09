@@ -1,0 +1,83 @@
+#!/bin/sh
+# pre-commit —— 禁物 + 大件闸 + 新增源码判据头 + 未定义名（2026-10-28 第三次收紧；六仓同一份，真源在 dev-standards/templates/.githooks）
+# 判据：M1 新增 .ts 无「判据」头必拒；M2 有头必过；M3 带空格与中文路径同样必拒；
+#       M4 暂存 .bak 必拒；M5 暂存 >10MB 必拒；M6 普通改动必过；反证＝把 ③ 改成 true 必放行。
+#       ④ 未定义名：暂存的新旧 .js 里有「用了没导入的符号」必拒（eslint no-undef）；.py 走 flake8 F821。
+#       工具不在就只告警不拦（免得换机器就提交不了）——告警文案里写了怎么装。
+# 豁免：仅当 GHP_ALLOW=1 且提交信息含 [gate-allow: 理由] 时放行（两把钥匙，防旧信息误放）。
+# 坑（2026-10-28 实测）：git 默认 core.quotepath=true 会把中文路径转成八进制加引号，
+#   使 *.py 之类模式匹配不上（M3 曾因此放行）⇒ 列文件一律带 -c core.quotepath=false。
+fail() { echo "[pre-commit] $1" >&2; exit 1; }
+gitfiles() { git -c core.quotepath=false diff --cached --name-only --diff-filter="$1"; }
+staged=$(gitfiles ACM)
+newf=$(gitfiles A)
+[ -z "$staged" ] && exit 0
+
+# 豁免闸（两把钥匙）
+if [ "$GHP_ALLOW" = "1" ]; then
+  mf="$(git rev-parse --git-dir)/COMMIT_EDITMSG"
+  if [ -f "$mf" ] && grep -q '\[gate-allow:' "$mf" 2>/dev/null; then
+    echo "[pre-commit] 豁免：gate-allow 命中，本条进台账留痕" >&2
+    exit 0
+  fi
+fi
+
+# ① 禁物
+echo "$staged" | grep -E '(^|/)[^/]+\.(bak|old|orig)(\.|$)|(^|/)__pycache__/|\.log$|\.pyc$|(^|/)node_modules/' \
+  && fail "暂存区含禁物（.bak/.old/日志/缓存）。回退靠 git，不留副本"
+
+# ② 大件闸：单件 >10MB 不进历史（二进制走清单与快照）
+big=$(echo "$staged" | while IFS= read -r f; do
+  [ -f "$f" ] || continue
+  sz=$(wc -c < "$f" 2>/dev/null || echo 0)
+  [ "$sz" -gt 10485760 ] && echo "$f"
+done)
+[ -n "$big" ] && fail "单件超过 10MB，不进 git 历史：$big"
+
+# ③ 新增源码文件必须有判据头（只按换行切分，保住空格与中文路径）
+oldIFS=$IFS
+IFS='
+'
+for f in $newf; do
+  [ -z "$f" ] && continue
+  case "$f" in
+    *.py|*.js|*.mjs|*.cjs|*.ts|*.mts|*.cts|*.tsx|*.jsx|*.ps1|*.sh|*.lua)
+      head -24 "$f" | grep -q '判据' || fail "新增文件缺注释头（需含「判据」行）：$f" ;;
+  esac
+done
+IFS=$oldIFS
+
+# ④ 未定义名：JS 走仓内 eslint（no-undef），PY 走 flake8（F821）
+jsfiles=$(echo "$staged" | grep -E '\.(js|mjs|cjs)$' | grep -v '/node_modules/' || true)
+pyfiles=$(echo "$staged" | grep -E '\.py$' || true)
+if [ -n "$jsfiles" ]; then
+  root=$(git rev-parse --show-toplevel)
+  eslint="$root/_shared/node_modules/eslint/bin/eslint.js"
+  [ -f "$eslint" ] || eslint="E:/Dev/DSH-Plugins/_shared/node_modules/eslint/bin/eslint.js"   # 非本仓也复用那一份工具
+  cfg="$root/eslint.config.mjs"
+  [ -f "$cfg" ] || cfg="E:/Dev/DSH-Plugins/eslint.config.mjs"
+  if [ -f "$eslint" ]; then
+    tmp=$(mktemp 2>/dev/null) || tmp="/tmp/pc-js.$"
+    printf '%s\n' "$jsfiles" | xargs -r node "$eslint" --config "$cfg" --no-warn-ignored > "$tmp" 2>&1
+    rc=$?
+    [ -s "$tmp" ] && head -20 "$tmp" >&2
+    rm -f "$tmp"
+    [ "$rc" -ne 0 ] && fail "未定义名（eslint no-undef）：上面列出的符号没导入"
+  else
+    echo "[pre-commit] WARN 未做未定义名检查（缺 eslint：cd _shared && npm i）" >&2
+  fi
+fi
+if [ -n "$pyfiles" ]; then
+  if py -3 -m flake8 --version >/dev/null 2>&1; then
+    tmp2=$(mktemp 2>/dev/null) || tmp2="/tmp/pc-py.$"
+    printf '%s\n' "$pyfiles" | xargs -r py -3 -m flake8 --select=F821 > "$tmp2" 2>&1
+    rc2=$?
+    [ -s "$tmp2" ] && head -20 "$tmp2" >&2
+    rm -f "$tmp2"
+    [ "$rc2" -ne 0 ] && fail "未定义名（flake8 F821）：上面列出的符号没导入"
+  else
+    echo "[pre-commit] WARN 未做 Python 未定义名检查（缺 flake8：py -3 -m pip install flake8）" >&2
+  fi
+fi
+
+exit 0
