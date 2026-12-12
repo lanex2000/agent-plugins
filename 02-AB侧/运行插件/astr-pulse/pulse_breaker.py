@@ -11,6 +11,7 @@
 # 被谁用:pulse_beat(拍首闸)、pulse_send(发送成败记数)、pulse_engine(开机通知)
 # 不许做:不发消息、不写库、不碰文案与配额；状态一律由调用方存进 st
 import logging
+import threading
 import time
 from datetime import datetime, timedelta
 
@@ -29,7 +30,26 @@ BOOT_MAX_ATTEMPTS = 1
 PROBE_CACHE_S = 30.0    # 2026-11-24:拍长 5 秒，探活结果缓存 30 秒，别每拍都请求一次
 # 2026-12-06(Neon P0): 初值 at 从 0.0 改为 None——开机/新容器不满 30 秒时
 # monotonic() < 30 会命中这条初始假缓存, 直接判 NapCat 离线(CI test-s3 红即此因)
+_probe_lock = threading.Lock()
 _probe_cache = {"at": None, "ok": False}
+
+
+def _probe_cache_get():
+    now = time.monotonic()
+    with _probe_lock:
+        at = _probe_cache["at"]
+        if at is not None and now - at < PROBE_CACHE_S:
+            return bool(_probe_cache["ok"])
+    return None
+
+
+def _probe_cache_set(ok: bool) -> bool:
+    val = bool(ok)
+    now = time.monotonic()
+    with _probe_lock:
+        _probe_cache["ok"] = val
+        _probe_cache["at"] = now
+    return val
 
 
 def _check_login_payload(payload) -> bool:
@@ -80,24 +100,20 @@ def napcat_login_ok(timeout=2) -> bool:
 
 async def aprobe_transport(timeout: float = PROBE_TIMEOUT_S) -> bool:
     """异步只读探活 NapCat：`anapcat_login_ok` 有效才 True（共用 30 秒缓存）。"""
-    _now = time.monotonic()
-    if _probe_cache["at"] is not None and _now - _probe_cache["at"] < PROBE_CACHE_S:
-        return _probe_cache["ok"]
+    cached = _probe_cache_get()
+    if cached is not None:
+        return cached
     ok = await anapcat_login_ok(timeout=float(timeout))
-    _probe_cache["ok"] = ok
-    _probe_cache["at"] = time.monotonic()
-    return ok
+    return _probe_cache_set(ok)
 
 
 def probe_transport(timeout=PROBE_TIMEOUT_S):
     """只读探活 NapCat：`get_login_info` 有效才 True（带 30 秒缓存）。"""
-    _now = time.monotonic()
-    if _probe_cache["at"] is not None and _now - _probe_cache["at"] < PROBE_CACHE_S:
-        return _probe_cache["ok"]
+    cached = _probe_cache_get()
+    if cached is not None:
+        return cached
     ok = napcat_login_ok(timeout=float(timeout))
-    _probe_cache["ok"] = ok
-    _probe_cache["at"] = time.monotonic()
-    return ok
+    return _probe_cache_set(ok)
 
 
 def breaker_active(st, now):

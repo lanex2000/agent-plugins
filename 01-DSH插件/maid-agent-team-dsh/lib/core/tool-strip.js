@@ -179,7 +179,7 @@ export function wireDesktopStrips(ctx, opts = {}) {
       let n = null;
       try { n = countMembers(); } catch { n = null; }
       let tickets = 0;
-      try { tickets = Math.max(0, Number(spawnTickets() || 0)); } catch { tickets = 0; }
+      try { tickets = Math.max(0, Number(spawnTickets(context) || 0)); } catch { tickets = 0; }
       const allowByTicket = tickets > 0;
       const allowByEnv = newSlotRequested();
       // 2026-12-02(Gemini 4 Neon):默认全摘spawn_teammate(不信任滞后名册);仅持一次性拉人票(tickets>0)或显式置MAID_NEW_SLOT=1放行,仍受n>=6硬封顶

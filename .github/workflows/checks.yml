@@ -38,6 +38,7 @@ jobs:
           node scripts/mode-gate-selftest.mjs
           node scripts/ask-selftest.mjs
           node scripts/review-selftest.mjs
+          node scripts/merged-tools-selftest.mjs
           node scripts/check-section-owners.mjs
           node scripts/check-tool-hook-order.mjs
           node scripts/check-surface.mjs

@@ -182,7 +182,7 @@ def pick_memo_block(keys, private, allow_meta=False, is_task=False):
             elif _grp in ("我们", "她自己"):
                 _w -= 1.0
         _g_bonus = max(0, 3 - INJECT_PRIORITY.get(_grp, 3)) * 0.25
-        return (-round(_w + _g_bonus, 4), INJECT_PRIORITY.get(_grp, 3))
+        return (-round(_w + _g_bonus, 4), INJECT_PRIORITY.get(_grp, 3), str(mid(_body)))
 
     scored.sort(key=_sort_key)
     _cand_n = len(scored)

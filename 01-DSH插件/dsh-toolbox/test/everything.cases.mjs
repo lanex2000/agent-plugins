@@ -9,7 +9,7 @@
  * ⚠ 踩过:样本目录必须自建自清,别落进仓
  */
 import { apply, buildArgs, renderRows, normalizeQueries, BATCH_QUERIES_MAX } from '../lib/everything/index.js';
-import { searchContent, lineMatches } from '../lib/everything/content.js';
+import { searchContent, lineMatches, normalizeSearchDir, decodeTextBuffer } from '../lib/everything/content.js';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -161,5 +161,54 @@ try {
   const badRe = searchContent({ path: process.cwd(), content: '[unclosed', literal: false });
   expect('SCAN 非法正则立即返回invalid-regex', badRe.ok === false && badRe.reason === 'invalid-regex', true);
 }
+// 2026-12-12(P1/P2): UNC前缀保留、Windows盘符大小写归一、UTF-16 BOM解码、单文件matches上限+matchCount+truncated、卸载清CACHE
+{
+  const uncArgs = buildArgs({ query: 'foo', paths: ['\\\\fileserver\\share\\docs', 'E:/Dev/a', 'e:/Dev/a', '/e/Dev/a'] });
+  expect('PATH UNC前缀保留不被改坏为//', uncArgs.paths[0], '\\\\fileserver\\share\\docs');
+  expect('PATH Windows盘符大小写归一去重', uncArgs.paths.length === 2 && uncArgs.paths[1] === 'E:/Dev/a', true);
+  expect('CONTENT normalizeSearchDir保留UNC与盘符归一', normalizeSearchDir('\\\\srv\\share/sub') === '\\\\srv\\share\\sub' && normalizeSearchDir('e:\\Dev\\x') === 'E:/Dev/x', true);
+
+  const utf16leBuf = Buffer.concat([Buffer.from([0xFF, 0xFE]), Buffer.from('hello UTF16LE needle', 'utf16le')]);
+  const utf16beBody = Buffer.from('hello UTF16BE needle', 'utf16le');
+  utf16beBody.swap16();
+  const utf16beBuf = Buffer.concat([Buffer.from([0xFE, 0xFF]), utf16beBody]);
+  const binBuf = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x00, 0x01, 0x02]);
+  expect('DECODE UTF-16LE BOM不被NUL误判跳过', decodeTextBuffer(utf16leBuf), 'hello UTF16LE needle');
+  expect('DECODE UTF-16BE BOM正确解码', decodeTextBuffer(utf16beBuf), 'hello UTF16BE needle');
+  expect('DECODE 普通含NUL二进制仍跳过', decodeTextBuffer(binBuf), null);
+
+  const capDir = mkdtempSync(join(tmpdir(), 'dsh-find-cap-'));
+  try {
+    writeFileSync(join(capDir, 'many.txt'), Array.from({ length: 15 }, (_, i) => 'hit line ' + (i + 1)).join('\n'));
+    writeFileSync(join(capDir, 'u16.txt'), utf16leBuf);
+    const capRes = searchContent({ path: capDir, content: 'hit line', max: 20, maxMatchesPerFile: 5 });
+    expect('SCAN 单文件matches受上限约束且matchCount准确联动truncated',
+      capRes.ok && capRes.files.length === 1 && capRes.files[0].matches.length === 5 && capRes.files[0].matchCount === 15 && capRes.truncated === true && capRes.total === 1 && capRes.nextOffset === 1,
+      true);
+    const u16Res = searchContent({ path: capDir, content: 'UTF16LE', max: 10 });
+    expect('SCAN UTF-16LE文件可被内容检索命中', u16Res.ok && u16Res.count === 1, true);
+  } finally {
+    rmSync(capDir, { recursive: true, force: true });
+  }
+
+  let esCalls = 0;
+  let disposeEffect = null;
+  let toolDef = null;
+  apply({
+    logger: { info() {}, warn() {} },
+    tools: { register(def) { toolDef = def; return () => {}; } },
+    effect(fn) { disposeEffect = fn(); },
+  }, {
+    esPath: 'mock-es-cache',
+    runEs: async () => { esCalls += 1; return Buffer.from(JSON.stringify([{ filename: '/repo/c.js', size: 10 }]), 'utf8'); },
+  });
+  await toolDef.execute({ query: 'cachetest', max: 5 });
+  await toolDef.execute({ query: 'cachetest', max: 5 });
+  expect('CACHE 同参命中缓存仅调用es一次', esCalls, 1);
+  disposeEffect();
+  await toolDef.execute({ query: 'cachetest', max: 5 });
+  expect('CACHE 卸载effect清空CACHE后重查再次调es', esCalls, 2);
+}
+
 console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);
 process.exit(bad === 0 ? 0 : 1);

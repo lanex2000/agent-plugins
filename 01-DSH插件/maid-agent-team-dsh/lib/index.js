@@ -6,7 +6,7 @@
  * 2026-12-07 spawnGate.reserve 复核 <=6 硬上限并持久化 usedSlugs；2026-12-08 maid_mode 接入 standby 待命只读锁
  * 2026-12-09 P0 越权物理硬闸——挂 llm/stream 记用户消息指纹,硬拒 solo->duo/team 同次 standby=false 与同回合自助补票解锁
  * 2026-12-12 改用统一 resolveSessionId 与 extractLastUser；合并 maid_mode 重复 standby 分支；readSpawnTickets 全补 sid；git show 补 timeout:15000
- * 2026-12-12(Neon小姐): 工具面精简合并——maid_change_scope 并入 maid_review(action=verdict|scope)，maid_split 并入 toolface 的 maid_team
+ * 2026-12-12(Neon小姐): 工具面精简合并——maid_change_scope 并入 maid_review(action=verdict|scope)，maid_split 并入 toolface 的 maid_team；消除 spawnGate.sessionId 全局单槽并挂载 tools.register 清理函数到 ctx.effect
  * ⚠ 踩过:v0.3.0→0.3.1 不写ctx属性(曾致装配中止)；日志不许先于事实说「已注册」；llm/stream 曾漏取 options?.agent?.session?.id
  */
 import { readFileSync } from 'node:fs';
@@ -126,14 +126,11 @@ export async function apply(ctx, config = {}) {
   })();
   const spawnGate = {
     usedSlugs: initUsedSlugs,
-    sessionId: null,
-    /** 登记当前会话 id（拉人票只在该会话内有效） */
-    noteSession(sid) { this.sessionId = sid ? String(sid) : null; },
     resetSlugs() {
       this.usedSlugs.length = 0;
       try { division.writeUsedSlugs(DATA_ROOT, []); } catch { /* 可吞:清空已占slug落盘失败不影响运行 */ }
     },
-    reserve(toolName) {
+    reserve(toolName, sessionId = null) {
       if (!ts.spawnGateEnabled()) return { ok: true, consumed: false };
       const curMembers = countMembers();
       if (curMembers != null && Number(curMembers) >= division.MAX_MEMBERS) {
@@ -144,20 +141,22 @@ export async function apply(ctx, config = {}) {
         };
       }
       if (!ts.reuseGateEnabled() || ts.newSlotRequested()) return { ok: true, consumed: false };
-      const res = division.consumeSpawnTicket(DATA_ROOT, this.sessionId);
+      const sid = sessionId ? String(sessionId) : null;
+      const res = division.consumeSpawnTicket(DATA_ROOT, sid);
       if (!res.consumed) {
         return { ok: false, consumed: false, why: '一次性拉人票已耗尽(剩余0张),严禁反复新起女仆;确需补格请先由大人点名并调maid_mode(confirm=true,slots=N)领票或置MAID_NEW_SLOT=1' };
       }
-      LOGGER.info('拉人票扣减:tool=' + toolName + ' remaining=' + res.remaining + '/' + res.granted);
+      LOGGER.info('拉人票扣减:tool=' + toolName + ' sid=' + (sid || '-') + ' remaining=' + res.remaining + '/' + res.granted);
       return { ok: true, consumed: true, remaining: res.remaining };
     },
     commit() {
       try { division.writeUsedSlugs(DATA_ROOT, this.usedSlugs); } catch { /* 可吞:回写已占slug失败不影响刷新 */ }
       emitPromptChange();
     },
-    refund(toolName) {
-      const next = division.refundSpawnTicket(DATA_ROOT, this.sessionId);
-      LOGGER.info('拉人票退还(spawn失败):tool=' + toolName + ' remaining=' + next.remaining);
+    refund(toolName, sessionId = null) {
+      const sid = sessionId ? String(sessionId) : null;
+      const next = division.refundSpawnTicket(DATA_ROOT, sid);
+      LOGGER.info('拉人票退还(spawn失败):tool=' + toolName + ' sid=' + (sid || '-') + ' remaining=' + next.remaining);
     },
   };
 
@@ -207,7 +206,7 @@ export async function apply(ctx, config = {}) {
       try {
         const msgs = options && Array.isArray(options.messages) ? options.messages : null;
         if (msgs && msgs.length > 0) {
-          const sid = resolveSessionId(options, { fallback: spawnGate.sessionId || 'global' });
+          const sid = resolveSessionId(options, { fallback: 'global' });
           const { fp, text: utext } = division.extractLastUser(msgs);
           if (fp) division.noteUserTurn(sid, fp, utext);
         }
@@ -245,7 +244,7 @@ export async function apply(ctx, config = {}) {
       const gw = ts.wireDesktopStrips(ctx, {
         logger: LOGGER,
         record: (text) => { try { RECORDER.note(text); } catch { /* 可吞：打点失败不影响装配 */ } },
-        spawnTickets: () => division.readSpawnTickets(DATA_ROOT, spawnGate.sessionId).remaining,
+        spawnTickets: (context) => division.readSpawnTickets(DATA_ROOT, resolveSessionId(context, { fallback: null })).remaining,
         countMembers,
       });
       LOGGER.info('装配闸 ' + (gw.wired ? '已挂(禁子代理+拉人票+人数闸)' : '未挂(' + gw.why + ')'));
@@ -261,7 +260,7 @@ export async function apply(ctx, config = {}) {
 
   try {
     if (typeof ctx.tools?.register === 'function') {
-      ctx.tools.register(defineTool({
+      const offModeTool = ctx.tools.register(defineTool({
         name: 'maid_mode',
         description: '桌面端分工模式:读或切 solo(单格,默认)/duo(长1+助理1+女仆1)/team(长1+助理1+女仆4,全体<=6);切入 duo/team 默认开启待命只读锁(standby=true,物理禁子格写盘改码,仅做纸面分工),首次进团强制 standby=true(硬拒同次传 standby=false),大人下开工令后再单独调 maid_mode({ standby: false }) 解锁写盘(不消耗额外拉人票也不清空已占名册);不传 mode 与 standby 时只读;返回 ok/mode/standby/updatedAt/reason/spawnTickets/note',
         parameters: {
@@ -290,7 +289,7 @@ export async function apply(ctx, config = {}) {
         execute(args, context) {
           const want = String(args.mode || '').trim().toLowerCase();
           const hasStandbyArg = typeof args.standby === 'boolean';
-          const sid = resolveSessionId(context, { fallback: spawnGate.sessionId || 'global' });
+          const sid = resolveSessionId(context, { fallback: 'global' });
           const preCur = division.readMode(DATA_ROOT);
           const gateCheck = division.checkMaidModeGate({
             curMode: preCur.mode,
@@ -363,13 +362,14 @@ export async function apply(ctx, config = {}) {
           }
         },
       }));
+      if (typeof ctx.effect === 'function' && typeof offModeTool === 'function') ctx.effect(() => offModeTool);
       LOGGER.info('分工工具已注册：maid_mode');
     }
   } catch (e) { LOGGER.warn('分工工具注册失败：' + String((e && e.message) || e)); }
 
   try {
     if (typeof ctx.tools?.register === 'function') {
-      ctx.tools.register(defineTool({
+      const offReviewTool = ctx.tools.register(defineTool({
         name: 'maid_review',
         description: '任务级裁决与改动卡统一入口:action=verdict(默认)记 PR Review 裁决(approved|changes_requested|pending,退回 notes 至少 1 条且带 文件:行号,落 reviews-<task>.jsonl);action=scope 跑改动卡(git show --stat 摘要+声明写作用域命中/越界计数)',
         parameters: {
@@ -438,6 +438,7 @@ export async function apply(ctx, config = {}) {
           }
         },
       }));
+      if (typeof ctx.effect === 'function' && typeof offReviewTool === 'function') ctx.effect(() => offReviewTool);
       LOGGER.info('Review 工具已注册：maid_review（verdict／scope）');
     }
   } catch (e) { LOGGER.warn('Review 工具注册失败：' + String((e && e.message) || e)); }

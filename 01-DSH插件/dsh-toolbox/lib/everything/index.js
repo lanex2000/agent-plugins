@@ -152,7 +152,9 @@ function decode(buf) {
     return b.subarray(2).toString('utf16le');
   }
   if (b.length >= 2 && b[0] === 0xFE && b[1] === 0xFF) {
-    const swapped = Buffer.from(b.subarray(2));
+    const body = b.subarray(2);
+    const evenLen = body.length & ~1;
+    const swapped = Buffer.from(body.subarray(0, evenLen));
     swapped.swap16();
     return swapped.toString('utf16le');
   }
@@ -194,7 +196,9 @@ function clampLimit(v) {
 }
 
 function dedupFileKey(p) {
-  const norm = String(p || '').replace(/\\/g, '/');
+  const s = String(p || '');
+  if (/^\\\\[^\\]/.test(s)) return s.replace(/\//g, '\\').toLowerCase();
+  const norm = s.replace(/\\/g, '/').replace(/^([a-zA-Z]):\//, (_, d) => d.toUpperCase() + ':/');
   return process.platform === 'win32' ? norm.toLowerCase() : norm;
 }
 
@@ -254,25 +258,35 @@ export function buildArgs(args = {}) {
   else if (dirs !== 'both') out.push('/a-d');
 
   const normDir = (raw) => {
-    const pRaw = String(raw ?? '').trim().replace(/\\/g, '/');
-    if (!pRaw) return '';
-    const drive = /^\/([a-zA-Z])\/(.*)$/.exec(pRaw);
-    const p = drive ? (drive[1].toUpperCase() + ':/' + drive[2]) : pRaw;
+    const trimmed = String(raw ?? '').trim();
+    if (!trimmed) return '';
+    // 保留 UNC 前缀(\\host\share),不被改坏为 //host/share
+    if (/^\\\\[^\\]/.test(trimmed)) {
+      return '\\\\' + trimmed.slice(2).replace(/\//g, '\\').replace(/\\{2,}/g, '\\');
+    }
+    const pRaw = trimmed.replace(/\\/g, '/');
+    const msysDrive = /^\/([a-zA-Z])\/(.*)$/.exec(pRaw);
+    let p = msysDrive ? (msysDrive[1].toUpperCase() + ':/' + msysDrive[2]) : pRaw;
+    const winDrive = /^([a-zA-Z]):(\/.*)?$/.exec(p);
+    if (winDrive) p = winDrive[1].toUpperCase() + ':' + (winDrive[2] || '');
     if (/^-[A-Za-z]/.test(p) || /^\/-[A-Za-z]/.test(p)) {
       throw new Error('[dsh_find]检索路径禁止以-或/-开头(防es.exe选项注入)');
     }
     return p;
   };
+  const dirKey = (d) => (/^\\\\[^\\]/.test(d) || /^[A-Z]:/.test(d)) ? d.toLowerCase() : d;
   const dirList = [];
   const seenDir = new Set();
   if (Array.isArray(args.paths)) {
     for (const item of args.paths) {
       const d = normDir(item);
-      if (d && !seenDir.has(d)) { seenDir.add(d); dirList.push(d); }
+      const dk = d ? dirKey(d) : '';
+      if (d && !seenDir.has(dk)) { seenDir.add(dk); dirList.push(d); }
     }
   }
   const singleDir = normDir(args.path);
-  if (singleDir && !seenDir.has(singleDir)) { seenDir.add(singleDir); dirList.push(singleDir); }
+  const singleKey = singleDir ? dirKey(singleDir) : '';
+  if (singleDir && !seenDir.has(singleKey)) { seenDir.add(singleKey); dirList.push(singleDir); }
   if (dirList.length === 1) out.push('-path', dirList[0]);
 
   const sort = String(args.sort ?? 'path').toLowerCase();
@@ -654,6 +668,7 @@ export function apply(ctx, config = {}) {
 
   if (typeof ctx?.effect === 'function') {
     ctx.effect(() => () => {
+      CACHE.clear();
       if (typeof disposeTool === 'function') disposeTool();
     });
   }

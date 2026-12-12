@@ -470,4 +470,153 @@ await test('外层run_code通过AsyncLocalStorage向内层透传rootCallId,且ob
   }
 });
 
+await test('PTC内层ops_read_files命中保留data.items[].content完整正文(脚本split不抛TypeError)', async () => {
+  readCache.reset();
+  const { ctx, runExecute, disposeAll } = makeFakeHost();
+  apply(ctx, { readCache: { enabled: true }, textGuard: { enabled: false }, periodGuard: { enabled: false } });
+
+  const innerExec = {
+    name: 'ops_read_files',
+    callId: 'ptc-items-1',
+    parent: { callId: 'ptc-root-items' },
+    sessionId: 'sess-ptc-items',
+    arguments: { files: [{ path: '/repo/x.js' }, { path: '/repo/y.js' }] },
+  };
+  const batchEnv = {
+    isError: false,
+    value: {
+      data: {
+        items: [
+          { path: '/repo/x.js', revision: 'rev-x1', content: 'alpha\nbeta' },
+          { path: '/repo/y.js', revision: 'rev-y1', content: 'gamma\ndelta' },
+        ],
+      },
+    },
+    content: [{ type: 'text', text: '{"items":2}' }],
+  };
+
+  await runExecute({ ...innerExec }, async () => batchEnv);
+  const r2 = await runExecute({ ...innerExec, callId: 'ptc-items-2' }, async () => batchEnv);
+  assert.equal(r2.value.cached, true);
+  assert.equal(r2.value.unchanged, true);
+  assert.deepEqual(r2.value.data.items[0].content.split('\n'), ['alpha', 'beta']);
+  assert.deepEqual(r2.value.data.items[1].content.split('\n'), ['gamma', 'delta']);
+  disposeAll();
+});
+
+await test('安全区间包含(fail-closed):无截断且<8192才标真full,含截断或>=8192不误短路子区间,保留按请求键逃生阀', async () => {
+  readCache.reset();
+  const { ctx, runPostExecute, disposeAll } = makeFakeHost();
+  apply(ctx, { readCache: { enabled: true } });
+
+  // 1) 真 full (<8192 且无截断标记) -> 子区间命中短路 -> 同一子区间第2次逃生放行
+  const smallFullRes = { isError: false, value: { data: { revision: 'rev-f1', content: 'line1\nline2\nline3' } }, content: [{ type: 'text', text: 'line1\nline2\nline3' }] };
+  await runPostExecute({ name: 'ops_read_file', callId: 'f1', sessionId: 'sess-range', arguments: { path: '/repo/small.js' } }, smallFullRes);
+
+  const sub1 = await runPostExecute(
+    { name: 'ops_read_file', callId: 'f2', sessionId: 'sess-range', arguments: { path: '/repo/small.js', offset: 1, limit: 2 } },
+    { isError: false, value: { data: { revision: 'rev-f1', content: 'line1\nline2' } }, content: [{ type: 'text', text: 'line1\nline2' }] },
+  );
+  assert.ok(Array.isArray(sub1.content));
+  assert.match(sub1.content[0].text, /\[read-cache 重复读短路\]/);
+
+  // 同子区间连续第2次 -> 触发按请求键的 consecutiveHits 逃生阀放行
+  const sub2 = await runPostExecute(
+    { name: 'ops_read_file', callId: 'f3', sessionId: 'sess-range', arguments: { path: '/repo/small.js', offset: 1, limit: 2 } },
+    { isError: false, value: { data: { revision: 'rev-f1', content: 'line1\nline2' } }, content: [{ type: 'text', text: 'line1\nline2' }] },
+  );
+  assert.equal(sub2.content, undefined);
+
+  // 2) 含 complete=false 截断标记 -> fail-closed 不标真 full -> 子区间必须放行
+  const truncRes = { isError: false, value: { data: { revision: 'rev-t1', content: 'partial complete=false' } }, content: [{ type: 'text', text: 'partial complete=false' }] };
+  await runPostExecute({ name: 'ops_read_file', callId: 't1', sessionId: 'sess-range', arguments: { path: '/repo/trunc.js' } }, truncRes);
+  const subTrunc = await runPostExecute(
+    { name: 'ops_read_file', callId: 't2', sessionId: 'sess-range', arguments: { path: '/repo/trunc.js', offset: 1, limit: 10 } },
+    { isError: false, value: { data: { revision: 'rev-t1', content: 'part' } }, content: [{ type: 'text', text: 'part' }] },
+  );
+  assert.equal(subTrunc.content, undefined);
+
+  // 3) 正文 >= 8192 字符 -> fail-closed 不标真 full -> 子区间必须放行
+  const bigText = 'a'.repeat(8192);
+  const bigRes = { isError: false, value: { data: { revision: 'rev-big1', content: bigText } }, content: [{ type: 'text', text: bigText }] };
+  await runPostExecute({ name: 'ops_read_file', callId: 'b1', sessionId: 'sess-range', arguments: { path: '/repo/big.js' } }, bigRes);
+  const subBig = await runPostExecute(
+    { name: 'ops_read_file', callId: 'b2', sessionId: 'sess-range', arguments: { path: '/repo/big.js', offset: 1, limit: 20 } },
+    { isError: false, value: { data: { revision: 'rev-big1', content: 'slice' } }, content: [{ type: 'text', text: 'slice' }] },
+  );
+  assert.equal(subBig.content, undefined);
+  disposeAll();
+});
+
+await test('顶层post-execute对ops_read_files支持逐项部分短路:未变项替短提示,新增/变更项完整保留', async () => {
+  readCache.reset();
+  const { ctx, runPostExecute, disposeAll } = makeFakeHost();
+  apply(ctx, { readCache: { enabled: true } });
+
+  const seedExec = {
+    name: 'ops_read_files',
+    callId: 'p1',
+    sessionId: 'sess-partial',
+    arguments: { files: [{ path: '/repo/keep.js', offset: 1, limit: 20 }] },
+  };
+  const seedRes = {
+    isError: false,
+    value: { data: { items: [{ path: '/repo/keep.js', revision: 'rev-k1', content: 'KEEP_BODY' }] } },
+    content: [{ type: 'text', text: 'KEEP_BODY' }],
+  };
+  await runPostExecute(seedExec, seedRes);
+
+  const batchExec = {
+    name: 'ops_read_files',
+    callId: 'p2',
+    sessionId: 'sess-partial',
+    arguments: { files: [{ path: '/repo/keep.js', offset: 1, limit: 20 }, { path: '/repo/fresh.js', offset: 1, limit: 20 }] },
+  };
+  const batchRes = {
+    isError: false,
+    value: {
+      data: {
+        items: [
+          { path: '/repo/keep.js', revision: 'rev-k1', content: 'KEEP_BODY' },
+          { path: '/repo/fresh.js', revision: 'rev-f2', content: 'FRESH_BODY_FULL' },
+        ],
+      },
+    },
+    content: [{ type: 'text', text: 'KEEP_BODY' }, { type: 'text', text: 'FRESH_BODY_FULL' }],
+  };
+  const partialOut = await runPostExecute(batchExec, batchRes);
+  assert.ok(Array.isArray(partialOut.content));
+  assert.equal(partialOut.content.length, 2);
+  assert.match(partialOut.content[0].text, /\[read-cache 重复读短路\]/);
+  assert.equal(partialOut.content[1].text, 'FRESH_BODY_FULL');
+  disposeAll();
+});
+
+await test('guards卸载effect同步清空readCache/repeatGuard/gateGuard模块级状态', async () => {
+  const gateGuard = await import('../lib/components/gate-guard.js');
+  const repeatGuard = await import('../lib/components/repeat-guard.js');
+  readCache.reset();
+  repeatGuard.reset();
+  gateGuard.resetCounters();
+
+  const { ctx, runPostExecute, disposeAll } = makeFakeHost();
+  apply(ctx, { readCache: { enabled: true } });
+
+  const exec = { name: 'read', callId: 'u1', sessionId: 'sess-unmount', arguments: { path: '/repo/u.js' } };
+  const res = { isError: false, value: { revision: 'rev-u1' }, content: [{ type: 'text', text: 'U_BODY' }] };
+  await runPostExecute(exec, res);
+  gateGuard.markAskApproved('sess-unmount', 'gate');
+  assert.equal(gateGuard.hasRecentAsk('sess-unmount', 'gate'), true);
+
+  disposeAll();
+  assert.equal(gateGuard.hasRecentAsk('sess-unmount', 'gate'), false);
+
+  // 重新挂载后之前缓存已清空,读同文件不会命中短路
+  const host2 = makeFakeHost();
+  apply(host2.ctx, { readCache: { enabled: true } });
+  const afterReload = await host2.runPostExecute({ ...exec, callId: 'u2' }, res);
+  assert.equal(afterReload.content, undefined);
+  host2.disposeAll();
+});
+
 console.log('CASES PASS total=' + passed);

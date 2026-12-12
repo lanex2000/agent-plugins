@@ -29,8 +29,9 @@ from .tools_const import (
     TOOL_OUT_MSG_MAX,
 )
 from .tools_gates import (
-    OB_ALLOW, _bad_image_path, _group_target, _image_paths_in, _is_private,
-    _private_hits, _texts_in, read_scope_param, safe_int, same_session, session_of,
+    GLOBAL_LIST_ACTS, OB_ALLOW, _bad_image_path, _group_target, _image_paths_in,
+    _is_master, _is_private, _private_hits, _texts_in, read_scope_param, safe_int,
+    same_session, session_of,
 )
 from .tools_recall import (
     _cmd_mid, _cmd_text, _parse_recall_ids, _why_no_target,
@@ -171,13 +172,13 @@ def project_onebot_response(act: str, res: dict) -> dict:
 
 def _cache_key(act: str, payload: dict, umo: str) -> str:
     """构造带会话前缀的缓存键，确保写后按 umo 前缀精准失效。"""
-    if act in ("get_group_list", "get_friend_list"):
+    if act in GLOBAL_LIST_ACTS:
         return "global:%s" % act
+    if not umo:
+        return ""
     if act == "get_group_member_list":
         return "sess:%s:%s:%s" % (umo, act, payload.get("group_id", ""))
     if act == "get_msg":
-        if not umo:
-            return ""
         return "sess:%s:%s:%s" % (umo, act, str(payload.get("message_id", "")).strip())
     if act == "get_group_msg_history":
         return "sess:%s:%s:%s:%s:%s" % (
@@ -323,8 +324,13 @@ def _refresh_one(mid, win, kind, target):
 
 
 async def _read_guard(act, payload, umo, event, prefetched=None):
-    """读接口/表情的会话绑定：参数级 → 消息级；无会话参数的媒体/转发读接口仅私聊放行，群聊一律拒绝。"""
+    """读接口/表情的会话绑定：全量列表权限 → 参数级 → 消息级；无会话参数的媒体/转发读接口仅私聊放行。"""
     a = str(act or "")
+    if a in GLOBAL_LIST_ACTS:
+        if not _is_private(event) and not _is_master(event):
+            warn("gate", rule="S4-read", action="reject_global_list", umo=umo, act=a)
+            return "已拒绝（S4 跨群隔离）：%s 仅允许私聊或主人调用，群聊非主人禁止查询全量群/好友列表。" % a
+        return ""
     if not read_scope_param(a, payload, umo):
         warn("gate", rule="S4-read", action="reject_param", umo=umo, act=a)
         return "已拒绝（S4 读接口绑会话）：目标不属于当前会话。"

@@ -59,10 +59,13 @@ def _state():
             mod.token_cache = {}
             mod.session = None
             mod.session_loop = None
+            mod.session_refs = 0
             mod.sem = None
             mod.sem_loop = None
             mod.breakers = {}
             sys.modules[_STATE_MOD] = mod
+        elif not hasattr(mod, "session_refs"):
+            mod.session_refs = 0
         return mod
 
 
@@ -81,20 +84,34 @@ def _concurrency_limit() -> int:
 
 
 def read_token_cached(path: str | Path) -> str:
-    """按 (str(path), st_mtime_ns) 缓存 OneBot/API Token 文件内容，避免每次 HTTP 请求读盘。"""
+    """按 (st_mtime_ns, st_mode, st_size) + 可读权限缓存 OneBot/API Token 文件内容。"""
     p_str = os.fspath(path) if path is not None else ""
     if not isinstance(p_str, str) or not p_str.strip():
         raise FileNotFoundError("read_token_cached: token 路径为空")
     p_str = p_str.strip()
-    st = os.stat(p_str)
-    mtime_ns = st.st_mtime_ns
     box = _state()
+    try:
+        st = os.stat(p_str)
+    except OSError:
+        with box.lock:
+            box.token_cache.pop(p_str, None)
+        raise
+    if not os.access(p_str, os.R_OK) or (os.name != "nt" and (st.st_mode & 0o444) == 0):
+        with box.lock:
+            box.token_cache.pop(p_str, None)
+        raise PermissionError("read_token_cached: 无权读取 token 文件: %s" % p_str)
+    stamp = (st.st_mtime_ns, st.st_mode, st.st_size)
     with box.lock:
         hit = box.token_cache.get(p_str)
-        if hit is not None and hit[0] == mtime_ns:
+        if hit is not None and hit[0] == stamp:
             return hit[1]
-    with open(p_str, encoding="utf-8") as f:
-        raw = f.read()
+    try:
+        with open(p_str, encoding="utf-8") as f:
+            raw = f.read()
+    except OSError:
+        with box.lock:
+            box.token_cache.pop(p_str, None)
+        raise
     if p_str.lower().endswith(".json"):
         cfg = json.loads(raw)
         if isinstance(cfg, dict):
@@ -107,7 +124,7 @@ def read_token_cached(path: str | Path) -> str:
     else:
         val = raw.strip()
     with box.lock:
-        box.token_cache[p_str] = (mtime_ns, val)
+        box.token_cache[p_str] = (stamp, val)
         while len(box.token_cache) > TOKEN_CACHE_MAX:
             box.token_cache.pop(next(iter(box.token_cache)))
     return val
@@ -133,51 +150,115 @@ def reset_breakers(key: str = "") -> None:
 def _get_semaphore() -> asyncio.Semaphore:
     loop = asyncio.get_running_loop()
     box = _state()
-    if box.sem is None or box.sem_loop is not loop:
-        box.sem = asyncio.Semaphore(_concurrency_limit())
-        box.sem_loop = loop
-    return box.sem
+    with box.lock:
+        if box.sem is None or box.sem_loop is not loop:
+            box.sem = asyncio.Semaphore(_concurrency_limit())
+            box.sem_loop = loop
+        return box.sem
+
+
+async def _safe_close_session(sess) -> None:
+    if sess is None or getattr(sess, "closed", True):
+        return
+    try:
+        await sess.close()
+    except Exception as e:  # noqa: BLE001
+        _log.debug("_safe_close_session ignored %s: %s", type(e).__name__, e)
+
+
+def _retire_session(old_sess, old_loop, cur_loop) -> None:
+    """安全收尾被替换的旧 ClientSession，避免跨 event loop 切换时静默泄漏连接。"""
+    if old_sess is None or getattr(old_sess, "closed", True):
+        return
+    try:
+        if old_loop is not None and not old_loop.is_closed():
+            if old_loop is cur_loop:
+                cur_loop.create_task(_safe_close_session(old_sess))
+                return
+            if old_loop.is_running():
+                old_loop.call_soon_threadsafe(old_loop.create_task, _safe_close_session(old_sess))
+                return
+        conn = getattr(old_sess, "connector", None)
+        if conn is not None and not getattr(conn, "closed", True):
+            close_fn = getattr(conn, "close", None)
+            if callable(close_fn):
+                res = close_fn()
+                if asyncio.iscoroutine(res):
+                    res.close()
+    except Exception as e:  # noqa: BLE001
+        _log.debug("_retire_session ignored %s: %s", type(e).__name__, e)
 
 
 def get_http_session():
-    """进程/事件循环级复用 aiohttp.ClientSession 连接池(自动感知 loop 切换防止跨 loop 报错)。"""
+    """进程/事件循环级复用 aiohttp.ClientSession 连接池(加锁感知 loop 切换并安全收尾旧 session)。"""
     if aiohttp is None:
         raise RuntimeError("aiohttp 未安装，无法创建异步 HTTP 会话")
     loop = asyncio.get_running_loop()
     box = _state()
-    sess = box.session
-    if sess is not None and not getattr(sess, "closed", True) and box.session_loop is loop:
-        return sess
-    connector = aiohttp.TCPConnector(limit=32, limit_per_host=12, ttl_dns_cache=300)
-    timeout = aiohttp.ClientTimeout(total=15.0)
-    sess = aiohttp.ClientSession(connector=connector, timeout=timeout)
-    box.session = sess
-    box.session_loop = loop
+    old_sess = None
+    old_loop = None
+    with box.lock:
+        sess = box.session
+        if sess is not None and not getattr(sess, "closed", True) and box.session_loop is loop:
+            return sess
+        old_sess = sess
+        old_loop = box.session_loop
+        connector = aiohttp.TCPConnector(limit=32, limit_per_host=12, ttl_dns_cache=300)
+        timeout = aiohttp.ClientTimeout(total=15.0)
+        sess = aiohttp.ClientSession(connector=connector, timeout=timeout)
+        box.session = sess
+        box.session_loop = loop
+    if old_sess is not None:
+        _retire_session(old_sess, old_loop, loop)
     return sess
 
 
-async def close_http_session() -> None:
-    """幂等优雅关闭进程级 aiohttp.ClientSession(供插件 terminate() 调用)。"""
+def acquire_http_session():
+    """引用计数式借用进程级共享连接池，配对 release_http_session() 使用。"""
+    sess = get_http_session()
+    box = _state()
+    with box.lock:
+        box.session_refs = int(getattr(box, "session_refs", 0)) + 1
+    return sess
+
+
+async def release_http_session() -> bool:
+    """归还共享连接池引用；仅当引用计数归零时关闭共享池，返回是否执行了关闭。"""
+    box = _state()
+    should_close = False
+    with box.lock:
+        cur = int(getattr(box, "session_refs", 0))
+        nxt = max(0, cur - 1)
+        box.session_refs = nxt
+        should_close = (cur > 0 and nxt == 0)
+    if should_close:
+        return await close_http_session(force=True)
+    return False
+
+
+async def close_http_session(force: bool = False) -> bool:
+    """幂等优雅关闭进程级 aiohttp.ClientSession(受引用计数保护，force=True 可强制关闭)。"""
     try:
         cur_loop = asyncio.get_running_loop()
     except RuntimeError:
         cur_loop = None
     box = _state()
     with box.lock:
+        if not force and int(getattr(box, "session_refs", 0)) > 0:
+            return False
         sess = box.session
         sess_loop = box.session_loop
         if sess is None:
-            return
+            return False
         if sess_loop is not None and sess_loop is not cur_loop:
-            return
+            return False
         box.session = None
         box.session_loop = None
+        box.session_refs = 0
     if getattr(sess, "closed", True):
-        return
-    try:
-        await sess.close()
-    except Exception as e:  # noqa: BLE001
-        _log.debug("close_http_session ignored %s: %s", type(e).__name__, e)
+        return False
+    await _safe_close_session(sess)
+    return True
 
 
 def _parse_retry_after(raw, default: float = RETRY_BASE_S, cap: float = RETRY_CAP_S) -> float:
@@ -313,13 +394,14 @@ async def _ahttp_request(
     breaker_key: str = "",
 ) -> tuple[int, bytes, dict]:
     """统一异步 HTTP 请求内核：信号量限流 + 短窗熔断 + 2MB 有界流读 + 读重试/写不重试。"""
-    is_probe = _breaker_check(breaker_key)
+    is_probe = False
     settled = False
     max_attempts = RETRY_MAX_ATTEMPTS if retry_read else 1
-    sem = _get_semaphore()
-    req_timeout = _make_timeout(timeout)
 
     try:
+        is_probe = _breaker_check(breaker_key)
+        sem = _get_semaphore()
+        req_timeout = _make_timeout(timeout)
         for attempt in range(max_attempts):
             try:
                 async with sem:

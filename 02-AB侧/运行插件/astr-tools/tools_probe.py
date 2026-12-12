@@ -30,6 +30,8 @@ else:
 TAIL_DEFAULT = 10        # count：默认回看条数
 PROBE_DEFAULT_MIN = 15   # minutes：默认事件统计窗口
 TEXT_CAP = 80            # chars：每条正文截断长度
+TAIL_OUT_MAX = 2400      # chars：session_tail 总字符上限（超限时裁最旧条、保留最新尾段与 _span_note）
+LOG_TAIL_CHUNK = 65536   # bytes：_count_dup_send 二进制尾部读取初始块大小
 
 _PROBE_CACHE = TTLCache(max_items=16, default_ttl=3.0)
 
@@ -138,20 +140,73 @@ def session_tail(umo: str, n: int = TAIL_DEFAULT) -> str:
     if not rows:
         out = "本会话在归档库里 0 条。%s" % note
     else:
-        lines = ["最近 %d 条（旧→新）：" % len(rows)]
+        row_lines = []
         for ts, role, sender, text in rows:
             who = "她" if role == "user" else "我"
             body = str(text).replace(chr(10), " ").replace(chr(13), " ")[:TEXT_CAP]
-            lines.append("%s｜%s%s｜%s" % (_fmt_ts(ts), who, ("(" + str(sender) + ")") if sender else "", body))
-        lines.append("（%s）" % note)
-        out = chr(10).join(lines)
+            row_lines.append("%s｜%s%s｜%s" % (_fmt_ts(ts), who, ("(" + str(sender) + ")") if sender else "", body))
+        footer = "（%s）" % note
+        total_n = len(row_lines)
+        kept = []
+        for line in reversed(row_lines):
+            cand_kept = [line] + kept
+            dropped = total_n - len(cand_kept)
+            hdr = (
+                "最近 %d 条（旧→新，已裁最旧 %d 条）：" % (len(cand_kept), dropped)
+                if dropped > 0 else "最近 %d 条（旧→新）：" % total_n
+            )
+            cand_len = len(hdr) + 1 + sum(len(x) + 1 for x in cand_kept) + len(footer)
+            if kept and cand_len > TAIL_OUT_MAX:
+                break
+            kept.insert(0, line)
+        dropped = total_n - len(kept)
+        hdr = (
+            "最近 %d 条（旧→新，已裁最旧 %d 条）：" % (len(kept), dropped)
+            if dropped > 0 else "最近 %d 条（旧→新）：" % total_n
+        )
+        out = chr(10).join([hdr] + kept + [footer])
     if mtime_ns:
         _PROBE_CACHE.set(ck, out)
     return out
 
 
+def _read_log_tail_lines(path: str, since: str, chunk_size: int = LOG_TAIL_CHUNK) -> list[str]:
+    """从日志文件末尾按 rb 二进制块向前扩窗读取，丢弃非文件开头的首行残片（UTF-8 安全）。"""
+    size = os.path.getsize(path)
+    if size <= 0:
+        return []
+    step = max(32, int(chunk_size))
+    read_bytes = min(size, step)
+    with open(path, "rb") as fh:
+        while True:
+            pos = max(0, size - read_bytes)
+            fh.seek(pos)
+            raw = fh.read(size - pos)
+            if pos > 0:
+                nl = raw.find(b"\n")
+                if nl == -1:
+                    if read_bytes >= size:
+                        return raw.decode("utf-8", errors="replace").splitlines()
+                    read_bytes = min(size, read_bytes * 2)
+                    continue
+                # 丢弃可能切在 UTF-8 多字节字符中间的首行残片
+                raw = raw[nl + 1:]
+            lines = raw.decode("utf-8", errors="replace").splitlines()
+            if pos == 0:
+                return lines
+            first_ts = ""
+            for ln in lines:
+                if len(ln) >= 19 and ln[4:5] == "-" and ln[10:11] == "T":
+                    first_ts = ln[:19]
+                    break
+            if not first_ts or first_ts >= since:
+                read_bytes = min(size, read_bytes * 2)
+                continue
+            return lines
+
+
 def _count_dup_send(minutes: int) -> int:
-    """核心日志里本窗口内 dup_send 次数（跨零点自动扫昨日与今日两份日志）。"""
+    """核心日志里本窗口内 dup_send 次数（跨零点自动扫昨日与今日两份日志，rb 尾部扩窗读）。"""
     # 2026-12-02(Gemini 4 Neon): 统一使用 UTC+8 now_bj()，避免宿主机非东八区时偏移
     now_dt = now_bj()
     start_dt = now_dt - timedelta(minutes=minutes)
@@ -167,10 +222,9 @@ def _count_dup_send(minutes: int) -> int:
         if not os.path.exists(p):
             continue
         try:
-            with open(p, encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    if "dup_send" in line and line[:19] >= since:
-                        n += 1
+            for line in _read_log_tail_lines(p, since, chunk_size=LOG_TAIL_CHUNK):
+                if "dup_send" in line and line[:19] >= since:
+                    n += 1
         except OSError:
             # 可吞:单日日志读不到跳过，探针不挡主流程
             continue

@@ -195,11 +195,11 @@ def parse_unknown_target(raw):
 
 class StoreMixin:
     def _get_db_executor(self):
-        """惰性创建单线程 SQLite 执行器；卸载后不再新建，防在途回调泄漏线程与句柄。"""
+        """惰性创建单线程 SQLite 执行器；关停或卸载后立即阻断返回与新建，防在途协程重开工作线程连接。"""
+        if getattr(self, "_closing", False) or getattr(self, "_terminated", False):
+            return None
         if self._db_executor is not None:
             return self._db_executor
-        if self._terminated:
-            return None
         ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pulse-db")
         self._db_executor = ex
         return ex

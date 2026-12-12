@@ -58,6 +58,8 @@ export function resetCounters() {
   subagentCounts.clear();
   askApprovedAt.clear();
 }
+export const clear = resetCounters;
+export const reset = resetCounters;
 
 export function getSubagentCount(sid = 'global') {
   return subagentCounts.get(String(sid || 'global')) || 0;

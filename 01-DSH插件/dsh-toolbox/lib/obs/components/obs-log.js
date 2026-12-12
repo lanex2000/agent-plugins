@@ -108,7 +108,7 @@ export function mountObsLog(ctx, config = {}) {
         .then(() => (typeof reg.list === 'function' ? reg.list() : []))
         .then((items) => { write({ ev: 'skill-catalog', why, count: items.length, skills: items.map(brief) }) })
         .catch((e) => { write({ ev: 'skill-catalog-failed', why, error: String(e?.message ?? e) }) })))
-    // ④ 取用:包get()(模型skill_load与人类命令都走它)
+    // ④ 取用:包get()(模型skill与人类命令都走它)
     step('wrap-get', () => { const restore = wrap(reg, 'get', write, (args) => ({ skill: args?.[0] ?? null }), (ret) => ({ found: ret !== undefined && ret !== null, description: typeof ret?.description === 'string' ? ret.description : null })); if (restore) cleanups.push(restore) })
     // ③ 注册:包register()(须早于provider；漏了也有快照兜底)
     step('wrap-register', () => {

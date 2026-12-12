@@ -265,6 +265,36 @@ def _is_private(event) -> bool:
     return "FriendMessage" in umo
 
 
+def _is_master(event) -> bool:
+    """当前触发者是不是主人/管理员（fail-closed：异常或未知一律 False）。"""
+    fn = getattr(event, "is_admin", None)
+    if callable(fn):
+        try:
+            if bool(fn()):
+                return True
+        except Exception:  # noqa: BLE001
+            return False
+    else:
+        try:
+            role = str(getattr(event, "role", "") or "").strip().lower()
+            if role in ("admin", "owner", "master"):
+                return True
+        except Exception:  # noqa: BLE001
+            return False
+    raw_ids = (os.environ.get("AB_MASTER_ID") or "").strip()
+    if raw_ids:
+        masters = {x for x in re.split(r"[\s,;]+", raw_ids) if x}
+        if masters:
+            try:
+                get_sid = getattr(event, "get_sender_id", None)
+                sid = str(get_sid() if callable(get_sid) else getattr(event, "sender_id", "") or "").strip()
+                if sid and sid in masters:
+                    return True
+            except Exception:  # noqa: BLE001
+                return False
+    return False
+
+
 def session_of(umo):
     """umo → ('private', id) / ('group', id) / None（S4 D1 契约）。"""
     s = "" if umo is None else str(umo).strip()
@@ -311,6 +341,7 @@ def same_session(umo, act, payload=None) -> bool:
 
 READ_GROUP_ACTS = ("get_group_msg_history", "get_group_member_list", "get_group_member_info")
 READ_PRIVATE_ACTS = ("get_friend_msg_history",)
+GLOBAL_LIST_ACTS = ("get_group_list", "get_friend_list")
 
 
 def read_scope_param(act, payload, umo) -> bool:

@@ -92,9 +92,7 @@ export function mountCallGate(ctx, config, deps) {
         const t0 = Date.now();
         const tn = exec?.name ?? exec?.tool?.name ?? 'unknown';
         const args = exec?.arguments ?? {};
-        if (spawnGate && typeof spawnGate.noteSession === 'function') {
-          safeRun(() => spawnGate.noteSession(resolveSessionId(exec, { fallback: null })));
-        }
+        const execSid = resolveSessionId(exec, { fallback: null });
         let lfBefore = null;
         let gatePath = null;
         let gatePaths = [];
@@ -175,10 +173,10 @@ export function mountCallGate(ctx, config, deps) {
           LOGGER?.warn(`工序闸自身出错（不拦活，已留痕）：${msg}`);
         }
         if (isSpawnCall && spawnGate && typeof spawnGate.reserve === 'function') {
-          const ticketRes = spawnGate.reserve(tn);
+          const ticketRes = spawnGate.reserve(tn, execSid);
           if (ticketRes && ticketRes.ok === false) {
             const why = String(ticketRes.why || '一次性拉人票已耗尽(剩余0张)，禁止继续拉新女仆');
-            safeRun(() => division.markSpawnBlocked(resolveSessionId(exec, { fallback: spawnGate?.sessionId || 'global' })));
+            safeRun(() => division.markSpawnBlocked(execSid || 'global'));
             safeNote(`工序闸｜block｜spawn-ticket｜${why}`);
             CALLS?.tool(tn, '拦下', 'spawn-ticket ' + summarizeArgs(args));
             throw new Error('[工序闸·拦] ' + why);
@@ -258,7 +256,7 @@ export function mountCallGate(ctx, config, deps) {
         } catch (e) {
           if (spawnReserved && spawnGate && typeof spawnGate.refund === 'function') {
             try {
-              spawnGate.refund(tn);
+              spawnGate.refund(tn, execSid);
             } catch (refundErr) {
               const rmsg = String(refundErr?.message ?? refundErr);
               safeNote(`工序闸｜refundError｜${tn}｜${rmsg.slice(0, 180)}`);

@@ -373,7 +373,5 @@ class AstrTTS(star.Star):
     async def terminate(self) -> None:
         if _is_our_adapter(provider_cls_map.get(ADAPTER_TYPE)):
             provider_cls_map.pop(ADAPTER_TYPE, None)
-        _abnet = _get_abnet()
-        if _abnet is not None:
-            with contextlib.suppress(Exception):
-                await _abnet.close_http_session()
+        # astr-tts 仅借用进程级共享池（回退连接由 get_audio 的 AsyncExitStack 自行回收），
+        # 单独重载/卸载时不得关闭另 4 个插件共用的 abnet ClientSession。

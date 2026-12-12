@@ -23,6 +23,8 @@ const DEFAULT_TIME_BUDGET_MS = 6000;
 const MAX_TIME_BUDGET_MS = 30000;
 const TEXT = 200;
 const PREVIEW_MAX = 160;
+const DEFAULT_MAX_MATCHES_PER_FILE = 50;
+const MAX_MATCHES_PER_FILE_CAP = 200;
 
 const SKIP_DIRS = new Set(['node_modules', '.git', '.svn', '__pycache__', '.venv', 'venv', 'dist', 'build', '.next', 'target', 'runtime']);
 
@@ -47,22 +49,62 @@ function extsOf(v) {
   return out.length ? new Set(out) : null;
 }
 
-/** 2026-12-03(Gemini 4 Neon):收集单路径或paths多目录数组(严禁按分号拆分,保留含分号路径原样) */
+export function normalizeSearchDir(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  if (/^\\\\[^\\]/.test(trimmed)) {
+    return '\\\\' + trimmed.slice(2).replace(/\//g, '\\').replace(/\\{2,}/g, '\\');
+  }
+  const p = trimmed.replace(/\\/g, '/');
+  const msysDrive = /^\/([a-zA-Z])\/(.*)$/.exec(p);
+  if (msysDrive) return msysDrive[1].toUpperCase() + ':/' + msysDrive[2];
+  const winDrive = /^([a-zA-Z]):(\/.*)?$/.exec(p);
+  if (winDrive) return winDrive[1].toUpperCase() + ':' + (winDrive[2] || '');
+  return p;
+}
+
+/** 2026-12-03(Gemini 4 Neon):收集单路径或paths多目录数组(严禁按分号拆分,保留含分号路径与UNC原样,盘符大小写归一) */
 function collectDirs(args) {
   const out = [];
   const seen = new Set();
   const add = (raw) => {
-    const p = String(raw || '').trim().replace(/\\/g, '/');
-    if (!p) return;
-    const drive = /^\/([a-zA-Z])\/(.*)$/.exec(p);
-    const norm = drive ? (drive[1].toUpperCase() + ':/' + drive[2]) : p;
-    if (!seen.has(norm)) { seen.add(norm); out.push(norm); }
+    const norm = normalizeSearchDir(raw);
+    if (!norm) return;
+    const key = (/^\\\\[^\\]/.test(norm) || /^[A-Z]:/.test(norm)) ? norm.toLowerCase() : norm;
+    if (!seen.has(key)) { seen.add(key); out.push(norm); }
   };
   if (Array.isArray(args.paths)) {
     for (const item of args.paths) add(item);
   }
   if (args.path) add(args.path);
   return out;
+}
+
+/** Buffer解码:先认UTF-16 BOM避免\0误判跳过,再二进制检测,UTF-8含替换符时优雅尝试gb18030兜底 */
+export function decodeTextBuffer(buf) {
+  if (!buf || buf.length === 0) return '';
+  if (buf.length >= 2 && buf[0] === 0xFF && buf[1] === 0xFE) {
+    return buf.subarray(2).toString('utf16le');
+  }
+  if (buf.length >= 2 && buf[0] === 0xFE && buf[1] === 0xFF) {
+    const body = buf.subarray(2);
+    const evenLen = body.length - (body.length % 2);
+    const swapped = Buffer.from(body.subarray(0, evenLen));
+    swapped.swap16();
+    return swapped.toString('utf16le');
+  }
+  if (buf.subarray(0, 4096).includes(0)) return null;
+  const body = (buf.length >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF)
+    ? buf.subarray(3)
+    : buf;
+  const utf8 = body.toString('utf8');
+  if (!utf8.includes('\uFFFD')) return utf8;
+  try {
+    return new TextDecoder('gb18030').decode(body);
+  } catch {
+    /* 可吞:当前运行环境不支持gb18030时安全回退UTF-8 */
+    return utf8;
+  }
 }
 
 /** 纯:一行是否命中(供测试直接喂) */
@@ -104,6 +146,7 @@ export function searchContent(args = {}) {
   const maxBytes = toNum(args.maxBytesPerFile, DEFAULT_MAX_BYTES, MAX_BYTES_CAP);
   const depthMax = toNum(args.depth, DEFAULT_DEPTH, 32);
   const limit = toNum(args.max, DEFAULT_LIMIT, MAX_LIMIT);
+  const maxMatchesPerFile = Math.min(limit, toNum(args.maxMatchesPerFile, DEFAULT_MAX_MATCHES_PER_FILE, MAX_MATCHES_PER_FILE_CAP));
   const offset = Math.max(0, Math.trunc(Number(args.offset) || 0));
   // 2026-12-07(Gemini 4 Neon): 加时间预算(默认6000ms),超时早停并标记truncated:true
   const timeBudgetMs = toNum(args.timeBudgetMs, DEFAULT_TIME_BUDGET_MS, MAX_TIME_BUDGET_MS);
@@ -133,7 +176,10 @@ export function searchContent(args = {}) {
       if (scanned >= maxFiles) { truncated = true; break; }
       if (extSet && !extSet.has(extname(e.name).slice(1).toLowerCase())) continue;
       const fp = join(dir, e.name);
-      const fpKey = resolve(fp);
+      const resolvedFp = resolve(fp);
+      const fpKey = (/^\\\\[^\\]/.test(resolvedFp) || process.platform === 'win32')
+        ? resolvedFp.toLowerCase()
+        : resolvedFp.replace(/^([a-zA-Z]):([\\/])/, (_, d, sep) => d.toUpperCase() + ':' + sep);
       if (seenFiles.has(fpKey)) continue;
       seenFiles.add(fpKey);
       let st;
@@ -144,9 +190,10 @@ export function searchContent(args = {}) {
       scanned += 1;
       let buf;
       try { buf = readFileSync(fp); } catch { continue; }
-      if (buf.subarray(0, 4096).includes(0)) continue;
-      const text = buf.toString('utf8');
+      const text = decodeTextBuffer(buf);
+      if (text === null) continue;
       const hits = [];
+      let fileMatchCount = 0;
       const rows = text.split(/\r?\n/);
       for (let i = 0; i < rows.length; i += 1) {
         if ((i & 1023) === 1023 && Date.now() >= deadline) { truncated = true; timedOut = true; break; }
@@ -156,8 +203,13 @@ export function searchContent(args = {}) {
           ? compiledRe.test(row)
           : (caseSensitive ? row.includes(needle) : row.toLowerCase().includes(needleLower));
         if (!matched) continue;
-        hits.push({ line: i + 1, text: row.slice(0, TEXT) });
+        fileMatchCount += 1;
         totalLines += 1;
+        if (hits.length < maxMatchesPerFile) {
+          hits.push({ line: i + 1, text: row.slice(0, TEXT) });
+        } else {
+          truncated = true;
+        }
       }
       if (hits.length) {
         const first = hits[0];
@@ -168,7 +220,8 @@ export function searchContent(args = {}) {
           line: first.line,
           preview: first.text.trim().slice(0, PREVIEW_MAX),
           modified: mtime,
-          matches: hits.slice(0, limit),
+          matchCount: fileMatchCount,
+          matches: hits,
         });
       }
       if (timedOut) break;

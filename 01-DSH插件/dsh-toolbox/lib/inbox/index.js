@@ -20,6 +20,7 @@ const SERVER_INFO = { name: 'dsh-inbox', version: '0.2.0' };
 const MAX_BODY = 1024 * 1024;
 const DEFAULT_DEDUP_TTL_MS = 60_000;
 const DEFAULT_PROMPT_TIMEOUT_MS = 30_000;
+const MAX_PENDING_REQUESTS_PER_SESSION = 32;
 
 function extractMessageText(message) {
   if (!message) return '';
@@ -53,19 +54,51 @@ export function apply(ctx, config = {}) {
   const promptTimeoutMs = Number(config?.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS);
   const fixedSessionId = typeof config?.sessionId === 'string' ? config.sessionId.trim() : '';
   const replies = makeReplyBuffer(50);
-  const lastRequestBySession = new Map();
+  // 按 sessionId 维护有界 FIFO 队列(每会话上限32条),防止并发 queue 投递回执串台
+  const pendingRequestsBySession = new Map();
+  function enqueuePendingRequest(sessionId, requestId) {
+    const sid = String(sessionId);
+    let q = pendingRequestsBySession.get(sid);
+    if (!q) {
+      q = [];
+      pendingRequestsBySession.set(sid, q);
+    } else {
+      pendingRequestsBySession.delete(sid);
+      pendingRequestsBySession.set(sid, q);
+    }
+    q.push(requestId);
+    if (q.length > MAX_PENDING_REQUESTS_PER_SESSION) {
+      q.splice(0, q.length - MAX_PENDING_REQUESTS_PER_SESSION);
+    }
+  }
+  function dequeuePendingRequest(sessionId, explicitRequestId) {
+    const sid = String(sessionId);
+    const q = pendingRequestsBySession.get(sid);
+    if (explicitRequestId) {
+      if (q && q.length) {
+        const idx = q.indexOf(explicitRequestId);
+        if (idx >= 0) q.splice(idx, 1);
+        if (q.length === 0) pendingRequestsBySession.delete(sid);
+      }
+      return explicitRequestId;
+    }
+    if (!q || q.length === 0) return null;
+    const head = q.shift() ?? null;
+    if (q.length === 0) pendingRequestsBySession.delete(sid);
+    return head;
+  }
 
   // 盘→内存水合:跳过accepted===false与已过TTL的记录
   const sentByKey = new Map();
   const sweepTimer = setInterval(() => {
     const t = Date.now();
     for (const [k, v] of sentByKey) if (t - (v?.ts || 0) > dedupTtlMs) sentByKey.delete(k);
-    const overflow = lastRequestBySession.size - 200;
+    const overflow = pendingRequestsBySession.size - 200;
     if (overflow > 0) {
       let i = 0;
-      for (const k of lastRequestBySession.keys()) {
+      for (const k of pendingRequestsBySession.keys()) {
         if (i >= overflow) break;
-        lastRequestBySession.delete(k);
+        pendingRequestsBySession.delete(k);
         i += 1;
       }
     }
@@ -183,7 +216,7 @@ export function apply(ctx, config = {}) {
     appendJsonl(SEND_LOG, row);
     if (accepted) {
       sentByKey.set(key, { ...row, ts: doneTs });
-      lastRequestBySession.set(String(sessionId), request.requestId);
+      enqueuePendingRequest(sessionId, request.requestId);
     } else {
       sentByKey.delete(key);
     }
@@ -369,6 +402,7 @@ export function apply(ctx, config = {}) {
   try {
     server.listen(port, '127.0.0.1', () => logger.info?.('[dsh-inbox] MCP已就绪 http://127.0.0.1:' + port + '/mcp'));
   } catch (e) {
+    clearInterval(sweepTimer);
     logger.warn?.('[dsh-inbox] 起不来:' + String(e?.message ?? e));
     return;
   }
@@ -380,7 +414,7 @@ export function apply(ctx, config = {}) {
       const text = extractMessageText(event?.data?.message);
       if (!text) return;
       const sessionId = session?.header?.id ?? session?.id ?? '?';
-      const requestId = event?.data?.requestId ?? lastRequestBySession.get(String(sessionId)) ?? null;
+      const requestId = dequeuePendingRequest(sessionId, event?.data?.requestId ?? null);
       const row = { sessionId, requestId, text, at: new Date().toISOString() };
       replies.push(row);
       appendJsonl(REPLY_LOG, row);
@@ -393,6 +427,7 @@ export function apply(ctx, config = {}) {
     disposed = true;
     if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
     clearInterval(sweepTimer);
+    pendingRequestsBySession.clear();
     if (typeof offSession === 'function') {
       try { offSession(); } catch { /* 可吞:取消监听失败不影响退出 */ }
       offSession = null;

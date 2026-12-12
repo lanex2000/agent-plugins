@@ -181,6 +181,27 @@ try {
   og.guardResult({ name: "run_code" }, bigLines, { mode: "warn", spillRoot, emit: (h) => emittedOg.push(h) });
   expect("FIXHINT guardResult(warn)向emit透传fixHint", emittedOg.length === 1 && typeof emittedOg[0].fixHint === "string" && !/[\r\n。]/.test(emittedOg[0].fixHint));
 
+  // 13) P1 error/stack 纳入 TEXT_SLOTS 与 data 槽并保底首尾预算(绝不塌缩为 SHORT_MARKER)
+  const longErr = "TypeError: CRITICAL_HEAD_MSG\n" + "e".repeat(5000) + "\nCRITICAL_TAIL_MSG";
+  const longStack = "Error: STACK_HEAD_FRAME\n" + Array.from({ length: 220 }, (_, i) => "    at fn" + i + " (file.js:" + i + ":1)").join("\n") + "\n    at STACK_TAIL_FRAME (root.js:999:1)";
+  const errObj = {
+    ok: false,
+    stdout: "o".repeat(6000),
+    content: Array.from({ length: 30 }, (_, i) => ({ type: "text", text: "block-" + i + "-" + "z".repeat(400) })),
+    error: longErr,
+    stack: longStack,
+    data: { error: longErr, stack: longStack },
+  };
+  const errOut = og.guardResult({ name: "run_code", arguments: {} }, errObj, { spillRoot });
+  expect("ERRSLOT error/stack 截断后保留首尾且绝不塌缩为SHORT_MARKER",
+    errOut.error !== "[输出已截断]" && errOut.error.includes("CRITICAL_HEAD_MSG") && errOut.error.includes("CRITICAL_TAIL_MSG")
+    && errOut.stack !== "[输出已截断]" && errOut.stack.includes("STACK_HEAD_FRAME") && errOut.stack.includes("STACK_TAIL_FRAME")
+    && errOut.data.error !== "[输出已截断]" && errOut.data.error.includes("CRITICAL_HEAD_MSG") && errOut.data.error.includes("CRITICAL_TAIL_MSG")
+    && errOut.data.stack !== "[输出已截断]" && errOut.data.stack.includes("STACK_HEAD_FRAME") && errOut.data.stack.includes("STACK_TAIL_FRAME"));
+  const tinyErr = og.truncateText(longErr, { tool: "run_code", hardCap: 60, forceTrunc: true, preserveHeadTail: true, skipSpill: true });
+  expect("ERRSLOT 极窄hardCap下preserveHeadTail仍保首尾不塌缩",
+    tinyErr.changed && tinyErr.text !== "[输出已截断]" && tinyErr.text.includes("CRITICAL_HEAD_MSG") && tinyErr.text.includes("CRITICAL_TAIL_MSG"));
+
   if (typeof effectDispose === "function") effectDispose();
   expect("INTEGRATION ctx.effect卸载清除监听", handler === null && postHandler === null);
 } finally {

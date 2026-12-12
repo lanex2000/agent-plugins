@@ -65,6 +65,7 @@ class AstrPulse(StoreMixin, RemindMixin, EngineMixin, SendMixin, ComposeMixin, s
         os.makedirs(DATA_DIR, exist_ok=True)
         self._task = None
         self._terminated = False
+        self._closing = False
         self._db_executor = None
         self._umo_private = None
         self._umo_group = None
@@ -140,6 +141,7 @@ class AstrPulse(StoreMixin, RemindMixin, EngineMixin, SendMixin, ComposeMixin, s
         self._start_loop()
 
     async def terminate(self) -> None:
+        self._closing = True
         self._terminated = True
         tasks = [t for t in (self._task, self._burst_task)
                  if t is not None and not t.done()]
@@ -155,12 +157,16 @@ class AstrPulse(StoreMixin, RemindMixin, EngineMixin, SendMixin, ComposeMixin, s
             _abs.SWALLOWED.clear()
             _pm._reset_for_test()
             ex = self._db_executor
+            self._db_executor = None
             if ex is not None:
+                loop = asyncio.get_running_loop()
                 try:
-                    await self._run_db(_close_conn)
+                    await asyncio.wait_for(loop.run_in_executor(ex, _close_conn), timeout=3.0)
                 finally:
-                    self._db_executor = None
-                    ex.shutdown(wait=True)
+                    try:
+                        ex.shutdown(wait=False, cancel_futures=True)
+                    except TypeError:
+                        ex.shutdown(wait=False)
             _close_conn()
         except Exception as e:  # noqa: BLE001
             note("unload", "cleanup_failed", err=str(e)[:80])

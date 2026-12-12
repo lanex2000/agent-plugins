@@ -68,6 +68,8 @@ function keyOf(exec, name) {
   return name + '|' + createHash('sha256').update(raw).digest('hex').slice(0, 32);
 }
 
+const MAX_UNDOS_PER_SESSION = 32;
+
 function freshState() {
   return {
     last: null,
@@ -78,8 +80,23 @@ function freshState() {
     read: null,
     edit: null,
     jobs: new Map(),
-    lastUndo: null,
+    undos: new Map(),
+    bucketSeq: { find: 0, cmd: 0, read: 0, edit: 0 },
   };
+}
+
+function undoKeyOf(exec) {
+  const cid = exec?.callId ?? exec?.id ?? exec?._callId ?? '';
+  return cid ? ('cid:' + String(cid)) : '__last__';
+}
+
+function recordUndo(st, exec, bucket, fn) {
+  st.bucketSeq[bucket] = (st.bucketSeq[bucket] || 0) + 1;
+  const seq = st.bucketSeq[bucket];
+  const ukey = undoKeyOf(exec);
+  st.undos.delete(ukey);
+  st.undos.set(ukey, { bucket, seq, fn });
+  trimMap(st.undos, MAX_UNDOS_PER_SESSION);
 }
 
 function isNewTurn(bucket, turnId, now) {
@@ -168,10 +185,10 @@ function jobIdOf(args) {
 }
 
 function resetNonJobBuckets(st, keep) {
-  if (keep !== 'find') st.find = null;
-  if (keep !== 'cmd') st.cmd = null;
-  if (keep !== 'read') st.read = null;
-  if (keep !== 'edit') st.edit = null;
+  if (keep !== 'find' && st.find !== null) { st.find = null; st.bucketSeq.find += 1; }
+  if (keep !== 'cmd' && st.cmd !== null) { st.cmd = null; st.bucketSeq.cmd += 1; }
+  if (keep !== 'read' && st.read !== null) { st.read = null; st.bucketSeq.read += 1; }
+  if (keep !== 'edit' && st.edit !== null) { st.edit = null; st.bucketSeq.edit += 1; }
 }
 
 function trackBHit(action, kind, name, count, detail, message, extra = null) {
@@ -180,7 +197,7 @@ function trackBHit(action, kind, name, count, detail, message, extra = null) {
 
 function checkTrackB(st, exec, name, turnId, now) {
   const args = exec?.arguments ?? {};
-  st.lastUndo = null;
+  st.undos.delete(undoKeyOf(exec));
 
   // 1. job_output / ops_job_output空轮询硬闸:首查放行,第2次warn,第3次block
   if (JOB_TOOLS.has(name)) {
@@ -225,12 +242,12 @@ function checkTrackB(st, exec, name, turnId, now) {
     const prevSnap = prev ? { ...prev, terms: prev.terms.slice() } : null;
     if (term && term.includes('|')) {
       st.find = { scope, count: 1, terms: [term], lastTerm: term, lastTurnId: turnId, lastTs: now };
-      st.lastUndo = () => { st.find = prevSnap; };
+      recordUndo(st, exec, 'find', () => { st.find = prevSnap; });
       return null;
     }
     if (!prev || prev.scope !== scope || (now - prev.lastTs) > DECAY_MS) {
       st.find = { scope, count: 1, terms: term ? [term] : [], lastTerm: term, lastTurnId: turnId, lastTs: now };
-      st.lastUndo = () => { st.find = prevSnap; };
+      recordUndo(st, exec, 'find', () => { st.find = prevSnap; });
       return null;
     }
     if (term && term !== prev.lastTerm) {
@@ -242,7 +259,7 @@ function checkTrackB(st, exec, name, turnId, now) {
       prev.lastTerm = term;
       prev.lastTurnId = turnId;
       prev.lastTs = now;
-      st.lastUndo = () => { st.find = prevSnap; };
+      recordUndo(st, exec, 'find', () => { st.find = prevSnap; });
       if (prev.count >= 2) {
         const msg = prev.count === 2
           ? '[重复闸]同目录第2次拆查;下次建议一次带上全部并列词:' + suggestion
@@ -271,7 +288,7 @@ function checkTrackB(st, exec, name, turnId, now) {
     const prevSnap = prev ? { ...prev, cmds: prev.cmds.slice() } : null;
     if (!prev || (now - prev.lastTs) > DECAY_MS) {
       st.cmd = { count: 1, cmds: [rawCmd], lastTurnId: turnId, lastTs: now };
-      st.lastUndo = () => { st.cmd = prevSnap; };
+      recordUndo(st, exec, 'cmd', () => { st.cmd = prevSnap; });
       return null;
     }
     if (!isNewTurn(prev, turnId, now)) {
@@ -282,7 +299,7 @@ function checkTrackB(st, exec, name, turnId, now) {
     prev.cmds.push(rawCmd);
     prev.lastTurnId = turnId;
     prev.lastTs = now;
-    st.lastUndo = () => { st.cmd = prevSnap; };
+    recordUndo(st, exec, 'cmd', () => { st.cmd = prevSnap; });
     if (prev.count >= 3) {
       const merged = prev.cmds.slice(-3).join(' && ');
       return trackBHit(
@@ -310,7 +327,7 @@ function checkTrackB(st, exec, name, turnId, now) {
     const prevSnap = prev ? { ...prev } : null;
     if (!prev || prev.target !== target || (now - prev.lastTs) > DECAY_MS) {
       st.read = { target, smallCount: 1, narrowCount: isNarrow ? 1 : 0, lastTurnId: turnId, lastTs: now };
-      st.lastUndo = () => { st.read = prevSnap; };
+      recordUndo(st, exec, 'read', () => { st.read = prevSnap; });
       return null;
     }
     if (!isNewTurn(prev, turnId, now)) {
@@ -321,7 +338,7 @@ function checkTrackB(st, exec, name, turnId, now) {
     prev.narrowCount = isNarrow ? prev.narrowCount + 1 : 0;
     prev.lastTurnId = turnId;
     prev.lastTs = now;
-    st.lastUndo = () => { st.read = prevSnap; };
+    recordUndo(st, exec, 'read', () => { st.read = prevSnap; });
     if (prev.narrowCount >= 4 || prev.smallCount >= 3) {
       const narrow = prev.narrowCount >= 4;
       const kind = narrow ? 'read-narrow' : 'read-small';
@@ -346,7 +363,7 @@ function checkTrackB(st, exec, name, turnId, now) {
     const prevSnap = prev ? { ...prev } : null;
     if (!prev || prev.target !== target || (now - prev.lastTs) > DECAY_MS) {
       st.edit = { target, count: 1, lastTurnId: turnId, lastTs: now };
-      st.lastUndo = () => { st.edit = prevSnap; };
+      recordUndo(st, exec, 'edit', () => { st.edit = prevSnap; });
       return null;
     }
     if (!isNewTurn(prev, turnId, now)) {
@@ -356,7 +373,7 @@ function checkTrackB(st, exec, name, turnId, now) {
     prev.count += 1;
     prev.lastTurnId = turnId;
     prev.lastTs = now;
-    st.lastUndo = () => { st.edit = prevSnap; };
+    recordUndo(st, exec, 'edit', () => { st.edit = prevSnap; });
     if (prev.count >= 3) {
       const advice = prev.count >= 5 ? '建议整批梳理完再改或先跑一次校验' : '建议合并改动或先跑一次校验';
       return trackBHit(
@@ -475,9 +492,14 @@ export function noteOutcome(exec, res) {
     return;
   }
 
-  if (isFailedResult(res) && typeof st.lastUndo === 'function') {
-    st.lastUndo();
-    st.lastUndo = null;
+  const ukey = undoKeyOf(exec);
+  const undoRec = st.undos.get(ukey);
+  st.undos.delete(ukey);
+  if (isFailedResult(res) && undoRec && typeof undoRec.fn === 'function') {
+    // 仅当该桶未被后续并发调用覆盖时才回滚,防前序失败误回滚后序状态
+    if (st.bucketSeq[undoRec.bucket] === undoRec.seq) {
+      undoRec.fn();
+    }
   }
 }
 
@@ -507,6 +529,7 @@ export function reset(sessionId) {
   if (sessionId) STATES.delete(String(sessionId));
   else STATES.clear();
 }
+export const clear = reset;
 
 export function mount(chain, config = {}) {
   chain.push({

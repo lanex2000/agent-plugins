@@ -285,6 +285,9 @@ export function apply(ctx, config = {}) {
       if (typeof stopOutCleanup === "function") stopOutCleanup();
       if (typeof offPostExecute === "function") offPostExecute();
       state.clearAll();
+      readCache.reset?.();
+      repeatGuard.reset?.();
+      gateGuard.resetCounters?.();
     });
   }
 

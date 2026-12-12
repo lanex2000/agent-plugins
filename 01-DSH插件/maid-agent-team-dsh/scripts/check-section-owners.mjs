@@ -9,7 +9,7 @@
  * ⚠ 踩过：旧版只扫两个文件、只认单引号，kernel的双引号router与hint段全漏，末行还写死「七段」⇒ 覆盖率假绿
  */
 import { readFileSync, existsSync, readdirSync } from 'node:fs';
-import { dirname, join, relative } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -76,7 +76,7 @@ async function loadShared() {
     process.env.DSH_SHARED_DIR,
     join(ROOT, '..', '_shared'),
     join(ROOT, '..', '..', '正本(DSH-Plugins)', '_shared'),
-    'E:/Dev/DSH-Plugins/_shared',
+    resolve(HERE, '../../_shared'),
   ].filter(Boolean);
   for (const dir of cands) {
     const f = join(dir, 'core', 'inject-sections.mjs');

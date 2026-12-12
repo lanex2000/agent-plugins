@@ -31,11 +31,11 @@ let touched = [];
 let subject = '';
 try {
   if (staged) {
-    touched = git(['diff', '--cached', '--name-only']).split('\n').filter(Boolean);
+    touched = git(['diff', '--cached', '--name-only']).split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     subject = '(staged)';
   } else {
     if (!commit) { console.error('用法：--check <commit> 或 --staged'); process.exit(2); }
-    touched = git(['show', '--pretty=format:', '--name-only', commit]).split('\n').filter(Boolean);
+    touched = git(['show', '--pretty=format:', '--name-only', commit]).split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     subject = git(['log', '-1', '--pretty=%s', commit]);
     const body = git(['log', '-1', '--pretty=%B', commit]);
     if (!/^(feat|fix|docs|refactor|test|chore|perf|build|ci|style|revert)\([^)]+\):/.test(subject)) fails.push('提交信息缺 type(scope): 前缀');

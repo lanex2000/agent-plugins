@@ -38,7 +38,10 @@ const DEFAULT_MAX_SPILL_FILES = 500;
 const CLEANUP_EVERY_WRITES = 50;
 const CLEANUP_INTERVAL_MS = 30 * 60 * 1000;
 
-const TEXT_SLOTS = ["stdout", "stderr", "output", "text", "content", "result", "logs"];
+const TEXT_SLOTS = ["stdout", "stderr", "output", "text", "content", "result", "logs", "error", "stack"];
+const ERROR_SLOTS = new Set(["error", "stack"]);
+const ERROR_SLOT_MIN_BUDGET = 480;
+const ERROR_SLOT_MIN_BODY = 120;
 // 2026-12-07(Gemini 4 Neon): 补入ops_read_files与ops_inspect_local_file豁免截断
 const EXEMPT_EXACT = new Set([
   "read", "read_file", "view_file", "ops_read_file", "ops_read_files", "ops_inspect_local_file",
@@ -232,22 +235,32 @@ export function truncateText(text, meta = {}) {
     ? safeSliceTail(text, TAIL_MAX_CHARS)
     : safeSliceTail(check.lines.slice(-TAIL_LINES).join("\n"), TAIL_MAX_CHARS);
 
+  const preserveHeadTail = Boolean(meta.preserveHeadTail);
   const effectiveCap = Math.min(cap, text.length);
-  const avail = Math.max(0, effectiveCap - banner.length);
+  let usedBanner = banner;
+  let avail = Math.max(0, effectiveCap - usedBanner.length);
+  if (preserveHeadTail && avail < ERROR_SLOT_MIN_BODY) {
+    const compactSep = "\n" + SHORT_MARKER + "\n";
+    usedBanner = compactSep;
+    avail = Math.min(text.length, Math.max(ERROR_SLOT_MIN_BODY, effectiveCap - usedBanner.length));
+  }
   if (head.length + tail.length > avail) {
     const hMax = Math.floor(avail * 0.65);
     const tMax = Math.max(0, avail - hMax);
     head = safeSliceHead(head, hMax);
     tail = safeSliceTail(tail, tMax);
   }
-  // 2026-12-02(Gemini 4 Neon):删除死分支maxBody,极窄预算(avail===0)保留完整极简标记保障幂等
-  const out = avail > 0 ? (head + banner + tail) : SHORT_MARKER;
+  // 2026-12-02(Gemini 4 Neon):删除死分支maxBody,极窄预算(avail===0)保留完整极简标记保障幂等;error/stack绝不塌缩为SHORT_MARKER
+  const out = (avail > 0 || preserveHeadTail) ? (head + usedBanner + tail) : SHORT_MARKER;
   const fixHint = spillPath
     ? '用 ops_read_file(path:"' + spillPath + '",offset:1,limit:120) 分片读落盘全文,或传 no_truncate:true 重跑'
     : '缩小输出范围或传 no_truncate:true / 首行加 FULL_OUTPUT_OK 重跑';
+  const finalText = preserveHeadTail
+    ? out
+    : (avail > 0 ? (out.length <= cap ? out : safeSliceHead(out, cap)) : out);
   return {
     changed: true,
-    text: avail > 0 ? (out.length <= cap ? out : safeSliceHead(out, cap)) : out,
+    text: finalText,
     bytes: check.bytes,
     chars: check.chars,
     lines: check.lines.length,
@@ -275,16 +288,41 @@ function allocateBudgets(entries, isCmd) {
     }
   }
   order.sort((a, b) => a.len - b.len);
+  const floorByIdx = new Map();
+  let floorTotal = 0;
+  for (const item of order) {
+    const ent = entries[item.idx];
+    if (ent.preserveHeadTail) {
+      const f = Math.min(item.len, ERROR_SLOT_MIN_BUDGET);
+      floorByIdx.set(item.idx, f);
+      floorTotal += f;
+    }
+  }
+  if (floorTotal > remaining && floorTotal > 0) {
+    const scale = remaining / floorTotal;
+    floorTotal = 0;
+    for (const [idx, f] of floorByIdx.entries()) {
+      const scaled = Math.max(1, Math.floor(f * scale));
+      floorByIdx.set(idx, scaled);
+      floorTotal += scaled;
+    }
+  }
+  let pool = Math.max(0, remaining - floorTotal);
   let left = order.length;
   for (const item of order) {
-    const share = Math.max(1, Math.floor(remaining / left));
-    const t = entries[item.idx].text;
-    if (item.len <= share && !exceedsThreshold(t, isCmd).over) {
+    const ent = entries[item.idx];
+    const t = ent.text;
+    const minFloor = floorByIdx.get(item.idx) || 0;
+    const share = Math.max(1, Math.floor(pool / left));
+    const effectiveShare = minFloor + share;
+    if (item.len <= effectiveShare && !exceedsThreshold(t, isCmd).over) {
       budgets[item.idx] = item.len;
-      remaining = Math.max(0, remaining - item.len);
+      const extraUsed = Math.max(0, item.len - minFloor);
+      pool = Math.max(0, pool - extraUsed);
     } else {
-      budgets[item.idx] = share;
-      remaining = Math.max(0, remaining - Math.min(item.len, share));
+      budgets[item.idx] = effectiveShare;
+      const extraUsed = Math.max(0, Math.min(item.len, effectiveShare) - minFloor);
+      pool = Math.max(0, pool - extraUsed);
     }
     left -= 1;
   }
@@ -355,7 +393,7 @@ export function guardResult(exec, res, opts = {}) {
     if (isPlainObject(res)) {
       const entries = [];
       for (const slot of TEXT_SLOTS) {
-        if (typeof res[slot] === "string") entries.push({ kind: "slot", slot, text: res[slot] });
+        if (typeof res[slot] === "string") entries.push({ kind: "slot", slot, text: res[slot], preserveHeadTail: ERROR_SLOTS.has(slot) });
       }
       if (Array.isArray(res.content)) {
         for (let i = 0; i < res.content.length; i += 1) {
@@ -366,8 +404,8 @@ export function guardResult(exec, res, opts = {}) {
         }
       }
       if (isPlainObject(res.data)) {
-        for (const sub of ["stdout", "stderr"]) {
-          if (typeof res.data[sub] === "string") entries.push({ kind: "data", sub, text: res.data[sub] });
+        for (const sub of ["stdout", "stderr", "error", "stack"]) {
+          if (typeof res.data[sub] === "string") entries.push({ kind: "data", sub, text: res.data[sub], preserveHeadTail: ERROR_SLOTS.has(sub) });
         }
       }
       if (!entries.length) return res;
@@ -378,7 +416,7 @@ export function guardResult(exec, res, opts = {}) {
       let nextData = null;
       for (let k = 0; k < entries.length; k += 1) {
         const e = entries[k];
-        const r = truncateText(e.text, { ...meta, hardCap: budgets[k], forceTrunc: overTotal });
+        const r = truncateText(e.text, { ...meta, hardCap: budgets[k], forceTrunc: overTotal, preserveHeadTail: Boolean(e.preserveHeadTail) });
         if (!r.changed) continue;
         anyChanged = true;
         reportHit(r);

@@ -458,6 +458,376 @@ async def _case4_abnet_and_tools_cache(tmp_dir: str) -> None:
         _purge_pkg(pkg_tools)
 
 
+# ── 用例 5：P0 跨群列表权限 + P1 abnet probing/chmod000/引用计数 + astr-tts 不误杀 ──
+async def _case5_abnet_hardening_and_tts(tmp_dir: str) -> None:
+    pkg_core = "_ab_st_core5"
+    _purge_pkg(pkg_core)
+    _register_pkg(pkg_core, "astr-core")
+    abnet = importlib.import_module(pkg_core + ".abnet")
+    orig_get_sess = abnet.get_http_session
+    orig_make_timeout = abnet._make_timeout
+    orig_aiohttp = abnet.aiohttp
+    cfg_p = os.path.join(tmp_dir, "secret_token.json")
+    try:
+        abnet.clear_token_cache()
+        abnet.reset_breakers()
+
+        # 5a: 半开单探测占位后，_make_timeout 抛异常与 CancelledError 均必须在 finally 释放 probing
+        box = abnet._state()
+        with box.lock:
+            box.breakers["probe_err"] = {
+                "fails": 0, "open_until": 0.0, "half_open": True, "probing": False
+            }
+
+        def _boom_timeout(_t):
+            raise ValueError("bad_timeout_injected")
+
+        abnet._make_timeout = _boom_timeout
+        err_caught = False
+        try:
+            await abnet.ahttp_get("http://127.0.0.1:9/p", retry_read=False, breaker_key="probe_err")
+        except ValueError:
+            err_caught = True
+        assert err_caught, "_make_timeout 异常应透出"
+        assert box.breakers["probe_err"]["probing"] is False, "异常退出后必须释放 probing 占位"
+
+        # 恢复 _make_timeout，验证 CancelledError 同样释放 probing
+        abnet._make_timeout = orig_make_timeout
+        with box.lock:
+            box.breakers["probe_cancel"] = {
+                "fails": 0, "open_until": 0.0, "half_open": True, "probing": False
+            }
+
+        cancel_evt = asyncio.Event()
+
+        class _CancelRespCtx:
+            async def __aenter__(self):
+                cancel_evt.set()
+                await asyncio.Future()
+
+            async def __aexit__(self, *_a):
+                return False
+
+        class _CancelSess:
+            def request(self, *_a, **_kw):
+                return _CancelRespCtx()
+
+        abnet.get_http_session = lambda: _CancelSess()
+        t = asyncio.create_task(
+            abnet.ahttp_get("http://127.0.0.1:9/c", retry_read=False, breaker_key="probe_cancel")
+        )
+        await asyncio.wait_for(cancel_evt.wait(), timeout=2.0)
+        t.cancel()
+        cancelled = False
+        try:
+            await t
+        except asyncio.CancelledError:
+            cancelled = True
+        assert cancelled, "CancelledError 必须重新 raise"
+        assert box.breakers["probe_cancel"]["probing"] is False, "取消后必须释放 probing 占位"
+
+        # 5b: chmod 000 撤权后 read_token_cached 必须清缓存并抛 PermissionError
+        with open(cfg_p, "w", encoding="utf-8") as fh:
+            json.dump({"network": {"httpServers": [{"token": "tok_secret"}]}}, fh)
+        assert abnet.read_token_cached(cfg_p) == "tok_secret"
+        os.chmod(cfg_p, 0o000)
+        perm_denied = False
+        try:
+            abnet.read_token_cached(cfg_p)
+        except PermissionError:
+            perm_denied = True
+        assert perm_denied, "chmod 000 后不得返回旧缓存 Token，必须抛 PermissionError"
+        with box.lock:
+            assert cfg_p not in box.token_cache, "无权限后应同步清理该路径缓存"
+        os.chmod(cfg_p, 0o600)
+        assert abnet.read_token_cached(cfg_p) == "tok_secret"
+
+        # 5c: acquire/release 引用计数保护 + astr-tts 卸载不误杀共享池
+        abnet.get_http_session = orig_get_sess
+
+        class _MockConnector:
+            def __init__(self, **_kw):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        class _MockClientSession:
+            def __init__(self, connector=None, timeout=None):
+                self.connector = connector
+                self.timeout = timeout
+                self.closed = False
+
+            async def close(self):
+                self.closed = True
+
+        class _MockAiohttp:
+            TCPConnector = _MockConnector
+            ClientSession = _MockClientSession
+            ClientTimeout = lambda total=15.0: total  # noqa: E731
+            ClientError = RuntimeError
+
+        abnet.aiohttp = _MockAiohttp
+        with box.lock:
+            box.session = None
+            box.session_loop = None
+            box.session_refs = 0
+
+        s1 = abnet.acquire_http_session()
+        s2 = abnet.acquire_http_session()
+        assert s1 is s2 and not s1.closed
+        assert await abnet.close_http_session() is False, "存在活跃引用时普通 close 不得关闭共享池"
+        assert not s1.closed
+        assert await abnet.release_http_session() is False, "计数降为 1 时不得关闭共享池"
+        assert not s1.closed
+
+        # 装载 astr-tts 并触发 terminate()，验证不误杀另 4 件共用的共享池
+        saved_mods = {}
+        stub_names = (
+            "aiohttp",
+            "astrbot.core",
+            "astrbot.core.provider",
+            "astrbot.core.provider.entities",
+            "astrbot.core.provider.provider",
+            "astrbot.core.provider.register",
+            "astrbot.core.utils",
+            "astrbot.core.utils.astrbot_path",
+            "astrbot.core.utils.datetime_utils",
+            "abnet_shared",
+            "_ab_st_tts5",
+        )
+        for nm in stub_names:
+            saved_mods[nm] = sys.modules.get(nm)
+        try:
+            sys.modules["abnet_shared"] = abnet
+            if "aiohttp" not in sys.modules:
+                sys.modules["aiohttp"] = _MockAiohttp
+            m_core = types.ModuleType("astrbot.core")
+            m_prov = types.ModuleType("astrbot.core.provider")
+            m_ent = types.ModuleType("astrbot.core.provider.entities")
+            m_ent.ProviderType = types.SimpleNamespace(TEXT_TO_SPEECH="tts")
+            m_pcls = types.ModuleType("astrbot.core.provider.provider")
+
+            class _TTSProvider:
+                def __init__(self, cfg, settings):
+                    self.cfg = cfg
+                    self.settings = settings
+
+            m_pcls.TTSProvider = _TTSProvider
+            m_reg = types.ModuleType("astrbot.core.provider.register")
+            m_reg.provider_cls_map = {}
+
+            def _reg_adapter(name, _desc, **_kw):
+                def _dec(cls):
+                    m_reg.provider_cls_map[name] = cls
+                    return cls
+                return _dec
+
+            m_reg.register_provider_adapter = _reg_adapter
+            m_utils = types.ModuleType("astrbot.core.utils")
+            m_path = types.ModuleType("astrbot.core.utils.astrbot_path")
+            m_path.get_astrbot_temp_path = lambda: tmp_dir
+            m_dt = types.ModuleType("astrbot.core.utils.datetime_utils")
+            m_dt.generate_timestamp_id = lambda: "20261212"
+
+            sys.modules["astrbot.core"] = m_core
+            sys.modules["astrbot.core.provider"] = m_prov
+            sys.modules["astrbot.core.provider.entities"] = m_ent
+            sys.modules["astrbot.core.provider.provider"] = m_pcls
+            sys.modules["astrbot.core.provider.register"] = m_reg
+            sys.modules["astrbot.core.utils"] = m_utils
+            sys.modules["astrbot.core.utils.astrbot_path"] = m_path
+            sys.modules["astrbot.core.utils.datetime_utils"] = m_dt
+
+            _register_pkg("_ab_st_tts5", "astr-tts")
+            tts_mod = importlib.import_module("_ab_st_tts5.main")
+            tts = tts_mod.AstrTTS(_DummyContext())
+            await tts.terminate()
+            assert not s1.closed, "astr-tts 卸载不得误杀进程级共享 ClientSession"
+            assert box.session is s1
+
+            # 归零释放后共享池正确关闭
+            assert await abnet.release_http_session() is True
+            assert s1.closed is True
+        finally:
+            _purge_pkg("_ab_st_tts5")
+            for nm, old in saved_mods.items():
+                if old is None:
+                    sys.modules.pop(nm, None)
+                else:
+                    sys.modules[nm] = old
+    finally:
+        if os.path.exists(cfg_p):
+            try:
+                os.chmod(cfg_p, 0o600)
+            except OSError:
+                pass
+        abnet.get_http_session = orig_get_sess
+        abnet._make_timeout = orig_make_timeout
+        abnet.aiohttp = orig_aiohttp
+        abnet.clear_token_cache()
+        abnet.reset_breakers()
+        _purge_pkg(pkg_core)
+
+
+# ── 用例 6：P0 跨群列表拒绝 + P2 tools_probe 裁剪/UTF-8 扩窗读 + memory_select 确定性排序 ──
+async def _case6_acl_probe_and_memory_sort(tmp_dir: str) -> None:
+    # 6a: 群非主人拒 qq_list_groups / get_friend_list（含预置 global 缓存仍拦截）
+    pkg_tools = "_ab_st_tools6"
+    _purge_pkg(pkg_tools)
+    _register_pkg(pkg_tools, "astr-tools")
+    try:
+        nap = importlib.import_module(pkg_tools + ".tools_napcat")
+        nap._OB_CACHE.clear()
+        nap._OB_CACHE.set("global:get_group_list", '{"status":"ok","retcode":0,"data":[{"id":999}]}', ttl=60.0)
+        nap._OB_CACHE.set("global:get_friend_list", '{"status":"ok","retcode":0,"data":[{"id":888}]}', ttl=60.0)
+
+        class _FakePlugin:
+            def _gate(self, _k):
+                return True
+
+        class _Evt:
+            def __init__(self, umo, priv=False, admin=False):
+                self.unified_msg_origin = umo
+                self._priv = priv
+                self._admin = admin
+
+            def is_private_chat(self):
+                return self._priv
+
+            def is_admin(self):
+                return self._admin
+
+        plug = _FakePlugin()
+        evt_grp_member = _Evt("aiocqhttp:GroupMessage:20002", priv=False, admin=False)
+        res_g = await nap.qq_list_groups(plug, evt_grp_member)
+        assert "已拒绝" in res_g and "999" not in res_g, "群非主人必须拒绝 qq_list_groups 且不得泄缓存: %r" % (res_g,)
+
+        res_f = await nap.onebot_action(plug, evt_grp_member, "get_friend_list", "{}")
+        assert "已拒绝" in res_f and "888" not in res_f, "群非主人必须拒绝 get_friend_list 且不得泄缓存: %r" % (res_f,)
+
+        # 私聊或群主人放行（可命中投影缓存）
+        evt_priv = _Evt("aiocqhttp:FriendMessage:10001", priv=True, admin=False)
+        res_p = await nap.qq_list_groups(plug, evt_priv)
+        assert "999" in res_p, "私聊应允许 qq_list_groups: %r" % (res_p,)
+
+        evt_grp_master = _Evt("aiocqhttp:GroupMessage:20002", priv=False, admin=True)
+        res_m = await nap.qq_list_groups(plug, evt_grp_master)
+        assert "999" in res_m, "群聊主人应允许 qq_list_groups: %r" % (res_m,)
+
+        # 缓存键 sess:<umo>: 完整性检查（空 umo 不得生成共享键）
+        assert nap._cache_key("get_msg", {"message_id": 12}, "") == ""
+        assert nap._cache_key("get_group_msg_history", {"group_id": 1, "count": 5}, "") == ""
+        assert nap._cache_key("get_group_msg_history", {"group_id": 1, "count": 5}, "u1").startswith("sess:u1:")
+
+        # 6b: tools_probe session_tail 字符上限裁最旧保最新与 _span_note + _count_dup_send rb 尾部扩窗读
+        probe = importlib.import_module(pkg_tools + ".tools_probe")
+        db_p = os.path.join(tmp_dir, "archive_probe.db")
+        con = sqlite3.connect(db_p)
+        try:
+            con.execute(
+                "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, umo TEXT, role TEXT, sender TEXT, text TEXT)"
+            )
+            for i in range(1, 21):
+                con.execute(
+                    "INSERT INTO messages (ts, umo, role, sender, text) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        "2026-12-12 10:%02d:00" % i,
+                        "aiocqhttp:GroupMessage:777",
+                        "user" if i % 2 else "assistant",
+                        "u",
+                        ("第%02d条消息_" % i) + ("甲" * 60),
+                    ),
+                )
+            con.commit()
+        finally:
+            con.close()
+
+        orig_db_fn = probe.archive_db_path
+        orig_cap = probe.TAIL_OUT_MAX
+        orig_chunk = probe.LOG_TAIL_CHUNK
+        orig_log_root = probe.AB_PLUGIN_LOG_ROOT
+        orig_now_bj = probe.now_bj
+        try:
+            probe.archive_db_path = lambda: db_p
+            probe.TAIL_OUT_MAX = 420
+            probe._PROBE_CACHE.clear()
+            out_tail = probe.session_tail("aiocqhttp:GroupMessage:777", 20)
+            assert "第20条消息_" in out_tail, "session_tail 必须保留最新尾段: %r" % (out_tail,)
+            assert "第01条消息_" not in out_tail, "session_tail 超限时应裁剪最旧条: %r" % (out_tail,)
+            assert "本会话归档覆盖" in out_tail, "session_tail 必须保留 _span_note: %r" % (out_tail,)
+            assert len(out_tail) <= 420, "session_tail 长度应受 TAIL_OUT_MAX 约束: len=%d" % len(out_tail)
+
+            # _count_dup_send: rb 尾部读 + 丢弃多字节 UTF-8 首行残片 + 块起点 >= since 向前扩窗
+            log_dir = os.path.join(tmp_dir, "probe_logs")
+            os.makedirs(log_dir, exist_ok=True)
+            fixed_now = datetime(2026, 12, 12, 12, 30, 0)
+            log_file = os.path.join(log_dir, "astr-core-2026-12-12.log")
+            lines = [
+                "2026-12-12T11:00:00 INFO old_event 很长的中文填充用于跨块边界测试dup_send\n",
+                "2026-12-12T12:20:00 WARN dup_send 中文一二三四五六七八九十甲乙丙丁\n",
+                "2026-12-12T12:22:00 INFO normal_log 中文填充字节对齐边界测试内容\n",
+                "2026-12-12T12:25:00 WARN dup_send 中文测试第二条重复外发拦截记录\n",
+                "2026-12-12T12:29:00 WARN dup_send 中文测试第三条重复外发拦截记录\n",
+            ]
+            with open(log_file, "wb") as fh:
+                fh.write("".join(lines).encode("utf-8"))
+
+            probe.AB_PLUGIN_LOG_ROOT = log_dir
+            probe.now_bj = lambda: fixed_now
+            probe.LOG_TAIL_CHUNK = 64  # 故意设小块，强迫切在 UTF-8 字符中间并多次向前扩窗
+            cnt = probe._count_dup_send(15)
+            assert cnt == 3, "_count_dup_send 应准确统计窗口内 3 次 dup_send，实际=%d" % cnt
+        finally:
+            probe.archive_db_path = orig_db_fn
+            probe.TAIL_OUT_MAX = orig_cap
+            probe.LOG_TAIL_CHUNK = orig_chunk
+            probe.AB_PLUGIN_LOG_ROOT = orig_log_root
+            probe.now_bj = orig_now_bj
+    finally:
+        _purge_pkg(pkg_tools)
+
+    # 6c: memory_select 同分记忆按 mid 确定性排序
+    pkg_mem = "_ab_st_mem6"
+    _purge_pkg(pkg_mem)
+    _register_pkg(pkg_mem, "astr-memory")
+    try:
+        msel = importlib.import_module(pkg_mem + ".memory_select")
+        orig_load = msel._load
+        orig_entries = msel._entries
+        orig_dead = msel.superseded_ids
+        orig_counts = msel._load_counts
+        orig_bump = msel._bump_count
+        orig_touch = msel._stale_touch
+        try:
+            msel._load = lambda: "stub"
+            msel.superseded_ids = lambda: set()
+            msel._load_counts = lambda: {}
+            msel._bump_count = lambda _x: None
+            msel._stale_touch = lambda _x: None
+
+            e_a = ("事实", "关于星河计划的第一条同分记录A")
+            e_b = ("事实", "关于星河计划的第二条同分记录B")
+            e_c = ("事实", "关于星河计划的第三条同分记录C")
+
+            msel._entries = lambda _raw: [e_a, e_b, e_c]
+            blk1, n1 = msel.pick_memo_block({"星河计划"}, private=True)
+            msel._entries = lambda _raw: [e_c, e_b, e_a]
+            blk2, n2 = msel.pick_memo_block({"星河计划"}, private=True)
+            assert n1 == 3 and n2 == 3 and blk1 == blk2, (
+                "同分记忆输入顺序颠倒后排序结果必须完全确定:\n%r\nvs\n%r" % (blk1, blk2)
+            )
+        finally:
+            msel._load = orig_load
+            msel._entries = orig_entries
+            msel.superseded_ids = orig_dead
+            msel._load_counts = orig_counts
+            msel._bump_count = orig_bump
+            msel._stale_touch = orig_touch
+    finally:
+        _purge_pkg(pkg_mem)
+
+
 def run_selftest() -> int:
     _install_astrbot_stub()
     real_pulse_data = os.path.join(PLUGINS_ROOT, "astr-pulse", "data")
@@ -477,15 +847,16 @@ def run_selftest() -> int:
         ("case2_send_gates_breaker_cancel", lambda: asyncio.run(_case2_send_gates_breaker_cancel(os.path.join(tmp_dir, "c2")))),
         ("case3_run_db_lifecycle", lambda: asyncio.run(_case3_run_db_lifecycle(os.path.join(tmp_dir, "c3")))),
         ("case4_abnet_and_tools_cache", lambda: asyncio.run(_case4_abnet_and_tools_cache(os.path.join(tmp_dir, "c4")))),
+        ("case5_abnet_hardening_and_tts", lambda: asyncio.run(_case5_abnet_hardening_and_tts(os.path.join(tmp_dir, "c5")))),
+        ("case6_acl_probe_and_memory_sort", lambda: asyncio.run(_case6_acl_probe_and_memory_sort(os.path.join(tmp_dir, "c6")))),
     ]
 
     passed = 0
     failed = 0
     try:
         for name, fn in cases:
-            os.makedirs(os.path.join(tmp_dir, "c2"), exist_ok=True)
-            os.makedirs(os.path.join(tmp_dir, "c3"), exist_ok=True)
-            os.makedirs(os.path.join(tmp_dir, "c4"), exist_ok=True)
+            for sub_d in ("c2", "c3", "c4", "c5", "c6"):
+                os.makedirs(os.path.join(tmp_dir, sub_d), exist_ok=True)
             try:
                 fn()
                 print("[PASS] %s" % name)

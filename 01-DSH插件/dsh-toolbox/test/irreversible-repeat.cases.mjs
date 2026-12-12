@@ -101,5 +101,22 @@ const cmtCmd = nx({ name: 'bash', sessionId: 'repeat-comment-bypass', arguments:
 for (let i = 0; i < 4; i += 1) rep.decide(cmtCmd);
 expect('REP 注释内REPEAT_OK=1不绕过第5次拦', rep.decide(cmtCmd)?.action === 'block', true);
 
+// 2026-12-12(P1): 同会话并发 PTC 调用按 callId 隔离 undo,前序失败不得误回滚后序状态
+rep.reset('concurrent-undo');
+const c1 = nx({ name: 'dsh_find', callId: 'call-1', sessionId: 'concurrent-undo', _turnId: 't1', arguments: { path: 'E:/Dev', query: 'alpha' } });
+const c2 = nx({ name: 'dsh_find', callId: 'call-2', sessionId: 'concurrent-undo', _turnId: 't1', arguments: { path: 'E:/Dev', query: 'beta' } });
+const c3 = nx({ name: 'dsh_find', callId: 'call-3', sessionId: 'concurrent-undo', _turnId: 't1', arguments: { path: 'E:/Dev', query: 'gamma' } });
+expect('REP 并发c1首次放行', rep.decide(c1), false);
+expect('REP 并发c2换词warn', rep.decide(c2)?.action === 'warn', true);
+// c1 晚于 c2 返回失败:不得把 c2 推进的状态误回滚掉
+rep.noteOutcome(c1, { ok: false, error: new Error('late c1 fail') });
+const hit3 = rep.decide(c3);
+expect('REP 并发c1晚败不误回滚c2(c3计为第3次warn)', hit3?.action === 'warn' && hit3?.count === 3, true);
+// c3 自身失败(最新写入者)可正常回滚
+rep.noteOutcome(c3, { ok: false, error: new Error('c3 fail') });
+const c4 = nx({ name: 'dsh_find', callId: 'call-4', sessionId: 'concurrent-undo', _turnId: 't1', arguments: { path: 'E:/Dev', query: 'delta' } });
+const hit4 = rep.decide(c4);
+expect('REP 并发最新调用c3失败正确回滚(c4仍计第3次)', hit4?.action === 'warn' && hit4?.count === 3, true);
+
 console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);
 process.exit(bad === 0 ? 0 : 1);
