@@ -263,6 +263,8 @@ def _sqlite_backup(src_path, dst_path):
 
 def _close_store(store):
     """回滚前显式释放 MemoryStore SQLite 句柄，避免 Windows 下 -wal/-shm 占用。"""
+    if store is None:
+        return
     for attr in ("close", "aclose"):
         fn = getattr(store, attr, None)
         if callable(fn):
@@ -342,6 +344,7 @@ async def _write_store(target, plan):
         backup_path = "%s.bak.%s" % (target, ts)
         _sqlite_backup(target, backup_path)
 
+    store = None
     try:
         store = MemoryStore(target)
         store.initialize()

@@ -5,7 +5,7 @@
  * 变更:2026-11-27(C组)建:此前入口只硬编四件_shared,规则Markdown与新增共享件漏检,且自检晚于日志副作用
  * ⚠ 踩过:清单硬编会漂——共享件或规则段一加,自检仍绿;故依赖一律从源码import与RULE_SECTIONS现算,不抄第二份表
  */
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { PLUGIN_ROOT } from './paths.js';

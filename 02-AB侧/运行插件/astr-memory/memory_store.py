@@ -27,7 +27,7 @@ from .pluginlog import exc, info
 from .memory_const import (
     CAP_ADULT, CAP_SELF, DAILY_CAP, JINKUANG_TTL, MAX_ENTRIES, MIN_BLOB, PUB_MARK, SECTIONS, STALE_DAYS, WRITE_OFF,
     _COUNTS_MAX_KEYS, _COUNTS_WRITE_MIN_GAP, _DATE_STAMP_RE, _DURABLE_RE, _PUT_STOP_BIGRAM, _SCENE_RE,
-    bigrams, count_key, days_since, extract_terms, has_neg, mid, pub_stripped, similar, squeeze_punct, topic_key,
+    count_key, days_since, extract_terms, has_neg, mid, pub_stripped, similar, squeeze_punct, topic_key,
 )
 
 HERE = os.path.dirname(os.path.abspath(__file__))

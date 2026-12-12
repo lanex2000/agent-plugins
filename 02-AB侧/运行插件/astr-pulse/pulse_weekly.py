@@ -5,7 +5,7 @@
 # 变更:2026-12-02(Gemini 4 Neon): 改用 abshared.now_bj() 与动态 abshared.archive_db_path()
 # 变更:2026-11-22 建(总纲 v3 第 73 行:每周一次主动给，平时要了随时给)
 # 踩过:归档库归 core，只开只读连接(uri mode=ro)；默认读写连接会跟 core 抢锁
-# 依赖:abshared(archive_db_path/now_bj)/pulse_rules(DATA_DIR)/pulse_exports(emit)；标准库 sqlite3/os/time/datetime
+# 依赖:abshared(archive_db_path/now_bj)/pulse_rules(DATA_DIR)/pulse_exports(emit)；标准库 sqlite3/os/datetime
 # 被谁用:main(每拍调 weekly_tick)；结果落 weekly_state.json,当前无下游消费者,主动发由上游做；P6 前须确认上游读它,否则只保留 /pulse week
 #   手动入口
 # 不许做:不写归档库、不改 core、不发消息(发由上游做)
