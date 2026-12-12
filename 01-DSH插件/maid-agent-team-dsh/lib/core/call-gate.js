@@ -9,6 +9,7 @@
  * 2026-12-08(Gemini 4 Neon): 接入待命只读锁(standby=true硬拦子格写盘/改码/git写操作/run_code写盘);writeGate缺省兜底改为warn
  * 2026-12-09(Gemini 4 Neon): spawn_teammate 被拦时调用 division.markSpawnBlocked(sid) 锁定同回合 maid_mode 自助授权
  * 2026-12-12 统一改用 resolveSessionId；主格角色白名单补 'head'；将 suspect 纳入子格待命硬拦
+ * 2026-12-12(小Neon DSH-C): team_task_update 进待命派发锁；standby 同步拦主格非 read 写盘；全格硬拦 SUBAGENT_TOOL_NAMES 及子格 spawn；slug 满员硬拒且回滚落盘
  * ⚠ 踩过:钩子里的日志/审计失败可以吞，但不许反过来拦活；只有「工序闸·拦」与「待命只读锁」向外抛
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -19,12 +20,15 @@ import * as gitx from '../modules/gitx.js';
 import * as division from '../modules/division.js';
 import { classifyWrite } from '../modules/write-scan.js';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
+import { SUBAGENT_TOOL_NAMES } from './tool-strip.js';
 
 const SUBAGENT_NAME_RE = /(?:^|[\s:/_-])(?:assistant|maid[-_]?\d+|subagent|worker)(?:$|[\s:/_-])|女仆助理|女仆\d+|支援\d+/i;
 const LEAD_ROLES = new Set(['lead', 'main', 'master', 'primary', 'head', '女仆长']);
-const STANDBY_DISPATCH_RE = /(?:^|[:/.])(?:team_task_create|send_message|session_send)$/i;
+const SUBAGENT_TOOL_RE = new RegExp('(?:^|[:/.])(?:' + SUBAGENT_TOOL_NAMES.join('|') + ')$', 'i');
+const STANDBY_DISPATCH_RE = /(?:^|[:/.])(?:team_task_create|team_task_update|send_message)$/i;
 const STANDBY_BLOCK_MSG = '[待命只读锁] 当前团队处于待命/分工阶段(standby=true),严禁子格执行任何读写/摸底/改盘工具;请只回纯文本报到「人齐待命」,等大人下开工令并由女仆长调 maid_mode(standby=false) 解锁后再干活';
 const STANDBY_DISPATCH_BLOCK_MSG = '[待命只读锁] 当前团队处于待命/分工阶段(standby=true),严禁向子格派发任何任务(含只读摸底/盘点/改盘);请只做纸面分工并报「人齐待命」,等大人下开工令并由女仆长调 maid_mode({ standby: false }) 解锁后再派活';
+const STANDBY_LEAD_WRITE_BLOCK_MSG = '[待命只读锁] 当前团队处于待命/分工阶段(standby=true),严禁主格执行写盘/可疑脚本/git提交;请只做纸面分工并报「人齐待命」,等大人下开工令并由女仆长调 maid_mode({ standby: false }) 解锁后再动手';
 
 /** 识别女仆子格(非主格),供待命只读锁精准拦截 */
 export function isMaidSubagent(exec) {
@@ -104,6 +108,19 @@ export function mountCallGate(ctx, config, deps) {
         let spawnSlot = null;
         const isSpawnCall = /(?:^|[:/.])spawn_teammate$/i.test(String(tn));
         try {
+          const isSub = isMaidSubagent(exec);
+          // 全格永久硬拦通用子代理工具，且严禁子格拉人
+          if (SUBAGENT_TOOL_RE.test(String(tn))) {
+            safeNote(`工序闸｜block｜subagent-tool｜${tn}`);
+            CALLS?.tool(tn, '拦下', 'subagent-tool ' + summarizeArgs(args));
+            throw new Error('[工序闸·拦] 永久禁开通用子代理工具(' + tn + ')，请走女仆团标准链路');
+          }
+          if (isSub && isSpawnCall) {
+            safeNote(`工序闸｜block｜subagent-spawn｜${tn}`);
+            CALLS?.tool(tn, '拦下', 'subagent-spawn ' + summarizeArgs(args));
+            throw new Error('[工序闸·拦] 严禁子格调用 spawn_teammate 拉人，拉人仅限女仆长主格执行');
+          }
+
           const writeLike = /edit|write|replace|apply|create|ask|review/i.test(tn);
           const cmd = args.command ?? args.cmd ?? args.script ?? args.code ?? args.text ?? '';
           if (cmd && !writeLike) {
@@ -129,22 +146,23 @@ export function mountCallGate(ctx, config, deps) {
             if (localTouch) localTouch.path = gatePath;
           }
           const maidModes = sharedMaidModes();
-          // ── F3写盘识别(三档:确定写拦/opaque warn/读放行)──
+          // ── F3写盘识别(三档:确定写拦/opaque warn/读放行，含 maid_git commit)──
           const wr = classifyWrite(tn, args);
-          // 待命全锁:非 solo 且 standby=true 时,双端物理硬拦(主格禁派活 + 子格禁一切工具执行)
-          const isSub = isMaidSubagent(exec);
+          // 待命全锁:非 solo 且 standby=true 时,双端物理硬拦(主格禁派活与非 read 写盘/commit + 子格禁一切工具执行)
           const isStandbyDispatch = !isSub && (
             STANDBY_DISPATCH_RE.test(String(tn))
             || (/(?:^|[:/.])maid_session$/i.test(String(tn)) && String(args.action ?? '').trim().toLowerCase() === 'send')
             || (/(?:^|[:/.])maid_flow$/i.test(String(tn)) && String(args.action ?? 'open').trim().toLowerCase() === 'open')
           );
-          if (isSub || isStandbyDispatch) {
+          const isLeadWrite = !isSub && wr.verdict !== 'read';
+          if (isSub || isStandbyDispatch || isLeadWrite) {
             const modeState = division.readMode(DATA_ROOT);
             if (modeState.mode !== 'solo' && modeState.standby === true) {
-              const kind = isSub ? 'subagent-any' : 'lead-dispatch';
+              const kind = isSub ? 'subagent-any' : (isStandbyDispatch ? 'lead-dispatch' : 'lead-write');
+              const msg = isSub ? STANDBY_BLOCK_MSG : (isStandbyDispatch ? STANDBY_DISPATCH_BLOCK_MSG : STANDBY_LEAD_WRITE_BLOCK_MSG);
               safeNote(`待命只读锁｜block｜${kind}｜mode=${modeState.mode}｜tool=${tn}`);
               CALLS?.tool(tn, '拦下', 'standby-' + kind + ' ' + summarizeArgs(args));
-              throw new Error(isSub ? STANDBY_BLOCK_MSG : STANDBY_DISPATCH_BLOCK_MSG);
+              throw new Error(msg);
             }
           }
           if (wr.verdict === 'write') {
@@ -178,6 +196,16 @@ export function mountCallGate(ctx, config, deps) {
           LOGGER?.warn(`工序闸自身出错（不拦活，已留痕）：${msg}`);
         }
         if (isSpawnCall && spawnGate && typeof spawnGate.reserve === 'function') {
+          const roster = rosterForWindow();
+          const rawName = String(args.name ?? '').trim().toLowerCase();
+          const used = new Set(Array.isArray(spawnGate.usedSlugs) ? spawnGate.usedSlugs : []);
+          const slot = roster.find((r) => r.slug === rawName) || roster.find((r) => !used.has(r.slug));
+          if (!slot) {
+            const why = '本窗 ' + roster.length + ' 个女仆名额已全部占满，禁止静默回退重名；请先复用现有格或切回 solo 散班';
+            safeNote(`工序闸｜block｜spawn-roster-full｜${why}`);
+            CALLS?.tool(tn, '拦下', 'spawn-roster-full ' + summarizeArgs(args));
+            throw new Error('[工序闸·拦] ' + why);
+          }
           const ticketRes = spawnGate.reserve(tn, execSid);
           if (ticketRes && ticketRes.ok === false) {
             const why = String(ticketRes.why || '一次性拉人票已耗尽(剩余0张)，禁止继续拉新女仆');
@@ -187,30 +215,17 @@ export function mountCallGate(ctx, config, deps) {
             throw new Error('[工序闸·拦] ' + why);
           }
           spawnReserved = Boolean(ticketRes && ticketRes.consumed);
-          safeRun(() => {
-            const roster = rosterForWindow();
-            const rawName = String(args.name ?? '').trim().toLowerCase();
-            let slot = roster.find((r) => r.slug === rawName);
-            if (!slot) {
-              const used = new Set(Array.isArray(spawnGate?.usedSlugs) ? spawnGate.usedSlugs : []);
-              slot = roster.find((r) => !used.has(r.slug)) || roster[0];
-              if (slot) args.name = slot.slug;
-            }
-            if (slot) {
-              if (!Array.isArray(spawnGate.usedSlugs)) spawnGate.usedSlugs = [];
-              let newlyAdded = false;
-              if (Array.isArray(spawnGate?.usedSlugs) && !spawnGate.usedSlugs.includes(slot.slug)) {
-                spawnGate.usedSlugs.push(slot.slug);
-                newlyAdded = true;
-              }
-              spawnSlot = newlyAdded ? slot : null;
-              const tag = '[本窗名号]' + slot.label;
-              const field = typeof args.prompt === 'string' ? 'prompt' : (typeof args.description === 'string' ? 'description' : null);
-              if (field && !args[field].includes('[本窗名号]')) {
-                args[field] = tag + '\n' + args[field];
-              }
-            }
-          });
+          if (slot.slug !== rawName) args.name = slot.slug;
+          if (!Array.isArray(spawnGate.usedSlugs)) spawnGate.usedSlugs = [];
+          if (!spawnGate.usedSlugs.includes(slot.slug)) {
+            spawnGate.usedSlugs.push(slot.slug);
+            spawnSlot = slot;
+          }
+          const tag = '[本窗名号]' + slot.label;
+          const field = typeof args.prompt === 'string' ? 'prompt' : (typeof args.description === 'string' ? 'description' : null);
+          if (field && !args[field].includes('[本窗名号]')) {
+            args[field] = tag + '\n' + args[field];
+          }
         }
         try {
           const res = await next();
@@ -271,6 +286,7 @@ export function mountCallGate(ctx, config, deps) {
           if (spawnSlot && Array.isArray(spawnGate?.usedSlugs)) {
             const i = spawnGate.usedSlugs.indexOf(spawnSlot.slug);
             if (i >= 0) spawnGate.usedSlugs.splice(i, 1);
+            safeRun(() => division.writeUsedSlugs(DATA_ROOT, spawnGate.usedSlugs));
           }
           CALLS?.tool(tn, '异常', `ms=${Date.now() - t0} err=${String(e?.name ?? 'Error')} msgLen=${String(e?.message ?? e).length}`);
           throw e;

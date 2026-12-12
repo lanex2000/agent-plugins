@@ -1,8 +1,9 @@
 /**
- * 做什么:components/gate-guard.js —— 重门禁硬闸:拦截重门禁命令,双线分流(女仆子格<=999硬拦且不认GATE_RUN_OK=1,主格无GATE_RUN_OK=1硬拦并强制先调提问工具确认)并写jsonl留痕
- * 入口:NAME、defaultMode、SUBAGENT_BLOCK_LIMIT、isSubagent、isWhitelisted、decide、check、mount、logDir、resetCounters、getSubagentCount
- * 判据:node --check;node test/gate-guard.cases.mjs末行CASES PASS;红=重门禁漏拦、白名单误杀、子格认GATE_RUN_OK=1或主格未留痕
- * 变更:2026-12-03(Gemini 4 Neon): 新建DSH重Gate硬闸,支持白名单放行、女仆子格999次硬拦与主格GATE_RUN_OK=1放行留痕(判据:gate-guard.cases.mjs)
+ * 做什么:components/gate-guard.js —— 重门禁硬闸与一次性提问审批票据库:拦截重门禁命令(子格一律硬拦,主格须经提问获批一次性核销),并写jsonl留痕
+ * 入口:NAME、defaultMode、SUBAGENT_BLOCK_LIMIT、markAskApproved、hasRecentAsk、consumeAskApproved、isSubagent、isWhitelisted、decide、check、mount、logDir、resetCounters、getSubagentCount
+ * 判据:node --check;node test/gate-guard.cases.mjs末行CASES PASS;红=重门禁漏拦、白名单误杀、子格逃生、裸填暗号放行或未留痕
+ * 变更:2026-12-03(Gemini 4 Neon): 新建DSH重Gate硬闸
+ * 2026-12-12: 票据缺失真实sid fail-closed;gate票一次性消费;isWhitelisted拒命令替换;_requireAskTicket默认true;移除子格超限fail-open;补yarn/bun
  * ⚠ 踩过:主人开着完全权限时绝不可依赖宿主弹窗,必须由本闸在工具层硬拦并强制经提问工具确认
  */
 import { appendFileSync, mkdirSync } from 'node:fs';
@@ -10,23 +11,22 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bjTimestamp, dayStamp } from '../../../_shared/core/obs-writer.mjs';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
-import { COMMAND_TOOLS, commandSegments, stripComments, stripDocHeredoc, stripSafeQuoted, trimMap } from './shared.js';
+import { SHELL_TOOLS, commandSegments, stripComments, stripDocHeredoc, stripSafeQuoted, trimMap } from './shared.js';
 
 export const NAME = 'gate-guard';
 export const defaultMode = 'block';
 export const SUBAGENT_BLOCK_LIMIT = 999;
 
-const SHELL_TOOLS = new Set([...COMMAND_TOOLS, 'ops_run_background', 'run_code']);
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PLUGINS_ROOT = join(HERE, '..', '..', '..');
 
-/** 重门禁命中正则:命中总门禁/plugin-lint/textlint/npm run check即归重门禁 */
+/** 重门禁命中正则:命中总门禁/plugin-lint/textlint/包管理器check即归重门禁 */
 const HEAVY_GATE_RE = [
   /(?:^|[\s"'`\\/])(?:_gates[\\/])?run-gates\.(?:mjs|py)\b/i,
   /(?:^|[\s"'`\\/])run-all-gates\.py\b/i,
   /(?:^|[\s"'`\\/])plugin-lint\.mjs\b/i,
   /(?:^|[\s"'`\\/])textlint\.mjs\b/i,
-  /\b(?:npm|pnpm)(?:\.cmd|\.exe)?(?:\s+--\S+(?:\s+\S+)?)*\s+run\s+check\b/i,
+  /\b(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?(?:\s+--\S+(?:\s+\S+)?)*\s+(?:run\s+)?check\b/i,
 ];
 
 /** 放行白名单:单文件node --check、gen-persona.mjs --write、单条定向.cases.mjs用例 */
@@ -43,26 +43,42 @@ const subagentCounts = new Map();
 const askApprovedAt = new Map();
 const ASK_APPROVAL_TTL_MS = 10 * 60 * 1000;
 
-/** 2026-12-08: 盖章按用途分域——'gate' 管重门禁命令, 'team' 管开团拉人, 互不顶替 */
-export function markAskApproved(sid = 'global', scope = 'gate', now = Date.now()) {
-  askApprovedAt.set(String(sid || 'global') + "|" + String(scope || 'gate'), now);
-  trimMap(askApprovedAt, 256);
+function validSid(sid) {
+  const s = String(sid || '').trim();
+  return s && s !== 'global' ? s : '';
 }
 
-export function hasRecentAsk(sid = 'global', scope = 'gate', now = Date.now()) {
-  const ts = askApprovedAt.get(String(sid || 'global') + "|" + String(scope || 'gate'));
-  return typeof ts === 'number' && (now - ts) <= ASK_APPROVAL_TTL_MS;
-}
-
-/** 一次性消费提问同意票(用于 team 开团票,用完即销防10分钟内重复白嫖开票) */
-export function consumeAskApproved(sid = 'global', scope = 'gate', now = Date.now()) {
-  const key = String(sid || 'global') + "|" + String(scope || 'gate');
-  const ts = askApprovedAt.get(key);
-  if (typeof ts === 'number' && (now - ts) <= ASK_APPROVAL_TTL_MS) {
-    askApprovedAt.delete(key);
-    return true;
+function findTicketKey(sid, scope = 'gate', now = Date.now()) {
+  const s = validSid(sid);
+  if (!s) return '';
+  const sc = String(scope || 'gate');
+  const candidates = (sc !== 'team' && sc !== 'gate') ? [s + '|' + sc, s + '|gate'] : [s + '|' + sc];
+  for (const key of candidates) {
+    const ts = askApprovedAt.get(key);
+    if (typeof ts === 'number' && (now - ts) <= ASK_APPROVAL_TTL_MS) return key;
   }
-  return false;
+  return '';
+}
+
+/** 盖章按用途分域;缺失真实sid时fail-closed拒签全局共享票 */
+export function markAskApproved(sid, scope = 'gate', now = Date.now()) {
+  const s = validSid(sid);
+  if (!s) return false;
+  askApprovedAt.set(s + '|' + String(scope || 'gate'), now);
+  trimMap(askApprovedAt, 256);
+  return true;
+}
+
+export function hasRecentAsk(sid, scope = 'gate', now = Date.now()) {
+  return Boolean(findTicketKey(sid, scope, now));
+}
+
+/** 一次性消费提问同意票(用完即销;非team域可兼容核销通用gate票) */
+export function consumeAskApproved(sid, scope = 'gate', now = Date.now()) {
+  const key = findTicketKey(sid, scope, now);
+  if (!key) return false;
+  askApprovedAt.delete(key);
+  return true;
 }
 
 export function resetCounters() {
@@ -92,24 +108,23 @@ export function isSubagent(exec) {
   return fields.some((v) => v && SUBAGENT_NAME_RE.test(String(v)));
 }
 
-/** 判定单个命令段是否命中白名单 */
+/** 判定单个命令段是否命中白名单(拒绝含命令替换的段) */
 export function isWhitelisted(seg) {
   const s = String(seg || '').trim();
-  if (!s) return false;
+  if (!s || /\$\(|`/.test(s)) return false;
   return WHITELIST_RE.some((re) => re.test(s));
 }
 
-/** 纯判定:返回null或{tool,matched,subagent,okToken,sid} */
+/** 纯判定(无副作用):返回null或{tool,matched,subagent,okToken,envOk,requireTicket,sid} */
 export function decide(exec) {
   const tn = exec._tool;
   if (!SHELL_TOOLS.has(tn)) return null;
   const cmd = exec._cmd;
   if (!cmd) return null;
-  const uncommented = stripComments(stripDocHeredoc(cmd));
+  const uncommented = stripDocHeredoc(stripComments(cmd));
   const scan = stripSafeQuoted(uncommented);
-  const segs = commandSegments(scan);
   let matched = '';
-  for (const seg of segs) {
+  for (const seg of commandSegments(scan)) {
     if (isWhitelisted(seg)) continue;
     if (HEAVY_GATE_RE.some((re) => re.test(seg))) {
       matched = seg.replace(/\s+/g, ' ').slice(0, 140);
@@ -121,8 +136,9 @@ export function decide(exec) {
   const envOk = process.env.GATE_RUN_OK === '1';
   const inlineOk = /(?:^|[\s;&|(])(?:\$env:)?GATE_RUN_OK\s*=\s*["']?1["']?(?=$|[\s;&|)])/.test(uncommented);
   const sid = resolveSessionId(exec);
-  const okToken = envOk || (inlineOk && (!exec?._requireAskTicket || hasRecentAsk(sid)));
-  return { tool: tn, matched, subagent: sub, okToken, sid };
+  const requireTicket = exec?._requireAskTicket !== false;
+  const okToken = envOk || (inlineOk && (!requireTicket || hasRecentAsk(sid, 'gate')));
+  return { tool: tn, matched, subagent: sub, okToken, envOk, requireTicket, sid };
 }
 
 /** 日志根:env优先,否则<插件根>/_logs/maid-agent-team-dsh/gate-guard */
@@ -145,24 +161,18 @@ export function check(exec, mode = defaultMode) {
   if (!hit) return null;
 
   if (hit.subagent) {
-    // 2026-12-03(Gemini 4 Neon):女仆子格绝不认GATE_RUN_OK=1,按会话计数<=999一律硬拦,仅>999放行
     const count = (subagentCounts.get(hit.sid) || 0) + 1;
     subagentCounts.set(hit.sid, count);
     trimMap(subagentCounts, 256);
-    if (count > SUBAGENT_BLOCK_LIMIT) {
-      record({ tool: hit.tool, role: 'subagent', sid: hit.sid, matched: hit.matched, okToken: false, count, decision: 'subagent-allow' });
-      return null;
-    }
     record({ tool: hit.tool, role: 'subagent', sid: hit.sid, matched: hit.matched, okToken: false, count, decision: 'subagent-block' });
     return {
       source: NAME,
       detail: 'BLOCK subagent heavy-gate count=' + count + ' :: ' + hit.matched,
-      message: '[重门禁闸]女仆子格禁自跑重门禁,请报女仆长经提问工具向大人确认(本次拦截' + count + '/' + SUBAGENT_BLOCK_LIMIT + ',子格不认GATE_RUN_OK=1)',
+      message: '[重门禁闸]女仆子格禁自跑重门禁,请报女仆长经提问工具向大人确认(已拦截' + count + '次,子格不认GATE_RUN_OK=1)',
     };
   }
 
-  // 主格(女仆长):有GATE_RUN_OK=1放行并留痕;无则硬拦并要求先调提问工具确认
-  if (hit.okToken) {
+  if (hit.okToken && (hit.envOk || !hit.requireTicket || consumeAskApproved(hit.sid, 'gate'))) {
     record({ tool: hit.tool, role: 'lead', sid: hit.sid, matched: hit.matched, okToken: true, decision: 'allow' });
     return null;
   }

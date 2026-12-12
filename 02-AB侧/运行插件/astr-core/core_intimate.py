@@ -2,7 +2,7 @@
 # 做什么:亲密段状态三态——intimate(点亮续窗)/afterglow(熄灯后余韵25分)/off；出口据此决定粗话放不放行
 # 入口:sess_key(event)/mark(event)/phase(key)/active(key)/role(key)/consume_abandoned(key)
 # 判据:compile OK；mark 后 active 为真；退出词后转 afterglow 且 active 为假；静音超时直转 off 并记 abandoned；重启后状态仍在
-# 变更:2026-12-02(Gemini 4 Neon):补晚安/困了/睡觉作息屏蔽、新增角色锁 role()、区分正常退出(afterglow)与静音超时(off+abandoned)并新增 consume_abandoned()；2026-12-12:5 个平行状态字典合为单 dict _sessions，抽 _is_negated/_enter，复用 is_private_safe
+# 变更:2026-12-02(Gemini 4 Neon):补晚安/困了/睡觉作息屏蔽、新增角色锁 role()、区分正常退出(afterglow)与静音超时(off+abandoned)并新增 consume_abandoned()；2026-12-12:5 个平行状态字典合为单 dict _sessions；非亲密态命中退出词不写盘并定期清理 _warm
 # 踩过:初版信号词收太宽(躺下/床上/好湿)，一句「我先躺下了」就能点亮整段；初版删词不删分句，
 #   「你他妈的不是说好」被改成「你不是说好」，语义反转——两处都是评审抓到的，别改回去
 # 依赖:core_const 的 INTIMATE_HINTS/INTIMATE_EXITS/INTIMATE_WARM_HINTS/is_private_safe；标准库 json/os/time
@@ -34,6 +34,7 @@ _PERSIST_FIELDS = (
 # 单状态 dict: 会话键 -> {"state": exp, "start": ts, "afterglow": exp, "abandoned": exp, "role": "dom"|"default"}
 _sessions: dict[str, dict] = {}
 _warm: dict[str, list] = {}        # 会话键 -> [(ts, word), ...] 弱信号记录(纯内存滑窗)
+_warm_prune_ts = 0.0
 _SLEEP_ROUTINE_RE = re.compile(
     r"(?:(?:关灯|回房|回房间|进卧室|进房间|上床|关上门)[^。！？；]{0,12}(?:准备睡|要睡|去睡|先睡|睡了|睡觉|歇了|休息|躺着刷|看手机|晚安|困了))"
     r"|(?:(?:准备睡|要睡|去睡|先睡|睡了|睡觉|歇了|休息|躺着刷|看手机|晚安|困了)[^。！？；]{0,12}(?:关灯|回房|回房间|进卧室|进房间|上床|关上门))"
@@ -62,8 +63,18 @@ def _load() -> None:
         _sessions.clear()
 
 
+def _prune_warm_locked(now: float) -> None:
+    """清理过期的弱信号滑窗记录。"""
+    for k in list(_warm):
+        kept = [(ts, w) for ts, w in (_warm.get(k) or ()) if now - ts <= _WARM_WIN]
+        if kept:
+            _warm[k] = kept[-8:]
+        else:
+            _warm.pop(k, None)
+
+
 def _prune_locked(now: float) -> None:
-    """落盘前清脏键:静音超时直转 off 并记 abandoned（不补 afterglow），清孤儿 start/role 与 anon 临时键。"""
+    """落盘前清脏键:静音超时直转 off 并记 abandoned（不补 afterglow），清孤儿 start/role、anon 与过期 _warm。"""
     for k, rec in list(_sessions.items()):
         if k.startswith("anon:"):
             _sessions.pop(k, None)
@@ -83,6 +94,7 @@ def _prune_locked(now: float) -> None:
             rec.pop("role", None)
         if not rec:
             _sessions.pop(k, None)
+    _prune_warm_locked(now)
 
 
 def _save() -> None:
@@ -238,6 +250,7 @@ def _hit_exit(text: str) -> bool:
 
 def mark(event) -> bool:
     """入站消息:信号词点亮、退出词转余韵、段内续窗不再总封顶；群里永不点亮。"""
+    global _warm_prune_ts
     if not is_private_safe(event):
         return False
     key = sess_key(event)
@@ -245,21 +258,28 @@ def mark(event) -> bool:
     now = time.time()
     with _STATE_LOCK:
         _load()
+        if _warm and (now - _warm_prune_ts >= _WARM_WIN):
+            _warm_prune_ts = now
+            _prune_warm_locked(now)
         rec = _sessions.get(key)
         if _hit_exit(text):
+            changed = False
             if rec is not None:
                 exp = rec.pop("state", None)
                 if exp is not None and exp > now:
                     rec["afterglow"] = now + _AFTERGLOW_WIN
-                else:
+                    changed = True
+                elif exp is not None or any(f in rec for f in ("afterglow", "start", "role", "abandoned")):
                     rec.pop("afterglow", None)
+                    changed = True
                 rec.pop("start", None)
                 rec.pop("role", None)
                 rec.pop("abandoned", None)
                 if not rec:
                     _sessions.pop(key, None)
             _warm.pop(key, None)
-            _save()
+            if changed:
+                _save()
             return False
         if rec is not None and rec.get("state", 0) > now:
             rec["state"] = now + _WIN

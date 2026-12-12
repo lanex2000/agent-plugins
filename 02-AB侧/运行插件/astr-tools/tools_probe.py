@@ -20,12 +20,12 @@ if __package__:
     from .abshared import archive_db_path, now_bj
     from .tools_cache import TTLCache
     from .tools_const import AB_PLUGIN_LOG_ROOT
-    from .tools_gates import safe_int
+    from .tools_gates import safe_int, session_of
 else:
     from abshared import archive_db_path, now_bj
     from tools_cache import TTLCache
     from tools_const import AB_PLUGIN_LOG_ROOT
-    from tools_gates import safe_int
+    from tools_gates import safe_int, session_of
 
 TAIL_DEFAULT = 10        # count：默认回看条数
 PROBE_DEFAULT_MIN = 15   # minutes：默认事件统计窗口
@@ -86,7 +86,8 @@ def _archive_span(umo: str = "", con=None):
 
 def _span_note(umo: str = "", con=None, *, umo_span=None) -> str:
     """一行覆盖说明：归档从几点起、共几条；查不到的时段要说清。"""
-    if "GroupMessage" in str(umo or ""):
+    sess = session_of(umo)
+    if sess is not None and sess[0] == "group":
         us, ue, un = umo_span if umo_span is not None else _archive_span(umo, con=con)
         if not us:
             return "本会话归档覆盖未知——查不到不等于没发生"
@@ -223,7 +224,13 @@ def _count_dup_send(minutes: int) -> int:
             continue
         try:
             for line in _read_log_tail_lines(p, since, chunk_size=LOG_TAIL_CHUNK):
-                if "dup_send" in line and line[:19] >= since:
+                if (
+                    "dup_send" in line
+                    and len(line) >= 19
+                    and line[4] == "-"
+                    and line[10] == "T"
+                    and line[:19] >= since
+                ):
                     n += 1
         except OSError:
             # 可吞:单日日志读不到跳过，探针不挡主流程

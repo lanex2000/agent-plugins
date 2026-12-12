@@ -1,8 +1,8 @@
 # core_archive.py —— 出站入站另存一份(SQLite 归档，永不裁剪)，图片按内容哈希落 media/
-# 做什么:入站与出站各另存一份到 SQLite(永不裁剪)，图片按内容哈希落动态 media/，供回溯与排障
+# 做什么:入站与出站各另存一份到 SQLite(永不裁剪)，图片按内容哈希落动态 media/ 并异步回填 media.local，供回溯与排障
 # 入口:class ChatArchive(archive_in / archive_out / close)、_arch_connect/_arch_write/_arch_media_save/_arch_out_msg_id/_arch_out_receipt/note_receipt
 # 判据:python3 -m compileall -q astr-core 通过；11 列 DDL 与 9 列老库降级均正常落库
-# 变更:2026-12-02(Gemini 4 Neon):vNext 重构；2026-12-12:新增 close() 统一回收 _media_tasks，合并重复抽图逻辑为 _extract_images
+# 变更:2026-12-02(Gemini 4 Neon):vNext 重构；2026-12-12:新增 close() 统一回收 _media_tasks，合并重复抽图逻辑为 _extract_images，_spawn_media_save 完成后回填 media.local
 # 踩过:首次 URL 过 SSRF 不代表跳转安全，必须逐跳复校；按库绝对路径分槽记录 schema 防切库污染
 # 依赖:core_const(ARCHIVE_DIR/_ARCH_DDL)、abshared(_archive_state/archive_db_path)、pluginlog、标准库
 # 被谁用:main / core_guard
@@ -176,6 +176,64 @@ def _arch_media_save(url: str, fname: str) -> str:
         return ""
 
 
+def _arch_backfill_media_local(
+    row_id: int | None, umo: str, msg_id: str, idx: int | None, url: str, local: str,
+) -> None:
+    """图片落盘成功后，回填归档行 media JSON 中对应条目的 local 字段。"""
+    if not local or (row_id is None and not msg_id):
+        return
+    lock, _ready = _archive_state()
+    con = None
+    with lock:
+        try:
+            con = _arch_connect()
+            if row_id is not None:
+                row = con.execute("select id, media from messages where id=?", (row_id,)).fetchone()
+            else:
+                row = con.execute(
+                    "select id, media from messages where umo=? and msg_id=?",
+                    (str(umo or ""), str(msg_id)),
+                ).fetchone()
+            if not row:
+                return
+            rid, raw = row[0], row[1]
+            items = json.loads(raw) if raw else []
+            if not isinstance(items, list):
+                return
+            updated = False
+            if idx is not None and 0 <= idx < len(items) and isinstance(items[idx], dict):
+                if items[idx].get("url") == url and items[idx].get("local") != local:
+                    items[idx]["local"] = local
+                    updated = True
+            if not updated:
+                for it in items:
+                    if isinstance(it, dict) and it.get("url") == url and not it.get("local"):
+                        it["local"] = local
+                        updated = True
+                        break
+            if updated:
+                con.execute(
+                    "update messages set media=? where id=?",
+                    (json.dumps(items, ensure_ascii=False), rid),
+                )
+                con.commit()
+        except Exception as e:  # noqa: BLE001
+            exc("_arch_backfill_media_local", e)
+        finally:
+            if con is not None:
+                with contextlib.suppress(Exception):
+                    con.close()
+
+
+def _arch_media_save_and_backfill(
+    url: str, fname: str, row_id: int | None = None, umo: str = "", msg_id: str = "", idx: int | None = None,
+) -> str:
+    local = _arch_media_save(url, fname)
+    if local and (row_id is not None or msg_id):
+        _arch_backfill_media_local(row_id, umo, msg_id, idx, url, local)
+    return local
+
+
 def _arch_out_msg_id(event, text: str) -> str:
     """给出站消息生成稳定合成 msg_id（a:入站id:正文指纹）。"""
     base = str(getattr(getattr(event, "message_obj", None), "message_id", "") or "").strip()
@@ -212,14 +270,15 @@ def note_receipt(event, mid) -> bool:
 
 
 def _arch_write(umo: str, role: str, text: str, msg_id: str = "", sender: str = "",
-                media: list | None = None, src: str = "ab-live", receipt_id: str = "") -> None:
-    """把一条消息写入统一归档库（支持 11 列及 9 列老库降级）。"""
+                media: list | None = None, src: str = "ab-live", receipt_id: str = "") -> int | None:
+    """把一条消息写入统一归档库（支持 11 列及 9 列老库降级），返回插入行 id。"""
     media = media or []
     if not str(text or "").strip() and not media:
-        return
+        return None
     kind = "image" if media and not str(text or "").strip() else ("mixed" if media else "text")
     lock, _ready = _archive_state()
     con = None
+    row_id: int | None = None
     with lock:
         try:
             db_key = os.path.abspath(archive_db_path())
@@ -236,17 +295,19 @@ def _arch_write(umo: str, role: str, text: str, msg_id: str = "", sender: str = 
                         " values(?,?,?,?,?,?,?,?,?)")
                 _row = (str(umo or ""), (str(msg_id) or None), _ts, role, sender, kind, text, _media, src)
             try:
-                con.execute(_sql, _row)
+                cur = con.execute(_sql, _row)
             except sqlite3.OperationalError as e:
                 _msg = str(e).lower()
                 if not _ARCH_SCHEMA.get(db_key) or ("no such column" not in _msg and "has no column named" not in _msg):
                     raise
                 _ARCH_SCHEMA[db_key] = False
-                con.execute(
+                cur = con.execute(
                     "insert or ignore into messages(umo,msg_id,ts,role,sender,kind,text,media,src)"
                     " values(?,?,?,?,?,?,?,?,?)",
                     (str(umo or ""), (str(msg_id) or None), _ts, role, sender, kind, text, _media, src),
                 )
+            if cur.rowcount:
+                row_id = cur.lastrowid
             con.commit()
         except Exception as e:  # noqa: BLE001
             exc("_arch_write", e)
@@ -256,6 +317,7 @@ def _arch_write(umo: str, role: str, text: str, msg_id: str = "", sender: str = 
                     con.close()
                 except Exception as e:  # noqa: BLE001
                     exc("_arch_write", e)
+    return row_id
 
 
 class ChatArchive:
@@ -263,27 +325,35 @@ class ChatArchive:
         self.context = context
         self._media_tasks: set[asyncio.Task] = set()
 
-    def _spawn_media_save(self, url: str, fname: str) -> None:
-        """后台异步落盘图片，挂载任务集合并在完成回调自动移除，不阻塞收发主链。"""
+    def _spawn_media_save(
+        self, url: str, fname: str, *, row_id: int | None = None, umo: str = "", msg_id: str = "", idx: int | None = None,
+    ) -> None:
+        """后台异步落盘图片并回填归档行的 media.local，完成后自动移除任务，不阻塞收发主链。"""
         if not url.startswith("http"):
             return
         try:
-            task = asyncio.create_task(asyncio.to_thread(_arch_media_save, url, fname))
+            task = asyncio.create_task(
+                asyncio.to_thread(_arch_media_save_and_backfill, url, fname, row_id, umo, msg_id, idx)
+            )
             self._media_tasks.add(task)
             task.add_done_callback(self._media_tasks.discard)
         except Exception as e:  # noqa: BLE001
             exc("ChatArchive._spawn_media_save", e)
 
-    def _extract_images(self, comps) -> list:
-        """从消息组件序列抽取图片条目并异步落盘。"""
+    @staticmethod
+    def _extract_images(comps) -> list:
+        """从消息组件序列抽取图片条目元信息（实际落盘与回填在写库后异步触发）。"""
         media: list = []
         for c in comps or ():
             if "image" in type(c).__name__.lower():
                 url = str(getattr(c, "url", "") or getattr(c, "file", "") or "")
                 fname = str(getattr(c, "file", "") or "")
-                self._spawn_media_save(url, fname)
                 media.append({"type": "image", "url": url, "file": fname, "local": ""})
         return media
+
+    def _spawn_media_batch(self, media: list, row_id: int | None, umo: str, msg_id: str) -> None:
+        for idx, item in enumerate(media):
+            self._spawn_media_save(item["url"], item["file"], row_id=row_id, umo=umo, msg_id=msg_id, idx=idx)
 
     async def close(self) -> None:
         """取消并回收全部后台图片落盘任务。"""
@@ -296,7 +366,7 @@ class ChatArchive:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def archive_in(self, event: AstrMessageEvent) -> None:
-        """入站归档：文本 + 图片异步落盘。"""
+        """入站归档：文本 + 图片异步落盘并回填 media.local。"""
         try:
             umo = str(getattr(event, "unified_msg_origin", "") or "")
             txt = str(getattr(event, "message_str", "") or "").strip()
@@ -313,15 +383,17 @@ class ChatArchive:
                     sender = str(getattr(event.message_obj.sender, "nickname", "") or "")
                 except Exception as e:  # noqa: BLE001
                     exc("ChatArchive.archive_in", e)
-                await asyncio.to_thread(
+                row_id = await asyncio.to_thread(
                     _arch_write, umo, "user", txt,
                     msg_id=msg_id, sender=sender, media=media, receipt_id=msg_id,
                 )
+                if media:
+                    self._spawn_media_batch(media, row_id, umo, msg_id)
         except Exception as e:  # noqa: BLE001
             exc("ChatArchive.archive_in", e)
 
     async def archive_out(self, event: AstrMessageEvent) -> None:
-        """出站归档：取最终 chain 文本 + 图片异步落盘。"""
+        """出站归档：取最终 chain 文本 + 图片异步落盘并回填 media.local。"""
         try:
             result = event.get_result()
             chain = getattr(result, "chain", None) if result is not None else None
@@ -331,10 +403,13 @@ class ChatArchive:
             media = self._extract_images(chain)
             umo = str(getattr(event, "unified_msg_origin", "") or "")
             if txt or media:
-                await asyncio.to_thread(
+                out_mid = _arch_out_msg_id(event, txt)
+                row_id = await asyncio.to_thread(
                     _arch_write, umo, "assistant", txt,
-                    msg_id=_arch_out_msg_id(event, txt), media=media,
+                    msg_id=out_mid, media=media,
                     receipt_id=_arch_out_receipt(event),
                 )
+                if media:
+                    self._spawn_media_batch(media, row_id, umo, out_mid)
         except Exception as e:  # noqa: BLE001
             exc("ChatArchive.archive_out", e)

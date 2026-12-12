@@ -10,17 +10,19 @@ from datetime import timedelta
 import json
 import os
 import random
+import time
 
 from astrbot.api import logger
 
 from .abshared import swallow
 from .pluginlog import exc, info, warn
 from .pulse_arbiter import (
+    chat_is_group,
     over_hits_table,
     resolve_table,
     tier_table,
 )
-from .pulse_breaker import beat_gate, breaker_active, probe_transport
+from .pulse_breaker import aprobe_transport, beat_gate, breaker_active
 from .pulse_compose import SYSTEM_PROMPT
 from .pulse_drives import (
     AFTERMATH,
@@ -88,6 +90,11 @@ from .pulse_tick import balance_table, daily_bias, eff_need, limit_step
 DAY_CAP = DAILY_SEND_CAP
 
 
+def _deadline_active(ts, now, max_sec):
+    """截止时间未到期且未因时钟回拨超前于合理上限。"""
+    return ts is not None and 0.0 < (ts - now).total_seconds() <= max_sec
+
+
 class BeatMixin:
     """单拍执行链。"""
 
@@ -114,7 +121,7 @@ class BeatMixin:
     def _step_drives(self, st, drives, *, min_dt_s=0.0, update_stage=False):
         """统一驱动演化步进（供 _beat_impl 与 _evolve_offline 共用）。"""
         last_msg = _parse(st.get("last_user_msg") or "")
-        quiet_hours = ((_now() - last_msg).total_seconds() / 3600) if last_msg else 99.0
+        quiet_hours = max(0.0, (_now() - last_msg).total_seconds() / 3600.0) if last_msg else 99.0
         if update_stage:
             self._stage_update(st)
         dt_hours = self._beat_dt_hours(st)
@@ -138,22 +145,30 @@ class BeatMixin:
             _s = self._load()
             if not _s:
                 return None
+            _day = _now().strftime("%Y-%m-%d")
+            if _s.get("over_day") != _day:
+                self.save_fields(_s, over_day=_day, over_n=0)
+                _s["over_day"] = _day
+                _s["over_n"] = 0
             _s = self._reset_decline(_s)
             return self._probe_positive(_s)
 
         st = await self._run_db(_load_and_prep)
         if not st:
             return
-        _probe_ok = await asyncio.to_thread(probe_transport)
+        _probe_ok = await aprobe_transport()
         _ctx_ok = bool(self._context_ok())
+        _had_pause = bool(st.get("send_pause_until"))
         _gate, _why = beat_gate(dict(st), _now(), _probe_ok, context_ok=_ctx_ok)
         if _why == "context_only":
             info("probe", action="context_fallback", napcat="down", context="ok")
+            if _had_pause:
+                await self._run_db(self.save_fields, st, send_fail_n=0, send_pause_until="")
         if _gate == "skip" and not (force and (_probe_ok or _ctx_ok)):
             _why_gate = "breaker" if breaker_active(st, _now()) else "probe"
-            _ts = _now()
+            _ts = time.monotonic()
             _last = self._td_log
-            if _last is None or _last[0] != _why_gate or (_ts - _last[1]).total_seconds() >= 600:
+            if _last is None or _last[0] != _why_gate or (_ts - _last[1]) >= 600.0:
                 self._td_log = (_why_gate, _ts)
                 info("skip", reason="transport_down", gate=_why_gate, force=bool(force))
             await self._run_db(self._evolve_offline, st)
@@ -235,8 +250,10 @@ class BeatMixin:
             if win == "dawn":
                 drives["missing"] = self._clamp(drives.get("missing", 18.0) + 5.0)
             _extra = {}
-            if (st.get("last_ask_at") and st.get("last_ask_at") == st.get("last_proactive_at")
-                    and st.get("last_ask_rejected_at") != st.get("last_ask_at")):
+            _ask_dt = _parse(st.get("last_ask_at") or "")
+            _rej_dt = _parse(st.get("last_ask_rejected_at") or "")
+            if (_ask_dt and at and abs((_ask_dt - at).total_seconds()) <= 5.0
+                    and not (_rej_dt and _rej_dt >= _ask_dt)):
                 drives["sulk"] = self._clamp(drives.get("sulk", 10.0) + ASK_SULK_ON_REJECT)
                 _dn = int(st.get("decline_n") or 0) + 1
                 _extra = {
@@ -335,36 +352,43 @@ class BeatMixin:
     def _beat_taste_gate(self, st, drives, win, _over, _quiet_ok, _pend, _lk):
         _taste_no_debt = False
         if _over and _over.get("key") == "over_taste":
-            _line, _over = self._taste_action(drives, st, win)
-            _taste_no_debt = _line != "ask"
-            self._last_line = _line
-            self._last_tier = tier_table(_over, _line, stage=st.get("stage"))
-            if _line in ("light", "clear"):
-                logger.debug("[astr-pulse] 欲望线被频率压住（%s），降级为 %s" % (_line, _over["act"]))
-            elif _line != "ask":
-                logger.debug("[astr-pulse] 欲望线冷却中（%s），本拍不提" % _line)
+            if _over.get("peak") and _over.get("act") in ("swallow_it", "describe_it"):
+                self._last_line = ""
+                self._last_tier = tier_table(_over, "", stage=st.get("stage"))
+            else:
+                _line, _over = self._taste_action(drives, st, win)
+                _taste_no_debt = _line != "ask"
+                self._last_line = _line
+                self._last_tier = tier_table(_over, _line, stage=st.get("stage"))
+                if _line in ("light", "clear"):
+                    logger.debug("[astr-pulse] 欲望线被频率压住（%s），降级为 %s" % (_line, _over["act"]))
+                elif _line != "ask":
+                    logger.debug("[astr-pulse] 欲望线冷却中（%s），本拍不提" % _line)
         if _quiet_ok:
+            _stage = st.get("stage") or STAGE_DEFAULT
+            _hour = _now().hour if HOUR_SHIFT_ON else None
+            _hits = over_hits_table(
+                drives, _lk, _pend,
+                stage=_stage, hour=_hour, group=chat_is_group(st, self._umo),
+            )
             self._over_pending = _debt_step(
-                _pend, [x[1] for x in over_hits_table(drives, _lk, _pend)],
+                _pend, [x[1] for x in _hits],
                 str(((_over or {}).get("key") or "")),
                 str(((_over or {}).get("key0") or "")),
                 "over_taste" if _taste_no_debt else "")
         return _over
 
     async def _beat_overdrive(self, st, drives, _over, force, quiet_hours):
-        _day = _now().strftime("%Y-%m-%d")
-        if st.get("over_day") != _day:
-            def _reset_over_day():
-                self.save_fields(st, over_day=_day, over_n=0)
-                st["over_n"] = 0
-            await self._run_db(_reset_over_day)
+        _now_dt = _now()
+        _day = _now_dt.strftime("%Y-%m-%d")
+        _over_n = int(st.get("over_n") or 0) if st.get("over_day") == _day else 0
         _until = _parse(st.get("over_until") or "")
-        if _until and _now() < _until and not force:
+        if _deadline_active(_until, _now_dt, 12 * 3600) and not force:
             logger.debug("[astr-pulse] 超限后的静默窗口内，不说话")
             return True, "", None
         _mark_over = None
         _over_counts = bool(_over) and taste_peak_counts(_over.get("act"))
-        if _over and (not _over_counts or int(st.get("over_n") or 0) < OVERDRIVE_DAILY_CAP):
+        if _over and (not _over_counts or _over_n < OVERDRIVE_DAILY_CAP):
             reason = _over["key"]
             self._last_reason_src = "overdrive"
             _aft = AFTERMATH.get(_over["act"]) or {}
@@ -402,12 +426,12 @@ class BeatMixin:
             relax_presence=bool(_over and _over.get("key") == "over_taste"),
         )
         if not ok and not force:
-            _now2 = _now()
+            _now2 = time.monotonic()
             _key = str(why)
             _last_at = self._skip_log_at
             _last_key = self._skip_log_key
             if (_last_at is None or _key != _last_key
-                    or (_now2 - _last_at).total_seconds() >= 600):
+                    or (_now2 - _last_at) >= 600.0):
                 self._skip_log_at = _now2
                 self._skip_log_key = _key
                 info("skip", reason="allowed_denied", gate="allowed", why=_key,
@@ -447,7 +471,7 @@ class BeatMixin:
             _prev_reason = str(st.get("last_reason") or "")
             _prev_at = _parse(st.get("last_send") or "")
             if (reason == _prev_reason and _prev_at
-                    and (_now() - _prev_at).total_seconds() < FLOOR_TOPIC_GAP_SEC):
+                    and 0.0 <= (_now() - _prev_at).total_seconds() < FLOOR_TOPIC_GAP_SEC):
                 logger.debug("[astr-pulse] 保底同话题去重：%s 刚说过，跳过本拍" % reason)
                 return
         if await self._run_db(
@@ -490,7 +514,9 @@ class BeatMixin:
             _ov = self._last_over
             _burst = int((_ov or {}).get("burst") or 1)
             _burst_task = self._burst_task
-            if _burst > 1 and _window() != "dawn" and (_burst_task is None or _burst_task.done()):
+            if (not getattr(self, "_stopping", False) and not self._closing and not self._terminated
+                    and _burst > 1 and _window() != "dawn"
+                    and (_burst_task is None or _burst_task.done())):
                 _snap_tier = str(self._last_tier or "daily")
                 _snap_src = str(self._last_reason_src or "overdrive")
                 self._burst_task = asyncio.create_task(
@@ -503,8 +529,10 @@ class BeatMixin:
         try:
             for _i in range(min(2, max(0, int(count)))):
                 await asyncio.sleep(random.uniform(20, 90) + random.uniform(0.0, 5.0))
+                if getattr(self, "_stopping", False) or self._closing or self._terminated:
+                    break
                 _wake_st = await self._run_db(self._load) or {}
-                if self._terminated:
+                if getattr(self, "_stopping", False) or self._closing or self._terminated:
                     break
                 if int(_wake_st.get("last_proactive_replied") or 0) == 1:
                     logger.info(f"[astr-pulse] 连发中止：她已经回了（{reason}）")
@@ -561,7 +589,7 @@ class BeatMixin:
 
     def _boost_renew(self, st):
         _at = _parse(st.get("boost_at") or "")
-        since = ((_now() - _at).total_seconds() / 60.0) if _at else 999.0
+        since = max(0.0, (_now() - _at).total_seconds() / 60.0) if _at else 999.0
         b = boost_after(float(st.get("boost") or 0.0), renew=True, since_min=since)
         if b > float(st.get("boost") or 0.0):
             _at_s = _now().strftime("%Y-%m-%d %H:%M:%S")
@@ -572,7 +600,7 @@ class BeatMixin:
         try:
             key = st.get("after_key") or ""
             until = _parse(st.get("after_until") or "")
-            if not key or not until or _now() >= until:
+            if not key or not _deadline_active(until, _now(), 24 * 3600):
                 return d
             eff = (AFTERMATH.get(key) or {}).get("per_h") or {}
             step = float(dt_hours) if dt_hours else (TICK_SECONDS / 3600.0)
@@ -606,8 +634,8 @@ class BeatMixin:
         _st = self._load() or {}
         _today = _now().strftime("%Y-%m-%d")
         _over_n = int(_st.get("over_n") or 0) if _st.get("over_day") == _today else 0
-        _until = _parse(_st.get("over_until") or "") if _st.get("over_day") == _today else None
-        _over_capped = (_over_n >= OVERDRIVE_DAILY_CAP or bool(_until and _now() < _until))
+        _until = _parse(_st.get("over_until") or "")
+        _over_capped = (_over_n >= OVERDRIVE_DAILY_CAP or _deadline_active(_until, _now(), 12 * 3600))
         od = "" if _over_capped else self._overdrive(drives, _st, _window())
         if od == "over_taste" and self._taste_action(drives, _st, _window())[0] != "ask":
             od = ""
@@ -672,7 +700,7 @@ class BeatMixin:
         out = []
         for t in raw if isinstance(raw, list) else []:
             dt = _parse(t)
-            if dt and (_now() - dt) <= timedelta(days=ASK_WINDOW_DAYS):
+            if dt and timedelta(0) <= (_now() - dt) <= timedelta(days=ASK_WINDOW_DAYS):
                 out.append(dt)
         return sorted(out)
 
@@ -685,11 +713,12 @@ class BeatMixin:
                       else ("light" if clo >= CLOSE_LIGHT else ""))
         decl = _parse(st.get("ask_decline_until") or "")
         last = _parse(st.get("last_ask_at") or "")
-        if decl and _now() < decl:
+        _now_dt = _now()
+        if _deadline_active(decl, _now_dt, max(ASK_DECLINE_MIN * 60 * 2, 3600)):
             gate = "cooldown"
         elif len(self._ask_hist(st)) >= ASK_MAX_IN_WINDOW:
             gate = "quotagap"
-        elif last and (_now() - last) < timedelta(hours=ASK_GAP_HOURS):
+        elif last and timedelta(0) <= (_now_dt - last) < timedelta(hours=ASK_GAP_HOURS):
             gate = "quotagap"
         else:
             gate = ""
@@ -770,13 +799,14 @@ class BeatMixin:
 
     def _fatigue_override(self, drives, over):
         try:
+            if over is None:
+                return None
             if float(drives.get("fatigue", 0) or 0) < FATIGUE_NO_TOUCH:
                 return over
-            if over is not None and over.get("key") not in ("over_close", "over_taste"):
+            if over.get("key") not in ("over_close", "over_taste"):
                 return over
             return {"act": "want_held", "burst": 1, "silence_min": 0,
-                    "key": over.get("key") if over else "over_close",
-                    "lvl": over.get("lvl") if over else "over"}
+                    "key": "over_close", "lvl": over.get("lvl") or "over"}
         except (TypeError, ValueError, AttributeError):
             return over
 
@@ -813,7 +843,9 @@ class BeatMixin:
         p = self._pos_pending
         if not p:
             return st
-        if (_now() - p["at"]).total_seconds() < 600:
+        _at = p.get("at")
+        _elapsed = (time.monotonic() - _at) if isinstance(_at, (int, float)) else max(0.0, (_now() - _at).total_seconds())
+        if _elapsed < 600.0:
             return st
         try:
             try:
@@ -827,7 +859,7 @@ class BeatMixin:
                  joy_now=ev["reading"]["joy"], clo_now=ev["reading"]["closeness"],
                  pct_joy=(ev["pct"] or {}).get("joy"), pct_clo=(ev["pct"] or {}).get("closeness"),
                  verdict=ev["verdict"],
-                 after_min=round((_now() - p["at"]).total_seconds() / 60.0, 1))
+                 after_min=round(_elapsed / 60.0, 1))
         finally:
             self._pos_pending = None
         return st
@@ -835,7 +867,10 @@ class BeatMixin:
     def _noreply(self, st):
         try:
             at = _parse(st.get("last_proactive_at") or "")
-            if not at or at.strftime("%Y-%m-%d") != _now().strftime("%Y-%m-%d"):
+            if not at:
+                return 0
+            age_s = (_now() - at).total_seconds()
+            if age_s < 0.0 or age_s >= 24 * 3600:
                 return 0
             return max(0, int(st.get("noreply") or 0))
         except (TypeError, ValueError, AttributeError):
@@ -866,34 +901,35 @@ class BeatMixin:
         q = self._quota(st)
         lo, hi = self._quota_limits(st, win)
         self._quota_floor = int(q.get(win, 0)) < int(lo)
+        _now_dt = _now()
         _last_send_ts = _parse(st.get("last_send") or "")
         if _last_send_ts:
             try:
-                _send_gap = (_now() - _last_send_ts).total_seconds()
+                _send_gap = (_now_dt - _last_send_ts).total_seconds()
             except Exception:  # noqa: BLE001
                 _send_gap = None
-            if _send_gap is not None and _send_gap < FLOOR_MIN_GAP_SEC:
+            if _send_gap is not None and 0.0 <= _send_gap < FLOOR_MIN_GAP_SEC:
                 return False, "距上一条不足 %d 秒（保底也要过最小间隔）" % FLOOR_MIN_GAP_SEC
         if not self._quota_floor:
             nxt = _parse(st.get("next_allowed") or "")
-            if nxt and _now() < nxt:
+            if _deadline_active(nxt, _now_dt, 12 * 3600):
                 return False, "还在冷却里"
         if q.get(win, 0) >= hi:
             return False, "本时段配额已满（%s）" % win
-        _slot = str(_now().hour // SLOT_HOURS)
+        _slot = str(_now_dt.hour // SLOT_HOURS)
         if not slot_allow((q.get("slots") or {}).get(_slot) or 0):
             return False, "这一时段已经开过口"
         if sum(int(q.get(k, 0)) for k in ("day", "night", "dawn")) >= DAY_CAP:
             return False, "今天说得够多了"
         _dn = int(st.get("decline_n") or 0)
         _sil = _parse(st.get("decline_silent_until") or "")
-        if _sil and _now() < _sil:
+        if _deadline_active(_sil, _now_dt, SHAPE_SILENT_S * 2):
             return False, "连拒三次静默中"
-        if _sil and _now() >= _sil and _dn:
+        if _sil and _dn:
             self.save_fields(st, decline_n=0, decline_silent_until="")
             st["decline_n"] = 0
         _dec = _parse(st.get("ask_decline_until") or "")
-        if _dec and _now() < _dec:
+        if _deadline_active(_dec, _now_dt, max(ASK_DECLINE_MIN * 60 * 2, 3600)):
             return False, "被拒后 %d 分钟冷却" % ASK_DECLINE_MIN
         if _dec and (_now() - _dec).total_seconds() >= 7 * 86400 and int(st.get("decline_n") or 0):
             self.save_fields(st, decline_n=0)
@@ -906,5 +942,5 @@ class BeatMixin:
         _st = st if isinstance(st, dict) else {}
         _win = window if window is not None else _window()
         _lk = last_key or ((self._last_over or {}).get("key") or "")
-        _res = resolve_table(drives, _st, _win, last_key=_lk)
+        _res = resolve_table(drives, _st, _win, last_key=_lk, umo=self._umo)
         return (_res or {}).get("key", "")

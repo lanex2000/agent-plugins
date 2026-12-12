@@ -226,8 +226,15 @@ def _format_results(query: str, results: list, time_filtered: bool) -> str:
         "results": items,
     }
     text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    if len(text) > OUT_MAX:
-        text = text[:OUT_MAX] + "\n…（输出已截断）"
+    if len(text) <= OUT_MAX:
+        return text
+    payload["truncated"] = True
+    while items:
+        items.pop()
+        payload["count"] = len(items)
+        text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        if len(text) <= OUT_MAX:
+            return text
     return text
 
 

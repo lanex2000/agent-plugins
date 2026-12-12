@@ -11,14 +11,17 @@
 
 import os
 import re
+import threading
 import time
 
 from .abnet import anapcat_post
 from .abshared import _napcat_post, _napcat_token, napcat_cfg_path
 from .pluginlog import exc
+from .tools_gates import session_of
 
 _CFG_DIR_DEFAULT = r"C:\ProgramData\NapCatQQ Desktop\components\NapCatQQ\config"
 _CFG_NAME_RE = re.compile(r"^onebot11_(\d+)\.json$", re.IGNORECASE)
+_BOT_LOCK = threading.Lock()
 _BOT_CACHE = {"id": 0, "miss_at": 0.0}
 _BOT_MISS_TTL = 60.0   # seconds:查不到本人号时 60 秒内不再打 NapCat，防每轮狂刷
 
@@ -75,14 +78,16 @@ def resolve_bot_id() -> int:
     raw = (os.environ.get("AB_BOT_ID") or os.environ.get("BOT_ID") or "").strip()
     if raw.isdigit() and int(raw) > 0:
         return int(raw)
-    if _BOT_CACHE["id"] > 0:
-        return _BOT_CACHE["id"]
-    now = time.time()
-    if _BOT_CACHE["miss_at"] and now - _BOT_CACHE["miss_at"] < _BOT_MISS_TTL:
-        return 0
+    now = time.monotonic()
+    with _BOT_LOCK:
+        if _BOT_CACHE["id"] > 0:
+            return _BOT_CACHE["id"]
+        if _BOT_CACHE["miss_at"] and now - _BOT_CACHE["miss_at"] < _BOT_MISS_TTL:
+            return 0
     for bid, _path in _scan_cfgs():
         if bid > 0:
-            _BOT_CACHE["id"] = bid
+            with _BOT_LOCK:
+                _BOT_CACHE["id"] = bid
             return bid
     try:
         data = _call("/get_login_info", {}, timeout=3).get("data") or {}
@@ -91,10 +96,11 @@ def resolve_bot_id() -> int:
         # 可吞:NapCat 未起或无 token 时这里必然失败，记一次负缓存，别每轮重打
         exc("napcat_api.resolve_bot_id", e)
         bid = 0
-    if bid > 0:
-        _BOT_CACHE["id"] = bid
-    else:
-        _BOT_CACHE["miss_at"] = now
+    with _BOT_LOCK:
+        if bid > 0:
+            _BOT_CACHE["id"] = bid
+        else:
+            _BOT_CACHE["miss_at"] = time.monotonic()
     return bid
 
 
@@ -132,14 +138,16 @@ async def aresolve_bot_id() -> int:
     raw = (os.environ.get("AB_BOT_ID") or os.environ.get("BOT_ID") or "").strip()
     if raw.isdigit() and int(raw) > 0:
         return int(raw)
-    if _BOT_CACHE["id"] > 0:
-        return _BOT_CACHE["id"]
-    now = time.time()
-    if _BOT_CACHE["miss_at"] and now - _BOT_CACHE["miss_at"] < _BOT_MISS_TTL:
-        return 0
+    now = time.monotonic()
+    with _BOT_LOCK:
+        if _BOT_CACHE["id"] > 0:
+            return _BOT_CACHE["id"]
+        if _BOT_CACHE["miss_at"] and now - _BOT_CACHE["miss_at"] < _BOT_MISS_TTL:
+            return 0
     for bid, _path in _scan_cfgs():
         if bid > 0:
-            _BOT_CACHE["id"] = bid
+            with _BOT_LOCK:
+                _BOT_CACHE["id"] = bid
             return bid
     try:
         data = (await acall("/get_login_info", {}, timeout=3.0, retry_read=True)).get("data") or {}
@@ -147,25 +155,31 @@ async def aresolve_bot_id() -> int:
     except Exception as e:  # noqa: BLE001
         exc("napcat_api.aresolve_bot_id", e)
         bid = 0
-    if bid > 0:
-        _BOT_CACHE["id"] = bid
-    else:
-        _BOT_CACHE["miss_at"] = now
+    with _BOT_LOCK:
+        if bid > 0:
+            _BOT_CACHE["id"] = bid
+        else:
+            _BOT_CACHE["miss_at"] = time.monotonic()
     return bid
 
 
 def _ctx(event):
-    """返回 (kind, target_id)：group 或 friend；无法判定一律失败关闭。"""
+    """返回 (kind, target_id)：group 或 friend；统一经 session_of(umo) 识别 group/temp，无法判定一律失败关闭。"""
     gid = ""
     try:
         gid = event.get_group_id() or ""
     except Exception:
-        # 可吞:get_group_id 抛错＝不是群消息(含框架桩对象)，按私聊处理，无需留痕
+        # 可吞:get_group_id 抛错＝不是群消息(含框架桩对象)，继续走 umo/私聊判定
         gid = ""
     if gid:
         return "group", str(gid)
     umo = str(getattr(event, "unified_msg_origin", "") or "")
-    if "groupmessage" in umo.lower():
+    sess = session_of(umo)
+    if sess is not None:
+        if sess[0] == "group":
+            return "group", sess[1]
+        return "friend", str(event.get_sender_id() or sess[1])
+    if "group" in umo.lower() or "temp" in umo.lower():
         raise ValueError("群会话缺少 group_id")
     fn = getattr(event, "is_private_chat", None)
     if callable(fn):

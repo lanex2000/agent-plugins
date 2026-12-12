@@ -1,17 +1,17 @@
 /**
  * 做什么:components/approval-gate.js —— 审批闸:递归强删与库/数据文件删除两类分类记账,warn只记不拦,block才拒
  * 入口:NAME、defaultMode、decide(纯判定)、check、mount;模式走_shared/gate-modes.json(缺省warn,见defaultMode);env=APPROVAL_GATE_OFF=1、APPROVAL_GATE_LOG_DIR
- * 判据:node --check;node test/approval-gate.cases.mjs末行CASES PASS;红=该分类未分、该放行被拦、warn下拦了活
+ * 判据:node --check;node test/approval-gate.cases.mjs末行CASES PASS;红=该分类未分、POSIX路径/-Path:漏拦、该放行被拦、warn下拦了活
  * 变更:2026-12-02建(大人令:先warn跑三天,再切block;与delete-guard并存,不改它的判定)
- * 2026-12-02(复核):模式改由链上liveModes统一判,本件只导出defaultMode=warn;撤APPROVAL_GATE_MODE
+ * 2026-12-12: 复用delete-guard的targetsOf与trackCdBase,根治!/^[-/]/误滤POSIX路径与-Path:参数;补PS -r/-fo缩写
  * ⚠ 踩过:与delete-guard分工——它管"直删一律拦",本闸管"分类记账、将来可放行",warn阶段必须原样放行
  */
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bjTimestamp, dayStamp } from '../../../_shared/core/obs-writer.mjs';
-import { COMMAND_TOOLS, splitKeepingDelims, stripSafeQuoted } from './shared.js';
-import { inTemp } from './delete-guard.js';
+import { COMMAND_TOOLS, splitKeepingDelims, stripComments, stripSafeQuoted } from './shared.js';
+import { inTemp, targetsOf, trackCdBase } from './delete-guard.js';
 
 export const NAME = 'approval-gate';
 /** 未在gate-modes.json里出现时的默认档:warn只记账 */
@@ -20,7 +20,7 @@ export const defaultMode = 'warn';
 const SHELL_TOOLS = new Set([...COMMAND_TOOLS, 'ops_run_background']);
 
 /** 删除动词(含PS别名ri与cmd的rd/rmdir/del/erase;左边界带路径前缀,右边界防rmdirx) */
-const VERB = /^(?:(?:[A-Za-z]:)?[^\s;&|('"\`]*[\\/])?(rm|remove-item|ri|del|erase|rd|rmdir|unlink)(?:\.exe)?$/i;
+const VERB = /^(?:(?:[A-Za-z]:)?[^\s;&|('"`]*[\\/])?(rm|remove-item|ri|del|erase|rd|rmdir|unlink)(?:\.exe)?$/i;
 
 /** 库/数据文件后缀,右边界防把.bak.jsonl5之类算进来 */
 const DATA_FILE = /\.(?:db|sqlite3?|jsonl)(?![A-Za-z0-9])/i;
@@ -29,12 +29,7 @@ const DATA_FILE = /\.(?:db|sqlite3?|jsonl)(?![A-Za-z0-9])/i;
 const SQL_DESTROY = /\bDROP\s+(?:TABLE|DATABASE)\b/i;
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-/** 从lib/components上溯三层即插件根(正本E:/Dev/DSH-Plugins,副本E:/Dev/工作/DSH插件),与foreground/text-guard同惯例;四层会落到E:/Dev */
 const PLUGINS_ROOT = join(HERE, '..', '..', '..');
-
-function flagSet(tokens) {
-  return tokens.filter((t) => /^[-/]/.test(t));
-}
 
 /** Bash rm:-r与-f同现(合并写法-rf/-Rf,或分开两个开关,或长写法) */
 function bashRecurseForce(flags) {
@@ -51,10 +46,10 @@ function bashRecurseForce(flags) {
   return rec && force;
 }
 
-/** PowerShell Remove-Item:-Recurse与-Force同现(允许参数缩写) */
+/** PowerShell Remove-Item:-Recurse与-Force同现(支持-r/-rec/-Recurse与-f/-fo/-Force缩写) */
 function psRecurseForce(flags) {
-  const rec = flags.some((f) => /^-rec(?:urse)?$/i.test(f) || /^--recursive$/i.test(f));
-  const force = flags.some((f) => /^-(?:f|force)$/i.test(f) || /^--force$/i.test(f));
+  const rec = flags.some((f) => /^-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?$/i.test(f) || /^--recursive$/i.test(f));
+  const force = flags.some((f) => /^-f(?:o(?:r(?:c(?:e)?)?)?)?$/i.test(f) || /^--force$/i.test(f));
   return rec && force;
 }
 
@@ -70,23 +65,23 @@ function cmdDelStrong(flags) {
   return rec && hard;
 }
 
-/** 单段分类:返回{cls,matched}或null;只认命令位的动词,管道喂进来的目标未知不猜 */
+/** 单段分类:返回{cls,matched}或null;复用targetsOf精确提取POSIX/-Path:/多路径目标 */
 function classifySeg(seg, baseDir) {
   const text = String(seg || '').trim();
   if (!text) return null;
-  const parts = text.match(/"[^"]*"|'[^']*'|\`[^\`]*\`|\S+/g) || [];
-  const clean = parts.map((t) => t.replace(/^["'\`$()]+/, '').replace(/["'\`)]+$/g, ''));
+  const parts = text.match(/"[^"]*"|'[^']*'|`[^`]*`|\S+/g) || [];
+  const clean = parts.map((t) => t.replace(/^["'`$()]+/, '').replace(/["'`)]+$/g, ''));
   const vi = clean.findIndex((x) => VERB.test(x));
   if (vi < 0) {
-    // 没有删除动词:sqlite3会话里的销毁语句仍算db类
     if (/\bsqlite3(?:\.exe)?\b/i.test(text) && SQL_DESTROY.test(text)) {
       return { cls: 'db', matched: text.replace(/\s+/g, ' ').slice(0, 120) };
     }
     return null;
   }
   const verb = VERB.exec(clean[vi])[1].toLowerCase();
-  const flags = flagSet(clean.slice(vi + 1));
-  const targets = clean.slice(vi + 1).filter((x) => !/^[-/]/.test(x)).filter(Boolean);
+  const isCmd = verb === 'rd' || verb === 'rmdir' || verb === 'del' || verb === 'erase';
+  const flags = clean.slice(vi + 1).filter((t) => (isCmd ? /^[-/]/.test(t) : /^-/.test(t) && !/^-(?:Path|LiteralPath):/i.test(t)));
+  const targets = targetsOf(text);
   const live = targets.filter((t) => !inTemp(t, baseDir));
   if (!live.length) return null;
   if (live.some((t) => DATA_FILE.test(t))) {
@@ -107,13 +102,18 @@ export function decide(exec) {
   if (!SHELL_TOOLS.has(tn)) return null;
   const cmd = exec._cmd;
   if (!cmd) return null;
-  const baseDir = String(exec.arguments.cwd ?? exec.arguments.workdir ?? '').trim();
+  let curBase = String(exec.arguments.cwd ?? exec.arguments.workdir ?? exec.cwd ?? '').trim();
   const scan = stripSafeQuoted(cmd);
+  const tokens = splitKeepingDelims(scan);
   let rmHit = null;
   let dbHit = null;
-  for (const tok of splitKeepingDelims(scan)) {
-    if (tok.type !== 'seg') continue;
-    const hit = classifySeg(tok.text, baseDir);
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (tokens[i].type !== 'seg') continue;
+    const seg = stripComments(tokens[i].text, { slash: false }).trim();
+    if (!seg) continue;
+    const nextBase = trackCdBase(seg, tokens, i, curBase);
+    if (nextBase !== null) { curBase = nextBase; continue; }
+    const hit = classifySeg(seg, curBase);
     if (!hit) continue;
     if (hit.cls === 'db' && !dbHit) dbHit = hit;
     else if (hit.cls === 'rm' && !rmHit) rmHit = hit;
@@ -135,14 +135,13 @@ function record(hit, decision) {
     const row = { ts: bjTimestamp(), tool: hit.tool, class: hit.cls, matched: hit.matched, decision };
     appendFileSync(join(dir, 'approval-' + dayStamp() + '.jsonl'), JSON.stringify(row) + '\n', 'utf8');
   } catch {
-    /* 可吞:留痕失败不许反过来挡住拦截(系统边界:磁盘不可写时唯一能做的是继续) */
+    /* 可吞:留痕失败不许反过来挡住拦截 */
   }
 }
 
 export function check(exec, mode = defaultMode) {
   const hit = decide(exec);
   if (!hit) return null;
-  // decision记链上实际档位:warn-warn-once都算只记,block才算拒
   record(hit, mode === 'block' ? 'block' : 'warn');
   const why = hit.cls === 'rm' ? '递归加强制删除' : '库或数据文件删除';
   return {

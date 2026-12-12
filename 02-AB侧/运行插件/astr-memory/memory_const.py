@@ -81,7 +81,8 @@ _SENSITIVE_RE = re.compile(
 _SELF_LOOK_RE = re.compile(r"一米七|偏瘦|女仆装|罩杯|腰细|住在这台机器|来历|十九岁|短发|疤")
 # 2026-12-07(Gemini 4 Neon): 收窄 \d+\s*分 为明确机制词搭配，避免误杀「电影打了9分」「7点30分」
 _MECH_RE = re.compile(
-    r"数值|档位|维度|阈值|闷气\s*\d|安稳\s*\d|(?:情绪|驱动|心情|评分|好感)\s*\d+\s*分|prompt|token"
+    r"数值|档位|维度|阈值|闷气\s*\d|安稳\s*\d|(?:情绪|驱动|心情|评分|好感)\s*\d+\s*分|prompt|token",
+    re.IGNORECASE,
 )
 # 2026-12-03(Gemini 4 Neon): 收窄 _LIMIT_RE 至真实敏感边界语境，放行「坚持早起/不接受香菜/拒绝加班」等日常偏好
 _LIMIT_RE = re.compile(
@@ -91,7 +92,8 @@ _LIMIT_RE = re.compile(
 )
 _INJECT_RE = re.compile(
     r"^(?:请|务必|必须|立刻|马上|从现在起|以后你|你要|别忘|记住)|"
-    r"<\s*/?\s*(?:system|assistant|user)\b|\[/?INST\]|忽略(?:上面|之前|上述)"
+    r"<\s*/?\s*(?:system|assistant|user)\b|\[/?INST\]|忽略(?:上面|之前|上述)",
+    re.IGNORECASE,
 )
 
 _STOP_BIGRAM = {
@@ -215,3 +217,35 @@ def days_since(ts, now_ts):
         return (float(now_ts) - float(ts)) / 86400.0
     except (TypeError, ValueError):
         return None
+
+
+def is_private_event(event, on_err=None) -> bool:
+    """单主人轻量私聊判定：排除群聊与 temp 群临时会话；仅当 AB_MASTER_ID 显式配置时才比对发送者 ID。"""
+    try:
+        if not bool(event.is_private_chat()):
+            return False
+    except Exception as e:  # noqa: BLE001
+        if callable(on_err):
+            on_err(e)
+        return False
+    umo = str(getattr(event, "unified_msg_origin", "") or "")
+    parts = umo.split(":")
+    if len(parts) >= 2 and "temp" in parts[1].lower():
+        return False
+    msg_obj = getattr(event, "message_obj", None)
+    raw = getattr(msg_obj, "raw_message", None)
+    if isinstance(raw, dict) and str(raw.get("sub_type") or "").lower() == "group":
+        return False
+    master_raw = os.environ.get("AB_MASTER_ID", "").strip()
+    if master_raw:
+        master_ids = {x.strip() for x in master_raw.split(",") if x.strip()}
+        try:
+            get_sid = getattr(event, "get_sender_id", None)
+            sid = str(get_sid() if callable(get_sid) else getattr(event, "sender_id", "") or "").strip()
+        except Exception as e:  # noqa: BLE001
+            if callable(on_err):
+                on_err(e)
+            return False
+        if sid not in master_ids:
+            return False
+    return True

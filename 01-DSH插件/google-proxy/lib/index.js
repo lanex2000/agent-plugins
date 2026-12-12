@@ -6,13 +6,15 @@
  * 2026-11-28(Gemini 4 Neon): 兼容Request与URL对象,改用hostname精确匹配,支持HTTPS_PROXY/HTTP_PROXY覆盖并挂ctx.effect卸载还原
  * 2026-11-29(deepseek):补inject;只代理https;init过滤undefined且headers过undici.Headers;卸载走活动槽+透传
  * 2026-12-07(Gemini 4 Neon): activeAgent 改为 apply() 内局部变量 liveAgent 防热重载链式闭包复活,兼容小写 https_proxy/http_proxy
- * 2026-12-12: buildUndiciInit 按白名单全量透传 Request 字段并在出口单次归一 headers/duplex
+ * 2026-12-12: 强制 redirect=manual 防跨域名重定向上代理;校验 http:/https: proxyUrl 并设 ProxyAgent 超时;覆盖 body 时取消旧流;保留单槽委托防热重载叠层
  * ⚠ 踩过:Node的fetch不读系统代理,直接url.includes会误伤查询参数,覆盖globalThis.fetch不还原会在热重载时叠层
  */
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 
 const DEFAULT_PROXY_URL = "http://127.0.0.1:7890";
+const PROXY_CONNECT_TIMEOUT_MS = 15_000;
+const PROXY_HEADERS_TIMEOUT_MS = 60_000;
 const PROXIED_HOSTS = new Set([
   "generativelanguage.googleapis.com",
   "www.googleapis.com",
@@ -23,7 +25,6 @@ const REQUEST_PASSTHROUGH_FIELDS = [
   "headers",
   "body",
   "signal",
-  "redirect",
   "credentials",
   "cache",
   "mode",
@@ -32,7 +33,7 @@ const REQUEST_PASSTHROUGH_FIELDS = [
   "integrity",
   "keepalive",
 ];
-const INSTALLED = Symbol.for("dsh.googleProxy.installed");
+const SLOT = Symbol.for("dsh.googleProxy.slot");
 
 export const name = "google-proxy";
 export const inject = [];
@@ -54,6 +55,27 @@ function shouldProxy(url) {
   } catch {
     return false;
   }
+}
+
+/** 解析并校验代理地址,仅允许合法 http:/https: URL */
+function resolveProxyUrl() {
+  const raw = String(
+    process.env.HTTPS_PROXY
+    || process.env.https_proxy
+    || process.env.HTTP_PROXY
+    || process.env.http_proxy
+    || DEFAULT_PROXY_URL,
+  ).trim();
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(`google-proxy:无效代理地址 ${raw}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`google-proxy:代理协议仅支持 http:/https:,收到 ${parsed.protocol}`);
+  }
+  return parsed.href;
 }
 
 /** 宿主安装目录不确定,按候选根逐个试,能解析出undici的才算数 */
@@ -84,10 +106,11 @@ function runtimeRequire() {
   throw new Error("google-proxy:没有找到带undici的dsh运行时根目录");
 }
 
-/** 按白名单透传Request字段并叠加init,出口单次归一headers与body/duplex */
+/** 按白名单透传Request字段并叠加init,强制 redirect=manual 防 3xx 绕过白名单,覆盖旧 body 流时主动 cancel */
 function buildUndiciInit(input, init, agent, undici) {
   const merged = {};
   const isReq = input && typeof input === "object" && !(input instanceof URL) && typeof input.url === "string";
+  const origBody = isReq ? input.body : null;
   if (isReq) {
     for (const field of REQUEST_PASSTHROUGH_FIELDS) {
       if (input[field] !== undefined) merged[field] = input[field];
@@ -98,6 +121,8 @@ function buildUndiciInit(input, init, agent, undici) {
       if (v !== undefined) merged[k] = v;
     }
   }
+  // 强制 manual,避免 3xx Location 跳转到非白名单域名时继续借代理通道透出
+  merged.redirect = "manual";
   merged.dispatcher = agent;
   if (merged.headers != null) merged.headers = new undici.Headers(merged.headers);
   const method = String(merged.method || "GET").toUpperCase();
@@ -107,34 +132,60 @@ function buildUndiciInit(input, init, agent, undici) {
   } else if (!merged.duplex) {
     merged.duplex = "half";
   }
+  if (origBody && origBody !== merged.body && typeof origBody.cancel === "function") {
+    Promise.resolve(origBody.cancel()).catch(() => { /* 可吞:取消被覆盖旧流失败不阻断请求 */ });
+  }
   return merged;
 }
 
 export function apply(ctx) {
-  if (globalThis[INSTALLED] === true) return;
+  const existing = globalThis[SLOT];
+  if (existing?.active) return;
   try {
     const requireFromRuntime = runtimeRequire();
     const undici = requireFromRuntime("undici");
-    const proxyUrl = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || DEFAULT_PROXY_URL;
-    const agent = new undici.ProxyAgent(proxyUrl);
-    const original = globalThis.fetch;
-    // apply()局部槽,卸载置null使旧闭包永久透传,防热重载链式闭包复活
-    let liveAgent = agent;
-    const proxiedFetch = function proxiedFetch(input, init) {
-      const url = extractUrl(input);
-      const live = liveAgent;
-      if (!live || !shouldProxy(url)) {
-        return original.call(globalThis, input, init);
+    const proxyUrl = resolveProxyUrl();
+    const agent = new undici.ProxyAgent({
+      uri: proxyUrl,
+      connectTimeout: PROXY_CONNECT_TIMEOUT_MS,
+      headersTimeout: PROXY_HEADERS_TIMEOUT_MS,
+    });
+
+    // 单槽委托:仅当原槽位仍在调用链顶(或处于活跃链)且未被外层直接覆写脱离时复用
+    let slot = existing && globalThis.fetch === existing.wrapper ? existing : null;
+    if (slot) {
+      slot.agent = agent;
+      slot.undici = undici;
+      slot.active = true;
+    } else {
+      if (existing) {
+        existing.active = false;
+        existing.agent = null;
       }
-      return undici.fetch(url, buildUndiciInit(input, init, live, undici));
-    };
-    globalThis.fetch = proxiedFetch;
-    globalThis[INSTALLED] = true;
+      const original = globalThis.fetch;
+      slot = { active: true, agent, undici, original, wrapper: null };
+      const proxiedFetch = function proxiedFetch(input, init) {
+        const url = extractUrl(input);
+        if (!slot.active || !slot.agent || !shouldProxy(url)) {
+          return slot.original.call(globalThis, input, init);
+        }
+        return slot.undici.fetch(url, buildUndiciInit(input, init, slot.agent, slot.undici));
+      };
+      slot.wrapper = proxiedFetch;
+      globalThis.fetch = proxiedFetch;
+      globalThis[SLOT] = slot;
+    }
+
     if (ctx && typeof ctx.effect === "function") {
       ctx.effect(() => () => {
-        if (globalThis.fetch === proxiedFetch) globalThis.fetch = original;
-        delete globalThis[INSTALLED];
-        liveAgent = null;
+        if (slot.agent === agent) {
+          slot.active = false;
+          slot.agent = null;
+          if (globalThis.fetch === slot.wrapper) {
+            globalThis.fetch = slot.original;
+            delete globalThis[SLOT];
+          }
+        }
         if (typeof agent.close === "function") {
           Promise.resolve(agent.close()).catch(() => { /* 可吞:卸载关闭代理连接池失败不阻断退出 */ });
         }

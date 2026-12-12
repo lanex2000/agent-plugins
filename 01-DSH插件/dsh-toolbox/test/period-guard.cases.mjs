@@ -1,10 +1,12 @@
 /**
- * 做什么:test/period-guard.cases.mjs —— 句号硬闸探针:.md/.txt全角句号拦截、代码/豁免目录放行、edit净新增比对、围栏/行内代码/引用行/URL豁免与PERIOD_OK=1逃生
+ * 做什么:test/period-guard.cases.mjs —— 句号硬闸探针:.md/.txt全角句号拦截、代码/豁免目录放行、edit净新增比对、围栏/行内代码/引用行/URL豁免、一次性提问票与..穿越/Move to回归
  * 入口:node test/period-guard.cases.mjs
- * 判据:末行CASES PASS且退出码0;红=正文漏拦、老文件编辑误拦、代码或豁免区误杀
- * 变更:2026-12-03(Gemini 4 Neon): 新建句号硬闸全量单测(判据:run-gates --full)
+ * 判据:末行CASES PASS且退出码0;红=正文漏拦、老文件编辑误拦、裸填PERIOD_OK=1绕过、..穿越或Move to漏拦
+ * 变更:2026-12-03(Gemini 4 Neon): 新建句号硬闸全量单测
+ * 2026-12-12: 同步一次性提问票契约(禁裸填参数PERIOD_OK=1),补..路径穿越与apply_patch Move to回归
  * ⚠ 踩过:测试字符串用转义拼装全角句号,避免测试件自身引入多余句号
  */
+import * as gate from '../lib/components/gate-guard.js';
 import * as pg from '../lib/components/period-guard.js';
 import { buildChain, normalizeExec as nx } from '../lib/guards/index.js';
 
@@ -19,8 +21,10 @@ function expect(label, got, want) {
   else console.log('PASS ' + label);
 }
 
-const wr = (path, content, extra = {}) => nx({ name: 'write_file', arguments: { file_path: path, content, ...extra } });
-const ed = (path, oldStr, newStr, tool = 'ops_edit_file') => nx({ name: tool, arguments: { file_path: path, old_string: oldStr, new_string: newStr } });
+const wr = (path, content, extra = {}, sid = 'pg-s0') => nx({ name: 'write_file', sessionId: sid, arguments: { file_path: path, content, ...extra } });
+const ed = (path, oldStr, newStr, tool = 'ops_edit_file') => nx({ name: tool, sessionId: 'pg-s0', arguments: { file_path: path, old_string: oldStr, new_string: newStr } });
+
+gate.resetCounters();
 
 // 1.正文写入正例拦截与行号报告
 const h1 = pg.check(wr('docs/readme.md', '第一行干净\n第二行带句号' + P + '\n第三行'));
@@ -59,28 +63,35 @@ const hEdit = pg.check(ed('docs/old.md', '旧行A' + P + '\n旧行B', '旧行A' 
 expect('EDIT 净新增句号必拦', Boolean(hEdit), true);
 expect('EDIT 报新增句号所在第2行', Boolean(hEdit && hEdit.message.includes('第2行')), true);
 
-// 5.逃生开关PERIOD_OK=1
+// 5.环境变量逃生 + 一次性提问票(禁止模型裸填参数PERIOD_OK=1)
 process.env.PERIOD_OK = '1';
 expect('ESCAPE env PERIOD_OK=1放行', pg.check(wr('docs/a.md', '逃生' + P)), null);
 delete process.env.PERIOD_OK;
-expect('ESCAPE 参数PERIOD_OK=1放行', pg.check(wr('docs/a.md', '逃生' + P, { PERIOD_OK: '1' })), null);
+expect('TICKET 裸填参数PERIOD_OK=1无票仍拦', Boolean(pg.check(wr('docs/a.md', '逃生' + P, { PERIOD_OK: '1' }, 'pg-s1'))), true);
+gate.markAskApproved('pg-s1', 'period');
+expect('TICKET 持period票首次放行', pg.check(wr('docs/a.md', '获批写入' + P, {}, 'pg-s1')), null);
+expect('TICKET period票一次性消费后二次仍拦', Boolean(pg.check(wr('docs/a.md', '二次写入' + P, {}, 'pg-s1'))), true);
+gate.markAskApproved('pg-s2', 'gate');
+expect('TICKET 兼容通用gate票一次性放行', pg.check(wr('docs/a.md', '通用审批' + P, {}, 'pg-s2')), null);
+expect('TICKET 通用gate票核销后二次仍拦', Boolean(pg.check(wr('docs/a.md', '二次' + P, {}, 'pg-s2'))), true);
 
 // 6.链挂载检查
 const entry = buildChain({}).find((c) => c.name === pg.NAME);
 expect('CHAIN 已挂入guards拦截链', Boolean(entry) && entry.defaultMode === 'block', true);
 
+// 7.ops_batch、apply_patch、围栏边界、..穿越与Move to回归
+expect('PG ops_batch写入md句号拦', Boolean(pg.decide(nx({ name: 'ops_batch', arguments: { operations: [{ path: 'README.md', new_string: '测试一句' + P }] } }))), true);
+expect('PG apply_patch新增行含句号拦', Boolean(pg.decide(nx({ name: 'apply_patch', arguments: { patch: '*** Update File: README.md\n+新增一行带句号' + P + '\n' } }))), true);
+expect('PG apply_patch仅删行不拦', Boolean(pg.decide(nx({ name: 'apply_patch', arguments: { patch: '*** Update File: README.md\n-旧行带句号' + P + '\n+新行无句号\n' } }))), false);
+expect('PG 单行三反引号后的正文句号不漏拦', Boolean(pg.decide(nx({ name: 'write', arguments: { path: 'README.md', content: '```code```\n下一行带句号' + P } }))), true);
+expect('PG 4反引号内3反引号不提前闭合', pg.decide(nx({ name: 'write', arguments: { path: 'README.md', content: '````md\n```\n内部带句号' + P + '\n````' } })), null);
+expect('PG 4反引号闭合后句号拦', Boolean(pg.decide(nx({ name: 'write', arguments: { path: 'README.md', content: '````md\n```\n````\n外部句号' + P } }))), true);
+expect('PG apply_patch Delete File重置状态', Boolean(pg.decide(nx({ name: 'apply_patch', arguments: { patch: '*** Add File: a.md\n+```js\n*** Delete File: b.md\n*** Update File: c.md\n+正文句号' + P + '\n' } }))), true);
+expect('PG normPath消解..防docs/归档/../../README.md绕过', Boolean(pg.check(wr('docs/归档/../../README.md', '穿越' + P))), true);
+expect('PG normPath消解..防test/../docs/readme.md绕过', Boolean(pg.check(wr('test/../docs/readme.md', '穿越' + P))), true);
+expect('PG apply_patch跟踪Move to从豁免目录移出仍拦', Boolean(pg.decide(nx({ name: 'apply_patch', arguments: { patch: '*** Update File: test/draft.md\n*** Move to: docs/final.md\n+移出豁免目录带句号' + P + '\n' } }))), true);
 
-// 2026-12-03(Gemini 4 Neon): 补ops_batch、apply_patch与单行三反引号后正文漏检用例
-expect('PG ops_batch写入md句号拦', Boolean(pg.decide(nx({ name: 'ops_batch', arguments: { operations: [{ path: 'README.md', new_string: '测试一句。' }] } }))), true);
-expect('PG apply_patch新增行含句号拦', Boolean(pg.decide(nx({ name: 'apply_patch', arguments: { patch: '*** Update File: README.md\n+新增一行带句号。\n' } }))), true);
-expect('PG apply_patch仅删行不拦', Boolean(pg.decide(nx({ name: 'apply_patch', arguments: { patch: '*** Update File: README.md\n-旧行带句号。\n+新行无句号\n' } }))), false);
-expect('PG 单行三反引号后的正文句号不漏拦', Boolean(pg.decide(nx({ name: 'write', arguments: { path: 'README.md', content: '```code```\n下一行带句号。' } }))), true);
-
-expect('PG 4反引号内3反引号不提前闭合', pg.decide(nx({ name: 'write', arguments: { path: 'README.md', content: '````md\n```\n内部带句号。\n````' } })), null);
-expect('PG 4反引号闭合后句号拦', Boolean(pg.decide(nx({ name: 'write', arguments: { path: 'README.md', content: '````md\n```\n````\n外部句号。' } }))), true);
-expect('PG apply_patch Delete File重置状态', Boolean(pg.decide(nx({ name: 'apply_patch', arguments: { patch: '*** Add File: a.md\n+```js\n*** Delete File: b.md\n*** Update File: c.md\n+正文句号。\n' } }))), true);
-
-const hMulti = pg.check(wr('docs/multi.md', '第一行。\n第二行\n第三行。'));
+const hMulti = pg.check(wr('docs/multi.md', '第一行' + P + '\n第二行\n第三行' + P));
 expect('PG 多行命中一次报齐行号', Boolean(hMulti && hMulti.message.includes('第1、3行')), true);
 console.log(bad ? 'CASES FAIL bad=' + bad + '/' + total : 'CASES PASS total=' + total);
 process.exit(bad ? 1 : 0);

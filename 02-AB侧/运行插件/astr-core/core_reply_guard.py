@@ -1,8 +1,8 @@
 # core_reply_guard.py —— 出口闸 reply_guard（纯字符串规则，经 abshared 槽位对外提供）
-# 做什么:群聊「您→你」、私聊人称归一、第三人称「他→她」、群内主仆词、报时冷却、禁词/波浪号/颜文字、段外粗话、定型句瘦身与篇幅记账
+# 做什么:群聊「您→你」、第三人称「他→她」、私聊人称归一、群内主仆词、报时冷却、禁词/波浪号/颜文字、段外粗话、定型句瘦身与篇幅记账
 # 入口:reply_guard / GROUP_ROLE_WORDS / DIRTY_WORDS / STOCK_PHRASES
 # 判据:python3 -m compileall -q astr-core 与离线冒烟测试通过
-# 变更:2026-12-12[Neon小姐]:从 abshared.py 槽位化下沉至 astr-core/core_reply_guard.py，单向依赖 abshared.last_time_tell_ts/mark_time_tell
+# 变更:2026-12-12[Neon小姐]:从 abshared.py 槽位化下沉至 astr-core/core_reply_guard.py；第三人称他→她前移至私聊她→您/你之前，群聊粗话条件收紧为 kind=="group" or not intimate
 # 踩过:_ROLE_RE 须防「女主人设」被二分支改坏；_TIME_RE 须覆盖「十一点」且不误伤「暖和/走快一点了」
 # 依赖:abshared(last_time_tell_ts/mark_time_tell)、标准库(os/re/time)
 # 被谁用:core_guard、main(注册至 abshared.register_reply_guard)
@@ -128,7 +128,7 @@ def _tidy(s):
 def reply_guard(text, ctx=None):
     """共享出口闸：纯字符串规则，返回 (改写后文本, marks)。
 
-    覆盖：群聊「您→你」、私聊人称归一、第三人称「他→她」、群内主仆词、报时冷却、
+    覆盖：群聊「您→你」、第三人称「他→她」、私聊人称归一、群内主仆词、报时冷却、
     禁词/波浪号/颜文字、段外粗话、定型句瘦身黑名单与篇幅记账。
     """
     src = "" if text is None else str(text)
@@ -157,8 +157,21 @@ def reply_guard(text, ctx=None):
 
     clauses = _split_clauses(src)
 
+    # 第三人称：先换「他们」，再换单数「他」；遇明确男性上下文词跳过（置于私聊「她→您/你」前）
+    _male_ctx = bool(_MALE_CTX_RE.search(_utxt) or _MALE_CTX_RE.search(_prev) or _MALE_CTX_RE.search(src))
+    _he_n = 0
+    if not _male_ctx:
+        for i, c in enumerate(clauses):
+            _he_n += c.count("他们")
+            c = c.replace("他们", "她们")
+            _he_n += len(_HE_PRONOUN_RE.findall(c))
+            clauses[i] = _HE_PRONOUN_RE.sub("她", c)
+    if _he_n:
+        marks.append("pronoun_he:%d" % _he_n)
+
     # 人称归一(仅 friend)：全量替换「她」，豁免 _PERSON_KEEP；当轮/上轮/回复自身聊第三方「她」时跳过
-    if friend and not (_has_third_party_she(_utxt) or _has_third_party_she(_prev) or _has_third_party_she(src, is_reply=True)):
+    _reply_cur = "".join(clauses)
+    if friend and not (_has_third_party_she(_utxt) or _has_third_party_she(_prev) or _has_third_party_she(_reply_cur, is_reply=True)):
         n_chg = n_keep = 0
         _ph_p = str(ctx.get("intimate_phase") or ("intimate" if ctx.get("intimate") else "off"))
         _target_p = "你" if _ph_p in ("intimate", "afterglow") else "您"
@@ -184,18 +197,6 @@ def reply_guard(text, ctx=None):
             marks.append("person3:%d" % n_chg)
         if n_keep:
             marks.append("person3_keep")
-
-    # 第三人称：先换「他们」，再换单数「他」；遇明确男性上下文词跳过
-    _male_ctx = bool(_MALE_CTX_RE.search(_utxt) or _MALE_CTX_RE.search(_prev) or _MALE_CTX_RE.search(src))
-    _he_n = 0
-    if not _male_ctx:
-        for i, c in enumerate(clauses):
-            _he_n += c.count("他们")
-            c = c.replace("他们", "她们")
-            _he_n += len(_HE_PRONOUN_RE.findall(c))
-            clauses[i] = _HE_PRONOUN_RE.sub("她", c)
-    if _he_n:
-        marks.append("pronoun_he:%d" % _he_n)
 
     # 群内主仆词：女主人/主人→你，女仆→我；服侍/听命整分句删
     if kind == "group":
@@ -265,8 +266,8 @@ def reply_guard(text, ctx=None):
         marks.append("empty_fallback")
         return "我在", marks
 
-    # 段外粗话：整分句删
-    if not ctx.get("intimate"):
+    # 段外粗话与群聊粗话：整分句删
+    if kind == "group" or not ctx.get("intimate"):
         _kept, _n = [], 0
         for _c in _split_clauses(out):
             if any(_w in _c for _w in DIRTY_WORDS):

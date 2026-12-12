@@ -2,7 +2,7 @@
 /**
  * 做什么：判据——按profile真实装配顺序(bundles→各包patch→profile patch)核tools/execute四层顺序与patch注释
  * 入口：node scripts/check-tool-hook-order.mjs [profile目录或cordis.patch.yml]｜--selftest
- * 判据：obs先于guards、guards先于maid；guards内text-guard先于前置链；三处注册点存在；maid/toolbox注释的先后关系与现算一致。任一不符exit 1；不再有RETIRED退出0
+ * 判据：obs先于guards、guards先于maid；guards内text-guard先于前置链；三处注册点存在；maid/toolbox注释的先后关系与现算一致；任一不符exit 1；不再有RETIRED退出0
  * 变更：2026-11-02 T76 补头
  * 2026-11-27(C组):旧profile恒红的死拓扑判据改为读profile的dsh.profile.bundles＋各包patch＋profile patch现算;删RETIRED假绿
  * 2026-11-28(Gemini 4 Neon): 无本机profile目录时回退仓内patch顺序核验,实现离线自包含(判据:check-tool-hook-order --selftest)

@@ -5,6 +5,7 @@
  * 变更:2026-11-23三包并入maid-agent-team-dsh；2026-11-28 findSkill加白名单与references读取；2026-12-01/08 精简路由并清零注入串全角句号
  * 2026-12-12 抽 bindFoldDispose 合并两处重复折叠卸载包装，合并 applyRouter 重复注入日志
  * 2026-12-12(Neon小姐): 合并 skill/skill_load 为统一入口 skill({name?, load?, maxLines?})，无 name 列清单，有 name 默认加载正文并支持 maxLines 截断
+ * 2026-12-12(小Neon DSH-C): registerSkillTools 内 tools.register 外加 try/catch 保护
  * ⚠ 踩过:10-28 CJS→ESM合并时漏inject声明 ⇒ 整件activate失败；脱离接收者调用ctx.logger.info会丢this抛TypeError
  */
 import { readFileSync, readdirSync, existsSync } from "node:fs";
@@ -273,60 +274,65 @@ export async function registerSkillTools(ctx, logger = console) {
   }
   const renderText = (_args, value) => [{ type: "text", text: String(value?.text ?? "") + (value?.summary ? "\n" + String(value.summary) : "") }];
 
-  const offSkill = tools.register(defineTool({
-    name: "skill",
-    description: "技能清单与正文读取统一入口：留空 name 列全部技能；给 name 默认加载 SKILL.md 或 references 正文（默认最多 300 行，可用 maxLines 钳制在 1..600）；传 load=false 时仅返绝对路径与摘要",
-    parameters: {
-      name: { type: "string", description: "技能名，例如 dev-workflow 或 dev-workflow/references/01；留空＝列全部" },
-      load: { type: "boolean", description: "给 name 时是否读取正文，默认 true；传 false 仅返路径与摘要" },
-      maxLines: { type: "number", description: "加载正文时最多返回多少行，默认 300（范围 1..600）" },
-    },
-    output: {
-      schema: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          ok: { type: "boolean", required: true },
-          found: { type: "boolean", required: true },
-          text: { type: "string", required: true },
-          total: { type: "number" },
-          file: { type: "string" },
-          provider: { type: "string" },
-          summary: { type: "string" },
-          lines: { type: "number" },
-          truncated: { type: "boolean" },
-        },
+  try {
+    const offSkill = tools.register(defineTool({
+      name: "skill",
+      description: "技能清单与正文读取统一入口：留空 name 列全部技能；给 name 默认加载 SKILL.md 或 references 正文（默认最多 300 行，可用 maxLines 钳制在 1..600）；传 load=false 时仅返绝对路径与摘要",
+      parameters: {
+        name: { type: "string", description: "技能名，例如 dev-workflow 或 dev-workflow/references/01；留空＝列全部" },
+        load: { type: "boolean", description: "给 name 时是否读取正文，默认 true；传 false 仅返路径与摘要" },
+        maxLines: { type: "number", description: "加载正文时最多返回多少行，默认 300（范围 1..600）" },
       },
-      render: renderText,
-    },
-    async execute(args = {}) {
-      const want = String(args.name ?? "").trim();
-      if (!want) {
-        const groups = enumerateSkills();
-        const total = groups.reduce((k, g) => k + g.names.length, 0);
-        const text = groups.map((g) => g.provider + "（" + g.names.length + "）：" + g.names.join("／")).join("\n") || "（技能目录一个都没读到）";
-        return { ok: true, found: true, text, total };
-      }
-      const hit = findSkill(want);
-      if (!hit) {
-        return { ok: true, found: false, text: "找不到技能：" + want + "（扫 " + SKILL_ROOTS.length + " 个技能根）", total: 0, lines: 0, truncated: false };
-      }
-      if (args.load === false) {
-        let summary = "";
-        try { summary = parseSkillFile(readFileSync(hit.file, "utf8"), want).description || ""; } catch { summary = ""; }
-        return { ok: true, found: true, text: hit.file, total: 1, file: hit.file, provider: hit.provider, summary };
-      }
-      const rawCap = args.maxLines == null || args.maxLines === "" ? NaN : Number(args.maxLines);
-      const cap = Number.isFinite(rawCap) ? Math.max(1, Math.min(600, Math.trunc(rawCap))) : 300;
-      const lines = readFileSync(hit.file, "utf8").split("\n");
-      const body = lines.slice(0, cap).join("\n");
-      return { ok: true, found: true, text: body, total: 1, file: hit.file, provider: hit.provider, lines: Math.min(cap, lines.length), truncated: lines.length > cap };
-    },
-  }));
-  if (typeof ctx.effect === "function" && typeof offSkill === "function") ctx.effect(() => offSkill);
+      output: {
+        schema: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            ok: { type: "boolean", required: true },
+            found: { type: "boolean", required: true },
+            text: { type: "string", required: true },
+            total: { type: "number" },
+            file: { type: "string" },
+            provider: { type: "string" },
+            summary: { type: "string" },
+            lines: { type: "number" },
+            truncated: { type: "boolean" },
+          },
+        },
+        render: renderText,
+      },
+      async execute(args = {}) {
+        const want = String(args.name ?? "").trim();
+        if (!want) {
+          const groups = enumerateSkills();
+          const total = groups.reduce((k, g) => k + g.names.length, 0);
+          const text = groups.map((g) => g.provider + "（" + g.names.length + "）：" + g.names.join("／")).join("\n") || "（技能目录一个都没读到）";
+          return { ok: true, found: true, text, total };
+        }
+        const hit = findSkill(want);
+        if (!hit) {
+          return { ok: true, found: false, text: "找不到技能：" + want + "（扫 " + SKILL_ROOTS.length + " 个技能根）", total: 0, lines: 0, truncated: false };
+        }
+        if (args.load === false) {
+          let summary = "";
+          try { summary = parseSkillFile(readFileSync(hit.file, "utf8"), want).description || ""; } catch { summary = ""; }
+          return { ok: true, found: true, text: hit.file, total: 1, file: hit.file, provider: hit.provider, summary };
+        }
+        const rawCap = args.maxLines == null || args.maxLines === "" ? NaN : Number(args.maxLines);
+        const cap = Number.isFinite(rawCap) ? Math.max(1, Math.min(600, Math.trunc(rawCap))) : 300;
+        const lines = readFileSync(hit.file, "utf8").split("\n");
+        const body = lines.slice(0, cap).join("\n");
+        return { ok: true, found: true, text: body, total: 1, file: hit.file, provider: hit.provider, lines: Math.min(cap, lines.length), truncated: lines.length > cap };
+      },
+    }));
+    if (typeof ctx.effect === "function" && typeof offSkill === "function") ctx.effect(() => offSkill);
 
-  logger.info?.("[core-skills] 工具面已注册：skill（1 件）");
-  return 1;
+    logger.info?.("[core-skills] 工具面已注册：skill（1 件）");
+    return 1;
+  } catch (e) {
+    logger.warn?.("[core-skills] 工具面注册失败（skill 未注册）：" + String(e?.message ?? e));
+    return 0;
+  }
 }
 
 export async function apply(ctx, config = {}) {

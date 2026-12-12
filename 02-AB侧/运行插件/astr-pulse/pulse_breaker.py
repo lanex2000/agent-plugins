@@ -125,7 +125,7 @@ def breaker_active(st, now):
         until = datetime.fromisoformat(raw)
         if until.tzinfo is None and getattr(now, "tzinfo", None) is not None:
             until = until.replace(tzinfo=now.tzinfo)
-        return now < until
+        return 0.0 < (until - now).total_seconds() <= PAUSE_HOURS * 3600 + 60
     # 可吞:截止时间写坏或时区不兼容就当没暂停，与"从未暂停"同一后果
     except (ValueError, TypeError):
         return False
@@ -163,6 +163,8 @@ def beat_gate(st, now, probe, context_ok=False):
     if not probe and not context_ok:
         return "skip", "transport_down"
     if not probe and context_ok:
+        if st.get("send_pause_until"):
+            note_ok(st)
         return "go", "context_only"
     if st.get("send_pause_until"):
         note_ok(st)

@@ -5,6 +5,7 @@
  * 变更:2026-11-01 大人令新建(BMPT第一条「禁wait_agent」的机器化)
  * 2026-11-07 修参数口径:宿主job_output声明wait/timeout_ms,两种写法都放行
  * 2026-12-03(Gemini 4 Neon): 减法去重——删除与blocking-guard重复的shell阻塞检测(sleep/timeout/Get-Content -Wait/tail/wait),仅保留wait_agent与阻塞job_output
+ * 2026-12-12: wait_ms>0纳入blocking判定;waitMs0严格仅认数值0或非空字符串'0'
  * ⚠ 踩过:run_code内部调用不经tools/execute,这里只能拦模型直接发起的调用
  */
 import { JOB_TOOLS } from './shared.js';
@@ -30,15 +31,15 @@ export function check(exec, _config = {}) {
   }
 
   if (JOB_TOOLS.has(short)) {
-    const ms = Number(args.wait_ms);
-    const waitMs0 = args.wait_ms !== undefined && Number.isFinite(ms) && ms === 0;
+    const rawWaitMs = args.wait_ms;
+    const waitMs0 = rawWaitMs === 0 || (typeof rawWaitMs === 'string' && rawWaitMs.trim() === '0');
     const waitFalse = args.wait === false;
-    const blocking = args.wait === true || Number(args.timeout_ms) > 0;
+    const blocking = args.wait === true || Number(rawWaitMs) > 0 || Number(args.timeout_ms) > 0;
     const immediate = waitMs0 || waitFalse;
     if (blocking || !immediate) {
       return {
         source: NAME,
-        detail: 'BLOCK ' + short + ' wait=' + String(args.wait) + ' ms=' + String(args.wait_ms) + ' timeout=' + String(args.timeout_ms),
+        detail: 'BLOCK ' + short + ' wait=' + String(args.wait) + ' ms=' + String(rawWaitMs) + ' timeout=' + String(args.timeout_ms),
         message: '[等待闸]取结果只能立即返回:传wait:false(ops件传wait_ms:0),别开等待',
       };
     }

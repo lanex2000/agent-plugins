@@ -98,7 +98,7 @@ node scripts/review-selftest.mjs
 
 ## 工具调用钩子
 
-`lib/core/call-gate.js` 挂 `tools/execute`:工序闸(P1/P2 硬拦)、待命只读锁(`standby=true` 硬拦子格写盘/改码/git 写操作/run_code 写盘,含 `suspect` 分类)、`spawn_teammate` 一次性拉人票扣减与被拦同回合锁、写盘识别(`write-scan`)、A1 改件 sha16 台账(`ledger-*.jsonl`)、脱敏调用日志
+`lib/core/call-gate.js` 挂 `tools/execute`:工序闸(P1/P2 硬拦)、待命双端只读锁(`standby=true` 同时硬拦子格所有读写/改盘工具与主格派活/写盘/git 提交,含 `suspect` 分类)、`spawn_teammate` 一次性拉人票扣减与被拦同回合锁、写盘识别(`write-scan`)、A1 改件 sha16 台账(`ledger-*.jsonl`)、脱敏调用日志
 
 ## 前置依赖
 

@@ -1,30 +1,19 @@
 /**
- * 做什么:components/delete-guard.js —— 删除闸:直删命令一律拦，要求走回收站
- * 入口:check、mount、NAME、decide(纯判定)
- * 判据:node --check；探针test/guards.cases.mjs(rm/Remove-Item拦，回收站写法放行，scratch放行)；红＝拦截/放行与用例不符
+ * 做什么:components/delete-guard.js —— 删除闸:直删命令一律拦,要求走回收站
+ * 入口:NAME、inTemp、targetsOf、trackCdBase、decide、check、mount
+ * 判据:node --check;探针test/guards.cases.mjs(rm/Remove-Item/find -delete/xargs拦,回收站写法与临时区放行);红=拦截/放行与用例不符
  * 变更:2026-11-01 大人令新建(AGENTS第三条「删除一律走回收站」的机器化)
- * 2026-11-28(Gemini 4 Neon): 纳入ops_run_background与ops_remove直删拦截(判据:node --check)
- * 2026-11-30(Gemini 4 Neon): 先经stripSafeQuoted并剥行尾#注释防文案误拦与注释绕过,inTemp兼容cwd/workdir并在Windows放行/tmp
- * 2026-12-02(Gemini 4 Neon): DELETE_VERB收紧到命令位防误杀rg Remove-Item,跳过cmd的/f /q开关,剥离-Path:前缀防绕过(DSH-P1-4)
- * ⚠ 踩过:不拦会静默直删；拦太死会挡住临时件清理，所以scratch与 %TEMP% 放行
- *
- * 规则:
- * 1) 命中:rm、rm -rf、del、rd /s、rmdir、Remove-Item、erase、unlink
- * 2) 放行:命令里带回收站写法(SendToRecycleBin / Microsoft.VisualBasic.FileIO)
- * 3) 放行:目标在E:/Dev/Cache/dsh-scratch、%TEMP%、/tmp下(临时件本来就要清)
- * 4) 逃生口:DELETE_GUARD_OFF=1
+ * 2026-12-12: 复用SHELL_TOOLS纳run_code/code;RECYCLE_HINT仅在段内无直删动词时豁免;补find -delete/xargs与PS逗号多路径逐一校验inTemp;导出targetsOf/trackCdBase供approval-gate复用
+ * ⚠ 踩过:不拦会静默直删;拦太死会挡住临时件清理,所以scratch与 %TEMP% 放行
  */
 
 import { isAbsolute, posix, resolve, win32 } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
-import { COMMAND_TOOLS, resolveAnyPath, splitKeepingDelims, stripComments, stripSafeQuoted } from './shared.js';
+import { SHELL_TOOLS, resolveAnyPath, splitKeepingDelims, stripComments, stripSafeQuoted } from './shared.js';
 
 export const NAME = 'delete-guard';
 
-const SHELL_TOOLS = new Set([...COMMAND_TOOLS, 'ops_run_background']);
-
-/** 直删动词(收紧到命令位或命令替换位,保留git rm,防误杀rg Remove-Item)(Gemini 4 Neon) */
-// 2026-12-02(Gemini 4 Neon):去掉裸(仅认$(或反引号,不再误拦rg "(rm)" src/
+/** 直删动词(收紧到命令位或命令替换位,保留git rm,防误杀rg Remove-Item) */
 const DELETE_VERB = /(?:^\s*(?:(?:[A-Za-z_]\w*=\S*\s+)*(?:sudo|env|command|nohup)\s+)*(?:git(?:\.exe)?\s+)?|(?:\$\(|`)\s*)(?:["'])?(?:(?:[A-Za-z]:)?[^\s;&|(`"']*[\\/])?(rm|rmdir|rd|del|erase|unlink|ri|Remove-Item|Clear-Content)(?:\.exe)?(?=[\s"'`)]|$)/i;
 
 /** 单个词是不是删除动词(取目标参数用) */
@@ -33,10 +22,14 @@ const VERB_ONLY = /^(?:(?:[A-Za-z]:)?[^\s;&|(`"']*[\\/])?(rm|rmdir|rd|del|erase|
 /** Windows cmd系删除动词(其后/[a-zA-Z0-9]+为开关而非POSIX路径) */
 const CMD_DEL_VERB = /^(?:(?:[A-Za-z]:)?[^\s;&|(`"']*[\\/])?(?:del|erase|rd|rmdir)(?:\.exe)?$/i;
 
-/** 回收站写法:命中这些就放行 */
+/** find -delete 与 xargs 直删变体 */
+const FIND_DELETE_RE = /(?:^\s*(?:(?:[A-Za-z_]\w*=\S*\s+)*(?:sudo|env|command|nohup)\s+)*|(?:\$\(|`)\s*)(?:[^\s;&|(`"']*[\\/])?find(?:\.exe)?\b[^\n;&|]*\s-delete(?=\s|$)/i;
+const XARGS_DELETE_RE = /(?:^\s*(?:(?:[A-Za-z_]\w*=\S*\s+)*(?:sudo|env|command|nohup)\s+)*|(?:\$\(|`)\s*)(?:[^\s;&|(`"']*[\\/])?xargs(?:\.exe)?\b[^\n;&|]*\s(?:[^\s;&|("']*[\\/])?(?:rm|rmdir|rd|del|erase|unlink|ri|Remove-Item)(?:\.exe)?(?=\s|$)/i;
+
+/** 回收站写法:仅在段内无直删动词时豁免 */
 const RECYCLE_HINT = /SendToRecycleBin|Microsoft\.VisualBasic\.FileIO/i;
 
-/** 临时区根:resolve后的绝对路径再比前缀(2026-11-30从正则改成路径比对) */
+/** 临时区根:resolve后的绝对路径再比前缀 */
 const TEMP_ROOTS = [
   resolve(tmpdir()),
   resolve(homedir(), 'AppData', 'Local', 'Temp'),
@@ -47,13 +40,10 @@ function normPath(p) {
   return String(p || '').replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
 }
 
-/** 目标逐个resolve再比临时区
- * 2026-11-30(修):原来整段只要出现/tmp就把同段其余目标一起放行,ops_remove的..也不消解
- * 2026-11-30(Gemini 4 Neon): 兼容cwd/workdir,并在Windows下先消解..后显式放行/tmp */
+/** 目标逐个resolve再比临时区 */
 export function inTemp(p, baseDir = '') {
   const raw = String(p || '').trim();
   if (!raw) return false;
-  // 2026-12-01(Gemini 4 Neon): raw与base双向排除UNC/混合双斜杠(//,\\,\/,/\),并支持baseDir=/tmp下相对路径
   if (/^[\\/]{2}/.test(raw)) return false;
   const rawPosix = raw.replace(/\\/g, '/');
   const unixNorm = posix.normalize(rawPosix).toLowerCase().replace(/\/+$/, '');
@@ -73,29 +63,112 @@ export function inTemp(p, baseDir = '') {
   return TEMP_ROOTS.some((r) => n === r || n.startsWith(r + '/'));
 }
 
-/** 一段里的删除目标参数(去掉开关与包着的引号,剥离-Path:前缀,跳过cmd短开关)(Gemini 4 Neon) */
-function targetsOf(seg) {
-  // 2026-11-30(修3):引号内的空格不许劈开,否则带空格的临时文件名会被劈开误判
-  const parts = String(seg).match(/"[^"]*"|'[^']*'|`[^`]*`|\S+/g) || [];
-  const clean = parts.map((t) => t.replace(/^["'`$()]+/, '').replace(/["'`)]+$/g, ''));
-  const i = clean.findIndex((x) => VERB_ONLY.test(x));
-  if (i < 0) return [];
-  const isCmd = CMD_DEL_VERB.test(clean[i]);
+function splitShellArgs(seg) {
   const out = [];
-  for (let k = i + 1; k < clean.length; k++) {
-    let x = clean[k];
-    if (/^-(?:Filter|Include|Exclude|Stream)$/i.test(x)) { k++; continue; }   // 开关连同其值一起跳过
-    const pathPref = /^-(?:Path|LiteralPath):(.+)$/i.exec(x);
-    if (pathPref) {
-      x = pathPref[1].replace(/^["'`]+|["'`]+$/g, '');
-      if (x) out.push(x);
+  let cur = '';
+  let q = '';
+  for (let i = 0; i < seg.length; i += 1) {
+    const ch = seg[i];
+    if (q) {
+      cur += ch;
+      if (ch === '\\' && q === '"' && i + 1 < seg.length) { i += 1; cur += seg[i]; }
+      else if (ch === q) q = '';
       continue;
     }
-    if (/^-/.test(x)) continue;
-    if (isCmd && /^\/[a-zA-Z0-9]+(?::[a-zA-Z0-9-]+)?$/.test(x)) continue;
-    out.push(x);
+    if (ch === '"' || ch === "'" || ch === '`') { q = ch; cur += ch; continue; }
+    if (/\s/.test(ch)) {
+      if (cur) { out.push(cur); cur = ''; }
+      continue;
+    }
+    cur += ch;
   }
-  return out.filter(Boolean);
+  if (cur) out.push(cur);
+  return out;
+}
+
+function splitUnquotedComma(tok) {
+  const out = [];
+  let cur = '';
+  let q = '';
+  for (let i = 0; i < tok.length; i += 1) {
+    const ch = tok[i];
+    if (q) {
+      cur += ch;
+      if (ch === '\\' && q === '"' && i + 1 < tok.length) { i += 1; cur += tok[i]; }
+      else if (ch === q) q = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') { q = ch; cur += ch; continue; }
+    if (ch === ',') {
+      if (cur.trim()) out.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+const stripOuter = (s) => String(s || '').replace(/^["'`$()]+/, '').replace(/["'`)]+$/g, '').trim();
+
+/** 一段里的删除目标参数(引号感知,支持-Path:前缀、cmd短开关跳过与PS逗号多路径逐一拆分) */
+export function targetsOf(seg) {
+  const rawParts = splitShellArgs(String(seg || ''));
+  const i = rawParts.findIndex((x) => VERB_ONLY.test(stripOuter(x)));
+  if (i < 0) return [];
+  const isCmd = CMD_DEL_VERB.test(stripOuter(rawParts[i]));
+  const out = [];
+  const pushPaths = (expr) => {
+    for (const piece of splitUnquotedComma(expr)) {
+      const p = stripOuter(piece);
+      if (p) out.push(p);
+    }
+  };
+  for (let k = i + 1; k < rawParts.length; k += 1) {
+    const raw = rawParts[k];
+    const clean = stripOuter(raw);
+    if (/^-(?:Filter|Include|Exclude|Stream)$/i.test(clean)) { k += 1; continue; }
+    const pathPref = /^-(?:Path|LiteralPath):(.+)$/i.exec(raw);
+    if (pathPref) {
+      pushPaths(pathPref[1]);
+      continue;
+    }
+    if (/^-/.test(raw)) continue;
+    if (isCmd && /^\/[a-zA-Z0-9]+(?::[a-zA-Z0-9-]+)?$/.test(clean)) continue;
+    pushPaths(raw);
+  }
+  return out;
+}
+
+function findTargetsOf(seg) {
+  const parts = splitShellArgs(String(seg || ''));
+  const fi = parts.findIndex((x) => /^(?:[^\s;&|(`"']*[\\/])?find(?:\.exe)?$/i.test(stripOuter(x)));
+  if (fi < 0) return [];
+  const out = [];
+  for (let k = fi + 1; k < parts.length; k += 1) {
+    const t = stripOuter(parts[k]);
+    if (!t) continue;
+    if (!out.length && /^-[HLP]$/.test(t)) continue;
+    if (/^[-!(]/.test(t)) break;
+    out.push(t);
+  }
+  return out;
+}
+
+/** 仅在无条件分隔符(;/换行/&&)包裹的cd段更新工作目录,供delete-guard与approval-gate共用 */
+export function trackCdBase(seg, tokens, idx, curBase) {
+  const cd = /^cd\s+(?:(?:\/d|-[LP]|--)\s+)*["']?([^"'|;&]+)["']?$/i.exec(seg);
+  if (!cd) return null;
+  const prevDelim = tokens[idx - 1]?.type === 'delim' ? tokens[idx - 1].text : '';
+  const nextDelim = tokens[idx + 1]?.type === 'delim' ? tokens[idx + 1].text : '';
+  const prevOk = !prevDelim || prevDelim === ';' || prevDelim === '\n';
+  const nextOk = !nextDelim || nextDelim === '&&' || nextDelim === ';' || nextDelim === '\n';
+  if (!prevOk || !nextOk) return curBase;
+  const next = cd[1].trim();
+  return /^[\\/]{2}/.test(next)
+    ? next
+    : (isAbsolute(next) || next.startsWith('/') || /^[A-Za-z]:[\\/]/.test(next) ? next : resolveAnyPath(next, curBase));
 }
 
 /** 纯判定:返回null或 { reason, sample } */
@@ -114,14 +187,8 @@ export function decide(exec) {
     };
   }
   if (!SHELL_TOOLS.has(tn)) return null;
-  const cmd = exec._cmd;
-  // 2026-11-30(Gemini 4 Neon): 先剥git commit -m/echo安全引号再判,消除提交文案带rm/del误拦
-  const cleanCmd = stripSafeQuoted(cmd);
+  const cleanCmd = stripSafeQuoted(exec._cmd);
   if (!cleanCmd) return null;
-  // 2026-11-27:豁免要逐段判——原来整条命令里任意位置出现回收站写法或临时目录，
-  //   就把同一行里的另一处直删一起放行
-  // 2026-11-30(修):段内还要逐目标判;git rm是版本操作,不是直删磁盘
-  // 2026-12-01(Gemini 4 Neon): 引号感知切段并区分分隔符——仅&&/;/换行才沿用cd目标,防cd /tmp || rm或cd /tmp & rm绕过
   let curBase = baseDir;
   const tokens = splitKeepingDelims(cleanCmd);
   const bad = [];
@@ -129,28 +196,23 @@ export function decide(exec) {
     if (tokens[i].type !== 'seg') continue;
     const seg = stripComments(tokens[i].text, { slash: false }).trim();
     if (!seg) continue;
-    const cd = /^cd\s+(?:(?:\/d|-[LP]|--)\s+)*["']?([^"'|;&]+)["']?$/i.exec(seg);
-    if (cd) {
-      // 2026-12-01(Gemini 4 Neon): 同时校验前驱与后继分隔符——条件分支(||/&&)后的cd可能被短路跳过,不更新curBase
-      const prevDelim = tokens[i - 1]?.type === 'delim' ? tokens[i - 1].text : '';
-      const nextDelim = tokens[i + 1]?.type === 'delim' ? tokens[i + 1].text : '';
-      const prevOk = !prevDelim || prevDelim === ';' || prevDelim === '\n';
-      const nextOk = !nextDelim || nextDelim === '&&' || nextDelim === ';' || nextDelim === '\n';
-      if (prevOk && nextOk) {
-        const next = cd[1].trim();
-        curBase = /^[\\/]{2}/.test(next)
-          ? next
-          : (isAbsolute(next) || next.startsWith('/') || /^[A-Za-z]:[\\/]/.test(next) ? next : resolveAnyPath(next, curBase));
-      }
+    const nextBase = trackCdBase(seg, tokens, i, curBase);
+    if (nextBase !== null) { curBase = nextBase; continue; }
+    if (/^\s*git(?:\.exe)?\s+rm\b/i.test(seg) && /--cached\b/i.test(seg)) continue;
+    const hasDelVerb = DELETE_VERB.test(seg);
+    const hasFindDel = FIND_DELETE_RE.test(seg);
+    const hasXargsDel = XARGS_DELETE_RE.test(seg);
+    if (!hasDelVerb && !hasFindDel && !hasXargsDel) continue;
+    if (hasXargsDel) {
+      bad.push(seg);
       continue;
     }
-    if (RECYCLE_HINT.test(seg)) continue;
-    // 2026-11-30(修2):只豁免git rm --cached(只动索引);git rm -rf src会删工作区文件,照拦
-    if (/^\s*git(?:\.exe)?\s+rm\b/i.test(seg) && /--cached\b/i.test(seg)) continue;
-    if (!DELETE_VERB.test(seg)) continue;
+    if (hasFindDel) {
+      const fTargets = findTargetsOf(seg);
+      if (!fTargets.length || fTargets.some((t) => !inTemp(t, curBase))) bad.push(seg);
+      continue;
+    }
     const targets = targetsOf(seg);
-    // 2026-11-30(修2):管道喂进来的删除提不出目标(Get-Item x | Remove-Item -Force),
-    // 原来some()空数组判假直接放行 ⇒ 目标未知一律按不安全处理
     if (!targets.length || targets.some((t) => !inTemp(t, curBase))) {
       bad.push(seg);
     }

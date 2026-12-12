@@ -11,7 +11,7 @@
 
 import { readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { COMMAND_TOOLS, resolveAnyPath, stripSafeQuoted } from "./shared.js";
+import { COMMAND_TOOLS, resolveAnyPath, stripComments, stripDocHeredoc, stripSafeQuoted } from "./shared.js";
 import {
   SEARCH_TOOL_NAMES, ALLOWED_TOOLS, SEARCH_PROGRAMS, SPECIAL_PURPOSE, WRAPPERS,
   PKG_EXEC_SUBCOMMANDS, SQLITE_QUERY, EXEC_WORD, apiCallPattern, traversalPatterns,
@@ -28,6 +28,16 @@ const SPAWN_SEARCH_RE = new RegExp(
 );
 const SHELL_WRAPPERS = new Set(["sh", "bash", "zsh", "dash", "pwsh", "powershell", "iex", "eval"]);
 const SKIP_OPTS = new Set(["sudo", "doas", "nohup", "nice", "command", "watch", "env", "timeout", "xargs"]);
+const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const WRAPPER_VAL_OPTS = {
+  env: new Set(["-u", "-C", "-S"]),
+  timeout: new Set(["-s", "-k"]),
+  sudo: new Set(["-u", "-g", "-C"]),
+  doas: new Set(["-u"]),
+  nice: new Set(["-n"]),
+  watch: new Set(["-n"]),
+  xargs: new Set(["-I", "-n", "-s", "-L", "-P", "-d"]),
+};
 const INTERPRETERS = new Set(["python", "python3", "py", "node", "deno", "bun", "pwsh", "powershell", "bash", "sh", "zsh", "ruby", "perl"]);
 const SCRIPT_MAX_BYTES = 64 * 1024;
 // 2026-12-02(Gemini 4 Neon):仅扫描代码/命令类工具,不再误拦maid_peer_send等聊天文本
@@ -79,7 +89,7 @@ function isPurePipeFilter(program, tokens, prevSeg = "") {
   const prevTok = tokenize(prevSeg);
   if (prevTok.length && FILE_DUMP_CMDS.has(progName(prevTok[0]))) return false;
   const rest = tokens.slice(1);
-  if (rest.some((t) => /^-(?:r|R|d|-recursive)$/i.test(t) || /^--recursive=/i.test(t))) return false;
+  if (rest.some((t) => /^-[A-Za-z]*[rR][A-Za-z]*$/.test(t) || /^-d$/i.test(t) || /^--(?:recursive|directories)(?:=|$)/i.test(t))) return false;
   let positional = 0;
   for (let i = 0; i < rest.length; i += 1) {
     const t = rest[i];
@@ -91,30 +101,72 @@ function isPurePipeFilter(program, tokens, prevSeg = "") {
   return true;
 }
 
-/** 取出反引号与 $( ) 里的嵌套命令,返回 [剩余文本, 嵌套命令数组] */
+/** 取出反引号与 $( ) 里的嵌套命令(引号状态机:单引号内不展开,支持转义与嵌套引号),返回 [剩余文本, 嵌套命令数组] */
 function extractNested(text) {
   const nested = [];
   let rest = "";
+  let q = "";
   let i = 0;
   while (i < text.length) {
     const ch = text[i];
+    if (q === "'") {
+      rest += ch;
+      if (ch === "'") q = "";
+      i += 1;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < text.length) {
+      rest += ch + text[i + 1];
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      q = q === '"' ? "" : '"';
+      rest += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "'" && !q) {
+      q = "'";
+      rest += ch;
+      i += 1;
+      continue;
+    }
     if (ch === "\x60") {
-      const end = text.indexOf("\x60", i + 1);
-      if (end < 0) { rest += text.slice(i); break; }
-      nested.push(text.slice(i + 1, end));
+      let j = i + 1;
+      let closed = false;
+      while (j < text.length) {
+        if (text[j] === "\\" && j + 1 < text.length) { j += 2; continue; }
+        if (text[j] === "\x60") { closed = true; break; }
+        j += 1;
+      }
+      if (!closed) { rest += text.slice(i); break; }
+      nested.push(text.slice(i + 1, j));
       rest += " ";
-      i = end + 1;
+      i = j + 1;
       continue;
     }
     if (ch === "$" && text[i + 1] === "(") {
       let depth = 1;
+      let iq = "";
       let j = i + 2;
-      while (j < text.length && depth) {
-        if (text[j] === "(") depth += 1;
-        else if (text[j] === ")") depth -= 1;
+      while (j < text.length && depth > 0) {
+        const c = text[j];
+        if (iq === "'") {
+          if (c === "'") iq = "";
+          j += 1;
+          continue;
+        }
+        if (c === "\\" && j + 1 < text.length) { j += 2; continue; }
+        if (c === '"') { iq = iq === '"' ? "" : '"'; j += 1; continue; }
+        if (c === "'" && !iq) { iq = "'"; j += 1; continue; }
+        if (!iq) {
+          if (c === "(") depth += 1;
+          else if (c === ")") depth -= 1;
+        }
         j += 1;
       }
-      nested.push(text.slice(i + 2, j - 1));
+      nested.push(text.slice(i + 2, depth === 0 ? j - 1 : j));
       rest += " ";
       i = j;
       continue;
@@ -128,7 +180,7 @@ function extractNested(text) {
 /** 2026-12-03(Gemini 4 Neon):统一内联代码/命令扫描(先stripSafeQuoted消git commit/echo误杀,同时挂cmd与code两路) */
 export function scanInlineCode(text) {
   if (!text) return null;
-  const clean = stripSafeQuoted(text);
+  const clean = stripSafeQuoted(stripComments(stripDocHeredoc(text)));
   if (!clean) return null;
   if (EXEC_WORD_RE.test(clean)) return { reason: "执行词调用" };
   if (API_CALL.test(clean)) return { reason: "代码内遍历目录API" };
@@ -205,6 +257,8 @@ function classifySegment(seg, depth = 0, writtenScripts = null, piped = false, p
   let hops = 0;
   while (tokens.length && hops <= 4) {
     hops += 1;
+    while (tokens.length && ENV_ASSIGN_RE.test(tokens[0])) tokens.shift();
+    if (!tokens.length) return null;
     const program = progName(tokens[0]);
     if (SPECIAL_PURPOSE.has(program)) return null;
     if (SHELL_WRAPPERS.has(program)) {
@@ -246,9 +300,15 @@ function classifySegment(seg, depth = 0, writtenScripts = null, piped = false, p
       } else if (["npx", "pnpx", "bunx"].includes(program)) {
         while (k < rest.length && rest[k].startsWith("-")) k += 1;
       } else if (program === "env") {
-        while (k < rest.length && (rest[k].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(rest[k]))) k += 1;
+        const valOpts = WRAPPER_VAL_OPTS.env;
+        while (k < rest.length && (rest[k].startsWith("-") || ENV_ASSIGN_RE.test(rest[k]))) {
+          k += (valOpts.has(rest[k]) && k + 1 < rest.length) ? 2 : 1;
+        }
       } else if (SKIP_OPTS.has(program)) {
-        while (k < rest.length && (rest[k].startsWith("-") || /^\d+[smh]?$/i.test(rest[k]))) k += 1;
+        const valOpts = WRAPPER_VAL_OPTS[program];
+        while (k < rest.length && (rest[k].startsWith("-") || /^\d+[smh]?$/i.test(rest[k]))) {
+          k += (valOpts && valOpts.has(rest[k]) && k + 1 < rest.length) ? 2 : 1;
+        }
       }
       if (k >= rest.length) return null;
       tokens = rest.slice(k);

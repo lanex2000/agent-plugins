@@ -250,8 +250,8 @@ export function buildArgs(args = {}) {
   const mode = String(args.mode ?? 'name').toLowerCase();
   // ES只把紧跟在-regex后的参数当表达式，先挂查询词再挂其余开关
   if (mode === 'regex') {
-    if (/^-(?:export|save-settings|clear-settings|inc-run-count|set-run-count)/i.test(q)) {
-      throw new Error('[dsh_find]正则查询词禁止以 es.exe 开关开头');
+    if (/^[-/]/.test(q)) {
+      throw new Error('[dsh_find]正则查询词禁止以 - 或 / 开头(防 es.exe 选项注入)');
     }
     out.push('-regex', q);
   } else if (mode === 'path') out.push('-match-path');
@@ -272,8 +272,8 @@ export function buildArgs(args = {}) {
     let p = msysDrive ? (msysDrive[1].toUpperCase() + ':/' + msysDrive[2]) : pRaw;
     const winDrive = /^([a-zA-Z]):(\/.*)?$/.exec(p);
     if (winDrive) p = winDrive[1].toUpperCase() + ':' + (winDrive[2] || '');
-    if (/^-[A-Za-z]/.test(p) || /^\/-[A-Za-z]/.test(p)) {
-      throw new Error('[dsh_find]检索路径禁止以-或/-开头(防es.exe选项注入)');
+    if (/^[-/]/.test(p)) {
+      throw new Error('[dsh_find]检索路径禁止以 - 或 / 开关开头(防 es.exe 选项注入)');
     }
     return p;
   };

@@ -7,6 +7,7 @@
  * 2026-12-02(Gemini 4 Neon): vNext第1剪——移除toolface-collab(8件)、maid_target、maid_assign
  * 2026-12-03(Gemini 4 Neon): 优化maid_ask工具描述,明确多题/慢看优先用maid_ask与approval快捷Y/N/D确认
  * 2026-12-12(Neon小姐): 合并低频只读团队工具 maid_split 与 maid_board 为统一入口 maid_team(action=split|board)
+ * 2026-12-12(小Neon DSH-C): maid_ask 全分支统一出参(approval/teamApproved/dedupeKey)并透传 sessionId+turnSeq，对齐描述与 schema
  * ⚠ 踩过:工具注册必须经由ctx.tools.register，否则调用不进calls日志(本仓早期漏包过，审计面整段空)
  */
 import * as gitx from '../modules/gitx.js';
@@ -18,7 +19,7 @@ import { toolSpec } from './tool-spec.js';
 import { defineTool } from './define-tool.js';
 
 export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
- // ── git嵌入:把「读数/分类/受控提交」收成一个工具 ──
+  // ── git嵌入:把「读数/分类/受控提交」收成一个工具 ──
   try {
     if (typeof ctx.tools?.register === 'function') {
       const offGit = ctx.tools.register(defineTool(toolSpec(
@@ -61,7 +62,7 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
     }
   } catch (e) { LOGGER.warn('maid_git 注册失败：' + String((e && e.message) || e)); }
 
- // ── 团队只读辅助:分工四判据闸(split) + 任务板汇总(board) 合一 ──
+  // ── 团队只读辅助:分工四判据闸(split) + 任务板汇总(board) 合一 ──
   try {
     if (typeof ctx.tools?.register === 'function') {
       const offTeam = ctx.tools.register(defineTool({
@@ -127,9 +128,22 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
   // ── 选项题面板:不阻塞,开完就走,答案随时回填,不会因超时丢已答项 ──
   try {
     if (typeof ctx.tools?.register === 'function') {
+      const askReply = (ok, action, id, text, state = null) => {
+        const approval = state ? ask.summarizeApproval(state) : 'none';
+        const teamApproved = Boolean(state && approval === 'approve' && ask.isTeamPanel(state));
+        return Promise.resolve({
+          ok,
+          action,
+          id: String(state?.id ?? id ?? ''),
+          text,
+          approval,
+          teamApproved,
+          dedupeKey: String(state?.dedupeKey || ''),
+        });
+      };
       const offAsk = ctx.tools.register(defineTool(toolSpec(
         'maid_ask',
-        '选项题面板(不阻塞):多题或需大人慢慢看的确认优先用maid_ask(无120s超时、逐题落盘不丢已答项);open开面板,answer回填,skip标记跳过,status查进度,close收口;五题型kind=approval/single/multi/fill/choice_extra,其中approval默认带Y/N/D快捷选项并支持Y/N/D快捷确认,返回ok/action/id/text',
+        '选项题面板(不阻塞):多题或需大人慢慢看的确认优先用maid_ask(无120s超时、逐题落盘不丢已答项);open开面板,answer回填,skip标记跳过,status查进度,close收口;五题型kind=approval/single/multi/fill/choice_extra,其中approval默认带Y/N/D快捷选项并支持Y/N/D快捷确认,返回ok/action/id/text/approval/teamApproved/dedupeKey',
         {
           action: { type: 'string', description: 'open | answer | skip | status | close' },
           id: { type: 'string', description: 'answer/skip/status/close 时的面板号' },
@@ -144,8 +158,7 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
         function (args, execCtx) {
           const action = String(args.action || 'open').toLowerCase();
           const sid = resolveSessionId(execCtx, { fallback: 'global' });
-          const curTurnSeq = division.getUserTurnSeq(sid);
-          const turnSeq = curTurnSeq > 0 ? curTurnSeq : null;
+          const turnOpts = { sessionId: sid, turnSeq: division.getUserTurnSeq(sid) };
           try {
             if (action === 'open') {
               const rawQs = typeof args.questions === 'string' ? JSON.parse(args.questions) : args.questions;
@@ -153,35 +166,32 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
               const st = ask.openAsk(qs, {
                 dedupeKey: String(args.dedupeKey || ''),
                 author: { kind: 'maid', name: String(args.author || '女仆长') },
-                turnSeq,
+                ...turnOpts,
               });
               const openText = ask.renderAsk(st) + '\n[待回复] 请把上述选项展示给大人并停步等回复,严禁同轮自答或继续开团/派活';
-              return Promise.resolve({ ok: true, action, id: st.id, text: openText, approval: 'none', teamApproved: false, dedupeKey: st.dedupeKey || '' });
+              return askReply(true, action, st.id, openText, st);
             }
             if (action === 'answer') {
               const ans = typeof args.answers === 'string' ? JSON.parse(args.answers) : args.answers;
-              const st = ask.answerAsk(args.id, ans, undefined, { turnSeq });
-              // 2026-12-06: 带出结构化审批结论, 门禁据此判票, 不再正则猜 answers 形态
-              const approval = ask.summarizeApproval(st);
-              const teamApproved = approval === 'approve' && ask.isTeamPanel(st);
-              return Promise.resolve({ ok: true, action, id: st.id, approval, teamApproved, dedupeKey: st.dedupeKey || '', text: ask.renderAsk(st) });
+              const st = ask.answerAsk(args.id, ans, undefined, turnOpts);
+              return askReply(true, action, st.id, ask.renderAsk(st), st);
             }
             if (action === 'skip') {
               const items = typeof args.items === 'string' ? (args.items.trim() ? JSON.parse(args.items) : []) : (args.items || []);
-              const st = ask.skipAsk(args.id, items);
-              return Promise.resolve({ ok: true, action, id: st.id, text: ask.renderAsk(st), approval: 'none' });
+              const st = ask.skipAsk(args.id, items, undefined, turnOpts);
+              return askReply(true, action, st.id, ask.renderAsk(st), st);
             }
             if (action === 'status') {
               const s = ask.statusAsk(args.id);
-              return Promise.resolve({ ok: true, action, id: s.state.id, text: ask.renderAsk(s.state) + '\n未答:' + (s.remaining.join(',') || '无'), approval: 'none' });
+              return askReply(true, action, s.state.id, ask.renderAsk(s.state) + '\n未答:' + (s.remaining.join(',') || '无'), s.state);
             }
             if (action === 'close') {
-              const st = ask.closeAsk(args.id);
-              return Promise.resolve({ ok: true, action, id: st.id, text: ask.renderAsk(st), approval: 'none' });
+              const st = ask.closeAsk(args.id, turnOpts);
+              return askReply(true, action, st.id, ask.renderAsk(st), st);
             }
-            return Promise.resolve({ ok: false, action, id: String(args.id || ''), text: '未知 action', approval: 'none' });
+            return askReply(false, action, args.id, '未知 action');
           } catch (e) {
-            return Promise.resolve({ ok: false, action, id: String(args.id || ''), text: '面板出错:' + String((e && e.message) || e), approval: 'none' });
+            return askReply(false, action, args.id, '面板出错:' + String((e && e.message) || e));
           }
         }
       )));

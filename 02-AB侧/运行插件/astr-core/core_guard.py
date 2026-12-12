@@ -2,7 +2,7 @@
 # 做什么:出口规范器——标点归一、去 Markdown 残迹、尾巴问句、密文打码、同回合去重、跨回合重复闸与思考块兜底
 # 入口:class OutputGuard、normalize/fix_punct/_protect/_restore/_is_dup_send/_close_bracket_has_cjk
 # 判据:python3 -m compileall -q astr-core 通过；仅在 guard 跑单次 normalize，代码块与行内码完好
-# 变更:2026-12-02(Gemini 4 Neon):vNext 重构；2026-12-03(Gemini 4 Neon):出站句号闸；2026-12-12:预编译正则、单次围栏拆装、波浪号前移至句号剥离前、删死字符、抽 _join_texts/_strip_leak 并复用 is_private_safe
+# 变更:2026-12-02(Gemini 4 Neon):vNext 重构；2026-12-03(Gemini 4 Neon):出站句号闸；2026-12-12:围栏掩码前移保护代码块、跨会话直发按目标 session 判闸与缓存、guard 逐段异常兜底、句号双句号收口与 64 键 FIFO 上限/close 清理
 # 踩过:polish_response 与 guard 双跑 normalize 会剥掉围栏并破坏代码块 # 注释；fix_punct 扫整段前缀会误改代码标点
 # 依赖:core_const、core_intimate、core_reply_guard(reply_guard)、abshared(last_user_text/remember_user_text/archive_direct)、pluginlog、标准库
 # 被谁用:main
@@ -46,6 +46,7 @@ from .core_intimate import (
 from .pluginlog import exc, info
 
 # ── 同回合去重与跨回合同内容闸 ────────────────────────────────────────
+_CACHE_MAX = 64
 _SENT: dict[str, tuple[list[str], float]] = {}
 _PENDING: dict = {}
 _PENDING_TTL_S = 120.0
@@ -80,7 +81,7 @@ _MD_LIST_RE = re.compile(r"(?m)^\s*[-*]\s+")
 _TILDE_END_RE = re.compile(r"[~～]+([ \t]*)$", re.M)
 _TILDE_PUNCT_RE = re.compile(r"[~～]+(?=[，。、；：！？])")
 _ELLIPSIS_CJK_RE = re.compile(r"。{3,}")
-_TAIL_PERIOD_RE = re.compile(r"。([ \t]*)$", re.M)
+_TAIL_PERIOD_RE = re.compile(r"。+(?=[ \t]*(?:$|\n)|[」』”’\"'\)\]】》）])")
 _TAIL_INVITE_RE = re.compile(
     r"(?:^|\n)[ \t]*[^\n]{0,12}(?:"
     r"需要我进一步|需要我帮您|如果您?需要|有任何(?:其他)?(?:问题|需要)|"
@@ -98,6 +99,35 @@ _SP_AFTER_BRK_RE = re.compile(
 )
 _MULTI_SP_RE = re.compile(r"[ \t]{2,}")
 _EMPTY_MARKER_RE = re.compile(r"(?im)^[ \t]*(?:end|END|草稿[:：]|最终回复[:：]|回复[:：])[ \t]*$")
+
+
+def _put_fifo(store: dict, key: str, val, cap: int = _CACHE_MAX) -> None:
+    """有界 FIFO 写入，超上限淘汰最旧键。"""
+    store.pop(key, None)
+    store[key] = val
+    while len(store) > cap:
+        store.pop(next(iter(store)))
+
+
+def _resolve_target_umo(ev, target_umo: str = "") -> tuple[str, str, bool]:
+    """解析目标会话 (umo, skey, is_cross)；优先采用非空 target_umo。"""
+    ev_umo = str(getattr(ev, "unified_msg_origin", "") or "")
+    sess = str(target_umo or "").strip()
+    if sess and sess != ev_umo:
+        return sess, sess, True
+    return ev_umo, _sess_key(ev), False
+
+
+def _umo_kind_str(umo: str) -> str:
+    """从 umo 字符串判定 friend/group；无法明确识别私聊一律按 group(fail-closed)。"""
+    s = str(umo or "").strip()
+    parts = s.split(":")
+    mid = parts[1].lower() if len(parts) >= 3 else s.lower()
+    if "group" in mid or "temp" in mid:
+        return "group"
+    if "friend" in mid or "private" in mid:
+        return "friend"
+    return "group"
 
 
 def _mask_fences(text: str) -> tuple[str, list[str]]:
@@ -245,14 +275,17 @@ def _dup_of_last_sent(event, text: str) -> bool:
     return _sim_ratio(text, prev_text) >= _DUP_SEND_SIM
 
 
-def _remember_sent(event, text: str) -> None:
+def _remember_sent_key(skey: str, text: str) -> None:
     if not _squeeze_ws(text):
         return
-    skey = _sess_key(event)
-    _LAST_SENT[skey] = (text, time.time())
-    bucket = _RECENT.setdefault(skey, [])
+    _put_fifo(_LAST_SENT, skey, (text, time.time()))
+    bucket = list(_RECENT.get(skey) or [])
     bucket.append(text)
-    del bucket[:-_RECENT_KEEP]
+    _put_fifo(_RECENT, skey, bucket[-_RECENT_KEEP:])
+
+
+def _remember_sent(event, text: str) -> None:
+    _remember_sent_key(_sess_key(event), text)
 
 
 def _umo_kind(event) -> str:
@@ -377,14 +410,14 @@ def fix_punct(text: str) -> str:
 
 
 def normalize(text: str, intimate: bool = False) -> tuple[str, list[str]]:
-    """单次规范化（单次围栏拆装）：先剥泄漏标签并做 SECRETS 打码（代码块豁免 pid/port），再在非保护段清洗格式。"""
+    """单次规范化（单次围栏拆装）：先保护围栏再剥泄漏标签并做 SECRETS 打码，随后在非保护段清洗格式。"""
     hits: list[str] = []
     if not isinstance(text, str) or not text:
         return text, hits
 
-    cleaned, tag_hits = _strip_leaked_tags_raw(text)
+    masked, fences = _mask_fences(text)
+    masked, tag_hits = _strip_leaked_tags_raw(masked)
     hits.extend(tag_hits)
-    masked, fences = _mask_fences(cleaned)
 
     cur_len = len(masked) + sum(len(fb) - len("\x00FENCE%d\x00" % i) for i, fb in enumerate(fences))
     is_long = cur_len > OG_MAX_LEN
@@ -431,11 +464,14 @@ def normalize(text: str, intimate: bool = False) -> tuple[str, list[str]]:
     if n_te or n_tp:
         hits.append("波浪号")
 
-    # 先将 3 个及以上连续全角句号转为省略号 "…"，再清句末与句中句号
+    # 3+ 连句号→省略号，剥除行尾及闭引号/闭括号前 。+，双句号收口为省略号，余下句中单句号转半角 "."
     body = _ELLIPSIS_CJK_RE.sub("…", body)
-    body, n_end = _TAIL_PERIOD_RE.subn(r"\1", body)
+    body, n_end = _TAIL_PERIOD_RE.subn("", body)
     if n_end:
         hits.append("句末句号")
+    if "。。" in body:
+        hits.append("双句号")
+        body = body.replace("。。", "…")
     if "。" in body:
         hits.append("全角句号")
         body = body.replace("。", ".")
@@ -466,6 +502,13 @@ def normalize(text: str, intimate: bool = False) -> tuple[str, list[str]]:
 class OutputGuard:
     def __init__(self, context: star.Context) -> None:
         self.context = context
+
+    async def close(self) -> None:
+        """停机/重载时清理进程内发送去重与历史缓存。"""
+        _SENT.clear()
+        _PENDING.clear()
+        _RECENT.clear()
+        _LAST_SENT.clear()
 
     @staticmethod
     def _tool_name(tool) -> str:
@@ -518,28 +561,32 @@ class OutputGuard:
                 exc("OutputGuard._peek_prev_user_text.set", e)
         return prev
 
-    def _box(self, ev) -> dict:
-        umo = str(getattr(ev, "unified_msg_origin", "") or "")
+    def _box(self, ev, target_umo: str = "") -> dict:
+        umo, skey, is_cross = _resolve_target_umo(ev, target_umo)
+        kind = _umo_kind_str(umo) if is_cross else _umo_kind(ev)
+        is_int = False if kind == "group" else intimate_active(skey)
+        int_ph = "off" if kind == "group" else intimate_phase(skey)
         return {
-            "umo_kind": _umo_kind(ev),
+            "umo_kind": kind,
             "umo": umo,
-            "recent": _recent_sent_texts(ev),
-            "intimate": intimate_active(_sess_key(ev)),
-            "intimate_phase": intimate_phase(_sess_key(ev)),
-            "user_text": str(getattr(ev, "message_str", "") or ""),
-            "prev_user_text": self._peek_prev_user_text(ev, umo),
+            "recent": list(_RECENT.get(skey) or [])[-_RECENT_KEEP:],
+            "intimate": is_int,
+            "intimate_phase": int_ph,
+            "user_text": "" if is_cross else str(getattr(ev, "message_str", "") or ""),
+            "prev_user_text": last_user_text(umo) if is_cross else self._peek_prev_user_text(ev, umo),
         }
 
-    def _safe_direct_text(self, ev, src: str):
-        """直发安全层：normalize + reply_guard；异常或删空一律 suppress，绝不回原文。"""
+    def _safe_direct_text(self, ev, src: str, target_umo: str = ""):
+        """直发安全层：按目标会话独立判闸执行 normalize + reply_guard；异常或删空一律 suppress，绝不回原文。"""
+        box = self._box(ev, target_umo=target_umo)
         try:
-            norm, hits = normalize(src, intimate=intimate_active(_sess_key(ev)))
+            norm, hits = normalize(src, intimate=bool(box["intimate"]))
         except Exception as e:  # noqa: BLE001
             exc("OutputGuard._safe_direct_text.normalize", e)
             info("gate", rule="output", detail="直发规范化异常，原文已拦下不发送")
             return "", []
         try:
-            new, mk = reply_guard(norm, self._box(ev))
+            new, mk = reply_guard(norm, box)
         except Exception as e:  # noqa: BLE001
             exc("OutputGuard._safe_direct_text.reply_guard", e)
             info("gate", rule="output", detail="直发表达闸异常，原文已拦下不发送")
@@ -583,6 +630,7 @@ class OutputGuard:
                 _prune_pending()
                 _PENDING[self._call_key(event, tool, kw)] = {
                     "texts": texts, "name": name, "args": dict(kw),
+                    "target_umo": str(kw.get("session") or "").strip(),
                     "baseline": baseline, "ts": time.time(),
                 }
         except Exception as e:  # noqa: BLE001
@@ -594,9 +642,10 @@ class OutputGuard:
         pairs = _looks_like_indexed(bucket)
         if not pairs:
             return []
+        target_umo = str((kw or {}).get("session") or "").strip()
         out, mk_all = [], []
         for _i, src, _key in pairs:
-            new, hits = self._safe_direct_text(ev, src)
+            new, hits = self._safe_direct_text(ev, src, target_umo=target_umo)
             out.append(new)
             mk_all.extend(hits)
         if mk_all:
@@ -613,14 +662,17 @@ class OutputGuard:
         return [x for x in out if x]
 
     async def tool_respond(self, event, tool, tool_args, tool_result) -> None:
-        """真实回执后 pop _PENDING、同窗追加 _SENT（排除 generate_speech）并补档。"""
+        """真实回执后 pop _PENDING、按目标会话写入 _SENT/_LAST_SENT/_RECENT 并补档。"""
         key = self._call_key(event, tool, tool_args)
         _prune_pending()
         pending = _PENDING.pop(key, None)
         if not pending or self._tool_failed(tool_result):
             return
+        pargs = pending.get("args") or {}
+        target_umo = str(pending.get("target_umo") or pargs.get("session") or "").strip()
+        _umo, target_skey, is_cross = _resolve_target_umo(event, target_umo)
         texts = list(pending.get("texts") or [])
-        if pending.get("name") == "send_message_to_user":
+        if pending.get("name") == "send_message_to_user" and not is_cross:
             try:
                 got = event.get_extra("_send_message_to_user_current_session_plain_texts", [])
             except Exception as e:  # noqa: BLE001
@@ -635,29 +687,22 @@ class OutputGuard:
             return
         pname = str(pending.get("name") or "")
         if not pname.endswith("generate_speech"):
-            skey = _sess_key(event)
             now = time.time()
-            prev = _SENT.get(skey)
+            prev = _SENT.get(target_skey)
             if prev and (now - float(prev[1] or 0)) <= _DEDUP_WINDOW_S:
                 merged = list(prev[0]) + list(texts)
             else:
                 merged = list(texts)
-            _SENT.pop(skey, None)
-            _SENT[skey] = (merged, now)
-            while len(_SENT) > 64:
-                _SENT.pop(next(iter(_SENT)))
-        _remember_sent(event, "\n".join(texts))
+            _put_fifo(_SENT, target_skey, (merged, now))
+        _remember_sent_key(target_skey, "\n".join(texts))
         info("gate", rule="output", detail="记下已发：%s %d 段（真实回执后）" % (pname, len(texts)))
         if pname == "send_message_to_user":
-            self._archive_direct(event, pending.get("args") or {}, texts)
+            self._archive_direct(event, pargs, texts)
 
     def _archive_direct(self, ev, kw, texts) -> None:
         try:
             from .core_archive import _arch_out_receipt
-            umo = str(getattr(ev, "unified_msg_origin", "") or "")
-            sess = str(kw.get("session") or "").strip()
-            if sess and sess != umo:
-                umo = sess
+            umo, _skey, _cross = _resolve_target_umo(ev, str((kw or {}).get("session") or ""))
             receipt = _arch_out_receipt(ev)
             for txt in texts:
                 t = str(txt or "").strip()
@@ -730,7 +775,7 @@ class OutputGuard:
             exc("OutputGuard.polish_response", e)
 
     async def guard(self, event: AstrMessageEvent) -> None:
-        """on_decorating_result：唯一一次 normalize() → 跨回合重复闸 → reply_guard。"""
+        """on_decorating_result：唯一一次 normalize() → 跨回合重复闸 → reply_guard（逐段异常隔离兜底）。"""
         try:
             result = event.get_result()
         except Exception as e:  # noqa: BLE001
@@ -746,11 +791,21 @@ class OutputGuard:
             info("gate", rule="output", detail="同回合去重：respond 跳过（本回合工具已发同样内容）")
             _blank_texts(chain)
             return
+
+        norm_err = False
+        is_int = intimate_active(_sess_key(event))
         for comp in chain:
             txt = getattr(comp, "text", None)
             if not isinstance(txt, str) or not txt:
                 continue
-            new, hits = normalize(txt, intimate=intimate_active(_sess_key(event)))
+            try:
+                new, hits = normalize(txt, intimate=is_int)
+            except Exception as e:  # noqa: BLE001
+                exc("OutputGuard.guard.normalize", e)
+                info("gate", rule="output", detail="规范化异常，本段已拦下不外发")
+                comp.text = ""
+                norm_err = True
+                continue
             if new != txt:
                 comp.text = new
             if hits:
@@ -770,7 +825,13 @@ class OutputGuard:
                 t = getattr(comp, "text", None)
                 if not isinstance(t, str) or not t:
                     continue
-                nt, mk = reply_guard(t, rg_ctx)
+                try:
+                    nt, mk = reply_guard(t, rg_ctx)
+                except Exception as e:  # noqa: BLE001
+                    exc("OutputGuard.guard.reply_guard", e)
+                    info("gate", rule="output", detail="表达闸异常，本段已拦下不外发")
+                    comp.text = ""
+                    continue
                 if isinstance(nt, str) and nt != t:
                     comp.text = nt
                     info("gate", rule="output", detail="表达闸改写 %d→%d 字" % (len(t), len(nt)))
@@ -780,11 +841,12 @@ class OutputGuard:
                 info("gate", rule="output", detail="表达闸标记：" + ",".join(str(m) for m in rg_marks[:6]))
 
         vis2 = _join_texts(chain)
-        if not vis2 and vis_txt:
+        if not vis2 and (vis_txt or norm_err):
             chain.append(Plain("我在"))
             vis2 = "我在"
-            info("gate", rule="output", detail="表达闸把正文删空 ⇒ 补一句短话")
-        _remember_sent(event, vis2 or vis_txt)
+            info("gate", rule="output", detail="规范化/表达闸把正文删空或异常拦截 ⇒ 补一句短话")
+        if vis2:
+            _remember_sent(event, vis2)
 
         try:
             leaked = bool(event.get_extra("astr_think_blob"))

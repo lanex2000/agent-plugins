@@ -466,17 +466,19 @@ def tick_table(drives, quiet_hours, dt_hours=BASE_DT_HOURS,
     d = dict(drives)
     for k, row in DRIVE_TABLE.items():
         d.setdefault(k, row["base"])
+    dt_hours = max(0.0, float(dt_hours))
+    quiet_hours = max(0.0, float(quiet_hours))
     units = max(1e-3, dt_hours * 3600.0 / BASE_SECONDS_T)
     # 2026-10-28(V7 修源②):噪声按**基准格**量化——同一 300 秒格内只抽一次，按子拍数平摊
     #   为什么:噪声是随机游走，per-tick 抽样即便「方差等价」，两条路径的**具体实现**仍互相独立 ⇒
     #   5 分钟拍与 5 秒拍读到的是两次不同抽取，p95 天然差 0.1–1.5(实测同时刻平均绝对差 1.19)
     #   按格量化后:粗拍 1 子拍＝原样，细拍 60 子拍共用同一次抽取 ⇒ 两条路径在格边界上重合
-    _dt_sec = dt_hours * 3600.0
+    _dt_sec = max(1e-3, dt_hours * 3600.0)
     _sub = max(1, int(round(BASE_SECONDS_T / _dt_sec)))
     ctx = {"quiet": quiet_hours, "dt": dt_hours, "slot": int(_now().timestamp() // BASE_SECONDS_T), "sub": _sub,
            "units_eff": min(units, _CAP_UNITS),
            "dt_eff": min(dt_hours, _CAP_DT_H),
-           "q_fat": min(float(quiet_raw if quiet_raw is not None else quiet_hours), 96.0)}
+           "q_fat": min(max(0.0, float(quiet_raw if quiet_raw is not None else quiet_hours)), 96.0)}
     hour_f = _now().hour + _now().minute / 60.0
     ctx["tide"] = _tide_of(hour_f)
     ctx["night"] = _now().hour >= 22 or _now().hour < 3
@@ -553,7 +555,7 @@ def tick_table(drives, quiet_hours, dt_hours=BASE_DT_HOURS,
             continue
         _over = d[dim] - _top
         d[dim] = _q(_top)
-        if _tgt and _ratio:
+        if not _nobody and _tgt and _ratio:
             d[_tgt] = _q(min(100.0, float(d[_tgt]) + _over * _ratio))
             if trace is not None:
                 trace.append((dim, "overflow", _tgt, _over * _ratio, _ratio))

@@ -5,6 +5,7 @@
  * 判据:--check逐段与现盘常量比对，任一不符rc=1；--write写完后自动内置自核，任一不符rc=1
  * 变更:2026-11-02 T76 补头
  * 2026-12-02(Gemini 4 Neon):--write写完后自动内置自核(日常改人设一条命令搞定),兼容CRLF与pathToFileURL(判据:node scripts/gen-persona.mjs --check)
+ * 2026-12-12: 清理生成头块第64行全角句号
  * ⚠ 踩过:(暂无)
  */
 import { readFileSync, writeFileSync, existsSync, renameSync } from 'node:fs';
@@ -61,7 +62,7 @@ function arrSource(name, text) {
 function personaSource() {
   const parts = [];
   parts.push('/**');
-  parts.push(' * 做什么:persona.js——女仆注入文本(**生成件，勿手改**)。');
+  parts.push(' * 做什么:persona.js——女仆注入文本(**生成件，勿手改**)');
   parts.push(' * 入口:MAID_PERSONA/PERSONA_RULES/MODE_SYNERGY/CHAIN_RULES/VOICE_LAYER/NAME_COLOR_RULES/SCENE_ENGINEERING/LANGUAGE_LINE');
   parts.push(' * 判据:node --check本文件；node scripts/gen-persona.mjs --check；node scripts/verify-sister-persona.mjs(任一FAIL或rc≠0即红)');
   parts.push(' * 变更:2026-11-02 T8改为生成件；T76补齐入口/判据/变更；2026-11-04 头块补「⚠ 踩过」');

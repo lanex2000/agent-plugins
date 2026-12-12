@@ -219,7 +219,9 @@ try {
   const redosDir = mkdtempSync(join(tmpdir(), 'dsh-find-redos-'));
   try {
     writeFileSync(join(redosDir, 'min.js'), evilLine + '\nshort_hit_token\n');
-    const rRedos = searchContent({ path: redosDir, content: '(a+)+b|short_hit_token', literal: false, max: 10 });
+    const rNested = searchContent({ path: redosDir, content: '(a+)+b|short_hit_token', literal: false, max: 10 });
+    expect('REDOS searchContent编前拒嵌套量词', rNested.ok, false);
+    const rRedos = searchContent({ path: redosDir, content: 'a+b|short_hit_token', literal: false, max: 10 });
     const elapsed = Date.now() - t0;
     expect('REDOS searchContent跳过超长行不卡死且仍命中短行并标truncated',
       rRedos.ok && rRedos.count === 1 && rRedos.truncated === true && elapsed < 1000,

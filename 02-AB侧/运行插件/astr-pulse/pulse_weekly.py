@@ -5,18 +5,20 @@
 # 变更:2026-12-02(Gemini 4 Neon): 改用 abshared.now_bj() 与动态 abshared.archive_db_path()
 # 变更:2026-11-22 建(总纲 v3 第 73 行:每周一次主动给，平时要了随时给)
 # 踩过:归档库归 core，只开只读连接(uri mode=ro)；默认读写连接会跟 core 抢锁
-# 依赖:abshared(archive_db_path/now_bj)/pulse_rules(DATA_DIR)/pulse_exports(emit)；标准库 sqlite3/os/datetime
+# 依赖:abshared(archive_db_path/now_bj)/pulse_rules(DATA_DIR)/pulse_exports(emit)；标准库 sqlite3/os/time/datetime
 # 被谁用:main(每拍调 weekly_tick)；结果落 weekly_state.json,当前无下游消费者,主动发由上游做；P6 前须确认上游读它,否则只保留 /pulse week
 #   手动入口
 # 不许做:不写归档库、不改 core、不发消息(发由上游做)
 import os
 import sqlite3
+import time
 import urllib.parse
 from datetime import timedelta
 
 from .abshared import archive_db_path as _ab_archive_db_path, now_bj
 from .pulse_rules import DATA_DIR
 from .pulse_exports import emit
+
 
 def _archive_db_path():
     """归档库：动态委托 abshared.archive_db_path()，避免环境变量变化后路径漂移。"""
@@ -76,16 +78,30 @@ def weekly_text(lines):
     return "这周你说过这些：" + body
 
 
+_EMPTY_RETRY_COOLDOWN_S = 1800.0
+_empty_retry_at: dict[str, float] = {}
+
+
 def weekly_tick(pulse):
-    """每周跑一次：同一 ISO 周只跑一次，结果落 WEEKLY_STATE_PATH。返回是否跑了。"""
+    """每周跑一次：仅在存在非空私聊 _umo_private 时执行，emit 成功后落 weekly_key；空结果冷却 30 分钟防空转。"""
+    umo = str(getattr(pulse, "_umo_private", "") or "").strip()
+    if not umo:
+        return False
     st = pulse._load() or {}
     key = now_bj().strftime("%G-W%V")
     if str(st.get("weekly_key") or "") == key:
         return False
-    lines = build_weekly(umo=str(getattr(pulse, "_umo_private", "") or getattr(pulse, "_umo", "") or ""))
-    text = weekly_text(lines)
-    pulse.save_fields(st, weekly_key=key)
-    if not text:
+    now_m = time.monotonic()
+    retry_key = f"{umo}|{key}"
+    last_empty = _empty_retry_at.get(retry_key)
+    if last_empty is not None and (now_m - last_empty) < _EMPTY_RETRY_COOLDOWN_S:
         return False
+    lines = build_weekly(umo=umo)
+    text = weekly_text(lines)
+    if not text:
+        _empty_retry_at.clear()
+        _empty_retry_at[retry_key] = now_m
+        return False
+    _empty_retry_at.pop(retry_key, None)
     emit("weekly", {"text": text, "lines": lines[:7], "week": key}, WEEKLY_STATE_PATH)
-    return True
+    return bool(pulse.save_fields(st, weekly_key=key))

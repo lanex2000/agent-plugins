@@ -1,17 +1,19 @@
 /**
- * 做什么:components/irreversible-guard.js —— 不可逆操作闸:删库、清表、删.db/.sqlite、格式化、分区这类一次就亏的动作一律拦
- * 入口:decide、check、mount、NAME
- * 判据:node --check;node test/guards.cases.mjs与irreversible-repeat.cases.mjs全PASS;红=该拦未拦或该放未放
+ * 做什么:components/irreversible-guard.js —— 不可逆操作闸:删库、清表、删.db/.sqlite、格式化、分区等不可逆操作硬拦,须经提问工具一次性审批放行
+ * 入口:NAME、defaultMode、decide、check、mount
+ * 判据:node --check;node test/guards.cases.mjs与irreversible-repeat.cases.mjs全PASS;红=该拦未拦、裸填暗号放行或该放未放
  * 变更:2026-11-25建(大人令:清私聊会话走DELETE+VACUUM不可恢复)
- * 2026-11-28(Gemini 4 Neon): 校验工具名避免误伤maid_peer_send,相对script_path结合cwd解析
- * 2026-12-01(Gemini 4 Neon): 第二阶段收口——移除run_code内普通fs.rmSync/unlink/os.remove/shutil.rmtree一刀切拦截(不再误伤单测teardown与临时清理),保留SQL删库、删.db/.sqlite与清盘格式化硬拦
- * 2026-12-02(Gemini 4 Neon): 补拦PowerShell Format-Volume/Clear-Disk与Python Path(...).unlink()删库变体(DSH-P1-6)
- * 2026-12-12(Gemini 4 Neon): 复用shared.js的SHELL_TOOLS与hasOkFlag,先stripComments再判IRREVERSIBLE_OK根治注释绕过
+ * 2026-12-12: 调整先stripComments再stripDocHeredoc并折叠续行符;移除自填IRREVERSIBLE_OK绕过改为一次性提问票;补管道删库与fs.rm/fs.unlink;导出defaultMode='block'
  * ⚠ 踩过:不校工具名会把maid_peer_send讨论SQL的普通消息当命令拦下
  */
 import { openSync, readSync, closeSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
-import { SHELL_TOOLS, hasOkFlag, stripComments, stripDocHeredoc, stripSafeQuoted } from './shared.js';
+import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
+import * as gateGuard from './gate-guard.js';
+import { SHELL_TOOLS, stripComments, stripDocHeredoc, stripSafeQuoted } from './shared.js';
+
+export const NAME = 'irreversible-guard';
+export const defaultMode = 'block';
 
 /** 不可逆模式:命中即拦(仅守真事故:SQL删库、删库文件、清盘格式化) */
 const HARD = [
@@ -19,24 +21,24 @@ const HARD = [
   [/\bVACUUM\b/i, 'VACUUM 会把已删行彻底抹掉'],
   [/\bDROP\s+(TABLE|DATABASE|INDEX|VIEW)\b/i, 'DROP 直接毁结构'],
   [/\bTRUNCATE\s+(TABLE\s+)?\w+/i, 'TRUNCATE 清表不可恢复'],
-  // 2026-11-30(修):管道右侧的format原来漏拦
   [/(^|[;&|\n])\s*format\s+[a-z]:/i, 'format 会清盘'],
   [/\bFormat-Volume\b/i, 'Format-Volume 会格式化卷'],
   [/\bClear-Disk\b/i, 'Clear-Disk 会清空整块磁盘'],
   [/\bdiskpart\b/i, 'diskpart 会动分区'],
   [/\bmkfs(\.\w+)?\b/i, 'mkfs 会重建文件系统'],
-  // 2026-11-30(修):dd的if/of顺序不固定
   [/\bdd\s+(?:[^\n;&|]*\s)?(?:if|of)=/i, 'dd 直接写块设备'],
-  // 2026-12-01(Gemini 4 Neon): 删库文件硬拦覆盖shell删除及代码直删.db/.sqlite/.mdb,普通临时目录与单测teardown放行
   [/\b(?:rm|del|erase|unlink|ri|Remove-Item|rmSync|unlinkSync|os\.remove|os\.unlink)\b[^\n;&|]*\.(?:db|sqlite3?|mdb)\b/i, '删库文件不可恢复'],
-  // 2026-12-02(Gemini 4 Neon): 补拦Python pathlib的Path('app.db').unlink()删库变体
+  [/\b(?:fs\.(?:promises\.)?(?:rm|unlink)(?:Sync)?|fsp\.(?:rm|unlink)|rmSync|unlinkSync|os\.remove|os\.unlink)\s*\([^)]*\.(?:db|sqlite3?|mdb)\b/i, '删库文件不可恢复'],
   [/\bPath\s*\([^)\n]*\.(?:db|sqlite3?|mdb)['"`]?\s*\)\s*\.unlink\s*\(/i, '删库文件不可恢复'],
+  [/\.(?:db|sqlite3?|mdb)\b[^\n;&]*\|\s*(?:[^\n;&]*\s)?(?:rm|del|erase|unlink|ri|Remove-Item|xargs\s+(?:[^\n;&|]*\s)?(?:rm|unlink))\b/i, '管道删库文件不可恢复'],
+  [/\bfind(?:\.exe)?\b[^\n;&|]*\.(?:db|sqlite3?|mdb)\b[^\n;&|]*\s-delete\b/i, 'find删库文件不可恢复'],
 ];
 
-export const NAME = 'irreversible-guard';
+function foldLineContinuations(s) {
+  return String(s || '').replace(/(?:\\|`|\^)[ \t]*\r?\n/g, ' ');
+}
 
-/** 纯判定:返null或{reason} */
-export function decide(exec) {
+function findHit(exec) {
   const tn = exec._tool;
   if (!SHELL_TOOLS.has(tn)) return null;
   const args = exec.arguments;
@@ -59,29 +61,39 @@ export function decide(exec) {
     }
   }
   if (!body) return null;
-  // 2026-12-12(Gemini 4 Neon): 先剥注释再判IRREVERSIBLE_OK=<理由>,根治# IRREVERSIBLE_OK=1注释绕过
-  const uncommented = stripComments(stripDocHeredoc(body));
-  if (hasOkFlag('IRREVERSIBLE_OK', exec, { text: uncommented, requireReason: true })) return null;
-  const scan = stripSafeQuoted(uncommented);
+  const cleaned = foldLineContinuations(stripDocHeredoc(stripComments(body)));
+  const scan = stripSafeQuoted(cleaned);
   for (const [re, why] of HARD) {
     if (re.test(scan)) return { reason: why, sample: scan.replace(/\s+/g, ' ').slice(0, 90) };
   }
   return null;
 }
 
-export function check(exec) {
-  const hit = decide(exec);
+/** 纯判定(无副作用):返null或{reason,sample} */
+export function decide(exec) {
+  if (process.env.IRREVERSIBLE_OK === '1') return null;
+  const hit = findHit(exec);
   if (!hit) return null;
+  if (gateGuard.hasRecentAsk(resolveSessionId(exec), 'irreversible')) return null;
+  return hit;
+}
+
+export function check(exec) {
+  if (process.env.IRREVERSIBLE_OK === '1') return null;
+  const hit = findHit(exec);
+  if (!hit) return null;
+  if (gateGuard.consumeAskApproved(resolveSessionId(exec), 'irreversible')) return null;
   return {
     source: NAME,
     detail: 'BLOCK irreversible :: ' + hit.sample,
-    message: '[不可逆闸]拦下:' + hit.reason + '。真要做请显式加IRREVERSIBLE_OK=<理由>,并先说明回退办法',
+    message: '[不可逆闸]拦下:' + hit.reason + ';请先调maid_ask或ask_user_question说明回退办法并请大人审批,获批后一次性放行(自填IRREVERSIBLE_OK无效)',
   };
 }
 
 export function mount(chain, config = {}) {
   chain.push({
     name: NAME,
+    defaultMode,
     enabled: config.enabled !== false && process.env.IRREVERSIBLE_GUARD_OFF !== '1',
     check,
   });

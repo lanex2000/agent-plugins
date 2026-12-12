@@ -21,6 +21,7 @@ const MAX_BODY = 1024 * 1024;
 const DEFAULT_DEDUP_TTL_MS = 60_000;
 const DEFAULT_PROMPT_TIMEOUT_MS = 30_000;
 const MAX_PENDING_REQUESTS_PER_SESSION = 32;
+const MAX_SENT_KEYS = 1024;
 
 function extractMessageText(message) {
   if (!message) return '';
@@ -71,17 +72,21 @@ export function apply(ctx, config = {}) {
       q.splice(0, q.length - MAX_PENDING_REQUESTS_PER_SESSION);
     }
   }
-  function dequeuePendingRequest(sessionId, explicitRequestId) {
+  function removePendingRequest(sessionId, requestId) {
     const sid = String(sessionId);
     const q = pendingRequestsBySession.get(sid);
+    if (!q || !q.length) return;
+    const idx = q.indexOf(requestId);
+    if (idx >= 0) q.splice(idx, 1);
+    if (q.length === 0) pendingRequestsBySession.delete(sid);
+  }
+  function dequeuePendingRequest(sessionId, explicitRequestId) {
+    const sid = String(sessionId);
     if (explicitRequestId) {
-      if (q && q.length) {
-        const idx = q.indexOf(explicitRequestId);
-        if (idx >= 0) q.splice(idx, 1);
-        if (q.length === 0) pendingRequestsBySession.delete(sid);
-      }
+      removePendingRequest(sid, explicitRequestId);
       return explicitRequestId;
     }
+    const q = pendingRequestsBySession.get(sid);
     if (!q || q.length === 0) return null;
     const head = q.shift() ?? null;
     if (q.length === 0) pendingRequestsBySession.delete(sid);
@@ -90,6 +95,15 @@ export function apply(ctx, config = {}) {
 
   // 盘→内存水合:跳过accepted===false与已过TTL的记录
   const sentByKey = new Map();
+  function setSentKey(key, val) {
+    sentByKey.delete(key);
+    sentByKey.set(key, val);
+    while (sentByKey.size > MAX_SENT_KEYS) {
+      const oldest = sentByKey.keys().next().value;
+      if (oldest === undefined) break;
+      sentByKey.delete(oldest);
+    }
+  }
   const sweepTimer = setInterval(() => {
     const t = Date.now();
     for (const [k, v] of sentByKey) if (t - (v?.ts || 0) > dedupTtlMs) sentByKey.delete(k);
@@ -110,7 +124,7 @@ export function apply(ctx, config = {}) {
     if (!row || !row.key || row.accepted === false) continue;
     const ts = Date.parse(row.at || 0) || 0;
     if (now - ts > dedupTtlMs) continue;
-    sentByKey.set(row.key, { ...row, ts });
+    setSentKey(row.key, { ...row, ts });
   }
   const replyStore = readJsonl(REPLY_LOG);
   for (const row of replyStore.rows.slice(-200)) replies.push(row);
@@ -200,13 +214,15 @@ export function apply(ctx, config = {}) {
     const request = { requestId: randomUUID(), sessionId, mode, content: [{ type: 'text', text }] };
     const ts = Date.now();
     const abort = new AbortController();
+    enqueuePendingRequest(sessionId, request.requestId);
     const pending = withTimeout(Promise.resolve(ctl.prompt(request, abort.signal)), promptTimeoutMs, 'ctl.prompt')
       .catch((e) => { abort.abort(); throw e; });
-    sentByKey.set(key, { at: new Date(ts).toISOString(), ts, key, sessionId, mode, requestId: request.requestId, pending });
+    setSentKey(key, { at: new Date(ts).toISOString(), ts, key, sessionId, mode, requestId: request.requestId, pending });
     let res;
     try {
       res = await pending;
     } catch (e) {
+      removePendingRequest(sessionId, request.requestId);
       sentByKey.delete(key);
       throw e;
     }
@@ -215,9 +231,9 @@ export function apply(ctx, config = {}) {
     const row = { at: new Date(doneTs).toISOString(), key, sessionId, mode, requestId: request.requestId, accepted, chars: text.length };
     appendJsonl(SEND_LOG, row);
     if (accepted) {
-      sentByKey.set(key, { ...row, ts: doneTs });
-      enqueuePendingRequest(sessionId, request.requestId);
+      setSentKey(key, { ...row, ts: doneTs });
     } else {
+      removePendingRequest(sessionId, request.requestId);
       sentByKey.delete(key);
     }
     return { ok: accepted, requestId: request.requestId, text: '已投进会话 ' + sessionId + '(' + mode + '·requestId=' + request.requestId + ')' + (accepted ? '' : '｜未被接受') };
@@ -252,7 +268,7 @@ export function apply(ctx, config = {}) {
   const TOOLS = [
     {
       name: 'inbox_send',
-      description: '把一条消息投进桌面端某个会话(默认最近更新的那个),让那边的agent开始干活。投递是排队的:agent处理完当前一轮后接上。',
+      description: '把一条消息投进桌面端某个会话(默认最近更新的那个),让那边的agent开始干活;投递是排队的:agent处理完当前一轮后接上',
       inputSchema: {
         type: 'object',
         properties: {
@@ -265,12 +281,12 @@ export function apply(ctx, config = {}) {
     },
     {
       name: 'inbox_list',
-      description: '列出桌面端现有的会话(id、标题、更新时间),用来挑投递目标。',
+      description: '列出桌面端现有的会话(id、标题、更新时间),用来挑投递目标',
       inputSchema: { type: 'object', properties: {} },
     },
     {
       name: 'inbox_read',
-      description: '读最近缓存的助手回复(按会话独立缓存,可按requestId过滤)。仅供回执参考,不是完整历史。',
+      description: '读最近缓存的助手回复(按会话独立缓存,可按requestId过滤);仅供回执参考,不是完整历史',
       inputSchema: {
         type: 'object',
         properties: {
@@ -385,6 +401,21 @@ export function apply(ctx, config = {}) {
   let listenRetry = 0;
   let retryTimer = null;
   let disposed = false;
+  let offSession = null;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+    clearInterval(sweepTimer);
+    pendingRequestsBySession.clear();
+    if (typeof offSession === 'function') {
+      try { offSession(); } catch { /* 可吞:取消监听失败不影响退出 */ }
+      offSession = null;
+    }
+    try { server.close(); } catch { /* 可吞:插件退出时关本地server失败无补救 */ }
+    try { server.closeAllConnections?.(); } catch { /* 可吞:老 Node 没有这个方法 */ }
+  };
+
   server.on('error', (e) => {
     if (!disposed && e?.code === 'EADDRINUSE' && listenRetry < 5) {
       listenRetry += 1;
@@ -397,17 +428,17 @@ export function apply(ctx, config = {}) {
       return;
     }
     logger.warn?.('[dsh-inbox] 监听失败:' + String(e?.message ?? e));
+    dispose();
   });
 
   try {
     server.listen(port, '127.0.0.1', () => logger.info?.('[dsh-inbox] MCP已就绪 http://127.0.0.1:' + port + '/mcp'));
   } catch (e) {
-    clearInterval(sweepTimer);
+    dispose();
     logger.warn?.('[dsh-inbox] 起不来:' + String(e?.message ?? e));
     return;
   }
 
-  let offSession = null;
   try {
     offSession = ctx.on?.('session/event', (session, event) => {
       if (!event || event.type !== 'assistant/message') return;
@@ -417,24 +448,11 @@ export function apply(ctx, config = {}) {
       const requestId = dequeuePendingRequest(sessionId, event?.data?.requestId ?? null);
       const row = { sessionId, requestId, text, at: new Date().toISOString() };
       replies.push(row);
-      appendJsonl(REPLY_LOG, row);
+      try { appendJsonl(REPLY_LOG, row); } catch (e) { logger.warn?.('[dsh-inbox] 回执落盘失败:' + String(e?.message ?? e)); }
     });
   } catch (e) {
     logger.warn?.('[dsh-inbox] 订阅session/event失败:' + String(e?.message ?? e));
   }
-
-  const dispose = () => {
-    disposed = true;
-    if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
-    clearInterval(sweepTimer);
-    pendingRequestsBySession.clear();
-    if (typeof offSession === 'function') {
-      try { offSession(); } catch { /* 可吞:取消监听失败不影响退出 */ }
-      offSession = null;
-    }
-    try { server.close(); } catch { /* 可吞:插件退出时关本地server失败无补救 */ }
-    try { server.closeAllConnections?.(); } catch { /* 可吞:老 Node 没有这个方法 */ }
-  };
   if (typeof ctx?.effect === 'function') {
     ctx.effect(() => dispose);
   }

@@ -111,6 +111,47 @@ export function decodeTextBuffer(buf) {
   }
 }
 
+/** 编译前检测高风险嵌套量词 ReDoS (如 (a+)+, ([a-z]+)*, (a|aa)+, (\w+){2,}) */
+function isQuantifierAt(src, idx) {
+  if (idx >= src.length) return false;
+  const ch = src[idx];
+  if (ch === '+' || ch === '*') return true;
+  if (ch === '{') return /^\{\d+(?:,\d*)?\}/.test(src.slice(idx));
+  return false;
+}
+
+export function isUnsafeRegex(pattern) {
+  const s = String(pattern || '');
+  const stack = [];
+  let inClass = false;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch === '\\') { i += 1; continue; }
+    if (inClass) { if (ch === ']') inClass = false; continue; }
+    if (ch === '[') { inClass = true; continue; }
+    if (ch === '(') {
+      stack.push({ hasQuant: false, hasAlt: false });
+      continue;
+    }
+    if (ch === ')') {
+      const grp = stack.pop();
+      if (!grp) continue;
+      const outerQuant = isQuantifierAt(s, i + 1);
+      if (outerQuant && (grp.hasQuant || grp.hasAlt)) return true;
+      if (stack.length && (grp.hasQuant || outerQuant)) stack[stack.length - 1].hasQuant = true;
+      continue;
+    }
+    if (ch === '|' && stack.length) {
+      stack[stack.length - 1].hasAlt = true;
+      continue;
+    }
+    if ((ch === '+' || ch === '*' || (ch === '{' && /^\{\d+(?:,\d*)?\}/.test(s.slice(i)))) && stack.length) {
+      stack[stack.length - 1].hasQuant = true;
+    }
+  }
+  return false;
+}
+
 /** 纯:一行是否命中(供测试直接喂) */
 export function lineMatches(line, needle, literal, caseSensitive) {
   if (!line || !needle) return false;
@@ -139,6 +180,9 @@ export function searchContent(args = {}) {
   // 2026-12-07(Gemini 4 Neon): 正则在扫描循环外预编译一次,非法正则立即返回invalid-regex
   let compiledRe = null;
   if (!literal) {
+    if (isUnsafeRegex(needle)) {
+      return { ok: false, count: 0, lines: '', files: [], reason: 'unsafe-regex', note: '拒绝高风险嵌套量词正则(防 ReDoS):请简化量词或改用 literal:true' };
+    }
     try {
       compiledRe = new RegExp(needle, caseSensitive ? '' : 'i');
     } catch (err) {
@@ -166,6 +210,7 @@ export function searchContent(args = {}) {
   let totalMatchChars = 0;
   let truncated = false;
   let timedOut = false;
+  let matchCharsCapped = false;
 
   while (stack.length) {
     if (Date.now() >= deadline) { truncated = true; timedOut = true; break; }
@@ -203,7 +248,7 @@ export function searchContent(args = {}) {
       let fileMatchCount = 0;
       const rows = text.split(/\r?\n/);
       for (let i = 0; i < rows.length; i += 1) {
-        if ((i & 1023) === 1023 && Date.now() >= deadline) { truncated = true; timedOut = true; break; }
+        if ((i & 63) === 63 && Date.now() >= deadline) { truncated = true; timedOut = true; break; }
         const row = rows[i];
         if (!row) continue;
         if (compiledRe && row.length > MAX_REGEX_LINE_LEN) {
@@ -221,8 +266,11 @@ export function searchContent(args = {}) {
           if (totalMatchChars + snippet.length <= maxMatchesChars) {
             hits.push({ line: i + 1, text: snippet });
             totalMatchChars += snippet.length;
+            if (totalMatchChars >= maxMatchesChars) { truncated = true; matchCharsCapped = true; break; }
           } else {
             truncated = true;
+            matchCharsCapped = true;
+            break;
           }
         } else {
           truncated = true;
@@ -241,9 +289,9 @@ export function searchContent(args = {}) {
           matches: hits,
         });
       }
-      if (timedOut) break;
+      if (timedOut || matchCharsCapped) break;
     }
-    if (scanned >= maxFiles || timedOut) { truncated = true; break; }
+    if (scanned >= maxFiles || timedOut || matchCharsCapped) { truncated = true; break; }
   }
 
   const page = files.slice(offset, offset + limit);

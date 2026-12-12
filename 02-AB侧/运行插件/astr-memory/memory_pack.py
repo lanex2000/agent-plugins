@@ -48,11 +48,12 @@ def write(group: str, text: str) -> bool:
     g = str(group or "").strip() or "事务"
     if g not in SECTIONS:
         return False
-    t = re.sub(r"[\r\n]+", " ", str(text or "")).replace(PUB_MARK, "").strip()[:120]
-    if not t:
+    raw_t = re.sub(r"[\r\n]+", " ", str(text or "")).replace(PUB_MARK, "").strip()
+    if not raw_t:
         return False
-    if _SENSITIVE_RE.search(t) or _INJECT_RE.search(t) or _MECH_RE.search(t):
+    if _SENSITIVE_RE.search(raw_t) or _INJECT_RE.search(raw_t) or _MECH_RE.search(raw_t):
         return False
+    t = raw_t[:120]
     try:
         return bool(commit_facts([(g, t)], ev={"turn": 0, "src": "memory-pack", "umo": "-"}))
     except Exception as e:  # noqa: BLE001

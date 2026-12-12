@@ -2,9 +2,9 @@
 # 做什么:插件入口薄壳，只做合成类的多重继承与钩子注册
 # 入口:class AstrCorePlugin(本模块唯一的 star.Star 子类，必须最后定义)
 # 判据:python3 -m compileall -q astr-core 通过；重启后 Loading plugin astr-core 无 ImportError
-# 变更:2026-12-02(Gemini 4 Neon):vNext 重构；2026-12-12:terminate() 统一调用 MsgMerge/Hygiene/ChatArchive.close() 异步回收资源与 _media_tasks；注册/注销 reply_guard 槽位
+# 变更:2026-12-02(Gemini 4 Neon):vNext 重构；2026-12-12:terminate() 隔离各模块 close() 并清理 OutputGuard 缓存、移除未借用的 abnet.close_http_session()；显式设定 guard(10)/archive_out(-10) 优先级；补 mark_intimate 与 tool_respond 顶层异常兜底
 # 踩过:本模块只能有一个 star.Star 子类且必须定义在末尾；terminate 必须写在类体中不挂装饰器
-# 依赖:core_hygiene / core_inject / core_merge / core_guard / core_reply_guard / core_archive / core_toolguard / core_intimate / abshared
+# 依赖:core_hygiene / core_inject / core_merge / core_guard / core_reply_guard / core_archive / core_toolguard / core_intimate / abshared / pluginlog
 # 被谁用:AstrBot 插件加载器(模块路径 data.plugins.astr-core.main)
 # 不许做:不写业务计算、不写字面量文案、不写 SQL/正则/裸阈值；方法体只做转发
 
@@ -12,7 +12,6 @@ from astrbot.api import star
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.event.filter import EventMessageType
 
-from . import abnet
 from .abshared import (
     register_intimate_abandon_consumer,
     register_intimate_phase_checker,
@@ -31,6 +30,7 @@ from .core_intimate import (
 from .core_merge import MsgMerge
 from .core_reply_guard import reply_guard
 from .core_toolguard import ToolGuard
+from .pluginlog import exc
 
 
 class AstrCorePlugin(Hygiene, Inject, OutputGuard, ToolGuard, MsgMerge, ChatArchive, star.Star):
@@ -59,10 +59,16 @@ class AstrCorePlugin(Hygiene, Inject, OutputGuard, ToolGuard, MsgMerge, ChatArch
         register_reply_guard(None)
         register_intimate_phase_checker(None)
         register_intimate_abandon_consumer(None)
-        await MsgMerge.close(self)
-        await Hygiene.close(self)
-        await ChatArchive.close(self)
-        await abnet.close_http_session()
+        for _name, _fn in (
+            ("MsgMerge.close", MsgMerge.close),
+            ("Hygiene.close", Hygiene.close),
+            ("ChatArchive.close", ChatArchive.close),
+            ("OutputGuard.close", OutputGuard.close),
+        ):
+            try:
+                await _fn(self)
+            except Exception as e:  # noqa: BLE001
+                exc(f"AstrCorePlugin.terminate.{_name}", e)
 
     @filter.event_message_type(EventMessageType.ALL, priority=10)
     async def on_msg(self, event: AstrMessageEvent):
@@ -72,7 +78,10 @@ class AstrCorePlugin(Hygiene, Inject, OutputGuard, ToolGuard, MsgMerge, ChatArch
             return
         if getattr(event, "_is_stopped", False) or getattr(event, "stopped", False):
             return
-        mark_intimate(event)
+        try:
+            mark_intimate(event)
+        except Exception as e:  # noqa: BLE001
+            exc("AstrCorePlugin.on_msg.mark_intimate", e)
 
     @filter.event_message_type(EventMessageType.ALL)
     async def archive_in(self, event: AstrMessageEvent) -> None:
@@ -103,7 +112,10 @@ class AstrCorePlugin(Hygiene, Inject, OutputGuard, ToolGuard, MsgMerge, ChatArch
 
     @filter.on_llm_tool_respond()
     async def tool_respond(self, event: AstrMessageEvent, tool, tool_args, tool_result) -> None:
-        await OutputGuard.tool_respond(self, event, tool, tool_args, tool_result)
+        try:
+            await OutputGuard.tool_respond(self, event, tool, tool_args, tool_result)
+        except Exception as e:  # noqa: BLE001
+            exc("AstrCorePlugin.tool_respond", e)
 
     @filter.on_llm_response(priority=20)
     async def capture_reasoning(self, event, response) -> None:
@@ -117,10 +129,10 @@ class AstrCorePlugin(Hygiene, Inject, OutputGuard, ToolGuard, MsgMerge, ChatArch
     async def polish_response(self, event, response) -> None:
         await OutputGuard.polish_response(self, event, response)
 
-    @filter.on_decorating_result()
+    @filter.on_decorating_result(priority=10)
     async def guard(self, event: AstrMessageEvent) -> None:
         await OutputGuard.guard(self, event)
 
-    @filter.on_decorating_result()
+    @filter.on_decorating_result(priority=-10)
     async def archive_out(self, event: AstrMessageEvent) -> None:
         await ChatArchive.archive_out(self, event)

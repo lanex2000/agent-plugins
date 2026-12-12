@@ -4,12 +4,7 @@
  * 不许做:不动git、不动任务板(team_task_*)、不判代码对错。
  * 判据:node --check；状态机只允许pending→in_review→approved|changes_requested→(回in_review)；红＝node --check失败或状态机断言不符
  * 入口:FLOW_DIR/load/save/open/review/addCommit/status(setCurrent只在本件内被open调,不外导出)。
- * 变更:2026-11-24 自审闸补writer字段(此前rec.writer从未落,判据恒不生效);单格不传writer即不拦
- * 2026-11-28(Gemini 4 Neon): 增加resubmit重提审核转换,禁覆写approved终态,changes_requested强校验非空notes(判据:node --check)
- * 2026-12-01(Gemini 4 Neon): open中inquiry改为可选(传非空路径时仍校验存在),保留writer!==reviewer防自审底线
- * 变更:2026-10-30 补「入口」「变更」「⚠ 踩过」(行为未改)；2026-11-06 删未用的getCurrent、setCurrent收为内部
- *       2026-11-07 补回内部currentTask():11-06 删getCurrent时漏改status里的调用，导致钩子ReferenceError
- *       2026-12-12 原子落盘改复用 _shared/core/atomic-fs.mjs
+ * 变更:2026-11-28 增加resubmit、禁覆写approved;2026-12-01 inquiry改可选;2026-12-12 原子落盘复用atomic-fs、缺writer拒裁决、approved禁addCommit
  * ⚠ 踩过:状态机只允许pending→in_review→approved|changes_requested(退回须带「文件:行号」)；task id必须是task-<数字>。
  */
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
@@ -58,7 +53,6 @@ function readReviews(task) {
     let row;
     try { row = JSON.parse(line); } catch { continue; }
     if (!row) continue;
-    // 改前写的旧行没有task字段:文件本身按taskId命名,按本文件归属接受并补齐标签
     if (!row.task) { out.push({ ...row, task: String(task) }); continue; }
     if (String(row.task) === String(task)) out.push(row);
   }
@@ -112,7 +106,6 @@ function setCurrent(task) {
   });
 }
 
-/** force重开失败时把当前指针还原成调用前快照;快照读不到(如路径被占成目录)就不动,不盖主错。 */
 function snapshotCurrent() {
   const target = join(activeFlowDir(), 'current.json');
   try { return { exists: true, raw: readFileSync(target, 'utf8') }; } catch (e) {
@@ -129,7 +122,6 @@ function restoreCurrent(snap) {
   } catch { /* 可吞：当前指针还原失败不盖住主错 */ }
 }
 
-/** 读当前任务指针:status() 无参时靠它；2026-11-06 删掉getCurrent时漏改了status里的调用 */
 function currentTask() {
   const p = join(activeFlowDir(), 'current.json');
   if (!existsSync(p)) return '';
@@ -141,16 +133,13 @@ export function open({ task, acceptance, scopes, reviewer, inquiry = '', writer 
   assertFlowWritable('open');
   const whoWrites = String(writer || '').trim();
   const whoReviews = String(reviewer || '').trim();
-  // writer必填且不得与reviewer同人;单格也不再靠writer空绕过自审闸
   if (!whoWrites) throw new Error('open必须有writer:写这单的人不能空着绕过自审闸');
   if (!whoReviews) throw new Error('必须有 reviewer（写的人不许自审）');
   if (whoWrites === whoReviews) throw new Error('writer与reviewer不能是同一个:写的人不许自审');
   if (!Array.isArray(scopes) || scopes.length === 0) throw new Error('scopes 不能为空：空作用域等于没隔离');
   if (!Array.isArray(acceptance) || acceptance.length === 0) throw new Error('acceptance 不能为空：没有判据的活不许开工');
-  // 2026-12-01(Gemini 4 Neon): inquiry改为可选，仅在显式传入非空路径时校验文件存在
   const inquiryPath = String(inquiry || '').trim();
   if (inquiryPath && !existsSync(inquiryPath)) throw new Error('inquiry 指向的问询件不存在：' + inquiryPath);
-  // 锁内重读存在性:并发两次open同一task只许一个落盘
   return withLock(lockKey(task), () => {
     const existed = existsSync(pathOf(task));
     if (existed && !force) throw new Error('任务已存在，重复open默认拒绝：' + task + '（确要重开须显式force，并先处理旧裁决侧车）');
@@ -163,7 +152,6 @@ export function open({ task, acceptance, scopes, reviewer, inquiry = '', writer 
     let sideArchive = '';
     const currentSnap = existed ? snapshotCurrent() : null;
     try {
-      // 旧主状态与侧车先留档再写新件;任一步失败按下面catch回滚,不留半重开
       if (existed) {
         mainArchive = pathOf(task) + '.' + Date.now() + '.' + randomUUID().slice(0, 8) + '.old.json';
         renameSync(pathOf(task), mainArchive);
@@ -177,9 +165,7 @@ export function open({ task, acceptance, scopes, reviewer, inquiry = '', writer 
     } catch (e) {
       try {
         if (mainArchive) renameSync(mainArchive, pathOf(task));
-        // 首次open没有旧主状态可还原:save成功后setCurrent失败,必须删掉本次新建的主状态
-        else if (!existed && existsSync(pathOf(task))) rmSync(pathOf(task), { force: true });
-        else if (existed) rmSync(pathOf(task), { force: true });
+        else if (existsSync(pathOf(task))) rmSync(pathOf(task), { force: true });
       } catch { /* 可吞：回滚失败不盖主错 */ }
       try { if (sideArchive) renameSync(sideArchive, reviewsOf(task)); } catch { /* 可吞：回滚失败不盖主错 */ }
       restoreCurrent(currentSnap);
@@ -189,7 +175,6 @@ export function open({ task, acceptance, scopes, reviewer, inquiry = '', writer 
   });
 }
 
-/** 裁决:approve | changes_requested。退回时notes必须带 文件:行号(协议硬要求)。 */
 export function resubmit({ task, note = '' }) {
   assertFlowWritable('resubmit');
   return withLock(lockKey(task), () => {
@@ -205,21 +190,21 @@ export function resubmit({ task, note = '' }) {
   });
 }
 
+/** 裁决:approve | changes_requested。退回时notes必须带 文件:行号(协议硬要求)。 */
 export function review({ task, verdict, notes = [], reviewer }) {
   assertFlowWritable('review');
   return withLock(lockKey(task), () => {
     const rec = load(task);
     if (!rec) throw new Error('没有这条任务流: ' + task);
     if (rec.verdict === 'approved') throw new Error('任务已approved终态,禁止覆写');
-    // 2026-11-29:退回后必须先resubmit回in_review才能再审，否则一轮接一轮的裁决会盖掉待改状态
     if (rec.verdict !== 'in_review') throw new Error('仅in_review状态允许裁决,当前:' + rec.verdict);
     const normVerdict = verdict === 'approved' ? 'approve' : verdict;
     if (!['approve', 'changes_requested'].includes(normVerdict)) throw new Error('verdict 只能是 approve / approved / changes_requested');
     const who = String(reviewer || rec.reviewer || '').trim();
     if (!who) throw new Error('必须指定reviewer');
-    if (rec.writer && who === rec.writer) {
-      throw new Error('写的人不许自审');
-    }
+    const writer = String(rec.writer || '').trim();
+    if (!writer) throw new Error('任务流缺少 writer，拒绝裁决');
+    if (who === writer) throw new Error('写的人不许自审');
     if (normVerdict === 'changes_requested') {
       if (!Array.isArray(notes) || notes.length === 0) throw new Error('退回意见notes不能为空(至少1条且带文件:行号)');
       const bad = notes.filter((n) => !/:\d+/.test(String(n)));
@@ -228,10 +213,8 @@ export function review({ task, verdict, notes = [], reviewer }) {
     const entry = { task: String(task), ts: new Date().toISOString(), reviewer: who, verdict: normVerdict, notes };
     rec.reviews.push(entry);
     rec.verdict = normVerdict === 'approve' ? 'approved' : 'changes_requested';
-    if (verdict === 'changes_requested') rec.round += 1;
+    if (normVerdict === 'changes_requested') rec.round += 1;
     rec.updated = entry.ts;
-    // 可恢复写序:主状态先原子落盘,侧车随后按主状态整份重建;侧车丢了可重建成一致,
-    // 反过来先写侧车后写主状态会留下孤儿approved。
     save(rec);
     try {
       writeReviews(task, rec);
@@ -247,6 +230,7 @@ export function addCommit(task, sha) {
   return withLock(lockKey(task), () => {
     const rec = load(task);
     if (!rec) throw new Error('没有这条任务流: ' + task);
+    if (rec.verdict === 'approved') throw new Error('任务已approved终态,禁止追加commit');
     rec.commits = [...(rec.commits || []), sha];
     rec.updated = new Date().toISOString();
     save(rec);
@@ -265,8 +249,6 @@ export function status(task) {
       ok: true, task: rec.task, verdict: rec.verdict, round: rec.round, reviewer: rec.reviewer,
       scopes: rec.scopes, acceptance: rec.acceptance, commits: rec.commits,
       reviews: (rec.reviews || []).map((r) => ({ ts: r.ts, verdict: r.verdict, n: (r.notes || []).length })),
-      // 侧车只做核对，不反过来改主状态；不一致时列出内容级差异，由rebuildReviews显式恢复
-      // 2026-11-27:用rec.task而不是入参task——无参调用时task是undefined,pathOf会直接抛
       sidecar: check.sidecar,
       consistent: check.consistent,
       sidecarIssues: check.issues,

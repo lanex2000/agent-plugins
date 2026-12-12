@@ -87,7 +87,10 @@
       "assembly": "已装配(desktop)",
       "injected": [],
       "tools": [
-        "dsh_find"
+        "dsh_find",
+        "inbox_list",
+        "inbox_read",
+        "inbox_send"
       ],
       "components": [
         "approval-gate",
@@ -97,6 +100,7 @@
         "foreground",
         "gate-guard",
         "guard-state",
+        "hash-guard",
         "irreversible-guard",
         "output-guard",
         "period-guard",
@@ -117,7 +121,7 @@
       ],
       "calls": {},
       "skills": [],
-      "tests": 9
+      "tests": 10
     },
     {
       "name": "@local/dsh-google-proxy",
@@ -215,9 +219,9 @@
         },
         {
           "name": "maid-ask",
-          "description": "Use when a decision from the user is needed — use ask_user_question for quick confirmations, or maid_ask for multi-question / resumable disk panels (open then paste questions, answer to record decisions).",
+          "description": "Use when a decision from the user is needed — use ask_user_question for quick confirmations, or maid_ask for multi-question / resumable disk panels and maid_team* team-approval tickets (open then paste questions, answer to record decisions).",
           "bodyLines": 26,
-          "chars": 950,
+          "chars": 1086,
           "source": "maid-agent-team-dsh",
           "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\maid-ask\\SKILL.md",
           "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
@@ -253,7 +257,7 @@
           "name": "maid-review",
           "description": "任务级裁决(对应GitHub PR Review)——审什么、怎么写裁决、可跑判据与T0/直通车局部检查口径",
           "bodyLines": 33,
-          "chars": 1087,
+          "chars": 1152,
           "source": "maid-agent-team-dsh",
           "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\maid-review\\SKILL.md",
           "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
@@ -268,7 +272,7 @@
           "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         }
       ],
-      "tests": 6
+      "tests": 7
     },
     {
       "name": "dsh-plugins-shared-tools",

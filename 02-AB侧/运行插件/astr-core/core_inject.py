@@ -1,20 +1,21 @@
-# core_inject.py —— 注入通道:运营口径(RULES_CORE/COND) + 固定基础场景(BASE_SCENE) + 亲密/余韵段
-# 做什么:往 req.system_prompt 注入运营口径、私聊基础场景、条件段与亲密/余韵段，并清理历史 system 副本
+# core_inject.py —— 注入通道:稳态 system_prompt(RULES_CORE/GROUP + BASE_SCENE) + 轮次易变段(push_turn)
+# 做什么:往 req.system_prompt 仅注入稳定的运营口径与私聊基础场景，轮次易变的亲密/余韵/衔接/条件口径改经 push_turn 追加至 req.prompt 尾部保护 KV Prefix Cache
 # 入口:push_system / class Inject(inject_rules_tail / inject_detail / inject_cond)
-# 判据:python3 -m compileall -q astr-core 通过；群聊绝不注入私域 BASE_SCENE 与亲密段
-# 变更:2026-12-02(Gemini 4 Neon):纯图/表情包保留 BASE_SCENE、办事态牢骚轻过滤、亲密 dom 角色锁注入、静音断联一次性软着陆衔接；2026-12-12:复用 core_const.RULES_GROUP 与 is_private_safe；push_system 从 abshared 下沉本模块
+# 判据:python3 -m compileall -q astr-core 通过；群聊绝不注入私域 BASE_SCENE 与亲密段；system_prompt 前缀稳定
+# 变更:2026-12-02(Gemini 4 Neon):纯图/表情包保留 BASE_SCENE、办事态牢骚轻过滤、亲密 dom 角色锁注入、静音断联一次性软着陆衔接；2026-12-12:易变段下沉至 req.prompt 尾部(push_turn)保护 KV Cache，push_system 注入前剥除已有同标记旧段
 # 踩过:群/私聊判定异常一律 fail-closed(_priv=False)，防止私域设定漏进群聊；purge_marks 必传 never=_NEVER_PURGE
-# 依赖:core_const、core_intimate、abshared(purge_marks)、pluginlog
+# 依赖:core_const、core_intimate、abshared(purge_marks/push_turn)、pluginlog
 # 被谁用:main
 # 不许做:不改 req.contexts 以外的历史、不写库、不发消息、不碰归档
 
 from astrbot.api import star
 from astrbot.api.event import AstrMessageEvent
 
-from .abshared import purge_marks as _purge_ctx
+from .abshared import purge_marks as _purge_ctx, push_turn as _push_turn
 from .core_const import (
     BASE_SCENE,
     COND_TRIGGERS,
+    MARK,
     RULES_COND,
     RULES_COND_GROUP,
     RULES_CORE,
@@ -52,10 +53,34 @@ _ABANDON_BRIDGE_LINE = (
     "【衔接】刚才亲密中途她突然没影了，现在自己回来搭话；"
     "先自然带半句轻埋怨、小不满或调侃接住人，点到即止、别翻细节也不端着，看她意思再决定续上还是歇着"
 )
+_SECTION_STOP_MARKS = (
+    _SYS_MARK_RULES,
+    _SYS_MARK_SCENE,
+    _SYS_MARK_COND,
+    _SYS_MARK_INTIMATE,
+    _ABANDON_BRIDGE_MARK,
+    "【你还记得】",
+    MARK,
+)
+
+
+def _strip_system_mark(cur: str, mark: str) -> str:
+    """剥除 system_prompt 中已有的同标记旧段（至下一个顶层块标记或文末）。"""
+    while mark in cur:
+        i = cur.find(mark)
+        end = len(cur)
+        for m in _SECTION_STOP_MARKS:
+            j = cur.find(m, i + len(mark))
+            if j >= 0:
+                end = min(end, j)
+        head = cur[:i].rstrip()
+        tail = cur[end:].lstrip()
+        cur = (head + "\n\n" + tail) if (head and tail) else (head or tail)
+    return cur
 
 
 def push_system(req, block, cap=0):
-    """把 block 追加到 req.system_prompt 末尾；已在则跳过（幂等）；cap>0 截断。返回追加字符数。"""
+    """把稳态 block 追加到 req.system_prompt 末尾；已在则跳过（幂等）；同标记旧段先剥除防重复拼接。"""
     if not block:
         return 0
     if cap and len(block) > cap:
@@ -64,6 +89,9 @@ def push_system(req, block, cap=0):
     cur = cur if isinstance(cur, str) else ""
     if block in cur:
         return 0
+    mark = next((m for m in _SECTION_STOP_MARKS if block.startswith(m)), "")
+    if mark and mark in cur:
+        cur = _strip_system_mark(cur, mark)
     req.system_prompt = (cur.rstrip() + "\n\n" + block).strip() if cur.strip() else block
     return len(block)
 
@@ -76,7 +104,7 @@ class Inject:
         self.context = context
 
     async def inject_rules_tail(self, event: AstrMessageEvent, req) -> None:
-        """注入私聊/群聊运营口径到 req.system_prompt，并清理历史中的同名 system 副本。"""
+        """注入稳态私聊/群聊运营口径到 req.system_prompt，并清理历史中的同名 system 副本。"""
         try:
             priv = is_private_safe(event, "Inject.inject_rules_tail", exc)
             rules = RULES_CORE if priv else RULES_GROUP
@@ -86,7 +114,7 @@ class Inject:
             info("purge", detail=f"运营口径注入失败：{type(e).__name__}: {e}")
 
     async def inject_detail(self, event: AstrMessageEvent, req) -> None:
-        """仅私聊注入固定基础设定 BASE_SCENE（含纯表情包/图片消息），群聊直接跳过。"""
+        """仅私聊注入稳态基础设定 BASE_SCENE（含纯表情包/图片消息），群聊直接跳过。"""
         try:
             if not BASE_SCENE or not is_private_safe(event, "Inject.inject_detail", exc):
                 return
@@ -96,12 +124,13 @@ class Inject:
             exc("Inject.inject_detail", e)
 
     async def inject_cond(self, event: AstrMessageEvent, req) -> None:
-        """末段(priority=-10)按三态注入亲密/余韵/衔接块，并按触发词与情绪过滤追加条件口径。"""
+        """末段(priority=-10)将轮次易变的亲密/余韵/衔接与条件口径经 push_turn 追加至 req.prompt 尾部。"""
         try:
             ctxs = getattr(req, "contexts", None)
             _purge_ctx(ctxs, (_SYS_MARK_COND,), never=_NEVER_PURGE)
             _purge_ctx(ctxs, (_SYS_MARK_INTIMATE, _ABANDON_BRIDGE_MARK), never=_NEVER_PURGE)
             priv = is_private_safe(event, "Inject.inject_cond", exc)
+            umo = str(getattr(event, "unified_msg_origin", "") or "")
             key = sess_key_of(event) if priv else ""
             int_phase = intimate_phase(key) if priv else "off"
             txt = str(getattr(event, "message_str", "") or "")
@@ -109,20 +138,21 @@ class Inject:
                 body = _SYS_MARK_INTIMATE + "\n" + RULES_CORE_亲密
                 if intimate_role(key) == "dom":
                     body += "\n" + _DOM_LOCK_LINE
-                _push_system(req, body, max(_SYS_CAP_INTIMATE, len(body) + 2))
+                _push_turn(req, body, max(_SYS_CAP_INTIMATE, len(body) + 2), umo=umo)
             elif int_phase == "afterglow":
-                _push_system(
+                _push_turn(
                     req,
                     _SYS_MARK_INTIMATE + "\n" + RULES_CORE_余韵,
                     len(_SYS_MARK_INTIMATE) + len(RULES_CORE_余韵) + 2,
+                    umo=umo,
                 )
             elif priv and consume_abandoned(key):
-                _push_system(req, _ABANDON_BRIDGE_LINE, len(_ABANDON_BRIDGE_LINE) + 2)
+                _push_turn(req, _ABANDON_BRIDGE_LINE, len(_ABANDON_BRIDGE_LINE) + 2, umo=umo)
             triggers = _HARD_OPS_TRIGGERS if int_phase in ("intimate", "afterglow") else COND_TRIGGERS
             if not any(w in txt for w in triggers):
                 return
             if any(w in txt for w in _VENT_EMO_WORDS) and not any(w in txt for w in _EXPLICIT_CMD_WORDS):
                 return
-            _push_system(req, _SYS_MARK_COND + "\n" + (RULES_COND if priv else RULES_COND_GROUP))
+            _push_turn(req, _SYS_MARK_COND + "\n" + (RULES_COND if priv else RULES_COND_GROUP), umo=umo)
         except Exception as e:  # noqa: BLE001
             info("purge", detail=f"条件段注入失败：{type(e).__name__}: {e}")

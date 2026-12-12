@@ -5,14 +5,15 @@
  * 变更:2026-10-28 样式梳理(task-28):补五段头与「可吞:」注释;行为未改
  * 2026-11-28(Gemini 4 Neon): 返回对称dispose清理句柄并在全撤时即时还原systemPrompt.assemble,避免热重载叠层(判据:node --check)
  * 2026-11-29(deepseek): 闭包改读 registry.specs(原读局部 specs,撤登记后再装会错位);释放改原地 splice 保持数组引用
+ * 2026-12-12: 仅在实际还原 assemble 时删 FOLD_FALLBACK_MARK;同 marker 不重复挂 ctx.effect 且按 entry 引用移除;清理无用 HINT_PUSHED/registry.hints
  * ⚠ 踩过:自定义兜底apply漏存会导致回调不执行;旧版releaseFoldFallback只清specs未还原assemble,热重载会叠层
  */
 
 /** 统一幂等标记(宿主对象上的属性名) */
 export const FOLD_FALLBACK_MARK = '__dshFoldFallback';
 
-/** wrapper内部登记表(挂在宿主systemPrompt对象上) */
-const HINT_PUSHED = '__dshFoldFallbackHints';
+/** 按 ctx 维度记录已挂 effect 的 marker 槽位,防同 marker 重复挂 ctx.effect */
+const CTX_EFFECTS = new WeakMap();
 
 function sectionsOf(assembly) {
   return assembly !== null && typeof assembly === 'object' && Array.isArray(assembly.sections)
@@ -36,8 +37,8 @@ function restoreIfEmpty(systemPrompt) {
   if (!live || live.specs.length > 0) return;
   if (systemPrompt.assemble === live.patched) {
     systemPrompt.assemble = live.original;
+    delete systemPrompt[FOLD_FALLBACK_MARK];
   }
-  delete systemPrompt[FOLD_FALLBACK_MARK];
 }
 
 /**
@@ -60,7 +61,7 @@ export function ensureSectionsOnAssemble(ctx, spec = {}) {
   }
 
   let registry = systemPrompt[FOLD_FALLBACK_MARK];
-  if (registry === null || registry === undefined) {
+  if (!registry) {
     const specs = [];
     const original = systemPrompt.assemble;
     const patched = async function (...args) {
@@ -84,7 +85,7 @@ export function ensureSectionsOnAssemble(ctx, spec = {}) {
       }
       return assembly;
     };
-    registry = { specs, original, patched, hints: [] };
+    registry = { specs, original, patched };
     systemPrompt.assemble = patched;
     systemPrompt[FOLD_FALLBACK_MARK] = registry;
   }
@@ -95,21 +96,37 @@ export function ensureSectionsOnAssemble(ctx, spec = {}) {
   if (idx >= 0) registry.specs[idx] = entry;
   else registry.specs.push(entry);
 
-  const dispose = () => releaseFoldFallback(ctx, marker);
+  const dispose = () => releaseFoldFallback(ctx, marker, entry);
   if (typeof ctx.effect === 'function') {
-    ctx.effect(() => () => { dispose(); }, 'dsh-plugins:折叠兜底(' + marker + ')');
+    let slots = CTX_EFFECTS.get(ctx);
+    if (!slots) {
+      slots = new Map();
+      CTX_EFFECTS.set(ctx, slots);
+    }
+    const existing = slots.get(marker);
+    if (existing) {
+      existing.entry = entry;
+    } else {
+      const slot = { entry };
+      slots.set(marker, slot);
+      ctx.effect(() => () => {
+        slots.delete(marker);
+        releaseFoldFallback(ctx, marker, slot.entry);
+      }, 'dsh-plugins:折叠兜底(' + marker + ')');
+    }
   }
   return { installed: true, reason: 'ok', dispose };
 }
 
-/** 撤掉某marker的登记;全部撤空后立即还原systemPrompt.assemble */
-export function releaseFoldFallback(ctx, marker) {
+/** 撤掉某marker的登记(传入 targetEntry 时按引用精确匹配);全部撤空且外层未覆写时还原 systemPrompt.assemble */
+export function releaseFoldFallback(ctx, marker, targetEntry) {
   const systemPrompt = resolveSystemPrompt(ctx);
   const registry = systemPrompt?.[FOLD_FALLBACK_MARK];
   if (!registry) return false;
   const before = registry.specs.length;
-  // 2026-11-29:原地 splice，不换数组引用——闭包与 peek 都拿着同一个 registry.specs
-  const idx = registry.specs.findIndex((s) => s.marker === marker);
+  const idx = targetEntry !== undefined
+    ? registry.specs.indexOf(targetEntry)
+    : registry.specs.findIndex((s) => s.marker === marker);
   if (idx >= 0) registry.specs.splice(idx, 1);
   restoreIfEmpty(systemPrompt);
   return registry.specs.length !== before;
@@ -120,5 +137,3 @@ export function __peekFoldFallback(systemPrompt) {
   const r = systemPrompt?.[FOLD_FALLBACK_MARK];
   return r ? { wrapped: systemPrompt.assemble === r.patched, specCount: r.specs.length, markers: r.specs.map((s) => s.marker) } : null;
 }
-
-export { HINT_PUSHED };

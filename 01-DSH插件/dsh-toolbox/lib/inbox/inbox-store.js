@@ -6,7 +6,7 @@
  * 2026-11-28(Gemini 4 Neon): 修正DATA_DIR跳3层指向仓根_logs/dsh-inbox,并将makeReplyBuffer改为按会话独立缓存(判据:node check.mjs)
  * 2026-11-29(deepseek):裁剪改按字节预算从尾部留完整行，且临时件+rename原子替换
  * 2026-12-12:原子落盘改复用 _shared/core/atomic-fs.mjs
- * 2026-12-12:为 bySession Map 增加 MAX_SESSIONS(128) 上限与最旧会话淘汰策略防内存泄漏
+ * 2026-12-12:为 bySession Map 增加 MAX_SESSIONS(128) 上限与最旧会话淘汰策略防内存泄漏;appendJsonl 整体 try/catch 防写盘异常崩主流程
  * ⚠ 踩过:盘是唯一跨重启事实;原版全局共享50条回复环会导致高频会话挤掉低频会话回执;bySession 必须设上限防长期运行泄漏
  */
 import { createHash } from 'node:crypto';
@@ -47,16 +47,22 @@ function tailWithinBudget(text, budget) {
 }
 
 export function appendJsonl(file, row) {
-  if (!existsSync(dirname(file))) mkdirSync(dirname(file), { recursive: true });
   try {
-    if (existsSync(file) && statSync(file).size > MAX_BYTES) {
-      const keep = tailWithinBudget(readFileSync(file, 'utf8'), KEEP_BYTES);
-      atomicWriteText(file, keep.join('\n') + '\n');
+    if (!existsSync(dirname(file))) mkdirSync(dirname(file), { recursive: true });
+    try {
+      if (existsSync(file) && statSync(file).size > MAX_BYTES) {
+        const keep = tailWithinBudget(readFileSync(file, 'utf8'), KEEP_BYTES);
+        atomicWriteText(file, keep.join('\n') + '\n');
+      }
+    } catch {
+      // 可吞:裁剪失败不该挡住写入
     }
+    appendFileSync(file, JSON.stringify(row) + '\n', 'utf8');
+    return true;
   } catch {
-    // 可吞:裁剪失败不该挡住写入
+    // 可吞:写盘异常不阻断入站投递与回执缓存
+    return false;
   }
-  appendFileSync(file, JSON.stringify(row) + '\n', 'utf8');
 }
 
 /** 读JSONL:坏行计数上报,不静默吞(返回{rows,bad}) */

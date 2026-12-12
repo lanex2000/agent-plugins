@@ -9,10 +9,11 @@
  *      2026-12-03(Gemini 4 Neon):approval默认补Y/N/D快捷选项并支持Y/N/D及中英文快捷确认映射(判据:scripts/ask-selftest.mjs)
  *      2026-12-07(Gemini 4 Neon):dedupeKey加锁防竞态,EEXIST重读磁盘胜出态,严校入参,prune仅删项重写索引并清孤立侧车
  *      2026-12-12 改用 _shared/core/atomic-fs.mjs 的 atomicWriteJson/atomicWriteText；prune 同步按 7 天/500 行截断 _events.jsonl
+ *      2026-12-12(小Neon DSH-C): 落盘 sessionId 与非零 openedTurnSeq(缺省 fail-closed)；answer/skip/close 统一校验同会话且 turnSeq > openedTurnSeq；dedupeKey trim 且跳过已全答并刷新 openedTurnSeq；_index.json 损坏隔离重建；writeLocked 失败清侧车；nextSeq 逆序扫末条合法事件
  * ⚠ 踩过:宿主ask_user_question的答案只活在一次调用的返回值里,调用被掐就全丢;本件一律落盘
  *      事件流只追加不回改,seq进程内自增,启动时从文件尾恢复,读端只认更大seq
  */
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes, createHash } from 'node:crypto';
 import { DATA_ROOT } from '../core/paths.js';
@@ -63,6 +64,29 @@ function writeLocked(state) {
   });
 }
 
+function rebuildCorruptIndex() {
+  const dir = DIR();
+  try {
+    renameSync(IDX(), join(dir, '_index.corrupt-' + Date.now() + '.json'));
+  } catch { /* 可吞:隔离失败仍继续重建 */ }
+  const rebuilt = [];
+  try {
+    for (const f of readdirSync(dir)) {
+      if (!/^ask-[A-Za-z0-9_-]+\.json$/.test(f)) continue;
+      try {
+        const st = JSON.parse(readFileSync(join(dir, f), 'utf8'));
+        if (st && typeof st.id === 'string' && st.id) {
+          rebuilt.push({ id: st.id, createdAt: st.createdAt || '', dedupeKey: String(st.dedupeKey || '').trim() });
+        }
+      } catch { /* 跳过损坏的单个面板文件 */ }
+    }
+  } catch { /* 目录不可读则按空索引重建 */ }
+  rebuilt.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+  mkdirSync(dir, { recursive: true });
+  atomicWriteJson(IDX(), rebuilt, 1);
+  return rebuilt;
+}
+
 function readIndex() {
   let raw;
   try { raw = readFileSync(IDX(), 'utf8'); } catch (e) {
@@ -73,19 +97,27 @@ function readIndex() {
     const idx = JSON.parse(raw);
     if (!Array.isArray(idx)) throw new Error('不是数组');
     return idx;
-  } catch (e) { throw new Error('ask 索引损坏，未清理：' + e.message); }
+  } catch {
+    return rebuildCorruptIndex();
+  }
 }
 
-/** 事件流:只追加,seq进程内自增;重启后从文件尾恢复,不用扫全表 */
+/** 事件流:只追加,seq进程内自增;重启后逆序扫描末条合法事件恢复 */
 let _seq = null;
 function nextSeq() {
   if (_seq === null) {
     let last = 0;
     try {
-      const lines = readFileSync(EVT(), 'utf8').trim().split('\n');
-      const tail = JSON.parse(lines[lines.length - 1]);
-      last = Number(tail.seq) || 0;
-    } catch { last = 0; } // 可吞:文件不存在或尾行半截时从0起,事件只用于唤醒不是账本
+      const lines = readFileSync(EVT(), 'utf8').split('\n');
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        const line = lines[i].trim();
+        if (!line) continue;
+        try {
+          const n = Number(JSON.parse(line)?.seq);
+          if (Number.isFinite(n) && n > 0) { last = n; break; }
+        } catch { /* 跳过半截或损坏行继续向前扫 */ }
+      }
+    } catch { last = 0; }
     _seq = last;
   }
   _seq += 1;
@@ -207,6 +239,29 @@ function normItem(q, i) {
   };
 }
 
+function isFullyAnswered(state) {
+  return Array.isArray(state?.items) && state.items.length > 0
+    && state.items.every((q) => state.answers?.[q.id] && !state.answers[q.id].skipped);
+}
+
+/** 统一校验同会话与严格跨轮(turnSeq > openedTurnSeq),缺省 fail-closed */
+function assertTurnAndSession(state, opts, action) {
+  if (state.sessionId != null) {
+    const reqSid = opts && opts.sessionId != null ? String(opts.sessionId).trim() : '';
+    if (!reqSid || reqSid !== state.sessionId) {
+      noteReject(state.id, 'session-mismatch-' + action);
+      throw new Error('跨会话禁止' + action + '面板:' + state.id);
+    }
+  }
+  if (state.openedTurnSeq != null) {
+    const reqSeq = opts && opts.turnSeq != null ? Number(opts.turnSeq) : NaN;
+    if (!Number.isFinite(reqSeq) || reqSeq <= 0 || reqSeq <= Number(state.openedTurnSeq)) {
+      noteReject(state.id, 'same-turn-' + action);
+      throw new Error('同轮或未推进轮次禁止' + action + '刚开的面板:请先停步等大人回复后再操作:' + state.id);
+    }
+  }
+}
+
 export function openAsk(questions, meta = {}) {
   if (!Array.isArray(questions) || !questions.length) throw new Error('questions必须是非空数组');
   prune();
@@ -214,17 +269,29 @@ export function openAsk(questions, meta = {}) {
   const ids = items.map((x) => x.id);
   if (new Set(ids).size !== ids.length) throw new Error('题目id重复:' + ids.join(','));
 
-  const dedupeKey = String(meta.dedupeKey || '');
+  const dedupeKey = String(meta.dedupeKey || '').trim();
+  const sessionId = meta.sessionId != null && String(meta.sessionId).trim() ? String(meta.sessionId).trim() : null;
+  const hasTurnCtx = sessionId !== null || meta.turnSeq !== undefined;
+  const rawSeq = Number(meta.turnSeq);
+  const openedTurnSeq = hasTurnCtx
+    ? (Number.isFinite(rawSeq) && rawSeq > 0 ? Math.trunc(rawSeq) : Number.MAX_SAFE_INTEGER)
+    : null;
+
   const createOrReuse = () => {
     if (dedupeKey) {
       const idx = readIndex();
       for (let i = idx.length - 1; i >= 0; i -= 1) {
-        if (idx[i].dedupeKey !== dedupeKey) continue;
+        if (String(idx[i].dedupeKey || '').trim() !== dedupeKey) continue;
         const reused = withLock(panelKey(idx[i].id), () => {
           let old = null;
           try { old = read(idx[i].id); } catch { return null; }
-          if (!old || old.closed) return null;
+          if (!old || old.closed || isFullyAnswered(old)) return null;
+          if (sessionId !== null && old.sessionId && old.sessionId !== sessionId) return null;
           old.triggerCount = Number(old.triggerCount || 1) + 1;
+          if (hasTurnCtx) {
+            old.openedTurnSeq = openedTurnSeq;
+            if (!old.sessionId && sessionId) old.sessionId = sessionId;
+          }
           writeLocked(old);
           emit('dedupe', old);
           return old;
@@ -240,7 +307,8 @@ export function openAsk(questions, meta = {}) {
       expiresAt: new Date(now.getTime() + KEEP_MS).toISOString(),
       author: meta.author || { kind: 'maid', name: '女仆长' },
       dedupeKey,
-      openedTurnSeq: meta.turnSeq != null ? Number(meta.turnSeq) : null,
+      sessionId,
+      openedTurnSeq,
       triggerCount: 1,
       rev: 0,
       closed: false,
@@ -306,10 +374,7 @@ export function answerAsk(id, answers, by = { kind: 'user', name: '大人' }, op
   return withLock(panelKey(id), () => {
     const state = read(id);
     if (state.closed) throw new Error('面板已收口关闭,禁止继续写入:' + id);
-    if (opts && opts.turnSeq != null && state.openedTurnSeq != null && Number(opts.turnSeq) === Number(state.openedTurnSeq)) {
-      noteReject(id, 'same-turn-self-answer');
-      throw new Error('同轮禁止自答刚开的面板:请先停步等大人回复后再回填答案:' + id);
-    }
+    assertTurnAndSession(state, opts, '自答');
     if (!answers || typeof answers !== 'object' || Array.isArray(answers)) throw new Error('answers必须是对象');
 
     const next = {};
@@ -335,16 +400,22 @@ export function answerAsk(id, answers, by = { kind: 'user', name: '大人' }, op
       throw e;
     }
 
-    writeLocked(state);
+    try {
+      writeLocked(state);
+    } catch (e) {
+      try { unlinkSync(ansFile); } catch { /* 可吞:清理失败不影响原始错误抛出 */ }
+      throw e;
+    }
     emit('answer', state, Object.keys(next));
     return state;
   });
 }
 
-export function skipAsk(id, itemIds = [], by = { kind: 'user', name: '大人' }) {
+export function skipAsk(id, itemIds = [], by = { kind: 'user', name: '大人' }, opts = {}) {
   return withLock(panelKey(id), () => {
     const state = read(id);
     if (state.closed) throw new Error('面板已收口关闭:' + id);
+    assertTurnAndSession(state, opts, '跳过');
     const ids = itemIds.length ? itemIds : state.items.filter((x) => x.optional).map((x) => x.id);
     if (!ids.length) throw new Error('面板里没有可跳过的题:' + id);
     for (const k of ids) {
@@ -392,9 +463,10 @@ export function statusAsk(id) {
   });
 }
 
-export function closeAsk(id) {
+export function closeAsk(id, opts = {}) {
   return withLock(panelKey(id), () => {
     const state = read(id);
+    assertTurnAndSession(state, opts, '收口');
     state.closed = true;
     state.rev = Number(state.rev || 0) + 1;
     writeLocked(state);

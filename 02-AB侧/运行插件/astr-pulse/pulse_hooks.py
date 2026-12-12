@@ -12,6 +12,7 @@
 
 import hashlib
 import json
+import os
 import re
 
 from astrbot.api.event import AstrMessageEvent
@@ -37,6 +38,7 @@ from .pulse_exports import publish_mood
 from .pluginlog import exc
 from .pulse_alert import note
 from .pulse_watch import refresh_and_hint as _refresh_offline_hint
+from .pulse_arbiter import _umo_is_group
 from .pulse_compose import proactive_recall_note as _proactive_recall_note
 
 
@@ -51,6 +53,29 @@ _SELF_SHAPE_DEFAULT = "句子短，一到两句"
 _LEAD_BRACKET_RE = re.compile(r"^(?:\s*(?:[（(][^（）()\n]{1,60}[）)]|\[[^\[\]\n]{1,60}\]))+")
 _LEAD_PUNCT_RE = re.compile(r"^[\s，。！？、；：…—～·\"'‘’“”《》〈〉【】〔〕「」『』()（）\[\].,!?;:\-~]+")
 _ACT_POS_CN = {"lead": "句首", "mid": "句中", "tail": "句末"}
+
+
+def is_master_sender(event) -> bool:
+    """仅显式配置 AB_MASTER_ID 时校验发送者；未配置保持单主人零配置畅通。"""
+    master = (os.environ.get("AB_MASTER_ID") or "").strip()
+    if not master:
+        return True
+    sid = str(getattr(event, "get_sender_id", lambda: "")() or "").strip()
+    return sid == master
+
+
+def is_master_private(event) -> bool:
+    """统一私聊判定：is_private_chat() 且排除 temp/group 会话，按需校验 AB_MASTER_ID。"""
+    try:
+        if not event.is_private_chat():
+            return False
+    except Exception as e:  # noqa: BLE001
+        exc("is_private_chat", e)
+        return False
+    umo = getattr(event, "unified_msg_origin", None) or getattr(event, "session", None)
+    if _umo_is_group(umo):
+        return False
+    return is_master_sender(event)
 
 
 def _lead_char(text: str) -> str:
@@ -102,11 +127,7 @@ def _rhythm_nudges(recent_hist, *, intimate=False):
 async def check_state(self, event: AstrMessageEvent, mode: str = "feel"):
     """查自己此刻的状态。参数 mode：feel（默认）只答感受，full 给完整状态条；返回一段文本。"""
     try:
-        try:
-            _priv = bool(event.is_private_chat())
-        except Exception:  # noqa: BLE001
-            _priv = False
-        if not _priv:
+        if not is_master_private(event):
             return "状态查询只在私聊里用。"
 
         def _read_state():
@@ -140,11 +161,12 @@ async def check_state(self, event: AstrMessageEvent, mode: str = "feel"):
             quiet_h = max(0.0, (_now() - at).total_seconds() / 3600.0)
 
         last_send = _parse(st.get("last_proactive_at") or "")
-        if not last_send:
+        _sent_gap = max(0.0, (_now() - last_send).total_seconds()) if last_send else None
+        if _sent_gap is None:
             sent_ago = "还没主动发过"
-        elif (_now() - last_send).total_seconds() < 3600:
+        elif _sent_gap < 3600:
             sent_ago = "不久前"
-        elif (_now() - last_send).total_seconds() < 6 * 3600:
+        elif _sent_gap < 6 * 3600:
             sent_ago = "有一阵了"
         else:
             sent_ago = "很久了"
@@ -183,10 +205,7 @@ async def inject_mood(self, event: AstrMessageEvent, req) -> None:
     _usr_p = str(getattr(req, "prompt", "") or "")
     if "【此刻】" in _sys_p or "【此刻】" in _usr_p or "【本轮节奏避让】" in _usr_p:
         return
-    try:
-        if not event.is_private_chat():
-            return
-    except Exception:  # noqa: BLE001
+    if not is_master_private(event):
         return
     try:
         st = await self._run_db(self._load)
@@ -297,11 +316,7 @@ async def scene_shape_on_reply(self, event: AstrMessageEvent, response) -> None:
     text = getattr(response, "completion_text", None)
     if not isinstance(text, str) or len(text.strip()) < 4:
         return
-    try:
-        _priv = bool(event.is_private_chat())
-    except Exception:  # noqa: BLE001
-        _priv = False
-    if not _priv:
+    if not is_master_private(event):
         return
     _umo_r = str(getattr(event, "unified_msg_origin", "") or "")
     _ph_r = intimate_phase(_umo_r)

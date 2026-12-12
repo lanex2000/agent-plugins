@@ -8,6 +8,7 @@ import asyncio
 import io
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -72,6 +73,15 @@ SOLILOQUY_PROMPT = (
 BOOT_NOTICE_PROMPT = (
     "你刚把自己重启好了，主动跟大人说一句话：一到两句、8–20 字，用你自己的口气，"
     "别解释技术细节，别问她在不在。只输出这句话本身。"
+)
+
+_EXC_PATTERNS = {
+    "霉": r"(?<!倒)霉",
+    "漏": r"(?<!遗)漏(?!掉|看)",
+    "坏了": r"(?<![累乐忙饿急气笑])坏了",
+}
+_EXCEPTION_RE = re.compile(
+    "|".join(_EXC_PATTERNS.get(w, re.escape(w)) for w in EXCEPTION_WORDS)
 )
 
 
@@ -401,9 +411,9 @@ class ComposeMixin:
         sim = self._max_similarity(text, hist10)
         if sim > 0.55:
             issues.append(f"与近期已发过于相似(sim={sim:.2f})，换个由头重写")
-        exc_hit = next((w for w in EXCEPTION_WORDS if w in text), "")
-        if exc_hit:
-            issues.append(f"不要编异常事件「{exc_hit}」")
+        exc_m = _EXCEPTION_RE.search(text)
+        if exc_m:
+            issues.append(f"不要编异常事件「{exc_m.group(0)}」")
         hits = prior_markers_in(text)
         if hits:
             if corpus_cache is None:

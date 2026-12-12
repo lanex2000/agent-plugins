@@ -4,7 +4,7 @@
 #   /is_private_safe/DEFAULTS/STALE/SECRETS/_TERMS_SORTED/_PATH_RE/OG_MAX_LEN/_FULL/_CJK_RE/RULES/RULE_GUARDS/CMD_FIELDS
 #   /ARCHIVE_DIR/ARCHIVE_DB/_ARCH_DDL/_INJ_TOTAL_BUDGET/_INJ_CAPS
 # 判据:compileall 通过且独立导入零副作用
-# 变更:2026-12-02(Gemini 4 Neon):三路圆桌共识优化——收窄 COND_TRIGGERS、碎片短回与破节拍器、重分亲密触发/退出词、亲密防抢戏与余韵收口；2026-12-03(Gemini 4 Neon):_FULL 移除 "." 配合出站句号闸；2026-12-12:并入 core_group 常量与公共 is_private_safe
+# 变更:2026-12-02(Gemini 4 Neon):三路圆桌共识优化——收窄 COND_TRIGGERS、碎片短回与破节拍器、重分亲密触发/退出词、亲密防抢戏与余韵收口；2026-12-03(Gemini 4 Neon):_FULL 移除 "." 配合出站句号闸；2026-12-12:并入 core_group 常量与公共 is_private_safe；共用 _DB_TABLES 补 preferences、扩 sk-/本机路径与 rm 变体、清死配置 tick
 # 踩过:超长块跑正则会引发回溯卡顿，统一由 _MAX_LEN/_SCAN_MAX/OG_MAX_LEN 兜底
 # 依赖:仅标准库 os/re；不 import 本包任何模块(含 pluginlog)
 # 被谁用:core_hygiene / core_inject / core_merge / core_guard / core_archive / core_toolguard / core_intimate
@@ -64,9 +64,17 @@ def _is_think_blob(text) -> bool:
 
 
 def is_private_safe(event, where: str = "", on_err=None) -> bool:
-    """群/私聊判定失败一律按群聊处理(fail-closed)，防止私域口径漏进群聊。"""
+    """群/私聊判定失败一律按群聊处理(fail-closed)，并排除 temp 群临时会话，防止私域口径漏进群聊。"""
     try:
-        return bool(event.is_private_chat())
+        if not bool(event.is_private_chat()):
+            return False
+        umo = str(getattr(event, "unified_msg_origin", "") or "").lower()
+        if "temp" in umo:
+            return False
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        if isinstance(raw, dict) and str(raw.get("sub_type") or "").lower() == "group":
+            return False
+        return True
     except Exception as e:  # noqa: BLE001
         if callable(on_err):
             on_err(where, e)
@@ -199,13 +207,12 @@ AB_DB_PATH = _DB_PATH
 AB_LOG_ROOT = os.path.join(_DATA_DIR, "logs")
 _SWEEP_SECONDS = 1200
 
-# ── 连发合并默认配置（9 键 schema）────────────────────────────────────
+# ── 连发合并默认配置（8 键 schema）────────────────────────────────────
 DEFAULTS = {
     "enabled": True,
     "win_min": 5.0,
     "win_max": 15.0,
     "quiet": 1.5,
-    "tick": 0.3,
     "max_merge": 10,
     "only_private": False,
     "skip_at": False,
@@ -215,9 +222,9 @@ STALE = 300.0
 
 # ── 输出规范器与保密扫描 ──────────────────────────────────────────────
 SECRETS = [
-    ("sk-密钥", re.compile(r"sk-[A-Za-z0-9]{16,}")),
+    ("sk-密钥", re.compile(r"sk-[A-Za-z0-9_-]{16,}")),
     ("本机路径", re.compile(
-        r"(?i)(?:C:\\Users\\LANE|C:\\ProgramData\\NapCatQQ|D:\\AstrBot|E:\\Dev|E:\\移动端软件工作区)[^\s，。；：]*")),
+        r"(?i)(?:C:[\\/]Users[\\/]LANE|C:[\\/]ProgramData[\\/]NapCatQQ|D:[\\/]AstrBot|E:[\\/]Dev|E:[\\/]移动端软件工作区)[^\s，。；：]*")),
     ("进程号", re.compile(r"(?i)\bpid[\s=:：]*\d{2,7}")),
     ("端口号", re.compile(r"(?<!\d)(?<![¥￥$])6185(?!\d)(?!\s*(?:元|块|万|千|百|个|条|次|人|字|年|月|日|天|小时|分钟|秒|kg|g|ml|km|m|cm|%))")),
     ("内部件名", re.compile(r"(?i)(data_v4|ab-service|gui-sock-\d+|\.dsh\\sessions|NapCatQQ|onebot11_\d+)")),
@@ -253,9 +260,12 @@ CP = "Copy" + "-Item"
 DL = "d" + "el"
 RMX = "r" + "m"
 UL = "un" + "link"
+_DB_TABLES = ("conversations", "preferences", "platform_message_history")
+_DB_TABLE_PAT = "|".join(_DB_TABLES)
+_DB_TARGET_PAT = "|".join((DBC, *_DB_TABLES, "sel_conv_id"))
 SQLW = (
     r"\b(delete\s+from|drop\s+table|truncate\s+table|insert\s+into|replace\s+into|alter\s+table|"
-    r"update\s+(conversations|preferences|platform_message_history)\s+set)\b"
+    r"update\s+(" + _DB_TABLE_PAT + r")\s+set)\b"
 )
 CC = "Clear" + "-Content"
 RD = "rm" + "dir"
@@ -271,7 +281,7 @@ RULES = [
     ("R1-杀关终端", re.compile(r"(" + ST + r"[^\n]{0,200}?" + WZ + r"|" + TK + r"[^\n]{0,200}?" + WZ + r"|" + CM + r")", re.I)),
     ("R2-递归强删", re.compile(
         r"(?im)" + _CMD_POS + r"(?:&?\s*)(?:"
-        + RM + r"[^\n]{0,200}?-Recurse[^\n]{0,200}?-Force|" + RD + r"\s+/s|del\s+/[fq]\s|rm\s+-rf)", re.I)),
+        + RM + r"[^\n]{0,200}?-Recurse[^\n]{0,200}?-Force|" + RD + r"\s+/s|del\s+/[fq]\s|rm\s+-(?:rf|fr|r\s+-f|f\s+-r)\b)", re.I)),
     ("R3-擅自开会话", re.compile(
         r"(?=[^\n]*/new)(" + WZ + r"[^\n]{0,200}?" + SD + r"|" + SD + r"[^\n]{0,200}?--no-paste)", re.I)),
     ("R5-删件未放行", re.compile(
@@ -279,20 +289,20 @@ RULES = [
     ("R4-动TUI工具目录", re.compile(r"(" + DT + r"[^\n]{0,200}?(Set-Content|New-Item|Out-File|Copy-Item|Move-Item|" + RM + r"))", re.I)),
     ("R6-动AB记忆库", re.compile(
         r"(?s)("
-        r"(" + DBC + r"|conversations|platform_message_history|sel_conv_id)[\s\S]{0,300}?" + SQLW +
-        r"|" + SQLW + r"[\s\S]{0,300}?(" + DBC + r"|conversations|platform_message_history|sel_conv_id)"
-        r"|\bupdate\s+(?:conversations|preferences|platform_message_history)\s+set\b"
+        r"(" + _DB_TARGET_PAT + r")[\s\S]{0,300}?" + SQLW +
+        r"|" + SQLW + r"[\s\S]{0,300}?(" + _DB_TARGET_PAT + r")"
+        r"|\bupdate\s+(?:" + _DB_TABLE_PAT + r")\s+set\b"
         r"|\b(" + RM + r"|" + MV + r"|" + CP + r"|" + DL + r"|" + RMX + r"|" + UL + r")\b[^\n]{0,200}?" + DBC +
         r")", re.I)),
 ]
 _SCAN_MAX = 200_000
 RULE_GUARDS = {
     "R1-杀关终端": ("wezterm", "closemainwindow", "stop-process", "taskkill"),
-    "R2-递归强删": ("-recurse", "rm -rf", "/s", "del /"),
+    "R2-递归强删": ("-recurse", "rm -rf", "rm -fr", "rm -r -f", "rm -f -r", "/s", "del /"),
     "R3-擅自开会话": ("/new",),
     "R5-删件未放行": ("remove-item", "clear-content", "rmdir"),
     "R4-动TUI工具目录": ("dsh-tui-tools",),
-    "R6-动AB记忆库": ("data_v4", "conversations", "platform_message_history", "sel_conv_id"),
+    "R6-动AB记忆库": (DBC, *_DB_TABLES, "sel_conv_id"),
 }
 CMD_FIELDS = ("command", "cmd", "script", "code", "shell", "cmdline", "commandline", "args")
 CMD_TOOL_HINT = re.compile(r"(pwsh|powershell|bash|shell|exec|terminal|python|run)", re.I)

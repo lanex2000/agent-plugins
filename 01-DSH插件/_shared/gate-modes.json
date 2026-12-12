@@ -17,6 +17,7 @@
     "read-cache": "block",
     "gate-guard": "block",
     "period-guard": "block",
+    "hash-guard": "block",
     "approval-gate": "warn"
   },
   "maid-agent-team": {

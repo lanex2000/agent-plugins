@@ -31,6 +31,9 @@ def targets():
 
 
 def main():
+    if len(sys.argv) < 2 or not sys.argv[1].strip():
+        print("用法：py -3 scripts/ab-snapshot-db.py <暂存目录>", file=sys.stderr)
+        return 2
     stage = sys.argv[1]
     bad = 0
     for src in targets():
@@ -40,10 +43,18 @@ def main():
         s = d = None
         try:
             uri = Path(os.path.abspath(src)).as_uri() + "?mode=ro"
-            s = sqlite3.connect(uri, uri=True)
-            d = sqlite3.connect(dst)
-            with d:
-                s.backup(d)
+            d = sqlite3.connect(dst, timeout=5.0)
+            try:
+                s = sqlite3.connect(uri, uri=True, timeout=5.0)
+                with d:
+                    s.backup(d, pages=100, sleep=0.05)
+            except sqlite3.OperationalError:
+                if s is not None:
+                    s.close()
+                    s = None
+                s = sqlite3.connect(src, timeout=5.0)
+                with d:
+                    s.backup(d, pages=100, sleep=0.05)
             n = d.execute("select count(*) from sqlite_master").fetchone()[0]
             print("DB %s objects=%d" % (rel, n))
         except Exception as e:

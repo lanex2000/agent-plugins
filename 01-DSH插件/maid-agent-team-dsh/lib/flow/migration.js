@@ -1,18 +1,19 @@
 /**
  * 做什么:G1 flow↔board迁移开关与状态映射(窗口期只许一侧写)。
- * 入口:FLOW_BOARD_MAP/getMode/setMode/assertFlowWritable/state
+ * 入口:FLOW_BOARD_MAP/MARKER/getMode/setMode/assertFlowWritable/state
  * 判据:mode=board-only时flow写入口抛错；check-flow-window对mtime与映射做红绿判定。
- * 变更:2026-11-02 T76补头；2026-11-04 头块补「⚠ 踩过」；2026-11-06 删未用的mapFlowStatus/mapBoardStatus/BOARD_TO_FLOW
+ * 变更:2026-11-02 T76补头；2026-11-06 删未用映射；2026-12-12 MARKER 改为动态解析 MAID_FLOW_DIR 并改用 atomicWriteJson
  * ⚠ 踩过:getMode先读env FLOW_MIGRATION再读migration.json，落盘改了mode仍被env盖住 ⇒ 排查先看env
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
-
-const FLOW_DIR = process.env.MAID_FLOW_DIR || join(homedir(), '.dsh', 'flow');
+import { join } from 'node:path';
+import { atomicWriteJson } from '../../../_shared/core/atomic-fs.mjs';
 
 export const MODES = ['off', 'board-only', 'flow-only'];
-export const MARKER = join(FLOW_DIR, 'migration.json');
+export function MARKER() {
+  return join(process.env.MAID_FLOW_DIR || join(homedir(), '.dsh', 'flow'), 'migration.json');
+}
 
 /** flow状态 → board状态；check-flow-window用它判映射一致 */
 export const FLOW_BOARD_MAP = Object.freeze({
@@ -26,9 +27,8 @@ export function getMode() {
   const env = String(process.env.FLOW_MIGRATION || '').trim().toLowerCase();
   if (MODES.includes(env)) return env;
   let raw;
-  // 2026-11-27:只有「标记不存在」算off;读坏或读不到必须炸——
-  //   off会放行flow写,损坏件被当成off等于迁移窗口悄悄失效
-  try { raw = readFileSync(MARKER, 'utf8'); } catch (e) {
+  // 只有「标记不存在」算off;读坏或读不到必须炸,防止迁移窗口悄悄失效
+  try { raw = readFileSync(MARKER(), 'utf8'); } catch (e) {
     if (e && e.code === 'ENOENT') return 'off';
     throw e;
   }
@@ -41,16 +41,14 @@ export function getMode() {
 export function setMode(mode, by = 'maid-flow') {
   const m = String(mode || '').trim().toLowerCase();
   if (!MODES.includes(m)) throw new Error('mode 只能是 ' + MODES.join(' / '));
-  mkdirSync(dirname(MARKER), { recursive: true });
-  const rec = { mode: m, at: new Date().toISOString(), by };
-  writeFileSync(MARKER, JSON.stringify(rec, null, 2) + '\n', 'utf8');
-  return rec;
+  return atomicWriteJson(MARKER(), { mode: m, at: new Date().toISOString(), by }, 2);
 }
 
 export function state() {
   const mode = getMode();
+  const markerPath = MARKER();
   let marker = null;
-  try { marker = existsSync(MARKER) ? JSON.parse(readFileSync(MARKER, 'utf8')) : null; } catch { /* 坏件按无标记处理 */ }
+  try { marker = existsSync(markerPath) ? JSON.parse(readFileSync(markerPath, 'utf8')) : null; } catch { /* 坏件按无标记处理 */ }
   return { mode, marker, flowWritable: mode !== 'board-only', boardWritable: mode !== 'flow-only', map: FLOW_BOARD_MAP };
 }
 
@@ -62,4 +60,3 @@ export function assertFlowWritable(op = 'write') {
     throw e;
   }
 }
-

@@ -5,6 +5,7 @@
  * 判据:node --check；rm/mkdir/fs.write判write，ls/echo "rm" 判read，脚本执行(含script_path)判suspect；红＝node --check失败或导出契约不符
  * 变更:2026-11-02 T76补头
  * 2026-11-28(Gemini 4 Neon): 补齐bash/pwsh_local/terminal_send与ops_*写盘工具识别(判据:node --check)
+ * 2026-12-12(小Neon DSH-C): 工具名按[:/.]取末段；补maid_git(commit)、git.exe(/i)、node --eval/--print、heredoc与独立fs/promises写规则
  * 边界:不做IO、不改状态；规则只判文本
  * ⚠ 踩过:(暂无)
  */
@@ -12,19 +13,21 @@
 const SHELL = [
   ['redirect', /(?<![=\-])>{1,2}\s*[^\s&|>]/],
   ['amp-redirect', /&>>?\s*\S/],
+  ['heredoc', /(?<!<)<<(?!<)-?\s*(?:''|""|[A-Za-z_]\w*)/],
   // 2026-12-02(Gemini 4 Neon):verb补/i与PowerShell写盘别名ri/ni/sc,补[IO.File]::Write*
   ['verb', /(?:^|[;&|\r\n])\s*(?:[A-Za-z_]\w*=\S+\s+)*(?:sudo\s+)?(rm|del|erase|rmdir|rd|mv|move|cp|copy|xcopy|robocopy|mkdir|touch|tee|truncate|ln|chmod|chown|attrib|icacls|unzip|ri|ni|sc(?:\.exe)?(?!\s+(?:query|queryex|qc|qdescription|qsidtype|qfailure|qtriggerinfo|enumdepend|getdisplayname|getkeyname)\b))\b/i],
   ['tar-extract', /\btar\b[^\n]*\s-x/],
   ['sed-inplace', /\bsed\b[^\n]*\s-i\b/],
   ['ps-write', /\b(Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Move-Item|Copy-Item|Rename-Item|Set-ItemProperty|Clear-Content|Expand-Archive)\b/i],
   ['dotnet-io-write', /\[(?:System\.)?IO\.File\]::(?:Write\w*|Append\w*|Delete|Move|Copy|Create)\b/i],
-  // 2026-11-30(修):跳过-C/-c/--git-dir这类全局选项;tag -l与stash list是只读,不算写
-  ['git-write', /\bgit\b(?:\s+(?:-[Cc]\s+\S+|--git-dir=\S+|--work-tree=\S+|--no-pager|--paginate|--bare))*\s+(?:add|commit|rm|mv|restore|reset|clean|apply|merge|rebase|cherry-pick|revert|push|pull|fetch|clone|init|switch|checkout|gc|prune|stash(?!\s+(?:list|show)\b)|tag(?!\s+(?:-l|--list)\b))\b/],
+  // 2026-11-30(修):跳过-C/-c/--git-dir这类全局选项;tag -l与stash list是只读,不算写;2026-12-12补git.exe与/i
+  ['git-write', /\bgit(?:\.exe)?\b(?:\s+(?:-[Cc]\s+\S+|--git-dir=\S+|--work-tree=\S+|--no-pager|--paginate|--bare))*\s+(?:add|commit|rm|mv|restore|reset|clean|apply|merge|rebase|cherry-pick|revert|push|pull|fetch|clone|init|switch|checkout|gc|prune|stash(?!\s+(?:list|show)\b)|tag(?!\s+(?:-l|--list)\b))\b/i],
   ['dd-write', /\bdd\s+if=/],
 ];
 const CODE = [
-  ['fs-write', /\b(writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|mkdirSync|rmSync|unlinkSync|renameSync|copyFileSync|cpSync|rmdirSync)\b/],
-  ['fs-promise-write', /\bfs\.promises\.(writeFile|appendFile|mkdir|rm|unlink|rename|copyFile|cp)\s*\(/],
+  ['fs-write', /\b(writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|mkdirSync|rmSync|unlinkSync|renameSync|copyFileSync|cpSync|rmdirSync|truncateSync|chmodSync|chownSync)\b/],
+  ['fs-promise-write', /\b(?:fs\.promises|fsp)\.(writeFile|appendFile|mkdir|rm|rmdir|unlink|rename|copyFile|cp|truncate|chmod|chown|open)\s*\(/],
+  ['fs-promises-fn', /['"](?:node:)?fs\/promises['"][\s\S]{0,2000}?\b(?:writeFile|appendFile|mkdir|rm|rmdir|unlink|rename|copyFile|cp|truncate|chmod|chown|open)\b/],
   ['open-write', /\bopenSync\s*\([^)]*['"][wa]/],
   ['python-write', /\b(open\s*\([^)]*['"][wax]|write_text|write_bytes|json\.dump|pickle\.dump|shutil\.(copy|move|rmtree)|os\.(remove|unlink|rename|mkdir|makedirs|rmdir))\b/],
   ['db-write', /\b(INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|CREATE\s+TABLE|DROP\s+TABLE|ALTER\s+TABLE)\b/i],
@@ -44,7 +47,7 @@ const WRAPPER_SPECS = [
   { code: false, re: /\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*?-(?:Command|c)\s+("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')/gi },
   { code: false, re: /\bcmd(?:\.exe)?(?:\s+\/[a-zA-Z])*\s+\/c\s+("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')/gi },
   { code: true, re: /\b(?:python3?|py)(?:\.exe)?(?:\s+(?:-[A-Za-z0-9]+(?:\s+[^\s"'-]\S*)?|--[A-Za-z0-9-]+(?:=\S+)?))*\s+-c\s+("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')/gi },
-  { code: true, re: /\bnode(?:\.exe)?(?:\s+(?:-[A-Za-z0-9]+|--[A-Za-z0-9-]+(?:=\S+)?))*\s+-[ep]\s+("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')/gi },
+  { code: true, re: /\bnode(?:\.exe)?(?:\s+(?:-[A-Za-z0-9]+|--[A-Za-z0-9-]+(?:=\S+)?))*\s+(?:-[ep]|--eval(?:=|\s+)|--print(?:=|\s+))\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')/gi },
 ];
 const SHELL_TOOLS = new Set(['ops_run_background', 'ops_bash', 'pwsh', 'pwsh_local', 'bash', 'terminal_send', 'cmd', 'run_command', 'shell', 'exec']);
 const FILE_WRITE_TOOLS = new Set(['write', 'edit', 'ops_write_file', 'ops_edit_file', 'ops_replace', 'ops_remove', 'ops_batch', 'apply_patch']);
@@ -102,8 +105,13 @@ function codeHits(code) {
 
 export function classifyWrite(tool, args = {}) {
   const tn = String(tool ?? '');
-  // 2026-11-30(修):工具名先去前缀再小写比对——dsh-ops/ops_bash、dsh/run_code原来整类漏判
-  const shortTn = tn.includes('/') ? tn.split('/').pop().toLowerCase() : tn.toLowerCase();
+  // 工具名按 [:/.] 统一取末段再小写比对
+  const shortTn = tn.split(/[:/.]/).pop().toLowerCase();
+  if (shortTn === 'maid_git') {
+    const act = String(args?.action ?? '').trim().toLowerCase();
+    if (act === 'commit') return { verdict: 'write', hits: ['maid-git-commit'] };
+    return { verdict: 'read', hits: [] };
+  }
   if (SHELL_TOOLS.has(shortTn)) {
     // 2026-12-01(Gemini 4 Neon):补读args.text，修复terminal_send写盘绕过F3写盘闸的P0漏洞
     const cmd = String(args.command ?? args.cmd ?? args.script ?? args.text ?? '');

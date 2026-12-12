@@ -5,6 +5,7 @@
  * 判据:退出码 0 且输出新 commit 短号;清单里每个文件都出现在该 commit 的 tree 里
  * 变更:2026-12-06(Neon V7 第4条) 新建——逐文件走 contents API 会拆成多条单文件 commit
  * 2026-12-08(Gemini 4 Neon): 构建 tree 前加硬护栏，拒推/改 _logs/、.bak、.log 路径，拒删 dsh-toolbox/test/*.cases.mjs(除非显式传 --allow-protected)
+ * 2026-12-12: remote 路径统一 \→/ 并剥离前导 ./ 与 /，护栏检查与建 tree 共用同一归一化路径
  * ⚠ 踩过:contents API 逐文件推既慢又碎,且中途失败会留半个镜像;这里走 Git Data API 一次成型
  */
 import { execFileSync } from "node:child_process";
@@ -22,19 +23,26 @@ if (!repo || !manifest) {
   process.exit(2);
 }
 
-const files = JSON.parse(readFileSync(manifest, "utf8"));
+const normRemote = (p) => String(p ?? "").replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, "");
+const files = JSON.parse(readFileSync(manifest, "utf8")).map((f) => ({
+  ...f,
+  remote: normRemote(f?.remote),
+}));
 
-// 2026-12-08(Gemini 4 Neon): 同步前硬护栏，从源头杜绝误推日志/备份与误删受保护 CI 用例
+// 同步前硬护栏，从源头杜绝误推日志/备份与误删受保护 CI 用例
 const FORBIDDEN_PUSH_RE = /(?:^|\/)_logs\/|\.bak(?:\.|$)|\.log$/i;
 const PROTECTED_CASE_RE = /^01-DSH插件\/dsh-toolbox\/test\/[^/]+\.cases\.mjs$/;
 const guardErrors = [];
 for (const f of files) {
-  const remote = String(f?.remote ?? "").replace(/\\/g, "/");
-  if (!f?.delete && FORBIDDEN_PUSH_RE.test(remote)) {
-    guardErrors.push("禁止推送/修改日志或备份路径: " + remote);
+  if (!f.remote) {
+    guardErrors.push("存在空的 remote 路径");
+    continue;
   }
-  if (f?.delete && PROTECTED_CASE_RE.test(remote) && !allowProtected) {
-    guardErrors.push("禁止删除受保护 CI 用例(如需强制删除请传入 --allow-protected): " + remote);
+  if (!f.delete && FORBIDDEN_PUSH_RE.test(f.remote)) {
+    guardErrors.push("禁止推送/修改日志或备份路径: " + f.remote);
+  }
+  if (f.delete && PROTECTED_CASE_RE.test(f.remote) && !allowProtected) {
+    guardErrors.push("禁止删除受保护 CI 用例(如需强制删除请传入 --allow-protected): " + f.remote);
   }
 }
 if (guardErrors.length) {

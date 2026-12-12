@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 import sys as _sys
+import time
 import types as _types
 
 from astrbot.api import star
@@ -21,6 +22,7 @@ from . import pulse_weekly as _weekly
 from .abshared import intimate_phase
 from .pluginlog import exc, info
 from .pulse_alert import note
+from .pulse_arbiter import _umo_is_group
 from .pulse_compose import ComposeMixin
 from .pulse_drives import OVER_NEED
 from .pulse_engine import EngineMixin, TOUCH_GAIN, _damp_up
@@ -64,8 +66,10 @@ class AstrPulse(StoreMixin, RemindMixin, EngineMixin, SendMixin, ComposeMixin, s
         self.config = config
         os.makedirs(DATA_DIR, exist_ok=True)
         self._task = None
+        self._stopping = False
         self._terminated = False
         self._closing = False
+        self._manual_tasks = set()
         self._db_executor = None
         self._umo_private = None
         self._umo_group = None
@@ -121,13 +125,16 @@ class AstrPulse(StoreMixin, RemindMixin, EngineMixin, SendMixin, ComposeMixin, s
             except Exception as e:  # noqa: BLE001
                 exc("_loop", e)
             finally:
-                if not self._terminated:
-                    await self._run_db(self._snapshot)
+                if not self._terminated and not self._stopping:
+                    try:
+                        await self._run_db(self._snapshot)
+                    except Exception as e:  # noqa: BLE001
+                        exc("_loop.snapshot", e)
 
     OVERDRIVE = list(OVER_NEED)
 
     def _start_loop(self):
-        if self._terminated or (self._task and not self._task.done()):
+        if self._stopping or self._terminated or (self._task and not self._task.done()):
             return
         self._task = asyncio.create_task(self._loop())
         info("started", ver="2", beat=TICK_SECONDS)
@@ -141,9 +148,8 @@ class AstrPulse(StoreMixin, RemindMixin, EngineMixin, SendMixin, ComposeMixin, s
         self._start_loop()
 
     async def terminate(self) -> None:
-        self._closing = True
-        self._terminated = True
-        tasks = [t for t in (self._task, self._burst_task)
+        self._stopping = True
+        tasks = [t for t in (self._task, self._burst_task, *list(self._manual_tasks))
                  if t is not None and not t.done()]
         for task in tasks:
             task.cancel()
@@ -151,6 +157,9 @@ class AstrPulse(StoreMixin, RemindMixin, EngineMixin, SendMixin, ComposeMixin, s
             await asyncio.gather(*tasks, return_exceptions=True)
         self._task = None
         self._burst_task = None
+        self._manual_tasks.clear()
+        self._closing = True
+        self._terminated = True
         self._last_reply_asked = False
         try:
             from . import abshared as _abs, pulse_memory as _pm
@@ -196,6 +205,8 @@ class AstrPulse(StoreMixin, RemindMixin, EngineMixin, SendMixin, ComposeMixin, s
                 except Exception as e:  # noqa: BLE001
                     exc("_on_msg.save_group", e)
             return
+        if _umo_is_group(umo) or not _hooks.is_master_sender(event):
+            return
         if umo:
             self._umo_private = str(umo)
         _sid = str(getattr(event, "get_sender_id", lambda: "")() or "")
@@ -223,7 +234,7 @@ class AstrPulse(StoreMixin, RemindMixin, EngineMixin, SendMixin, ComposeMixin, s
             if not st:
                 return False
             prev = _parse(st.get("last_user_msg") or "")
-            gap = (_now() - prev).total_seconds() if prev else 9999.0
+            gap = max(0.0, (_now() - prev).total_seconds()) if prev else 9999.0
             warm = _is_warm(_txt)
             _st_d0 = json.loads(st["drives"])
             _pre_msg = {k: float(_st_d0.get(k, 0.0) or 0.0) for k in ("joy", "closeness")}
@@ -252,7 +263,7 @@ class AstrPulse(StoreMixin, RemindMixin, EngineMixin, SendMixin, ComposeMixin, s
                 drives["pride"] = self._clamp(_pr0 + _damp_up(_pr0, 14.0))
                 drives["shy"] = self._clamp(_sh0 + _damp_up(_sh0, 5.0))
                 drives["joy"] = self._clamp(_jy0 + _damp_up(_jy0, 3.0))
-                self._pos_pending = {"at": _now(), "baseline": _pre_msg, "tag": "praise", "slot": "-"}
+                self._pos_pending = {"at": time.monotonic(), "baseline": _pre_msg, "tag": "praise", "slot": "-"}
             drives = self._balance(drives)
             fields = dict(
                 drives=json.dumps(drives),
@@ -265,7 +276,7 @@ class AstrPulse(StoreMixin, RemindMixin, EngineMixin, SendMixin, ComposeMixin, s
                 fields["noreply"] = 0
             _at = _parse(st.get("last_proactive_at") or "")
             if _at and not st.get("last_proactive_replied"):
-                _mins = round((_now() - _at).total_seconds() / 60.0, 1)
+                _mins = round(max(0.0, (_now() - _at).total_seconds()) / 60.0, 1)
                 try:
                     self._mark_proactive_replied_log(st.get("last_proactive_at"), _mins)
                 except Exception as _e:  # noqa: BLE001
@@ -302,7 +313,7 @@ class AstrPulse(StoreMixin, RemindMixin, EngineMixin, SendMixin, ComposeMixin, s
     @filter.command("pulse")
     async def pulse_cmd(self, event: AstrMessageEvent, arg: str = ""):
         """/pulse 看状态 ｜ on / off / now / recall / unknown / ack / got / miss / week"""
-        if not event.is_private_chat():
+        if not _hooks.is_master_private(event):
             return
         _stop = getattr(event, "stop_event", None)
         if callable(_stop):
@@ -319,8 +330,13 @@ class AstrPulse(StoreMixin, RemindMixin, EngineMixin, SendMixin, ComposeMixin, s
             await event.send(MessageChain([Plain("先闭着。")]))
             return
         if a == "now":
+            if self._stopping or self._closing or self._terminated:
+                return
+            _t = asyncio.create_task(self._beat(force=True))
+            self._manual_tasks.add(_t)
+            _t.add_done_callback(self._manual_tasks.discard)
             try:
-                await self._beat(force=True)
+                await _t
             except asyncio.TimeoutError:
                 await event.send(MessageChain([Plain("这拍超时了，看日志。")]))
                 return

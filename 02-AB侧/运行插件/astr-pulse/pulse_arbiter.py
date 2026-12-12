@@ -187,7 +187,8 @@ def resolve_table(drives, st, window, last_key="", pending=None, umo=None):
     #   上限只管「非自抑」两档:超了就让回普通模式(现成语义)，不再升档
     if key == "over_taste" and g("desire") >= TASTE_PEAK:
         act = taste_peak_act(drives)
-        used = int(st.get("over_n", 0) or 0)
+        _over_day = st.get("over_day")
+        used = int(st.get("over_n", 0) or 0) if (not _over_day or _over_day == _now().strftime("%Y-%m-%d")) else 0
         if not taste_peak_counts(act) or used < OVERDRIVE_DAILY_CAP:
             # peak=True 是「顶格三档真的出手了」的标记:日上限用尽后这里不再返回带 peak 的 dict，
             # 调用方退回普通模式——判据与探针就看这个字段(act 名与 64 档重合，光看名字分不出来)

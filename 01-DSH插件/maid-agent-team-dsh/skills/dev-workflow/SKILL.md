@@ -4,7 +4,7 @@ description: 本机开发流程SOP(**唯一真源**)——首屏＝轻重分流(
 ---
 # 开发流程SOP · v3(首屏)
 
-> 2026-12-12:补齐`01-DSH插件/`根前缀，对齐仓根`.github/workflows/checks.yml`双侧校验与轻重分流口径
+> 2026-12-12:补齐`01-DSH插件/`根前缀，对齐仓根`.github/workflows/checks.yml`双侧校验与三态授权现役口径
 
 ## 轻重分流(开工先定档)
 - **T0微调(纯文档/注释/人设微调)**：仅改文档、注释或人设文本且不碰运行逻辑时，**免跑`CI 检查`**；改人设只跑`node 01-DSH插件/maid-agent-team-dsh/scripts/gen-persona.mjs --write`(内置自核)即可
@@ -16,14 +16,14 @@ description: 本机开发流程SOP(**唯一真源**)——首屏＝轻重分流(
 
 ## 输入
 - 一句话可观测目标
-- 仓路径与判据入口(T0＝免跑`CI 检查`/人设只跑`node 01-DSH插件/maid-agent-team-dsh/scripts/gen-persona.mjs --write`；直通车＝改动文件局部检查；完整流程＝仓根`.github/workflows/checks.yml`双侧校验：DSH 侧语法+`dsh-toolbox/test/*.cases.mjs`+`maid-agent-team-dsh/scripts/`六项自检；AB 侧`compileall`+`shared-sync.py --check`+`prune-logs.py --selftest`)
+- 仓路径与判据入口(T0＝免跑`CI 检查`/人设只跑`node 01-DSH插件/maid-agent-team-dsh/scripts/gen-persona.mjs --write`；直通车＝改动文件局部检查；完整流程＝仓根`.github/workflows/checks.yml`双侧校验：DSH 侧语法+`dsh-toolbox/test/*.cases.mjs`+`maid-agent-team-dsh/scripts/`七项自检；AB 侧`compileall`+`shared-sync.py --check`+`prune-logs.py --selftest`+`ab-cli.py selftest`)
 - 路由：写码与交付→references/01(01-写码与交付.md)；现役坐标与机制闸→references/02(02-现役坐标与坑.md)；新坑→references/lessons
 
 ## 步骤
 1. 定档与判据：先判「T0微调」「直通车」或「完整流程」，定可观测目标与校验命令；重量改动冻结现场(`git status`、HEAD、行尾)
 2. 最小改动,同类全修;同批改动合并落盘、一次打包验证(避免改一行拆成多步调用)
 3. 改盘走git：status→改→提交(T0与直通车小改不强制`判据:`行，重量改动补齐完整`判据:`行)；合并由大人定
-4. 重量任务流(仅完整流程/开团)：`maid_flow open`建单、`maid_review`/`maid_flow review`裁决、退回后`maid_flow resubmit`重提
+4. 重量任务流(仅完整流程/开团)：`maid_flow open`建单、`maid_review`/`maid_flow review`裁决(均禁写者自审)、退回后`maid_flow resubmit`重提
 
 ## 判据
 - T0微调：肉眼复核文本口径即可，免跑`CI 检查`；人设改动跑`node 01-DSH插件/maid-agent-team-dsh/scripts/gen-persona.mjs --write`绿
@@ -35,7 +35,7 @@ description: 本机开发流程SOP(**唯一真源**)——首屏＝轻重分流(
 - 没有判据就开工；先改后想根因
 - 假绿：重量改动只跑一条局部检查，不跑固定集
 - L3结构改动不分批，一次搬太多(反例：一次搬2975件误搬1098个真实文件)
-- 混淆授权边界：须严格遵守三态授权(日常读写与低风险修改自决留痕 / 不可逆且非我资产、两条路相反且代价相当、花大钱长时间、判据互相矛盾时先停手候准 / 红线项直接禁行)，不以笼统自决越过候准与禁行边界
+- 混淆授权边界：须严格遵守三态授权(待命态＝原地不动只出纸面分工表，严禁派活或动盘，人齐即报「人齐待命」 / 只读态＝提问、吐槽、讨论或单给路径只查证作答、绝不动盘 / 执行态＝得大人开工令后在作用域内一路续跑完清单至交付，删除/移动已有正式件、动归档、不可逆或对外操作与开团仍须先报候准)，严禁越界动盘或绕过授权闸
 
 ## 产出
 - T0微调：改动说明(人设附`node 01-DSH插件/maid-agent-team-dsh/scripts/gen-persona.mjs --write`读数)

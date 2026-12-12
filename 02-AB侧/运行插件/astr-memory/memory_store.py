@@ -66,19 +66,22 @@ class _JsonSidecar:
         self._dirty = False
         self._last_write = 0.0
 
+    def _raw_locked(self) -> dict:
+        if self._data is None:
+            try:
+                with io.open(self._path_fn(), encoding="utf-8") as f:
+                    d = json.loads(f.read() or "{}")
+            except FileNotFoundError:
+                d = {}
+            except Exception as e:  # noqa: BLE001
+                exc(self.tag + ".load", e)
+                d = {}
+            self._data = d if isinstance(d, dict) else {}
+        return self._data
+
     def load(self) -> dict:
         with self.lock:
-            if self._data is None:
-                try:
-                    with io.open(self._path_fn(), encoding="utf-8") as f:
-                        d = json.loads(f.read() or "{}")
-                except FileNotFoundError:
-                    d = {}
-                except Exception as e:  # noqa: BLE001
-                    exc(self.tag + ".load", e)
-                    d = {}
-                self._data = d if isinstance(d, dict) else {}
-            return self._data
+            return dict(self._raw_locked())
 
     def mark_dirty(self) -> None:
         with self.lock:
@@ -419,7 +422,7 @@ def _stale_touch(bodies) -> int:
     now = time.time()
     n = 0
     with _stale_sc.lock:
-        d = _stale_sc.load()
+        d = _stale_sc._raw_locked()
         for b in bodies or ():
             d[mid(b)] = now
             n += 1
@@ -442,6 +445,15 @@ def _stamp_body(group, body) -> str:
     return (PUB_MARK + inner) if is_pub else inner
 
 
+def _safe_bj_date(year: int, mm: int, dd: int) -> datetime:
+    try:
+        return datetime(year, mm, dd, tzinfo=BJ_TZ)
+    except ValueError:
+        if mm == 2 and dd == 29:
+            return datetime(year, 2, 28, tzinfo=BJ_TZ)
+        raise
+
+
 def _entry_stale(body, group, now_ts=None) -> bool:
     """降权判定(只压排序，不剔除)：近况超 JINKUANG_TTL，或超 STALE_DAYS 未提及。"""
     now_ts = time.time() if now_ts is None else now_ts
@@ -450,14 +462,15 @@ def _entry_stale(body, group, now_ts=None) -> bool:
         m = _DATE_STAMP_RE.match(pub_stripped(s))
         if m:
             today = datetime.fromtimestamp(float(now_ts), tz=BJ_TZ)
+            mm, dd = int(m.group(1)), int(m.group(2))
             try:
-                d = datetime(today.year, int(m.group(1)), int(m.group(2)), tzinfo=BJ_TZ)
+                d = _safe_bj_date(today.year, mm, dd)
                 if d > today:
-                    d = d.replace(year=today.year - 1)
+                    d = _safe_bj_date(today.year - 1, mm, dd)
                 if (today - d).days > JINKUANG_TTL:
                     return True
             except ValueError:
-                return False
+                pass
     age = days_since(_stale_load().get(mid(s)), now_ts)
     return bool(age is not None and age > STALE_DAYS)
 
@@ -476,7 +489,7 @@ def _bump_count(body: str) -> None:
     """某条记忆被注入一次就 +1。"""
     try:
         with _counts_sc.lock:
-            d = _counts_sc.load()
+            d = _counts_sc._raw_locked()
             k = count_key(body)
             d[k] = int(d.get(k, 0)) + 1
             _counts_sc.mark_dirty()
@@ -503,10 +516,10 @@ def _route(fact: str) -> str:
     return "大人"
 
 
-def _load_sections() -> dict:
+def _parse_sections(text: str) -> dict:
     secs = {n: [] for n in SECTIONS}
     cur = "事实"
-    for line in _load().splitlines():
+    for line in str(text or "").splitlines():
         s = line.strip()
         if s.startswith("#"):
             name = s.lstrip("#").strip()
@@ -520,6 +533,10 @@ def _load_sections() -> dict:
             if body:
                 secs.setdefault(cur, []).append(body)
     return secs
+
+
+def _load_sections() -> dict:
+    return _parse_sections(_load())
 
 
 def _render(secs: dict) -> str:
@@ -547,7 +564,7 @@ def _render(secs: dict) -> str:
 
 
 def _append_assertions(recs: list) -> None:
-    """侧车批量追加（单次 _ASSERT_LOCK 与文件打开）；失败不挡主流程。"""
+    """侧车批量追加（单次 _ASSERT_LOCK 与文件打开）；写失败向上抛错供事务回滚。"""
     if not recs:
         return
     try:
@@ -563,6 +580,7 @@ def _append_assertions(recs: list) -> None:
                 f.writelines(lines)
     except Exception as e:  # noqa: BLE001
         exc("_append_assertions", e)
+        raise
 
 
 def _compact_assertions(live_ids: set) -> tuple[int, int]:
@@ -612,12 +630,16 @@ def _active_count(secs: dict, self_cap=None, dead=None) -> int:
 
 
 def _append_if_absent(secs: dict, group: str, body: str) -> bool:
-    """跨全组查 mid(x) == mid(body)：已存在则不重复追加（返回 False），否则追加到 group。"""
+    """跨全组查 mid(x) == mid(body)：同组已存在不重复追加（返回 False），跨组存在则迁入 group，否则新增。"""
     target = mid(body)
-    for items in secs.values():
-        for x in items:
+    for g, items in secs.items():
+        for i, x in enumerate(items):
             if mid(x) == target:
-                return False
+                if g == group:
+                    return False
+                items.pop(i)
+                secs.setdefault(group, []).append(body)
+                return True
     secs.setdefault(group, []).append(body)
     return True
 
@@ -628,24 +650,22 @@ def _put_features(text: str) -> set:
 
 
 def _put(secs: dict, group: str, body: str, ev: dict = None, dead: set = None):
-    """纯内存变换：去重/同组极性覆写/同主题取代/新增，返回待写断言 dict（跳过则返回 None）；不触盘。"""
+    """纯内存变换：去重/同组极性覆写/同组同主题取代/新增，返回待写断言 dict（跳过则返回 None）；不触盘。"""
     ev = dict(ev or {})
     body = _stamp_body(group, body)
     _sup = dead if dead is not None else set()
-    global_list = [(g, i) for g, items in secs.items() for i in range(len(items))]
     key = topic_key(body)
 
-    # 先去重（跳过已作废旧条，允许改口后复活）
-    for g, i in global_list:
-        old = secs[g][i]
-        if mid(old) in _sup:
-            continue
-        if similar(body, old):
-            return None
-    # 极性覆写仅限同组触发：整词英文 + shared>=3 且覆盖较短句特征 >=50%
+    # 先全库去重（跳过已作废旧条，允许改口后复活）
+    for items in secs.values():
+        for old in items:
+            if mid(old) not in _sup and similar(body, old):
+                return None
+    # 同组极性覆写：整词英文 + shared>=3 且覆盖较短句特征 >=50%
+    same_group = list(secs.get(group) or ())
     new_neg = has_neg(body)
     new_feats = _put_features(body)
-    for old in secs.get(group) or ():
+    for old in same_group:
         if mid(old) in _sup:
             continue
         if new_neg != has_neg(old):
@@ -655,14 +675,12 @@ def _put(secs: dict, group: str, body: str, ev: dict = None, dead: set = None):
             if len(shared) >= 3 and min_len > 0 and len(shared) * 2 >= min_len:
                 _append_if_absent(secs, group, body)
                 return dict(ev, ev="supersede", id=mid(body), supersedes=mid(old), group=group, old=old[:60])
-    # 同主题取代（与极性覆写保持落组一致，统一落入 group）
-    for g, i in global_list:
-        old = secs[g][i]
-        if mid(old) in _sup:
-            continue
-        if key and topic_key(old) == key:
-            _append_if_absent(secs, group, body)
-            return dict(ev, ev="supersede", id=mid(body), supersedes=mid(old), group=group, old=old[:60])
+    # 同组同主题取代
+    if key:
+        for old in same_group:
+            if mid(old) not in _sup and topic_key(old) == key:
+                _append_if_absent(secs, group, body)
+                return dict(ev, ev="supersede", id=mid(body), supersedes=mid(old), group=group, old=old[:60])
     _append_if_absent(secs, group, body)
     return dict(ev, ev="add", id=mid(body), group=group, body=body[:80])
 
@@ -673,8 +691,9 @@ def commit_facts(
     *,
     max_new: int = None,
     check_channel_cap: bool = True,
+    check_daily_cap: bool = True,
 ) -> list:
-    """单一写事务：加锁 → 容量校验 → 单次读 superseded_ids 并内存增量维护 → 先原子写 memory.md 再批量追加 assertions.jsonl。"""
+    """单一写事务：加锁 → 复检日配额与容量（库满仅拦净增 add）→ 写 memory.md 并保留快照 → 侧车失败自动回滚。"""
     if WRITE_OFF:
         _write_off_skip("commit_facts")
         return []
@@ -682,32 +701,52 @@ def commit_facts(
     if not pairs:
         return []
     with _W_LOCK:
-        secs = _load_sections()
+        if check_daily_cap:
+            rem_daily = max(0, DAILY_CAP - _today_written())
+            if rem_daily <= 0:
+                return []
+            if max_new is None or rem_daily < max_new:
+                max_new = rem_daily
+        orig_raw = _load()
+        secs = _parse_sections(orig_raw)
+        before_secs = {k: list(v) for k, v in secs.items()}
         dead = superseded_ids()
         added = []
         pending = []
-        before_total_rows = sum(len(v) for v in secs.values())
         for group, body in pairs:
             if max_new is not None and len(added) >= max_new:
                 break
-            if _active_count(secs, dead=dead) >= MAX_ENTRIES:
-                break
-            if check_channel_cap:
-                self_cap = (group == "她自己")
-                if _active_count(secs, self_cap=self_cap, dead=dead) >= (CAP_SELF if self_cap else CAP_ADULT):
-                    continue
+            full_total = _active_count(secs, dead=dead) >= MAX_ENTRIES
+            self_cap = (group == "她自己")
+            full_chan = check_channel_cap and (
+                _active_count(secs, self_cap=self_cap, dead=dead) >= (CAP_SELF if self_cap else CAP_ADULT)
+            )
             stamped = _stamp_body(group, body)
-            rec = _put(secs, group, stamped, ev=ev, dead=dead)
-            if rec is not None:
-                _replay_assertion(dead, rec)
-                pending.append(rec)
-                added.append(stamped)
+            trial = {k: list(v) for k, v in secs.items()} if (full_total or full_chan) else secs
+            rec = _put(trial, group, stamped, ev=ev, dead=dead)
+            if rec is None:
+                continue
+            if rec.get("ev") == "add" and (full_total or full_chan):
+                continue
+            if trial is not secs:
+                secs = trial
+            _replay_assertion(dead, rec)
+            pending.append(rec)
+            added.append(stamped)
         if not pending:
             return []
-        after_total_rows = sum(len(v) for v in secs.values())
-        if after_total_rows != before_total_rows:
+        wrote_mem = secs != before_secs
+        if wrote_mem:
             _atomic_write(MEM, _render(secs))
-        _append_assertions(pending)
+        try:
+            _append_assertions(pending)
+        except Exception:
+            if wrote_mem:
+                try:
+                    _atomic_write(MEM, orig_raw)
+                except Exception as rb_err:  # noqa: BLE001
+                    exc("commit_facts.rollback", rb_err)
+            raise
         _stale_touch(added)
         return added
 
@@ -812,7 +851,7 @@ def mem_cmd_text(arg: str) -> str:
         if WRITE_OFF:
             _write_off_skip("mem_add")
             return "停写中，未记（旧件已停用）：%s" % rest[:30]
-        added = commit_facts([(group, rest)], ev={"src": "mem_cmd"}, check_channel_cap=False)
+        added = commit_facts([(group, rest)], ev={"src": "mem_cmd"}, check_channel_cap=False, check_daily_cap=False)
         if not added:
             if _active_count(_load_sections()) >= MAX_ENTRIES:
                 return "记忆已满（%d 条），先删几条再记。" % MAX_ENTRIES

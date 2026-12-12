@@ -7,11 +7,13 @@
  * 变更:2026-12-07 持久化 usedSlugs 防重启重名；2026-12-08 持久化 standby(待命只读锁)并导出 setStandby
  * 变更:2026-12-09 新增按会话用户轮次指纹与 spawn 被拦同回合锁
  * 变更:2026-12-12[Neon小姐] 合并三套 division.json 写盘为 patchModeState；合并 messages 扫描为 extractLastUser；改由 _shared/core/atomic-fs.mjs 导入并透出 atomicWriteJson/atomicWriteText；授权拆为 level 1(进团待命)/level 2(开工写盘)并先排否定词再收窄白名单；修正「等他一句话」为「等大人一句话」
+ * 变更:2026-12-12(小Neon DSH-C) 收紧 WORK_GRANT_RE/SPAWN_GRANT_RE、扩展 GRANT_NEG_RE；拉人票按 sessionId 分桶加锁且 fail-closed；extractLastUser 指纹去下标 i
  * ⚠ 踩过:单一布尔授权会让 level 1(叫一格/开团)在同回合先 duo(standby=true) 再 maid_mode({standby:false}) 绕过待命锁；未排否定词会把「别叫/不要开团/名叫」误判为授权
  */
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { atomicWriteJson, atomicWriteText } from '../../../_shared/core/atomic-fs.mjs';
+import { withLock } from '../flow/lock.js';
 import { rosterLine } from '../persona/naming.js';
 import { join } from 'node:path';
 
@@ -44,6 +46,7 @@ export function memberGateEnabled() {
 const STATE_DIR = 'state';
 const STATE_FILE = 'division.json';
 const TICKETS_FILE = 'spawn-tickets.json';
+const GLOBAL_BUCKET = '__global__';
 
 function clampSlots(count) {
   const n = Math.floor(Number(count) || 0);
@@ -52,81 +55,181 @@ function clampSlots(count) {
 
 export { atomicWriteJson, atomicWriteText };
 
-function writeTicketsAtomic(dataRoot, payload) {
+function ticketsLockKey(dataRoot) {
+  return 'division:tickets:' + String(dataRoot || '');
+}
+
+function ticketBucketKey(sessionId) {
+  const s = sessionId != null ? String(sessionId).trim() : '';
+  return s || GLOBAL_BUCKET;
+}
+
+function readTicketsStoreRaw(dataRoot) {
+  try {
+    const raw = readFileSync(join(dataRoot, STATE_DIR, TICKETS_FILE), 'utf8');
+    const j = JSON.parse(raw);
+    if (j && typeof j === 'object') return j;
+  } catch { /* 可吞:无票据文件或损坏均按空桶处理 */ }
+  return null;
+}
+
+function writeTicketsStoreAtomic(dataRoot, buckets) {
   const dir = join(dataRoot, STATE_DIR);
   mkdirSync(dir, { recursive: true });
-  return atomicWriteJson(join(dir, TICKETS_FILE), payload);
+  return atomicWriteJson(join(dir, TICKETS_FILE), { version: 2, buckets });
+}
+
+function normalizeBucketsFromRaw(raw) {
+  const buckets = {};
+  if (!raw || typeof raw !== 'object') return buckets;
+  if (raw.buckets && typeof raw.buckets === 'object' && !Array.isArray(raw.buckets)) {
+    for (const [k, v] of Object.entries(raw.buckets)) {
+      if (v && typeof v === 'object') buckets[k] = v;
+    }
+    return buckets;
+  }
+  // 兼容旧版平铺格式迁移
+  if ('remaining' in raw || 'granted' in raw) {
+    const key = ticketBucketKey(raw.sessionId);
+    buckets[key] = {
+      remaining: clampSlots(raw.remaining),
+      granted: clampSlots(raw.granted),
+      updatedAt: raw.updatedAt || null,
+      reason: String(raw.reason || ''),
+      sessionId: raw.sessionId ? String(raw.sessionId) : null,
+      grantedAt: raw.grantedAt || null,
+    };
+  }
+  return buckets;
 }
 
 /** 拉人票有效期:签发后 10 分钟内可用,过期按 0 张 */
 export const TICKET_TTL_MS = 10 * 60 * 1000;
 
-/** 读一次性拉人票余量;缺件或损坏按0张处理(fail-closed) */
+function evalTicketRecord(rec, sessionId) {
+  if (!rec || typeof rec !== 'object') {
+    return { remaining: 0, granted: 0, updatedAt: null, reason: sessionId != null ? 'session-mismatch' : '' };
+  }
+  const boundSid = rec.sessionId != null && String(rec.sessionId).trim() ? String(rec.sessionId).trim() : null;
+  const reqSid = sessionId != null && String(sessionId).trim() ? String(sessionId).trim() : null;
+  // 票据已绑 sessionId 而入参为 null 时 fail-closed 返 0
+  if (boundSid && !reqSid) {
+    return { remaining: 0, granted: 0, updatedAt: rec.updatedAt || null, reason: 'session-required', sessionId: boundSid };
+  }
+  if (reqSid && boundSid !== reqSid) {
+    return { remaining: 0, granted: 0, updatedAt: rec.updatedAt || null, reason: 'session-mismatch', sessionId: boundSid };
+  }
+  // 非法或缺失 grantedAt 按过期返 0 (fail-closed)
+  const stamped = Date.parse(String(rec.grantedAt || ''));
+  if (!Number.isFinite(stamped) || Date.now() - stamped > TICKET_TTL_MS) {
+    return { remaining: 0, granted: 0, updatedAt: rec.updatedAt || null, reason: 'expired', sessionId: boundSid };
+  }
+  return {
+    remaining: clampSlots(rec.remaining),
+    granted: clampSlots(rec.granted),
+    updatedAt: rec.updatedAt || null,
+    reason: String(rec.reason || ''),
+    sessionId: boundSid,
+    grantedAt: rec.grantedAt || null,
+  };
+}
+
+/** 读一次性拉人票余量;缺件、跨会话、无 sessionId 读已绑定票或非法/过期 grantedAt 均按 0 张 fail-closed */
 export function readSpawnTickets(dataRoot, sessionId = null) {
   try {
-    const raw = readFileSync(join(dataRoot, STATE_DIR, TICKETS_FILE), 'utf8');
-    const j = JSON.parse(raw);
-    if (sessionId != null && String((j && j.sessionId) || '') !== String(sessionId)) {
-      return { remaining: 0, granted: 0, updatedAt: (j && j.updatedAt) || null, reason: 'session-mismatch' };
+    const raw = readTicketsStoreRaw(dataRoot);
+    if (!raw) return { remaining: 0, granted: 0, updatedAt: null, reason: '' };
+    const buckets = normalizeBucketsFromRaw(raw);
+    const key = ticketBucketKey(sessionId);
+    const rec = buckets[key];
+    if (!rec) {
+      // 若入参为 null 且文件中存在已绑定 sessionId 的桶，明确返回 session-required
+      if (sessionId == null && Object.keys(buckets).some((k) => k !== GLOBAL_BUCKET)) {
+        return { remaining: 0, granted: 0, updatedAt: null, reason: 'session-required' };
+      }
+      return { remaining: 0, granted: 0, updatedAt: null, reason: sessionId != null ? 'session-mismatch' : '' };
     }
-    const stamped = Date.parse(String((j && j.grantedAt) || ''));
-    if (Number.isFinite(stamped) && Date.now() - stamped > TICKET_TTL_MS) {
-      return { remaining: 0, granted: 0, updatedAt: (j && j.updatedAt) || null, reason: 'expired', sessionId: (j && j.sessionId) || null };
-    }
-    return {
-      remaining: clampSlots(j && j.remaining),
-      granted: clampSlots(j && j.granted),
-      updatedAt: (j && j.updatedAt) || null,
-      reason: String((j && j.reason) || ''),
-      sessionId: (j && j.sessionId) || null,
-      grantedAt: (j && j.grantedAt) || null,
-    };
+    return evalTicketRecord(rec, sessionId);
   } catch { /* 可吞:无票据文件或损坏均按0张fail-closed */ }
   return { remaining: 0, granted: 0, updatedAt: null, reason: '' };
 }
 
-/** 发放或清零一次性拉人票(原子落盘,上限MAX_MEMBERS-1=5) */
+function pruneExpiredBuckets(buckets, nowMs) {
+  const out = {};
+  for (const [k, v] of Object.entries(buckets)) {
+    if (!v || typeof v !== 'object') continue;
+    const stamped = Date.parse(String(v.grantedAt || ''));
+    if (Number.isFinite(stamped) && nowMs - stamped <= TICKET_TTL_MS) out[k] = v;
+  }
+  return out;
+}
+
+/** 发放或清零一次性拉人票(按 sessionId 分桶、加锁原子落盘,上限 MAX_MEMBERS-1=5) */
 export function grantSpawnTickets(dataRoot, count, reason = '', sessionId = null) {
-  const n = clampSlots(count);
-  const now = new Date().toISOString();
-  return writeTicketsAtomic(dataRoot, {
-    remaining: n,
-    granted: n,
-    updatedAt: now,
-    reason: String(reason || ''),
-    sessionId: sessionId ? String(sessionId) : null,
-    grantedAt: now,
+  return withLock(ticketsLockKey(dataRoot), () => {
+    const n = clampSlots(count);
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const sid = sessionId != null && String(sessionId).trim() ? String(sessionId).trim() : null;
+    const key = ticketBucketKey(sid);
+    const buckets = pruneExpiredBuckets(normalizeBucketsFromRaw(readTicketsStoreRaw(dataRoot)), nowMs);
+    const rec = {
+      remaining: n,
+      granted: n,
+      updatedAt: now,
+      reason: String(reason || ''),
+      sessionId: sid,
+      grantedAt: now,
+    };
+    buckets[key] = rec;
+    writeTicketsStoreAtomic(dataRoot, buckets);
+    return rec;
   });
 }
 
 /** 扣减1张一次性拉人票;余量为0时拒绝扣减并返回consumed=false */
 export function consumeSpawnTicket(dataRoot, sessionId = null) {
-  const cur = readSpawnTickets(dataRoot, sessionId);
-  if (cur.remaining <= 0) return { consumed: false, ...cur };
-  const next = writeTicketsAtomic(dataRoot, {
-    remaining: cur.remaining - 1,
-    granted: cur.granted,
-    updatedAt: new Date().toISOString(),
-    reason: cur.reason,
-    sessionId: cur.sessionId || null,
-    grantedAt: cur.grantedAt || null,
+  return withLock(ticketsLockKey(dataRoot), () => {
+    const cur = readSpawnTickets(dataRoot, sessionId);
+    if (cur.remaining <= 0) return { consumed: false, ...cur };
+    const nowMs = Date.now();
+    const buckets = pruneExpiredBuckets(normalizeBucketsFromRaw(readTicketsStoreRaw(dataRoot)), nowMs);
+    const key = ticketBucketKey(cur.sessionId);
+    const next = {
+      remaining: cur.remaining - 1,
+      granted: cur.granted,
+      updatedAt: new Date(nowMs).toISOString(),
+      reason: cur.reason,
+      sessionId: cur.sessionId || null,
+      grantedAt: cur.grantedAt || null,
+    };
+    buckets[key] = next;
+    writeTicketsStoreAtomic(dataRoot, buckets);
+    return { consumed: true, ...next };
   });
-  return { consumed: true, ...next };
 }
 
 /** spawn失败时退还1张拉人票(不超过原发放额与上限,solo/未发放不退票) */
 export function refundSpawnTicket(dataRoot, sessionId = null) {
-  const cur = readSpawnTickets(dataRoot, sessionId);
-  if (cur.granted <= 0) return cur;
-  const cap = Math.min(MAX_MEMBERS - 1, cur.granted);
-  if (cur.remaining >= cap) return cur;
-  return writeTicketsAtomic(dataRoot, {
-    remaining: Math.min(cap, cur.remaining + 1),
-    granted: cur.granted,
-    updatedAt: new Date().toISOString(),
-    reason: cur.reason,
-    sessionId: cur.sessionId || null,
-    grantedAt: cur.grantedAt || null,
+  return withLock(ticketsLockKey(dataRoot), () => {
+    const cur = readSpawnTickets(dataRoot, sessionId);
+    if (cur.granted <= 0) return cur;
+    const cap = Math.min(MAX_MEMBERS - 1, cur.granted);
+    if (cur.remaining >= cap) return cur;
+    const nowMs = Date.now();
+    const buckets = pruneExpiredBuckets(normalizeBucketsFromRaw(readTicketsStoreRaw(dataRoot)), nowMs);
+    const key = ticketBucketKey(cur.sessionId);
+    const next = {
+      remaining: Math.min(cap, cur.remaining + 1),
+      granted: cur.granted,
+      updatedAt: new Date(nowMs).toISOString(),
+      reason: cur.reason,
+      sessionId: cur.sessionId || null,
+      grantedAt: cur.grantedAt || null,
+    };
+    buckets[key] = next;
+    writeTicketsStoreAtomic(dataRoot, buckets);
+    return next;
   });
 }
 
@@ -313,7 +416,7 @@ export function renderSection(state) {
   return [
     '【女仆·分工模式】现行=`' + state.mode + '`(' + m.label + '):' + m.who + ';' + m.rule,
     isTeam ? '· 硬规则H0(长不执行):女仆长不做执行性改盘(写码/改配置/跑构建/批量替换/删文件);执行落女仆,长只做规划、派单、验收、汇报' : '',
-    isStandby ? '· [待命只读锁] standby=true(待命/分工期):物理禁主格派活与子格一切读写/执行工具,仅做纸面分工并报「人齐待命」;等大人下开工令并由女仆长调 `maid_mode({ standby: false })` 解锁后再派活' : '',
+    isStandby ? '· [待命只读锁] standby=true(待命/分工期):物理禁主格派活与写盘/git提交、禁子格一切读写/执行工具,仅做纸面分工并报「人齐待命」;等大人下开工令并由女仆长调 `maid_mode({ standby: false })` 解锁后再派活' : '',
     (isTeam && !isStandby) ? '· [执行态禁早退] 子格吐纯文本即刻休眠;收到派单后把单内能修的项一次性改完验绿再汇报,严禁每改一点就写「下一步…」停步交权;女仆长见一次骂一次' : '',
     '· 叫人三判据(**同时**成立才叫):①可切互不依赖的块 ②每块都改盘 ③单人串行明显更慢;全体≤6,**同文件禁双写**,缺验收标准不派',
     '· 三级链路:长定计划→助理拆解直派→女仆执行报账→长与助理共验;**长不直连女仆**,女仆不直报长',
@@ -328,10 +431,10 @@ export function renderSection(state) {
 const TURN_AUTH = new Map();
 const MAX_TURN_AUTH_SESSIONS = 64;
 
-// 先剔除否定短语与非唤人用法，防止「别叫/不要叫/不用叫/别开团/不要开团/名叫」误判为授权
-const GRANT_NEG_RE = /(?:(?:先|暂)?(?:别|不要|不用|不必|无需|无须|勿|不许|禁止|严禁|不能|不可|没让|未让)(?:去|再|多|乱|擅自)?(?:叫|拉|派|开团|进团|建团|组团|开.{0,2}票|补票|加一?格|点名|开工|上工令?|解锁写盘|解除待命|解除只读|准许动盘|可以动盘|开始写盘|解锁|动盘|写盘|开干|动手))|(?:(?:名叫|叫做|叫作|叫什么|叫啥|叫哪|它叫|这叫|那叫|变量叫|函数叫|文件叫|方法叫|字段叫|插件叫|工具叫|模块叫))/g;
-const WORK_GRANT_RE = /开工|上工令?|解锁写盘|解除待命|解除只读|准许动盘|可以动盘|开始写盘/;
-const SPAWN_GRANT_RE = /叫(?:呗|吧|人|女仆|助理|[一二两三四五\d]格|个)|(?:多|再)叫|点名|开.{0,2}票|补票|派(?:格|个|下去|女仆|助理)|开团|进团|建团|组团|加一?格|拉(?:人|一格|个)/;
+// 先剔除否定短语与非唤人用法，防止「别叫/不要叫/不叫/没让开团/暂缓开工/名叫」误判为授权
+const GRANT_NEG_RE = /(?:(?:先|暂)?(?:不要|不用|不必|无需|无须|不许|禁止|严禁|不能|不可|没让|未让|暂缓|取消|勿|别|不|没|未)[^\n，。！？、；,;]{0,4}(?:解锁写盘|解除待命|解除只读|准许动盘|可以动盘|开始写盘|准许写盘|放行写盘|解除锁|解开待命|上工令|开工|开团|进团|建团|组团|开.{0,2}票|补票|加一?格|点名|解锁|动盘|写盘|开干|动手|叫|拉|派))|(?:(?:名叫|叫做|叫作|叫什么|叫啥|叫哪|它叫|这叫|那叫|变量叫|函数叫|文件叫|方法叫|字段叫|插件叫|工具叫|模块叫))/g;
+const WORK_GRANT_RE = /开工|上工令|解锁写盘|解除待命|解除只读|准许动盘|可以动盘|开始写盘|准许写盘|放行写盘|解除锁|解开待命/;
+const SPAWN_GRANT_RE = /叫(?:呗|吧|人|女仆|助理|[一二两三四五\d]格|个)|(?:多|再)叫|点名|开(?!.{0,2}(?:发|支|车|机)票).{0,2}票|补票|派(?:格|个|下去|女仆|助理)|开团|进团|建团|组团|加一?格|拉(?:人|一格|个)/;
 
 function normSid(sessionId) {
   return String(sessionId || 'global').trim() || 'global';
@@ -378,7 +481,7 @@ function userMsgTextOf(msg) {
   return '';
 }
 
-/** 单次扫描 llm/stream 的 messages 提取末条真实 user 消息指纹与原文(跳过纯 tool_result 包装) */
+/** 单次扫描 llm/stream 的 messages 提取末条真实 user 消息指纹与原文(跳过纯 tool_result 包装，指纹不含易随裁剪变化的下标 i) */
 export function extractLastUser(messages) {
   if (!Array.isArray(messages) || messages.length === 0) return { fp: '', text: '' };
   for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -387,7 +490,7 @@ export function extractLastUser(messages) {
     const text = userMsgTextOf(m).trim();
     if (!text) continue;
     const h = createHash('sha256').update(text).digest('hex').slice(0, 16);
-    return { fp: `${i}:${text.length}:${h}`, text };
+    return { fp: `${text.length}:${h}`, text };
   }
   return { fp: '', text: '' };
 }
@@ -504,7 +607,7 @@ export function checkMaidModeGate({ curMode, want, hasStandbyArg, standby, sessi
         return {
           ok: false,
           code: 'no-work-grant',
-          note: '[越权硬闸] 本回合大人仅授权进团待命(level 1),未下「开工/上工/解锁写盘」令(level 2),禁止解除待命只读锁;先把方案报给大人,等大人一句话',
+          note: '[越权硬闸] 本回合大人仅授权进团待命(level 1),未下「开工/上工令/解锁写盘」令(level 2),禁止解除待命只读锁;先把方案报给大人,等大人一句话',
         };
       }
       return {

@@ -3,7 +3,7 @@
  * 入口:NAME、defaultMode、check、mount
  * 判据:node --check;test/guards.cases.mjs team-gate 用例全绿
  * 变更:2026-12-12[Neon小姐] 自 lib/guards/index.js 拆出为独立闸组件并按 {NAME, defaultMode, check, mount} 契约并入 buildChain
- * 2026-12-12[Neon小姐]: 彻底移除 confirm=true 绕过后门,改为一次性消费 team 提问票(支持 maid_ask 与 ask_user_question)
+ * 2026-12-12: 补 mode.trim() 防止前后空白绕过
  * ⚠ 踩过:仅切 standby=false 不属开团动作,不得拦截;confirm=true 曾被模型滥用绕过提问工具
  */
 import { resolveSessionId } from "../../../_shared/core/session-id.mjs";
@@ -14,7 +14,7 @@ export const defaultMode = "block";
 
 export function check(exec) {
   if (exec._tool !== "maid_mode") return null;
-  const wantMode = String(exec.arguments.mode || "").toLowerCase();
+  const wantMode = String(exec.arguments.mode || "").trim().toLowerCase();
   if (wantMode !== "duo" && wantMode !== "team") return null;
   const sid = resolveSessionId(exec);
   if (gateGuard.consumeAskApproved(sid, "team")) return null;

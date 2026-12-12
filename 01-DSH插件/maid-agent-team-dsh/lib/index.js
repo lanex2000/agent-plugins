@@ -7,13 +7,14 @@
  * 2026-12-09 P0 越权物理硬闸——挂 llm/stream 记用户消息指纹,硬拒 solo->duo/team 同次 standby=false 与同回合自助补票解锁
  * 2026-12-12 改用统一 resolveSessionId 与 extractLastUser；合并 maid_mode 重复 standby 分支；readSpawnTickets 全补 sid；git show 补 timeout:15000
  * 2026-12-12(Neon小姐): 工具面精简合并——maid_change_scope 并入 maid_review(action=verdict|scope)，maid_split 并入 toolface 的 maid_team；消除 spawnGate.sessionId 全局单槽并挂载 tools.register 清理函数到 ctx.effect
+ * 2026-12-12(小Neon DSH-C): offTurnAuth 跳过子格流；同 userTurnSeq 仅领票一次；ctx.effect 清理 resetTurnAuth；对齐 maid_mode 描述；_flow.apply 加 try/catch；diff-tree 加 -m --first-parent -z 按 \0 切分；verdict 返回真实落盘相对路径
  * ⚠ 踩过:v0.3.0→0.3.1 不写ctx属性(曾致装配中止)；日志不许先于事实说「已注册」；llm/stream 曾漏取 options?.agent?.session?.id
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { SOLO_HEAD } from './core/text-blocks.js';
 import { makeLogger, makeCallLogger } from './core/log.js';
-import { touchedPath } from './core/call-gate.js';
+import { touchedPath, isMaidSubagent } from './core/call-gate.js';
 import { defineTool } from './core/define-tool.js';
 import { checkReadiness } from './core/readiness.js';
 import { resolveSessionId } from '../../_shared/core/session-id.mjs';
@@ -163,6 +164,14 @@ export async function apply(ctx, config = {}) {
   wireSession(ctx, config, { LOGGER, RECORDER, CALLS, audit, procedure, DATA_ROOT,
     ledgerRoot: () => LEDGER_ROOT, spawnGate });
 
+  const ticketGrantedTurn = new Map();
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => {
+      ticketGrantedTurn.clear();
+      division.resetTurnAuth();
+    });
+  }
+
   let divisionMode = 'solo';
   let divisionState = null;
   try {
@@ -201,14 +210,16 @@ export async function apply(ctx, config = {}) {
       return out;
     });
     if (typeof ctx.effect === 'function' && typeof offMode === 'function') ctx.effect(() => offMode);
-    // 只读透传观察 llm/stream 末条真实 user 消息指纹与原文(单次扫描),供 P0 两级授权硬闸使用
+    // 只读透传观察主格 llm/stream 末条真实 user 消息指纹与原文(跳过子格流),供 P0 两级授权硬闸使用
     const offTurnAuth = ctx.on('llm/stream', (options, next) => {
       try {
-        const msgs = options && Array.isArray(options.messages) ? options.messages : null;
-        if (msgs && msgs.length > 0) {
-          const sid = resolveSessionId(options, { fallback: 'global' });
-          const { fp, text: utext } = division.extractLastUser(msgs);
-          if (fp) division.noteUserTurn(sid, fp, utext);
+        if (!isMaidSubagent(options)) {
+          const msgs = options && Array.isArray(options.messages) ? options.messages : null;
+          if (msgs && msgs.length > 0) {
+            const sid = resolveSessionId(options, { fallback: 'global' });
+            const { fp, text: utext } = division.extractLastUser(msgs);
+            if (fp) division.noteUserTurn(sid, fp, utext);
+          }
         }
       } catch { /* 可吞:用户轮次指纹记录失败不拦流 */ }
       return typeof next === 'function' ? next() : undefined;
@@ -262,13 +273,13 @@ export async function apply(ctx, config = {}) {
     if (typeof ctx.tools?.register === 'function') {
       const offModeTool = ctx.tools.register(defineTool({
         name: 'maid_mode',
-        description: '桌面端分工模式:读或切 solo(单格,默认)/duo(长1+助理1+女仆1)/team(长1+助理1+女仆4,全体<=6);切入 duo/team 默认开启待命只读锁(standby=true,物理禁子格写盘改码,仅做纸面分工),首次进团强制 standby=true(硬拒同次传 standby=false),大人下开工令后再单独调 maid_mode({ standby: false }) 解锁写盘(不消耗额外拉人票也不清空已占名册);不传 mode 与 standby 时只读;返回 ok/mode/standby/updatedAt/reason/spawnTickets/note',
+        description: '桌面端分工模式:读或切 solo(单格,默认)/duo(长1+助理1+女仆1)/team(长1+助理1+女仆4,全体<=6);切入 duo/team 默认开启待命双端锁(standby=true:物理禁主格派活与非只读写盘/git提交、禁子格一切读写与执行工具,仅做纸面分工),首次进团强制 standby=true(硬拒同次传 standby=false),大人下开工令后再单独调 maid_mode({ standby: false }) 解锁(不消耗额外拉人票也不清空已占名册);不传 mode 与 standby 时只读;返回 ok/mode/standby/updatedAt/reason/spawnTickets/note',
         parameters: {
           mode: { type: 'string', description: 'solo / duo / team;不传且不传 standby=只读;切换后动态刷新生效' },
-          standby: { type: 'boolean', description: '待命只读锁开关:切入 duo/team 默认 true(只读待命);大人下开工令后传 false 解锁子格写盘(不消耗拉人票也不清空 usedSlugs),solo 恒为 false' },
+          standby: { type: 'boolean', description: '待命双端锁开关:切入 duo/team 默认 true(禁主格派活与写盘/git提交、禁子格一切工具);大人下开工令后传 false 解锁(不消耗拉人票也不清空 usedSlugs),solo 恒为 false' },
           reason: { type: 'string', description: '切换理由(可选,记账用)' },
           confirm: { type: 'boolean', description: '开团确认位:已获大人点名或提问同意后切到 duo/team 时传 true(仅作调用确认,不可替大人拍板)' },
-          slots: { type: 'integer', description: '一次性拉人票张数(0~5):省略时按模式默认发放,solo 清零,仅复用现有格传 0' },
+          slots: { type: 'integer', description: '一次性拉人票张数(0~5):省略时按模式默认发放,solo 清零,仅复用现有格传 0(同一用户轮次内仅领票一次)' },
         },
         output: {
           schema: {
@@ -354,7 +365,7 @@ export async function apply(ctx, config = {}) {
                 updatedAt: st.updatedAt || '',
                 reason: st.reason || '',
                 spawnTickets: tk.remaining,
-                note: (st.standby ? '已开启待命只读锁(standby=true,禁子格写盘)' : '已解锁开工(standby=false,子格可按写域写盘)') + '(保留拉人票=' + tk.remaining + '张与已占名册)',
+                note: (st.standby ? '已开启待命双端锁(standby=true,禁主格派活与写盘/git提交、禁子格一切工具)' : '已解锁开工(standby=false,可按写域派活与写盘)') + '(保留拉人票=' + tk.remaining + '张与已占名册)',
               });
             }
             const shouldResetSlugs = want === 'solo' || (preCur.mode === 'solo' && want !== 'solo');
@@ -365,10 +376,18 @@ export async function apply(ctx, config = {}) {
               ? 0
               : (args.slots != null ? args.slots : (division.DEFAULT_SLOTS[want] ?? 0));
             if (shouldResetSlugs) spawnGate.resetSlugs();
-            const tk = division.grantSpawnTickets(DATA_ROOT, wantSlots, args.reason || ('maid_mode ' + want), sid);
-            LOGGER.info('maid_mode self-grant ' + want + ' confirm=' + String(args.confirm === true) + ' standby=' + String(st.standby) + ' slots=' + tk.remaining);
+            const curTurnSeq = division.getUserTurnSeq(sid);
+            const skipDupGrant = want !== 'solo' && wantSlots > 0 && curTurnSeq > 0 && ticketGrantedTurn.get(sid) === curTurnSeq;
+            const tk = skipDupGrant
+              ? division.readSpawnTickets(DATA_ROOT, sid)
+              : division.grantSpawnTickets(DATA_ROOT, wantSlots, args.reason || ('maid_mode ' + want), sid);
+            if (!skipDupGrant && want !== 'solo' && wantSlots > 0 && curTurnSeq > 0) {
+              ticketGrantedTurn.set(sid, curTurnSeq);
+            }
+            LOGGER.info('maid_mode self-grant ' + want + ' confirm=' + String(args.confirm === true) + ' standby=' + String(st.standby) + ' slots=' + tk.remaining + (skipDupGrant ? ' dupGrantSkipped=true' : ''));
             emitPromptChange();
-            return Promise.resolve({ ok: true, mode: st.mode, standby: st.standby, updatedAt: st.updatedAt, reason: st.reason, spawnTickets: tk.remaining, note: '已切到 ' + division.MODES[st.mode].label + '(已触发刷新;待命只读锁=' + (st.standby ? '开' : '关') + ';一次性拉人票=' + tk.remaining + '张)' });
+            const grantNote = skipDupGrant ? '本回合已领过拉人票，不再重复发放；当前余票=' + tk.remaining + '张' : '一次性拉人票=' + tk.remaining + '张';
+            return Promise.resolve({ ok: true, mode: st.mode, standby: st.standby, updatedAt: st.updatedAt, reason: st.reason, spawnTickets: tk.remaining, note: '已切到 ' + division.MODES[st.mode].label + '(已触发刷新;待命双端锁=' + (st.standby ? '开' : '关') + ';' + grantNote + ')' });
           } catch (e) {
             const cur = division.readMode(DATA_ROOT);
             const tk = division.readSpawnTickets(DATA_ROOT, sid);
@@ -385,7 +404,7 @@ export async function apply(ctx, config = {}) {
     if (typeof ctx.tools?.register === 'function') {
       const offReviewTool = ctx.tools.register(defineTool({
         name: 'maid_review',
-        description: '任务级裁决与改动卡统一入口:action=verdict(默认)记 PR Review 裁决(approved|changes_requested|pending,退回 notes 至少 1 条且带 文件:行号,落 reviews-<task>.jsonl);action=scope 跑改动卡(git show --stat 摘要+声明写作用域命中/越界计数)',
+        description: '任务级裁决与改动卡统一入口:action=verdict(默认)记 PR Review 裁决(approved|changes_requested|pending,退回 notes 至少 1 条且带 文件:行号,落 reviews-<task>.jsonl);action=scope 跑改动卡(git diff-tree 摘要+声明写作用域命中/越界计数)',
         parameters: {
           action: { type: 'string', description: 'verdict(默认) | scope' },
           task_id: { type: 'string', description: '任务 id(宿主任务板 id)' },
@@ -432,18 +451,17 @@ export async function apply(ctx, config = {}) {
                 return { ok: false, action: 'scope', commit, files: 0, hit: 0, outOfScope: [], text: '改动卡失败：commit 只接受单个提交名' };
               }
               const rawFiles = await new Promise((resolve, reject) => {
-                cp.execFile('git', ['-C', repo, '-c', 'core.quotepath=false', 'diff-tree', '--no-commit-id', '--name-only', '-r', '--root', '--end-of-options', commit],
+                cp.execFile('git', ['-C', repo, '-c', 'core.quotepath=false', 'diff-tree', '--no-commit-id', '--name-only', '-r', '--root', '-m', '--first-parent', '-z', '--end-of-options', commit],
                   { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, timeout: 15000 },
                   (err, out) => (err ? reject(err) : resolve(out)));
               });
-              const touched = rawFiles.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+              const touched = rawFiles.split('\0').filter(Boolean);
               const card = review.changeCard({ taskId: String(args.task_id || ''), commit, touched, scopes: Array.isArray(args.scopes) ? args.scopes : [] });
               const MAX_OUT = 30;
               const cappedOut = card.outOfScope.length > MAX_OUT
                 ? [...card.outOfScope.slice(0, MAX_OUT), '...共' + card.outOfScope.length + '项']
                 : card.outOfScope;
-              const cappedText = card.text.length > 4000 ? card.text.slice(0, 4000) + '...(已截断)' : card.text;
-              return { action: 'scope', ...card, outOfScope: cappedOut, text: cappedText };
+              return { action: 'scope', ...card, outOfScope: cappedOut };
             } catch (e) {
               return { ok: false, action: 'scope', commit: String(args.commit || ''), files: 0, hit: 0, outOfScope: [], text: '改动卡失败：' + String((e && e.message) || e) };
             }
@@ -453,7 +471,7 @@ export async function apply(ctx, config = {}) {
           }
           try {
             const row = review.record(DATA_ROOT, { taskId: String(args.task_id || ''), verdict: String(args.verdict || ''), notes: Array.isArray(args.notes) ? args.notes : [], reviewer: String(args.reviewer || '女仆长') });
-            return { ok: true, action: 'verdict', taskId: row.taskId, verdict: row.verdict, round: row.round, file: 'state/reviews-' + row.taskId + '.jsonl', note: review.completeAllowed(DATA_ROOT, row.taskId).why };
+            return { ok: true, action: 'verdict', taskId: row.taskId, verdict: row.verdict, round: row.round, file: row.file, note: review.completeAllowed(DATA_ROOT, row.taskId).why };
           } catch (e) {
             return { ok: false, action: 'verdict', taskId: String(args.task_id || ''), verdict: String(args.verdict || ''), round: 0, file: '', note: String((e && e.message) || e) };
           }
@@ -470,7 +488,11 @@ export async function apply(ctx, config = {}) {
     if (typeof ctx.effect === 'function' && typeof offBridge === 'function') ctx.effect(() => offBridge);
     LOGGER.info('会话互通已注册：maid_session（list／send／read）');
   } catch (e) { LOGGER.warn('会话互通挂载失败：' + String((e && e.message) || e)); }
-  await _flow.apply(ctx);
+  try {
+    await _flow.apply(ctx);
+  } catch (e) {
+    LOGGER.warn('流程工具挂载失败：' + String((e && e.message) || e));
+  }
 
   LOGGER.info('载入完成：组件 ' + COMPONENT_NAMES.length + ' 件｜辅助 ' + AUXILIARY_MODULES.length + ' 件｜模式 ' + divisionMode + '｜技能 ' + soloSkills + ' 件｜审计=' + RECORDER.file);
   RECORDER.note('载入完成 mode=' + divisionMode + ' 组件=' + COMPONENT_NAMES.join('/'));

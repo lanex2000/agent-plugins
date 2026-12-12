@@ -1,13 +1,14 @@
 /**
- * ESLint 9+ 唯一真源配置：只开 no-undef，查「用了没导入的符号」。
- * 位置：01-DSH插件/eslint.config.mjs（与 _shared/package.json 的 check:names 对齐）。
+ * ESLint 9+ 唯一真源配置：只开 no-undef，查「用了没导入的符号」
+ * 位置：01-DSH插件/eslint.config.mjs（与 _shared/package.json 的 check:names 对齐）
  */
 const NODE_ESM = {
   console: 'readonly', process: 'readonly', Buffer: 'readonly', global: 'readonly', globalThis: 'readonly',
   setTimeout: 'readonly', clearTimeout: 'readonly', setInterval: 'readonly', clearInterval: 'readonly',
   setImmediate: 'readonly', queueMicrotask: 'readonly', structuredClone: 'readonly', performance: 'readonly',
   URL: 'readonly', URLSearchParams: 'readonly', TextEncoder: 'readonly', TextDecoder: 'readonly',
-  fetch: 'readonly', AbortController: 'readonly', WebSocket: 'readonly',
+  fetch: 'readonly', Headers: 'readonly', Request: 'readonly', Response: 'readonly',
+  AbortController: 'readonly', AbortSignal: 'readonly', WebSocket: 'readonly', crypto: 'readonly',
 };
 
 export default [

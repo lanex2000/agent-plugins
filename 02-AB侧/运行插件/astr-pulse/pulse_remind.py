@@ -40,12 +40,45 @@ _REL_MIN_RE = re.compile(
     r"(\d{1,3}|[一二两三四五六七八九]?十[一二三四五六七八九]?|[一两二三四五六七八九])\s*分钟(?:以|之)?后"
 )
 
+_REMINDER_FAIL_MAX = 3
+_REMINDER_BACKOFF_BASE_S = 60
+_REMINDER_BACKOFF_MAX_S = 900
+
+_YIDIAN_TIME_PRE_RE = re.compile(
+    r"(?:凌晨|早上|上午|中午|下午|午后|傍晚|晚上|半夜|夜里|今天|今晚|明天|明早|明晚|后天|大后天|周[一二三四五六日天]|星期[一二三四五六日天]|礼拜[一二三四五六日天]|[0-9一二三四五六七八九十]+[号日])\s*$"
+)
+_YIDIAN_QUANT_PRE_RE = re.compile(
+    r"(?:有|差|再|更|最|太|很|挺|稍|略|早|晚|快|慢|多|少|大|小|高|低|长|短|轻|重|远|近|好|买|吃|喝|穿|带|拿|给|放|加|留|用|花|省|剩|欠|缺|安静|小心|注意|便宜|认真|仔细|放松)\s*$"
+)
+_YIDIAN_QUANT_POST_RE = re.compile(r"^\s*(?:儿|点|的|水果|东西|水|饭|菜|茶|药|钱|事)")
+
 _REMINDER_OPS = {
     "release": ("sending=0, claimed_at='', claim_token=''", "done=0", False),
     "done": ("done=1, sending=0, claimed_at='', claim_token=''", "done=0", False),
     "suppress": ("suppressed=1, suppressed_at=?, sending=0, claimed_at='', claim_token=''", "done=0 AND suppressed=0", True),
     "unknown": ("uncertain=1, uncertain_at=?, sending=0, claimed_at='', claim_token=''", "done=0 AND uncertain=0", True),
 }
+
+
+def _is_group_umo(umo_s: str) -> bool:
+    parts = str(umo_s or "").split(":")
+    kind = parts[1] if len(parts) >= 3 else ""
+    return "group" in kind.lower() or "temp" in kind.lower()
+
+
+def _is_quantifier_yidian(s: str, m) -> bool:
+    """排除量词/副词语境下的裸「一点」（如「买一点水果」「早一点」「一点儿」）。"""
+    if m.group(0).strip() != "一点":
+        return False
+    post = s[m.end():]
+    if re.match(r"^\s*(?:钟|整|左右)", post):
+        return False
+    if _YIDIAN_QUANT_POST_RE.match(post):
+        return True
+    pre = s[max(0, m.start() - 8):m.start()]
+    if _YIDIAN_TIME_PRE_RE.search(pre):
+        return False
+    return bool(_YIDIAN_QUANT_PRE_RE.search(pre))
 
 
 def _parse_cn_num(tok):
@@ -72,8 +105,32 @@ def parse_reminder_time(text: str, now: datetime):
     s = str(text or "")
     if not s or not _REMIND_INTENT_RE.search(s):
         return None
+    m_rh = _REL_HR_RE.search(s)
+    if m_rh:
+        tok = m_rh.group(1)
+        if "." in tok:
+            hrs = float(tok)
+        else:
+            v = _parse_cn_num(tok)
+            if v is None:
+                return None
+            hrs = float(v)
+        if m_rh.group(2) or m_rh.group(3):
+            hrs += 0.5
+        mins = int(round(hrs * 60))
+        if 0 < mins <= 7 * 24 * 60:
+            return (now + timedelta(minutes=mins)).replace(microsecond=0)
+        return None
+    if _REL_HALF_HR_RE.search(s):
+        return (now + timedelta(minutes=30)).replace(microsecond=0)
+    m_rm = _REL_MIN_RE.search(s)
+    if m_rm:
+        mins = _parse_cn_num(m_rm.group(1))
+        if mins is not None and 0 < mins <= 7 * 24 * 60:
+            return (now + timedelta(minutes=mins)).replace(microsecond=0)
+        return None
     m_hm = _HM_RE.search(s)
-    m_pt = _PT_RE.search(s)
+    m_pt = next((m for m in _PT_RE.finditer(s) if not _is_quantifier_yidian(s, m)), None)
     if m_hm and (not m_pt or m_hm.start() <= m_pt.start()):
         hour = int(m_hm.group(1))
         minute = int(m_hm.group(2))
@@ -102,29 +159,6 @@ def parse_reminder_time(text: str, now: datetime):
             return None
         t_pos = m_pt.start()
     else:
-        m_rh = _REL_HR_RE.search(s)
-        if m_rh:
-            tok = m_rh.group(1)
-            if "." in tok:
-                hrs = float(tok)
-            else:
-                v = _parse_cn_num(tok)
-                if v is None:
-                    return None
-                hrs = float(v)
-            if m_rh.group(2) or m_rh.group(3):
-                hrs += 0.5
-            mins = int(round(hrs * 60))
-            if 0 < mins <= 7 * 24 * 60:
-                return (now + timedelta(minutes=mins)).replace(microsecond=0)
-            return None
-        if _REL_HALF_HR_RE.search(s):
-            return (now + timedelta(minutes=30)).replace(microsecond=0)
-        m_rm = _REL_MIN_RE.search(s)
-        if m_rm:
-            mins = _parse_cn_num(m_rm.group(1))
-            if mins is not None and 0 < mins <= 7 * 24 * 60:
-                return (now + timedelta(minutes=mins)).replace(microsecond=0)
         return None
     _is_24 = (hour == 24 and minute == 0)
     if not (_is_24 or (0 <= hour <= 23 and 0 <= minute <= 59)):
@@ -176,10 +210,18 @@ class RemindMixin:
         except Exception as e:  # noqa: BLE001
             exc("_add_reminder", e)
 
+    def _remind_backoff_map(self):
+        m = getattr(self, "_remind_fail_map", None)
+        if not isinstance(m, dict):
+            m = {}
+            self._remind_fail_map = m
+        return m
+
     def _due_reminders(self):
         try:
             with self._conn() as c:
                 now = _now()
+                now_iso = now.isoformat(timespec="seconds")
                 stale = (now - timedelta(seconds=600)).isoformat(timespec="seconds")
                 c.execute("UPDATE pulse_reminders SET sending=0, claimed_at='', claim_token='' "
                           "WHERE done=0 AND sending=1 AND uncertain=0 AND suppressed=0 "
@@ -188,17 +230,33 @@ class RemindMixin:
                 rows = c.execute("SELECT id, due, text, umo FROM pulse_reminders "
                                  "WHERE done=0 AND sending=0 AND uncertain=0 AND suppressed=0 "
                                  "ORDER BY due").fetchall()
+                backoff = self._remind_backoff_map()
                 out = []
                 for rid, due, text, umo in rows:
                     dt = _parse(due)
-                    if dt and dt <= now + timedelta(seconds=30):
-                        token = uuid.uuid4().hex
-                        cur = c.execute("UPDATE pulse_reminders SET sending=1, claimed_at=?, claim_token=? "
-                                        "WHERE id=? AND done=0 AND sending=0 AND suppressed=0",
-                                        (now.isoformat(timespec="seconds"), token, rid))
-                        if cur.rowcount:
-                            out.append((rid, text, str(umo or ""), token))
-                            break
+                    if not (dt and dt <= now + timedelta(seconds=30)):
+                        continue
+                    eff_umo = str(umo or getattr(self, "_umo", "") or "").strip()
+                    if not eff_umo or _is_group_umo(eff_umo):
+                        c.execute(
+                            "UPDATE pulse_reminders SET suppressed=1, suppressed_at=?, sending=0, "
+                            "claimed_at='', claim_token='' WHERE id=? AND done=0 AND suppressed=0",
+                            (now_iso, rid),
+                        )
+                        backoff.pop(int(rid), None)
+                        warn("reminder", action="suppress", rid=rid,
+                             why="empty_umo" if not eff_umo else "group_blocked")
+                        continue
+                    rec = backoff.get(int(rid))
+                    if rec and rec[1] > now:
+                        continue
+                    token = uuid.uuid4().hex
+                    cur = c.execute("UPDATE pulse_reminders SET sending=1, claimed_at=?, claim_token=? "
+                                    "WHERE id=? AND done=0 AND sending=0 AND suppressed=0",
+                                    (now_iso, token, rid))
+                    if cur.rowcount:
+                        out.append((rid, text, str(umo or ""), token))
+                        break
                 return out
         except Exception:  # noqa: BLE001
             swallow("pulse_remind._due_reminders")
@@ -231,15 +289,28 @@ class RemindMixin:
             return False
 
     def _release_reminder(self, rid, token):
+        backoff = self._remind_backoff_map()
+        now = _now()
+        key = int(rid)
+        fails = int((backoff.get(key) or (0, now))[0]) + 1
+        if fails >= _REMINDER_FAIL_MAX:
+            backoff.pop(key, None)
+            warn("reminder", action="suppress", rid=key, fails=fails, why="retry_exhausted")
+            return self._set_reminder_state(rid, token, "suppress")
+        delay = min(_REMINDER_BACKOFF_MAX_S, _REMINDER_BACKOFF_BASE_S * (2 ** (fails - 1)))
+        backoff[key] = (fails, now + timedelta(seconds=delay))
         return self._set_reminder_state(rid, token, "release")
 
     def _done_reminder(self, rid, token):
+        self._remind_backoff_map().pop(int(rid), None)
         return self._set_reminder_state(rid, token, "done")
 
     def _suppress_reminder(self, rid, token):
+        self._remind_backoff_map().pop(int(rid), None)
         return self._set_reminder_state(rid, token, "suppress")
 
     def _mark_reminder_unknown(self, rid, token):
+        self._remind_backoff_map().pop(int(rid), None)
         return self._set_reminder_state(rid, token, "unknown")
 
     def _list_reminder_unknown(self, limit=20):
@@ -262,6 +333,8 @@ class RemindMixin:
                 else:
                     cur = c.execute("UPDATE pulse_reminders SET uncertain=0, sending=0, claimed_at='' "
                                     "WHERE id=? AND done=0 AND uncertain=1", (int(rid),))
+                if cur.rowcount == 1:
+                    self._remind_backoff_map().pop(int(rid), None)
                 return cur.rowcount == 1
         except Exception as e:  # noqa: BLE001
             exc("_resolve_reminder", e)

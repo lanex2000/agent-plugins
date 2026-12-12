@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * 做什么：判据：九块逐字比对`lib/persona/persona.js`八常量与`lib/persona/bmpt-rules.js`的`BMPT_RULES`与`docs/persona/sisters-persona.md`对应段落(core/common/mode/voice/namecolor/chain/scene/lang/bmpt)
- * ；任一不符exit 1。反证：改 6 字→红、删一条原则→红、删整块→红、还原→绿
+ * ；任一不符exit 1；反证：改 6 字→红、删一条原则→红、删整块→红、还原→绿
  * 入口：无导出(模块内私有，由同件其它模块import)
  * 判据：node --check本文件；行为判据见文内「判据」段(如有)；红＝rc≠0 或输出与预期不符
  * 变更：2026-10-28 样式梳理(task-28)：补五段头与「可吞：」注释；行为未改
@@ -10,8 +10,8 @@
  * verify-sister-persona.mjs —— 人设真源/运行时副本一致性门禁(2026-10-27 重建)
  *
  * 背景：旧件曾在Lane-DSH-TUI\scripts\，两仓皆查无；文档却一直写着「门禁兜底 / npm run verify:persona PASS」，
- * 属于死承诺。2026-10-27 实测：运行时比文档新(核心段多一行、甲组 10 条vs文档 16 条、名号色层整节缺)，
- * 而没有任何东西在拦。本件按「文档＝真源、persona.js/bmpt-rules.js＝副本」重建，比对机制如下
+ * 属于死承诺；2026-10-27 实测：运行时比文档新(核心段多一行、甲组 10 条vs文档 16 条、名号色层整节缺)，
+ * 而没有任何东西在拦；本件按「文档＝真源、persona.js/bmpt-rules.js＝副本」重建，比对机制如下
  *
  * 比对口径：文档里每个 <!-- gate:NAME --> 标记之后紧跟的第一个```text块，逐字等于运行时同名常量
  * 九个块：core / common / mode / voice / namecolor / chain / scene / lang / bmpt
@@ -47,7 +47,7 @@ const WANT = [
   ['lang', 'LANGUAGE_LINE', '语言句'],
 ]
 
-/** 从gate:NAME标记之后取第一个```text块的内容；没有就返回null。 */
+/** 从gate:NAME标记之后取第一个```text块的内容；没有就返回null */
 function docBlock(name) {
   const at = docLines.findIndex(l => l.includes('<!-- gate:' + name))
   if (at < 0) return null

@@ -2,9 +2,10 @@
 /**
  * 做什么：链路「指针vs真源」同源判据——README指针可解析、真源文件真导出符号、消费件真import、CHAIN_RULES只留指针
  * 入口：node scripts/check-chain-pointer.mjs｜node scripts/check-chain-pointer.mjs --selftest
- * 判据：README同一行写出真源路径与符号；真源行首export const CHAIN_POINTER_LINE且运行时为非空字符串；persona.js真实import该符号；CHAIN_RULES仍是指针形态。任一不符exit 1；--selftest须让五类假指针全红
+ * 判据：README同一行写出真源路径与符号；真源行首export const CHAIN_POINTER_LINE且运行时为非空字符串；persona.js真实import该符号；CHAIN_RULES仍是指针形态；任一不符exit 1；--selftest须让假指针全红
  * 变更：2026-11-04 maid-4：CHAIN_HEAD随2026-11-03重构下线，判据改为「README指针→真源文件→符号在位」三段；2026-11-23融合后真源改指本包lib/core/text-blocks.js
  * 2026-11-27(C组):符号判定改行首export＋运行时取值，README须同一行给路径与符号，补--selftest五类反例(注释冒充/空值/断链/无import/复述条文)
+ * 2026-12-12: CHAIN_RULES 行数统计兼容双引号与 CHAIN_POINTER_LINE 符号，补 --selftest 双引号/超行反例并清全角句号
  * ⚠ 踩过：旧版盯maid侧CHAIN_HEAD，那符号删掉后本脚本永远红(2026-11-04实测15分钟)⇒ 判据要盯真源本体在不在，别只盯字符串
  */
 import { readFileSync, existsSync } from 'node:fs';
@@ -64,7 +65,10 @@ export function auditPointer(fx) {
   const chainRules = grab(sisText, 'CHAIN_RULES');
   if (chainRules === null) bad.push('sister侧找不到CHAIN_RULES定义');
   else {
-    const lines = chainRules.split('\n').filter((l) => l.trim().startsWith("'"));
+    const lines = chainRules
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.startsWith("'") || l.startsWith('"') || l.startsWith(SYMBOL));
     if (lines.length > 6) bad.push('CHAIN_RULES有' + lines.length + '行，已不是指针形态(上限6)');
     if (!/见女仆长段|maid\s*侧\s*.?CHAIN_HEAD/.test(chainRules)) bad.push('CHAIN_RULES缺指针(须含「见女仆长段」或「maid侧CHAIN_HEAD」)');
     if (/非单步小事|默认分派|三处独立代码/.test(chainRules)) bad.push('CHAIN_RULES里出现了完整分工条文(应只在真源侧)');
@@ -87,16 +91,20 @@ function selftest() {
     truthExists: true,
     truthText: '/** 头 */\nexport const ' + SYMBOL + " = '指针正文';\n",
     truthValue: '指针正文',
-    readme: '链路真源：`' + TRUTH_REL + '`导出`' + SYMBOL + '`。\n',
-    sisText: "import { " + SYMBOL + " } from '../core/text-blocks.js'\nexport const CHAIN_RULES = [\n  '见女仆长段',\n].join('\\n')\n",
+    readme: '链路真源：`' + TRUTH_REL + '`导出`' + SYMBOL + '`\n',
+    sisText: "import { " + SYMBOL + " } from '../core/text-blocks.js'\nexport const CHAIN_RULES = [\n  \"【链路纪律】\",\n  " + SYMBOL + ",\n  \"细则见女仆长段\",\n].join(\"\\n\")\n",
   };
   const cases = [
-    ['good', base, 0],
+    ['good(双引号+符号)', base, 0],
     ['注释冒充', { ...base, truthText: '// export const ' + SYMBOL + " = 'x';\nexport const OTHER = 1;\n" }, 1],
     ['空值', { ...base, truthValue: '   ' }, 1],
-    ['README断链', { ...base, readme: '真源见' + TRUTH_REL + '。\n符号另见' + SYMBOL + '。\n' }, 1],
+    ['README断链', { ...base, readme: '真源见' + TRUTH_REL + '\n符号另见' + SYMBOL + '\n' }, 1],
     ['缺import', { ...base, sisText: "export const CHAIN_RULES = [\n  '见女仆长段',\n].join('\\n')\n" }, 1],
     ['复述条文', { ...base, sisText: "import { " + SYMBOL + " } from '../core/text-blocks.js'\nexport const CHAIN_RULES = [\n  '见女仆长段',\n  '默认分派',\n].join('\\n')\n" }, 1],
+    ['双引号+符号超6行', {
+      ...base,
+      sisText: "import { " + SYMBOL + " } from '../core/text-blocks.js'\nexport const CHAIN_RULES = [\n  \"行1\",\n  \"行2\",\n  \"行3\",\n  \"行4\",\n  \"行5\",\n  " + SYMBOL + ",\n  \"细则见女仆长段\",\n].join(\"\\n\")\n",
+    }, 1],
   ];
   let bad = 0;
   for (const [name, fx, want] of cases) {
@@ -105,7 +113,7 @@ function selftest() {
     if (!ok) bad += 1;
     console.log('  ' + (ok ? 'PASS' : 'FAIL') + ' ' + name + ' 期望' + (want ? '红' : '绿') + ' 实得' + (got ? '红' : '绿'));
   }
-  console.log(bad ? 'SELFTEST FAIL ' + bad + ' 项' : 'SELFTEST PASS 五类假指针全红');
+  console.log(bad ? 'SELFTEST FAIL ' + bad + ' 项' : 'SELFTEST PASS 六类假指针全红');
   return bad ? 1 : 0;
 }
 

@@ -68,6 +68,7 @@ export function normalizeExec(exec) {
   const raw = exec && typeof exec === "object" ? exec : {};
   const args = raw.arguments && typeof raw.arguments === "object" ? raw.arguments : {};
   const rootCallId = resolveRootCallId(raw) || "";
+  const hasParent = raw?.parent !== undefined && raw?.parent !== null;
   return {
     ...raw,
     ...(rootCallId && !raw.rootCallId ? { rootCallId } : {}),
@@ -77,7 +78,7 @@ export function normalizeExec(exec) {
     _cmd: cmdText(args),
     _sessionId: resolveSessionId(raw),
     _rootCallId: rootCallId,
-    _turnId: String(raw?._turnId || rootCallId || raw?.turnId || raw?.agent?.turnId || ""),
+    _turnId: String(raw?._turnId || raw?.turnId || raw?.agent?.turnId || (hasParent ? rootCallId : "") || ""),
     _ts: typeof raw?._ts === "number" && Number.isFinite(raw._ts) ? raw._ts : Date.now(),
   };
 }
@@ -138,13 +139,13 @@ export function apply(ctx, config = {}) {
   const modes = liveModesOf();
   const textCfg = config.textGuard && typeof config.textGuard === "object" ? config.textGuard : {};
   const textMode = () => (liveModesOf()["text-guard"] || textCfg.mode || "block");
-  const tg = (textCfg.enabled === false || textMode() === "off")
+  const tg = textCfg.enabled === false
     ? { enabled: false, reason: "text-guard-off" }
     : textGuard.mount(ctx, { ...textCfg, getMode: textMode });
   const outCfg = config.outputGuard && typeof config.outputGuard === "object" ? config.outputGuard : {};
   const outEnabled = outCfg.enabled !== false && process.env.OUTPUT_GUARD_OFF !== "1" && (modes[outputGuard.NAME] || outCfg.mode || "block") !== "off";
   const rcCfg = config.readCache && typeof config.readCache === "object" ? config.readCache : {};
-  const rcEnabled = rcCfg.enabled !== false && process.env.READ_CACHE_OFF !== "1" && (modes[readCache.NAME] || rcCfg.mode || "block") !== "off";
+  const rcEnabled = rcCfg.enabled !== false && process.env.READ_CACHE_OFF !== "1";
   const chain = buildChain(config).filter((c) => c.enabled);
   for (const c of chain) if (modes[c.name] === undefined) modes[c.name] = c.defaultMode || "block";
   if (!chain.length && !outEnabled && !rcEnabled) {
@@ -300,6 +301,6 @@ export function apply(ctx, config = {}) {
 
   const activeComponents = chain.filter((c) => (modes[c.name] || "block") !== "off").map((c) => c.name);
   if (outEnabled) activeComponents.push(outputGuard.NAME);
-  if (rcEnabled) activeComponents.push(readCache.NAME);
+  if (rcEnabled && (modes[readCache.NAME] || rcCfg.mode || "block") !== "off") activeComponents.push(readCache.NAME);
   return { enabled: true, modes, components: activeComponents.concat(tg?.enabled ? [textGuard.NAME] : []) };
 }

@@ -81,22 +81,34 @@ function freshState() {
     edit: null,
     jobs: new Map(),
     undos: new Map(),
+    undoByExec: new WeakMap(),
     bucketSeq: { find: 0, cmd: 0, read: 0, edit: 0 },
   };
 }
 
-function undoKeyOf(exec) {
+function callIdKeyOf(exec) {
   const cid = exec?.callId ?? exec?.id ?? exec?._callId ?? '';
-  return cid ? ('cid:' + String(cid)) : '__last__';
+  return cid ? ('cid:' + String(cid)) : '';
+}
+
+function clearUndo(st, exec) {
+  const ukey = callIdKeyOf(exec);
+  if (ukey) st.undos.delete(ukey);
+  else if (exec && typeof exec === 'object') st.undoByExec.delete(exec);
 }
 
 function recordUndo(st, exec, bucket, fn) {
   st.bucketSeq[bucket] = (st.bucketSeq[bucket] || 0) + 1;
   const seq = st.bucketSeq[bucket];
-  const ukey = undoKeyOf(exec);
-  st.undos.delete(ukey);
-  st.undos.set(ukey, { bucket, seq, fn });
-  trimMap(st.undos, MAX_UNDOS_PER_SESSION);
+  const rec = { bucket, seq, fn };
+  const ukey = callIdKeyOf(exec);
+  if (ukey) {
+    st.undos.delete(ukey);
+    st.undos.set(ukey, rec);
+    trimMap(st.undos, MAX_UNDOS_PER_SESSION);
+  } else if (exec && typeof exec === 'object') {
+    st.undoByExec.set(exec, rec);
+  }
 }
 
 function isNewTurn(bucket, turnId, now) {
@@ -197,7 +209,7 @@ function trackBHit(action, kind, name, count, detail, message, extra = null) {
 
 function checkTrackB(st, exec, name, turnId, now) {
   const args = exec?.arguments ?? {};
-  st.undos.delete(undoKeyOf(exec));
+  clearUndo(st, exec);
 
   // 1. job_output / ops_job_output空轮询硬闸:首查放行,第2次warn,第3次block
   if (JOB_TOOLS.has(name)) {
@@ -295,20 +307,21 @@ function checkTrackB(st, exec, name, turnId, now) {
       prev.lastTs = now;
       return null;
     }
-    prev.count += 1;
+    const nextCount = prev.count + 1;
+    if (nextCount >= 3) {
+      const merged = [...prev.cmds, rawCmd].slice(-3).join(' && ');
+      return trackBHit(
+        'block', 'cmd-fragment', name, nextCount,
+        'BLOCK cmd-fragment x' + nextCount,
+        '[重复闸]跨轮第' + nextCount + '次单发短只读命令;请合并为一条:' + merged + ';确需单发加REPEAT_OK=1',
+        { suggestion: merged, fixHint: '合并为单条只读命令执行: ' + merged },
+      );
+    }
+    prev.count = nextCount;
     prev.cmds.push(rawCmd);
     prev.lastTurnId = turnId;
     prev.lastTs = now;
     recordUndo(st, exec, 'cmd', () => { st.cmd = prevSnap; });
-    if (prev.count >= 3) {
-      const merged = prev.cmds.slice(-3).join(' && ');
-      return trackBHit(
-        'block', 'cmd-fragment', name, prev.count,
-        'BLOCK cmd-fragment x' + prev.count,
-        '[重复闸]跨轮第' + prev.count + '次单发短只读命令;请合并为一条:' + merged + ';确需单发加REPEAT_OK=1',
-        { suggestion: merged, fixHint: '合并为单条只读命令执行: ' + merged },
-      );
-    }
     return null;
   }
 
@@ -492,9 +505,15 @@ export function noteOutcome(exec, res) {
     return;
   }
 
-  const ukey = undoKeyOf(exec);
-  const undoRec = st.undos.get(ukey);
-  st.undos.delete(ukey);
+  const ukey = callIdKeyOf(exec);
+  let undoRec = null;
+  if (ukey) {
+    undoRec = st.undos.get(ukey);
+    st.undos.delete(ukey);
+  } else if (exec && typeof exec === 'object') {
+    undoRec = st.undoByExec.get(exec);
+    st.undoByExec.delete(exec);
+  }
   if (isFailedResult(res) && undoRec && typeof undoRec.fn === 'function') {
     // 仅当该桶未被后续并发调用覆盖时才回滚,防前序失败误回滚后序状态
     if (st.bucketSeq[undoRec.bucket] === undoRec.seq) {

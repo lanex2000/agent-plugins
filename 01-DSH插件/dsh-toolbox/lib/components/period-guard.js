@@ -1,10 +1,15 @@
 /**
- * 做什么:components/period-guard.js —— 句号硬闸:拦WRITE_TOOLS写入或编辑.md/.txt正文时净新增全角句号
+ * 做什么:components/period-guard.js —— 句号硬闸:拦WRITE_TOOLS写入或编辑.md/.txt正文时净新增全角句号,确需写入须经提问工具一次性审批放行
  * 入口:NAME、defaultMode、WRITE_TOOLS、EDIT_TOOLS、isExemptPath、stripExemptLines、decide、check、mount
- * 判据:node --check;node test/period-guard.cases.mjs末行CASES PASS;红=正文漏拦、代码或豁免目录误杀、编辑老文件未新增被误拦
- * 变更:2026-12-03(Gemini 4 Neon): 新建DSH句号硬闸,支持edit净新增比对、围栏/行内代码/引用行/URL剥离与PERIOD_OK=1逃生(判据:period-guard.cases.mjs)
+ * 判据:node --check;node test/period-guard.cases.mjs末行CASES PASS;红=正文漏拦、..穿越豁免、裸填PERIOD_OK=1绕过或老文件编辑误拦
+ * 变更:2026-12-03(Gemini 4 Neon): 新建DSH句号硬闸
+ * 2026-12-12: 移除参数PERIOD_OK=1绕过改为一次性提问票;normPath经posix.normalize消解..;apply_patch跟踪*** Move to:
  * ⚠ 踩过:编辑老文档时上下文可能带历史句号,只判new_string相对old_string净新增才不会把正常修改卡死
  */
+import { posix } from 'node:path';
+import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
+import * as gateGuard from './gate-guard.js';
+
 export const NAME = 'period-guard';
 export const defaultMode = 'block';
 
@@ -20,7 +25,10 @@ const INLINE_CODE_RE = /`[^`]*`/g;
 const PERIOD = '\u3002';
 
 function normPath(p) {
-  return String(p || '').replace(/\\/g, '/').trim();
+  const s = String(p || '').replace(/\\/g, '/').trim();
+  if (!s) return '';
+  const drv = /^([A-Za-z]:)(\/.*)?$/.exec(s);
+  return drv ? drv[1] + posix.normalize(drv[2] || '/') : posix.normalize(s);
 }
 
 /** 路径豁免检查:放行非.md/.txt文件及归档/第三方/dsh-ops/test/spec目录 */
@@ -41,7 +49,6 @@ export function stripExemptLines(text) {
     const fm = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
     if (fm) {
       if (!fence) {
-        // 2026-12-03(Gemini 4 Neon):单行三反引号(如```code```)不是多行围栏开启,按行内代码剥离防后续正文漏检
         if (fm[2].includes(fm[1])) {
           out.push(line.replace(/(`{3,}|~{3,})[^`~]*?\1/g, '').replace(INLINE_CODE_RE, '').replace(URL_RE, ''));
           continue;
@@ -49,18 +56,13 @@ export function stripExemptLines(text) {
         fence = fm[1][0];
         fenceLen = fm[1].length;
       } else if (fm[1][0] === fence && fm[1].length >= fenceLen) {
-        // 2026-12-03:闭合符须同字符且不短于开启符,否则 ```` 围栏会被内部 ``` 提前关掉(period-guard.cases 回归)
         fence = '';
         fenceLen = 0;
       }
       out.push('');
       continue;
     }
-    if (fence) {
-      out.push('');
-      continue;
-    }
-    if (/^\s*>/.test(line)) {
+    if (fence || /^\s*>/.test(line)) {
       out.push('');
       continue;
     }
@@ -122,7 +124,6 @@ function editPairs(args) {
   return list.map((e) => readEditPair(e));
 }
 
-/** 纯判定:返回null或{file,line,snippet,netAdded} */
 function checkBatchOps(args) {
   const ops = Array.isArray(args.operations) ? args.operations
     : (Array.isArray(args.ops) ? args.ops : (Array.isArray(args.edits) ? args.edits : []));
@@ -152,6 +153,8 @@ function checkApplyPatch(args) {
   const removedByFile = new Map();
   for (const line of raw.replace(/\r\n/g, '\n').split('\n')) {
     if (/^\*\*\* (?:Delete File:|End Patch\b)/.test(line)) { curFile = ''; inAdd = false; continue; }
+    const mMove = line.match(/^\*\*\* Move to:\s*(.+)$/);
+    if (mMove) { curFile = mMove[1].trim(); continue; }
     const mFile = line.match(/^(?:\*\*\* (?:Update|Add) File:\s*|\+\+\+ (?:b\/)?)(.+)$/);
     if (mFile) { curFile = mFile[1].trim(); inAdd = line.startsWith('*** Add File:'); continue; }
     if (!curFile || isExemptPath(curFile)) continue;
@@ -179,7 +182,7 @@ function checkApplyPatch(args) {
   return null;
 }
 
-export function decide(exec) {
+function findHit(exec) {
   const tn = exec._tool;
   const isWrite = WRITE_TOOLS.has(tn);
   const isEdit = EDIT_TOOLS.has(tn);
@@ -188,10 +191,6 @@ export function decide(exec) {
   if (!isWrite && !isEdit && !isBatch && !isPatch) return null;
 
   const args = exec.arguments;
-  if (process.env.PERIOD_OK === '1' || String(args.PERIOD_OK ?? args.period_ok ?? args.periodOk ?? '') === '1') {
-    return null;
-  }
-
   if (isBatch) {
     const bh = checkBatchOps(args);
     return bh ? { file: bh.filePath, line: bh.line, lines: bh.lines, snippet: bh.snippet, netAdded: bh.added } : null;
@@ -228,13 +227,23 @@ export function decide(exec) {
   return hit ? { file, line: hit.line, lines: hit.lines, snippet: hit.snippet, netAdded: cnt } : null;
 }
 
-export function check(exec) {
-  const hit = decide(exec);
+export function decide(exec) {
+  if (process.env.PERIOD_OK === '1') return null;
+  const hit = findHit(exec);
   if (!hit) return null;
+  if (gateGuard.hasRecentAsk(resolveSessionId(exec), 'period')) return null;
+  return hit;
+}
+
+export function check(exec) {
+  if (process.env.PERIOD_OK === '1') return null;
+  const hit = findHit(exec);
+  if (!hit) return null;
+  if (gateGuard.consumeAskApproved(resolveSessionId(exec), 'period')) return null;
   return {
     source: NAME,
     detail: 'BLOCK period ' + hit.file + ':' + hit.line + ' net=' + hit.netAdded,
-    message: '[句号闸]拦下写入' + hit.file + '第' + (hit.lines?.length > 1 ? hit.lines.join('、') : hit.line) + '行含全角句号「' + PERIOD + '」:「' + hit.snippet + '」;正文请改用.或换行(临时逃生PERIOD_OK=1)',
+    message: '[句号闸]拦下写入' + hit.file + '第' + (hit.lines?.length > 1 ? hit.lines.join('、') : hit.line) + '行含全角句号「' + PERIOD + '」:「' + hit.snippet + '」;正文请改用.或换行,确需保留请先调maid_ask或ask_user_question获批(自填PERIOD_OK=1无效)',
   };
 }
 

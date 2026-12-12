@@ -8,6 +8,7 @@
  * 2026-12-01(Gemini 4 Neon): 第二阶段收口——由严苛只读白名单改为长耗时黑名单制,放行node/npm test/git/pytest及2>&1等常见短命令,仅拦包安装/docker build/长驻server/watch等明显长耗时命令
  * 2026-12-01(Gemini 4 Neon): 终检P1收口——nodemon/uvicorn/gunicorn与vite/next/nuxt/astro限定命令位匹配,vite仅拦无子命令或dev/serve/preview,消除文件名与vite build误杀
  * 2026-12-02(Gemini 4 Neon): 改用shared.stripSafeQuoted不再全剥引号(堵住pwsh -Command "npm install"绕过),并补.cmd/.exe后缀匹配(DSH-P1-6)
+ * 2026-12-12: 先过stripDocHeredoc、剥离段首KEY=VAL环境变量与壳包装器，并将全部规则收紧到命令位
  * ⚠ 踩过:只读白名单会把node check.mjs、npm test、pytest、2>&1全拦死导致正常写码卡顿；裸词黑名单会误杀cat vite.config.js与cat nodemon.json
  *
  * 逃生口:env FG_BAN_OFF=1(与旧件同名同义)
@@ -16,7 +17,7 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { COMMAND_TOOLS, commandSegments, stripComments, stripSafeQuoted, shortName } from "./shared.js";
+import { COMMAND_TOOLS, commandSegments, stripComments, stripDocHeredoc, stripSafeQuoted, shortName } from "./shared.js";
 
 // 2026-12-02(Gemini 4 Neon):复用shared.js的COMMAND_TOOLS(已含terminal_send)
 const FG_SHELL = new Set(COMMAND_TOOLS);
@@ -41,41 +42,65 @@ const HINT = {
   terminal_send: "长耗时命令禁前台执行；走run_in_background:true，用job_output取结果",
 };
 
-/** 2026-12-01(Gemini 4 Neon): 黑名单制——仅拦明显长耗时命令(包安装/容器构建/长驻server/watch),放行node/npm test/git/pytest/2>&1等日常短命令 */
+const BIN_PRE = "^(?:[^\\s;&|]*[\\\\/])?";
+const RUNNER_PRE = "^(?:(?:npx|pnpm(?:\\.(?:cmd|exe))?\\s+exec|yarn|bunx)(?:\\.(?:cmd|exe))?\\s+)?(?:[^\\s;&|]*[\\\\/])?";
+const ENV_PREFIX_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s]*)\s+)+/;
+const SHELL_WRAP_RE = /^(?:[^\s;&|]*[\\/])?(?:pwsh|powershell|bash|sh|zsh|dash|cmd)(?:\.exe)?\s+(?:(?:-\S+|\/\S+)\s+)*?(?:-Command|-command|-c|\/c)\s+(?:"([\s\S]*)"|'([\s\S]*)'|(.+))$/i;
+
+/** 2026-12-01(Gemini 4 Neon): 黑名单制——全部规则约束在命令位，仅拦明显长耗时命令(包安装/容器构建/长驻server/watch) */
 export const LONG_RUNNING = [
-  { label: "pkg-install", re: /\b(?:npm|pnpm|yarn|bun)(?:\.(?:cmd|exe))?\s+(?:install|i|ci|add|upgrade|update)\b/i },
-  { label: "pkg-install", re: /\b(?:pip3?|pipx|conda|mamba|poetry)(?:\.exe)?\s+(?:install|update)\b/i },
-  { label: "pkg-install", re: /\buv(?:\.exe)?\s+(?:pip\s+install|sync)\b/i },
-  { label: "pkg-install", re: /\b(?:apt-get|apt|brew|choco|winget)(?:\.exe)?\s+(?:install|upgrade)\b/i },
-  { label: "docker-build", re: /\b(?:docker|podman)(?:\.exe)?\s+(?:build|buildx\s+build|pull)\b/i },
-  { label: "docker-up", re: /\b(?:docker(?:\.exe)?\s+compose|docker-compose(?:\.exe)?)\s+up\b(?![^\n;&|]*(?:\s-d\b|--detach\b))/i },
-  { label: "server", re: /\b(?:npm|pnpm|yarn|bun)(?:\.(?:cmd|exe))?\s+(?:run\s+)?(?:dev|start|serve|watch|preview)\b/i },
-  // 2026-12-01(Gemini 4 Neon): 限定命令位匹配，避免误杀cat nodemon.json等文件名参数
-  { label: "server", re: /^\s*(?:(?:npx|pnpm(?:\.(?:cmd|exe))?\s+exec|yarn|bunx)(?:\.(?:cmd|exe))?\s+)?(?:nodemon|uvicorn|gunicorn)(?:\.(?:cmd|exe))?\b/i },
-  { label: "server", re: /\bflask(?:\.exe)?\s+run\b/i },
-  { label: "server", re: /\bmanage\.py\s+runserver\b/i },
-  { label: "server", re: /\bpython3?(?:\.exe)?\s+-m\s+http\.server\b/i },
-  // 2026-12-01(Gemini 4 Neon): vite限定命令位且仅拦无子命令或dev/serve/preview，放行vite build / vite --version及文件名
-  { label: "server", re: /^\s*(?:(?:npx|pnpm(?:\.(?:cmd|exe))?\s+exec|yarn|bunx)(?:\.(?:cmd|exe))?\s+)?vite(?:\.(?:cmd|exe))?(?:\s+(?:dev|serve|preview)\b|\s*$)/i },
-  { label: "server", re: /^\s*(?:(?:npx|pnpm(?:\.(?:cmd|exe))?\s+exec|yarn|bunx)(?:\.(?:cmd|exe))?\s+)?(?:next|nuxt|astro)(?:\.(?:cmd|exe))?\s+dev\b/i },
-  { label: "watch", re: /\b(?:tsc|webpack|rollup|esbuild|jest|vitest|pytest-watch)(?:\.(?:cmd|exe))?\b[^\n;&|]*(?:--watch\b|\s-w\b)/i },
-  { label: "heavy-build", re: /\b(?:cargo(?:\.exe)?\s+build|cmake(?:\.exe)?\s+--build)\b/i },
+  { label: "pkg-install", re: new RegExp(BIN_PRE + "(?:npm|pnpm|yarn|bun)(?:\\.(?:cmd|exe))?\\s+(?:install|i|ci|add|upgrade|update)\\b", "i") },
+  { label: "pkg-install", re: new RegExp(BIN_PRE + "(?:pip3?|pipx|conda|mamba|poetry)(?:\\.exe)?\\s+(?:install|update)\\b", "i") },
+  { label: "pkg-install", re: new RegExp(BIN_PRE + "uv(?:\\.exe)?\\s+(?:pip\\s+install|sync)\\b", "i") },
+  { label: "pkg-install", re: new RegExp(BIN_PRE + "(?:apt-get|apt|brew|choco|winget)(?:\\.exe)?\\s+(?:install|upgrade)\\b", "i") },
+  { label: "docker-build", re: new RegExp(BIN_PRE + "(?:docker|podman)(?:\\.exe)?\\s+(?:build|buildx\\s+build|pull)\\b", "i") },
+  { label: "docker-up", re: new RegExp(BIN_PRE + "(?:docker(?:\\.exe)?\\s+compose|docker-compose(?:\\.exe)?)\\s+up\\b(?![^\\n;&|]*(?:\\s-d\\b|--detach\\b))", "i") },
+  { label: "server", re: new RegExp(BIN_PRE + "(?:npm|pnpm|yarn|bun)(?:\\.(?:cmd|exe))?\\s+(?:run\\s+)?(?:dev|start|serve|watch|preview)\\b", "i") },
+  { label: "server", re: new RegExp(RUNNER_PRE + "(?:nodemon|uvicorn|gunicorn)(?:\\.(?:cmd|exe))?\\b", "i") },
+  { label: "server", re: new RegExp(BIN_PRE + "flask(?:\\.exe)?\\s+run\\b", "i") },
+  { label: "server", re: new RegExp("^(?:(?:[^\\s;&|]*[\\\\/])?python3?(?:\\.exe)?\\s+)?(?:[^\\s;&|]*[\\\\/])?manage\\.py\\s+runserver\\b", "i") },
+  { label: "server", re: new RegExp(BIN_PRE + "python3?(?:\\.exe)?\\s+-m\\s+http\\.server\\b", "i") },
+  { label: "server", re: new RegExp(RUNNER_PRE + "vite(?:\\.(?:cmd|exe))?(?:\\s+(?:dev|serve|preview)\\b|\\s*$)", "i") },
+  { label: "server", re: new RegExp(RUNNER_PRE + "(?:next|nuxt|astro)(?:\\.(?:cmd|exe))?\\s+dev\\b", "i") },
+  { label: "watch", re: new RegExp(RUNNER_PRE + "(?:tsc|webpack|rollup|esbuild|jest|vitest|pytest-watch)(?:\\.(?:cmd|exe))?\\b[^\\n;&|]*(?:--watch\\b|\\s-w\\b)", "i") },
+  { label: "heavy-build", re: new RegExp(BIN_PRE + "(?:cargo(?:\\.exe)?\\s+build|cmake(?:\\.exe)?\\s+--build)\\b", "i") },
 ];
+
+function stripSegHead(seg) {
+  let s = String(seg || "").trim();
+  while (s) {
+    const next = s.replace(ENV_PREFIX_RE, "").replace(/^(?:sudo|doas|nohup|command|env)\s+(?:-\S+\s+)*/i, "").trim();
+    if (next === s) break;
+    s = next;
+  }
+  return s;
+}
+
+function checkSegments(raw, depth = 0) {
+  if (depth > 3) return null;
+  const bare = stripSafeQuoted(stripComments(stripDocHeredoc(raw)));
+  for (const seg of commandSegments(bare)) {
+    const head = stripSegHead(seg);
+    if (!head) continue;
+    for (const rule of LONG_RUNNING) {
+      if (rule.re.test(head)) return "long_running:" + rule.label;
+    }
+    const wrapped = SHELL_WRAP_RE.exec(head);
+    if (wrapped) {
+      const inner = wrapped[1] ?? wrapped[2] ?? wrapped[3] ?? "";
+      const innerHit = checkSegments(inner, depth + 1);
+      if (innerHit) return innerHit;
+    }
+  }
+  return null;
+}
 
 /** 纯判定(单测入口):返回 { ok, why }。不碰fs，不碰ctx */
 export function decideForegroundCommand(raw) {
   const cmd = String(raw ?? "").trim();
   if (!cmd) return { ok: false, why: "empty" };
-  // 2026-12-02(Gemini 4 Neon):先经stripComments与stripSafeQuoted再切段判定,放行纯注释行(# skip npm install)
-  const bare = stripSafeQuoted(stripComments(cmd));
-  const segs = commandSegments(bare);
-  if (!segs.length) return { ok: true, why: "ok" };
-  for (const seg of segs) {
-    for (const rule of LONG_RUNNING) {
-      if (rule.re.test(seg)) return { ok: false, why: "long_running:" + rule.label };
-    }
-  }
-  return { ok: true, why: "ok" };
+  const hit = checkSegments(cmd, 0);
+  return hit ? { ok: false, why: hit } : { ok: true, why: "ok" };
 }
 
 /** 一行留痕:放行与拦截同一张日志、同一种格式 */

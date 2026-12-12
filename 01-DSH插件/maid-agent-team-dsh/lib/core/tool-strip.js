@@ -2,7 +2,7 @@
  * tool-strip.js —— 装配边界的工具摘除(2026-10-27 自legacy.js切出 · task-63 第 2 批)
  *
  * 做什么:纯函数——stripSubagentTools摘子代理类、stripSpawnTool摘spawn(人数闸)；提问不再摘，原生ask_user_question照常给模型
- * 入口:noSubagentGateEnabled/noSearchGateEnabled/spawnGateEnabled/reuseGateEnabled/newSlotRequested/stripSubagentTools/stripSearchTools/stripSpawnTool/wireDesktopStrips
+ * 入口:SUBAGENT_TOOL_NAMES/noSubagentGateEnabled/noSearchGateEnabled/spawnGateEnabled/reuseGateEnabled/newSlotRequested/stripSubagentTools/stripSearchTools/stripSpawnTool/wireDesktopStrips
  * 为什么单独成件:两者都是「吃assembly返回新assembly」的纯变换、零业务耦合，混在legacy里既难单独验，也容易被顺手改成「静默放行」
  * 判据:纯函数直测(命中给浅拷贝、未命中返回原对象引用)＋ node -e "import('./lib/index.js')"；红＝浅拷贝/原引用语义或index导入失败
  * 变更:2026-10-28 第二次全面更新:补齐五段头(行为未改)
@@ -11,6 +11,7 @@
  * 变更:2026-12-03(大人令): 撤掉「摘ask_user_question」这一刀，原生提问工具回到工具面(判据:node --check)
  * 变更:2026-12-03(大人令): 装配边界摘搜索类工具(glob/grep等),模型面只剩dsh_find;开关MAID_GATE_NOSEARCH=0(判据:node --check与装配桩测)
  * 变更:2026-12-02(Gemini 4 Neon): 接入一次性拉人票(spawnTickets>0才放行,归零自动回摘;保留MAID_NEW_SLOT=1应急逃生与n>=6硬封顶)
+ * 变更:2026-12-12(小Neon DSH-C): restrictSearchTools 幂等单次调用并挂 dispose 入 ctx.effect；root 平面同步摘除通用子代理工具
  * ⚠ 2026-10-27 实测:两个strip都是**未命中即原样返回**(零行为分叉)，别改成总是拷贝——
  * 宿主会拿引用比对新旧，恒拷贝等于「装配每次都被改过」
  * ⚠ 踩过:两个strip未命中必须原样返回；改成恒拷贝会让宿主认为「装配每次都被改过」(引用比对)
@@ -31,7 +32,7 @@ function stripByNames(assembly, names) {
  * ⇒ 既另造编外通道，又在子代理侧重述一遍已有语境(＝重复产物)
  * **无逃生阀**:确需放开，改此处代码(不走config)
  */
-const SUBAGENT_TOOL_NAMES = ['subagent', 'subagent_check', 'subagent_fork', 'workflow', 'ralph'];
+export const SUBAGENT_TOOL_NAMES = ['subagent', 'subagent_check', 'subagent_fork', 'workflow', 'ralph'];
 
 /**
  * 搜索类工具(2026-12-03 大人令「各种禁用的搜索方式连工具一起禁」):装配边界直接摘掉,
@@ -121,10 +122,10 @@ export function stripSpawnTool(assembly) {
  * 桌面档装配闸(2026-10-29 task-32 · 大人令「让女仆遵守对应纪律」)
  * 背景：上面两个strip一直只在TUI分支挂(index.js里`if (IS_TUI) legacy.apply(...)`)，
  * 桌面档压根没经过装配钩子 ⇒ 「禁子代理」在桌面只是纸面纪律(TUI的toolface也不挂这里)
- * 做法：在**桌面档**单独挂一条`system-prompt/assemble`钩子，只做两件纯变换：
- * ①禁子代理(剥subagent、subagent_* 系、workflow、ralph)；
- * ②人数闸(现役 ≥6 ⇒ 剥spawn_teammate)
- * 与TUI同口径：只在`context.scope`存在(agent平面)时动手，root平面原样放行(否则撞注册)
+ * 做法：在**桌面档**单独挂一条`system-prompt/assemble`钩子，只做纯变换：
+ * ①禁子代理(剥subagent、subagent_* 系、workflow、ralph，root 与 agent 平面均生效)；
+ * ②禁搜索类(glob/grep等)并幂等单次调用 tools.restrict；
+ * ③人数闸/拉人票(agent 平面按拉人票与现役 ≥6 剥 spawn_teammate)
  * @param {object} ctx宿主ctx(要ctx.on)
  * @param {{logger?:object, record?:Function, countMembers?:Function}} opts
  * countMembers:返回现役人数(含lead)；返null/undefined/抛错 ⇒ 视为未知，不摘spawn
@@ -143,24 +144,39 @@ export function wireDesktopStrips(ctx, opts = {}) {
     logger.info?.('[maid-agent-team-dsh] 装配闸：' + text);
     try { record('装配闸：' + text); } catch { /* 可吞：打点失败不挡装配 */ }
   };
+  let searchRestricted = false;
+  let restrictDispose = null;
+  const ensureSearchRestricted = () => {
+    if (searchRestricted || !noSearchGateEnabled()) return;
+    searchRestricted = true;
+    try {
+      const r = restrictSearchTools(ctx);
+      if (r && r.ok && typeof r.dispose === 'function') restrictDispose = r.dispose;
+    } catch { /* 可吞:宿主restrict不可用时不阻断装配 */ }
+  };
   const dispose = ctx.on('system-prompt/assemble', async function (assembly, context, next) {
     const assembled = typeof next === 'function' ? await next() : assembly;
     const scope = context !== null && typeof context === 'object' ? context.scope : undefined;
     let out = assembled;
     const steps = [];
     if (scope === undefined || scope === null) {
-      // 2026-12-03(大人令「搜索工具也禁用」):root平面也要摘搜索工具,否则单格会话根本看不到效果;
-      // 只摘搜索类,子代理与spawn闸仍只在agent平面生效(那边依赖scope判归属)
+      // root 平面同步摘除通用子代理工具与搜索工具
+      if (noSubagentGateEnabled()) {
+        const before = Array.isArray(out && out.tools) ? out.tools.length : 0;
+        out = stripSubagentTools(out);
+        const after = Array.isArray(out && out.tools) ? out.tools.length : 0;
+        if (after < before) steps.push('摘子代理 ' + (before - after) + ' 件');
+      }
       if (noSearchGateEnabled()) {
         const before = Array.isArray(out && out.tools) ? out.tools.length : 0;
         out = stripSearchTools(out);
         const after = Array.isArray(out && out.tools) ? out.tools.length : 0;
         if (after < before) {
           steps.push('摘搜索工具 ' + (before - after) + ' 件(只留dsh_find)');
-          try { restrictSearchTools(ctx); } catch { /* 可吞:宿主restrict不可用时不阻断装配 */ }
+          ensureSearchRestricted();
         }
       }
-      note('root（只摘搜索工具）' + (steps.length ? '｜' + steps.join('；') : ''));
+      note('root（摘子代理+搜索工具）' + (steps.length ? '｜' + steps.join('；') : ''));
       return out;
     }
     if (noSubagentGateEnabled()) {
@@ -173,7 +189,10 @@ export function wireDesktopStrips(ctx, opts = {}) {
       const before = Array.isArray(out && out.tools) ? out.tools.length : 0;
       out = stripSearchTools(out);
       const after = Array.isArray(out && out.tools) ? out.tools.length : 0;
-      if (after < before) steps.push('摘搜索工具 ' + (before - after) + ' 件(只留dsh_find)');
+      if (after < before) {
+        steps.push('摘搜索工具 ' + (before - after) + ' 件(只留dsh_find)');
+        ensureSearchRestricted();
+      }
     }
     if (spawnGateEnabled()) {
       let n = null;
@@ -206,7 +225,15 @@ export function wireDesktopStrips(ctx, opts = {}) {
     note('已挂 scope=agent｜' + (steps.join('；') || '无改动'));
     return out;
   });
-  if (typeof ctx.effect === 'function' && typeof dispose === 'function') ctx.effect(() => dispose);
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => {
+      if (typeof dispose === 'function') { try { dispose(); } catch { /* 可吞 */ } }
+      if (typeof restrictDispose === 'function') {
+        try { restrictDispose(); } catch { /* 可吞 */ }
+        restrictDispose = null;
+      }
+    });
+  }
   note('已挂(桌面档:禁子代理/人数闸)');
   return { wired: true };
 }

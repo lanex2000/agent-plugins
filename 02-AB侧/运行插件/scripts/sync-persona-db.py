@@ -36,6 +36,10 @@ def main():
 
     raw_pids = [x.strip() for x in a.personas.split(",") if x.strip()]
     if raw_pids:
+        for pid in raw_pids:
+            if "/" in pid or "\\" in pid or ".." in pid or os.sep in pid:
+                print("INVALID_PERSONA_ID:", pid)
+                return 2
         pids = raw_pids
     else:
         pids = [

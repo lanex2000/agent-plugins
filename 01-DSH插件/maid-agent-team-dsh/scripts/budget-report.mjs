@@ -76,5 +76,5 @@ function main(argv) {
 }
 
 // ⚠ 2026-10-27 实测：file:// + 反斜杠替换在Windows下对不上(真值是file:///E:/…)，
-// 守卫不成立 ⇒ 脚本静默什么都不做。改用pathToFileURL比较
+// 守卫不成立 ⇒ 脚本静默什么都不做；改用pathToFileURL比较
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exitCode = main(process.argv.slice(2));

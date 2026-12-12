@@ -6,6 +6,7 @@
 # 变更:2026-12-12[Neon小姐]: _boot_notice 写库经 _run_db 串行提交，SEND_* 切至 pulse_send
 # 踩过:_boot_notice 必须先置进程内 _boot_notice_fired 再落库，防库写失败时每拍重报
 import asyncio
+import time
 
 from astrbot.api import logger
 
@@ -30,6 +31,7 @@ from .pulse_rules import (
     BOOT_NOTICE_RETRY_GAP_SECONDS,
     BOOT_NOTICE_RETRY_MAX,
     BOOT_RUN_COOLDOWN_MINUTES,
+    QUIET_HOURS,
     slot_bounds,
 )
 from .pulse_send import SEND_OK, SEND_UNKNOWN
@@ -137,7 +139,7 @@ class EngineMixin(BeatMixin):
                  joy_now=_ev["reading"]["joy"], clo_now=_ev["reading"]["closeness"],
                  pct_joy=(_ev["pct"] or {}).get("joy"), pct_clo=(_ev["pct"] or {}).get("closeness"),
                  verdict=_ev["verdict"])
-            self._pos_pending = {"at": _now(), "baseline": _ev["baseline"], "tag": "warm",
+            self._pos_pending = {"at": time.monotonic(), "baseline": _ev["baseline"], "tag": "warm",
                                  "slot": "%02d-%02d" % (_s, _e), "verdict0": _ev["verdict"]}
         return d
 
@@ -153,16 +155,19 @@ class EngineMixin(BeatMixin):
             return False
         if getattr(self, "_boot_notice_fired", False):
             return False
+        _now_dt = _now()
+        if QUIET_HOURS[0] <= _now_dt.hour < QUIET_HOURS[1]:
+            return False
         _prev = _parse(st.get("last_boot_notice_at") or "")
         if _prev:
-            if _prev.date() == _now().date():
+            if _prev.date() == _now_dt.date():
                 await self._run_db(self.save_fields, st, boot_run_id=_RUN_ID)
                 return False
-            if (_now() - _prev).total_seconds() < BOOT_RUN_COOLDOWN_MINUTES * 60:
+            if 0.0 <= (_now_dt - _prev).total_seconds() < BOOT_RUN_COOLDOWN_MINUTES * 60:
                 await self._run_db(self.save_fields, st, boot_run_id=_RUN_ID)
                 return False
         _att = _parse(st.get("boot_attempt_at") or "")
-        if _att and (_now() - _att).total_seconds() < BOOT_NOTICE_ATTEMPT_GAP_MIN * 60:
+        if _att and 0.0 <= (_now_dt - _att).total_seconds() < BOOT_NOTICE_ATTEMPT_GAP_MIN * 60:
             return False
         text, err = await self._call_llm(SYSTEM_PROMPT, BOOT_NOTICE_PROMPT, max_tokens=80)
         text = (text or "").strip()

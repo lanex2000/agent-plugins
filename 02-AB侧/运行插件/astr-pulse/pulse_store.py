@@ -438,16 +438,18 @@ class StoreMixin:
             for fk, fv in _fresh.items():
                 if fk not in kv:
                     st[fk] = fv
-            _day_changed = (
-                "sent_day" in kv
-                and str(kv.get("sent_day") or "") != str(_fresh.get("sent_day") or "")
-            )
+            _base_day = str(_base.get("sent_day") or "")
+            _kv_day = str(kv.get("sent_day") or "")
+            _fresh_day = str(_fresh.get("sent_day") or "")
+            _day_changed = "sent_day" in kv and _kv_day != _fresh_day
+            _midnight_roll = "sent_day" in kv and _base_day != _kv_day and _kv_day == _fresh_day
             for k in kv:
                 if k in _upd:
                     kv[k] = _upd[k](_fresh)
                 elif k in self._CUM_COLS:
+                    _col_base = 0 if (k == "sent_count" and _midnight_roll) else _base.get(k)
                     kv[k] = self._rebase(
-                        k, _base.get(k), _own.get(k), _fresh.get(k),
+                        k, _col_base, _own.get(k), _fresh.get(k),
                         reset=(k == "sent_count" and _day_changed),
                     )
             if "drives" in kv:

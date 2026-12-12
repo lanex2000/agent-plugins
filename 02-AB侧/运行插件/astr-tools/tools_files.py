@@ -21,7 +21,7 @@ from astrbot.api.event import AstrMessageEvent
 
 from .abshared import BJ_TZ
 from .pluginlog import exc, warn
-from .tools_gates import safe_int
+from .tools_gates import _is_master, _is_private, safe_int
 
 ES_CANDIDATES = (
     r"D:\Everything\Everything ES.exe",
@@ -147,13 +147,10 @@ async def find_files(self, event: AstrMessageEvent, query: str, path: str = "",
                      dirs: str = "no", sort: str = "path",
                      newest_first: bool = False) -> str:
     """按名字或正则在本机找文件（Everything 索引，仅私聊、限白名单根）。"""
-    try:
-        _is_priv = bool(event.is_private_chat())
-    except Exception:  # noqa: BLE001
-        # 可吞:判不了会话类型就不放行，宁可不查也不越权
-        _is_priv = False
-    if not _is_priv:
+    if not _is_private(event):
         return "本机文件检索只在私聊里用。"
+    if (os.environ.get("AB_MASTER_ID") or "").strip() and not _is_master(event):
+        return "本机文件检索仅限主人私聊使用。"
     q = (query or "").strip()
     if not q:
         return "搜索词为空。"

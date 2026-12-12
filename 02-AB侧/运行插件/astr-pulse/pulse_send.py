@@ -8,7 +8,6 @@
 # 被谁用:main(AstrPulse Mixin)、pulse_beat、pulse_compose、pulse_engine
 from datetime import timedelta
 import asyncio
-import inspect
 import json
 import logging
 import random
@@ -24,7 +23,6 @@ from .abshared import (
     archive_direct,
     intimate_phase,
     last_napcat_sent_text,
-    napcat_send,
     outgoing_text,
     swallow,
 )
@@ -244,18 +242,34 @@ def _outgoing_err_kind(err):
 
 def _napcat_failure_kind(err):
     """把 napcat_send 抛出的异常分成 SEND_FAIL / SEND_UNKNOWN。"""
+    if isinstance(err, (json.JSONDecodeError, ValueError)):
+        return SEND_UNKNOWN
+    if isinstance(err, (CircuitOpenError, FileNotFoundError, PermissionError, ConnectionRefusedError)):
+        return SEND_FAIL
     s = str(err)
     low = s.lower()
-    if "没拿到 message_id" in s:
-        return SEND_UNKNOWN
-    if "状态失败" in s:
+    if "状态失败(retcode=" in s:
+        return SEND_FAIL
+    if any(k in low for k in ("http 401", "http 403", "http 404", "status=401", "status=403", "status=404", "401 unauthorized", "403 forbidden", "404 not found")):
         return SEND_FAIL
     for _tok in _NAPCAT_NOT_SENT_TOKENS:
         if _tok in low or _tok in s:
             return SEND_FAIL
-    if isinstance(err, (CircuitOpenError, ValueError, FileNotFoundError, PermissionError)):
-        return SEND_FAIL
     return SEND_UNKNOWN
+
+
+def _is_ctx_in_flight_unknown(err):
+    """context.send_message 在途异常：除连接拒绝外，断连/超时一律判 SEND_UNKNOWN。"""
+    if isinstance(err, (ConnectionRefusedError, CircuitOpenError, FileNotFoundError, PermissionError)):
+        return False
+    s = str(err)
+    low = s.lower()
+    if any(_tok in low or _tok in s for _tok in _NAPCAT_NOT_SENT_TOKENS):
+        return False
+    if isinstance(err, (asyncio.TimeoutError, TimeoutError, ConnectionError, EOFError, OSError)):
+        return True
+    cname = type(err).__name__.lower()
+    return any(k in cname for k in ("disconnect", "connection", "closed", "timeout", "clientos", "payload"))
 
 
 def _napcat_unknown(why):
@@ -289,8 +303,15 @@ class SendMixin:
                 timeout=8.0,
                 retry_read=False,
             )
-            if not isinstance(payload, dict) or str(payload.get("status") or "").lower() != "ok" or int(payload.get("retcode") or 0) != 0:
-                raise RuntimeError("napcat_send 状态失败：%r" % (payload,))
+            if not isinstance(payload, dict):
+                raise RuntimeError("napcat_send 响应异常：%r" % (payload,))
+            _rc = payload.get("retcode")
+            if _rc is not None:
+                _rc_i = int(_rc)
+                if _rc_i != 0:
+                    raise RuntimeError("napcat_send 状态失败(retcode=%d)：%r" % (_rc_i, payload))
+            if str(payload.get("status") or "").lower() != "ok":
+                raise RuntimeError("napcat_send 响应状态不明：%r" % (payload,))
             raw_mid = (payload.get("data") or {}).get("message_id")
             if not raw_mid:
                 raise RuntimeError("napcat_send 没拿到 message_id：%r" % (payload,))
@@ -313,14 +334,6 @@ class SendMixin:
                 return None, "not_ready:" + _why
             _fkind = _napcat_failure_kind(e)
             return None, ("unknown:" + _why) if _fkind == SEND_UNKNOWN else _why
-        _sent_body = last_napcat_sent_text(mid) or body_text
-        try:
-            await asyncio.to_thread(
-                archive_direct, _umo_s, "assistant", _sent_body,
-                receipt=str(mid or ""), src="ab-pulse-direct",
-            )
-        except Exception as e:  # noqa: BLE001
-            exc("_send_via_napcat.archive", e)
         return int(mid), ""
 
     def _umo_kind(self, umo=""):
@@ -630,24 +643,21 @@ class SendMixin:
                     warn("send", via="napcat_unknown", why=_why, umo=target_umo)
                 else:
                     warn("send", via="napcat", why=_why, umo=target_umo)
+                    _ctx_in_flight = False
                     try:
                         _fb_text = outgoing_text(str(text), umo_kind=_kind, umo=target_umo)
                         _in_flight = "context"
+                        _ctx_in_flight = True
                         await self.context.send_message(target_umo, MessageChain([Plain(_fb_text)]))
                         _sent_ok = True
                         _via_context = True
                         _in_flight = ""
+                        _ctx_in_flight = False
                         text = _fb_text
                         self._last_sent_text = text
                         info("send", via="context_fallback", umo=target_umo, chars=len(text))
-                        try:
-                            await asyncio.to_thread(
-                                archive_direct, target_umo, "assistant", str(_fb_text),
-                                receipt="", src="ab-pulse-fallback",
-                            )
-                        except Exception as _e_ar:  # noqa: BLE001
-                            exc("_send.context_archive", _e_ar)
                     except Exception as _e2:  # noqa: BLE001
+                        _in_flight = ""
                         _okind2 = _outgoing_err_kind(_e2)
                         if _sent_ok:
                             exc("_send.context_bookkeeping", _e2)
@@ -663,7 +673,7 @@ class SendMixin:
                             warn("send", via="context_not_ready", why=str(_e2)[:120], umo=target_umo)
                             await self._run_db(self._release_quota, _reserved)
                             return SEND_FAIL
-                        elif isinstance(_e2, (asyncio.TimeoutError, TimeoutError)):
+                        elif _ctx_in_flight and _is_ctx_in_flight_unknown(_e2):
                             _uncertain = True
                             _sent_ok = True
                             _unknown_chan = "context"
@@ -685,17 +695,28 @@ class SendMixin:
                             await self._run_db(_on_ctx_fail)
                             return SEND_FAIL
 
+                _eff_reserved = _reserved or ((_now().strftime("%Y-%m-%d"), _window()) if (force and not _exempt) else None)
+
                 def _post_send():
                     if _uncertain and _unknown_chan and str(reason) != "reminder":
-                        self._add_unknown(str(reason), target_umo, text, _unknown_chan, reserved=_reserved)
+                        self._add_unknown(str(reason), target_umo, text, _unknown_chan, reserved=_eff_reserved)
                     self._commit_send(
                         st, text, reason, drives, target_umo,
                         tier=_cur_tier, reason_src=_cur_src,
-                        exempt=_exempt, reserved=_reserved,
+                        exempt=_exempt, reserved=_eff_reserved,
                         uncertain=_uncertain, msg_id=_msg_id, via_context=_via_context,
                     )
 
                 await self._run_db(_post_send)
+                if not _uncertain:
+                    try:
+                        await asyncio.to_thread(
+                            archive_direct, target_umo, "assistant", str(text),
+                            receipt=str(_msg_id) if _msg_id is not None else "",
+                            src="ab-pulse-direct" if _msg_id is not None else "ab-pulse-fallback",
+                        )
+                    except Exception as _e_ar:  # noqa: BLE001
+                        exc("_send.archive", _e_ar)
                 if not _exempt and not _uncertain:
                     await self._remember(text, st=st)
                 return SEND_UNKNOWN if _uncertain else SEND_OK
@@ -703,13 +724,14 @@ class SendMixin:
                 if not _sent_ok:
                     if _in_flight:
                         warn("send", via="%s_cancelled" % _in_flight, umo=target_umo)
+                        _cancel_reserved = _reserved or ((_now().strftime("%Y-%m-%d"), _window()) if (force and not _exempt) else None)
                         def _on_cancel():
                             if str(reason) != "reminder":
-                                self._add_unknown(str(reason), target_umo, text, _in_flight, reserved=_reserved)
+                                self._add_unknown(str(reason), target_umo, text, _in_flight, reserved=_cancel_reserved)
                             self._commit_send(
                                 st, text, reason, drives, target_umo,
                                 tier=_cur_tier, reason_src=_cur_src,
-                                exempt=_exempt, reserved=_reserved,
+                                exempt=_exempt, reserved=_cancel_reserved,
                                 uncertain=True,
                             )
                         await self._run_db(_on_cancel)

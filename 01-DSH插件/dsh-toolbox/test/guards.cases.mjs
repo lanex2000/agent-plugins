@@ -45,7 +45,7 @@ expect('IRR Clear-Disk拦', irr.decide(cmd('Clear-Disk -Number 1 -RemoveData')),
 expect('IRR Path.unlink删库拦', irr.decide(code("from pathlib import Path\nPath('app.db').unlink()")), true);
 expect('IRR Path.unlink普通文件放行', irr.decide(code("Path('temp.txt').unlink()")), false);
 expect('IRR 普通删目录放行', irr.decide(cmd('rm -rf build')), false);
-expect('IRR 显式放行', irr.decide(cmd('DELETE FROM t -- IRREVERSIBLE_OK=清测试库')), false);
+expect('IRR 裸填IRREVERSIBLE_OK无票仍拦', irr.decide(cmd('DELETE FROM t -- IRREVERSIBLE_OK=清测试库')), true);
 
 // 重复(2026-12-01 Gemini 4 Neon: 阈值调整为5)
 const call = nx({ name: 'dsh_find', arguments: { query: 'x', path: 'E:/Dev', max: 20 } });
@@ -330,8 +330,12 @@ rep.noteOutcome(f1, { ok: false, note: 'err' });
 expect('REP-B 失败重试回滚不计碎步', rep.decide(f2), false);
 
 // guards/index.js集成:normalizeExec透传_turnId/_ts与lastSearchBlock绕闸观察窗
-const norm2 = normalizeExec({ name: 'bash', rootCallId: 'rc_1', _ts: 123456, arguments: { command: 'pwd' } });
-expect('IDX normalizeExec透传_turnId与_ts', norm2._turnId === 'rc_1' && norm2._ts === 123456, true);
+const norm2 = normalizeExec({ name: 'bash', turnId: 't_1', _ts: 123456, arguments: { command: 'pwd' } });
+const norm2Sub = normalizeExec({ name: 'bash', parent: { id: 'p_1' }, rootCallId: 'rc_1', _ts: 123456, arguments: { command: 'pwd' } });
+const norm2Top = normalizeExec({ name: 'bash', rootCallId: 'rc_1', _ts: 123456, arguments: { command: 'pwd' } });
+expect('IDX normalizeExec透传_turnId与_ts',
+  norm2._turnId === 't_1' && norm2._ts === 123456 && norm2Sub._turnId === 'rc_1' && norm2Top._turnId === '',
+  true);
 
 let execHandler = null;
 applyGuards(
@@ -543,27 +547,49 @@ expect('SG 管道尾带-r递归仍拦', Boolean(sg.check(nx({ name: 'ops_bash', 
   expect('OBS normalizeObsFields规整rootCallId/shortCircuit/fixHint', normObs.rootCallId === 'root-42' && normObs.shortCircuit === true && normObs.fixHint.length <= 120 && !/[\r\n。]/.test(normObs.fixHint), true);
 }
 
-// 2026-12-12: ask-lifecycle 精修回归(approval:'none'回退、maid_ask同轮自答阻断/跨轮放行/历史面板放行与卸载reset)
+// 2026-12-12: ask-lifecycle 白名单校验、否定词优先、多题任一拒绝拒签、禁信模型入参与禁全局票回归
 {
   const askMod = await import('../lib/components/ask-lifecycle.js');
   const gateMod = await import('../lib/components/gate-guard.js');
   askMod.reset();
   gateMod.resetCounters();
 
-  // approval:'none' 回退 parseAskApproval
+  // approval:'none' 须先 open 登记并跨轮且仅依据 payload.answers 判定(不回退信任模型 arguments.answers)
+  askMod.noteAskApproval(
+    nx({ name: 'maid_ask', sessionId: 'ask_none_ok', _turnId: 'tn0', arguments: { action: 'open', questions: [{ id: 'q1', kind: 'approval', title: 'run?' }] } }),
+    { ok: true, action: 'open', id: 'p_none_1', approval: 'none' },
+    'ask_none_ok',
+  );
   askMod.noteAskApproval(
     nx({ name: 'maid_ask', sessionId: 'ask_none_ok', _turnId: 'tn1', arguments: { action: 'answer', id: 'p_none_1', answers: '{"q1":"Y"}' } }),
     { ok: true, id: 'p_none_1', approval: 'none' },
     'ask_none_ok',
   );
-  expect('ASK approval:none回退parseAskApproval同意签票', gateMod.hasRecentAsk('ask_none_ok', 'gate'), true);
+  expect('ASK approval:none缺payload.answers禁信模型入参', gateMod.hasRecentAsk('ask_none_ok', 'gate'), false);
 
   askMod.noteAskApproval(
-    nx({ name: 'maid_ask', sessionId: 'ask_none_no', _turnId: 'tn1', arguments: { action: 'answer', id: 'p_none_2', answers: '{"q1":"N"}' } }),
-    { ok: true, id: 'p_none_2', approval: 'none' },
+    nx({ name: 'maid_ask', sessionId: 'ask_none_ok', _turnId: 'tn0b', arguments: { action: 'open', questions: [{ id: 'q1', kind: 'approval', title: 'run?' }] } }),
+    { ok: true, action: 'open', id: 'p_none_1b', approval: 'none' },
+    'ask_none_ok',
+  );
+  askMod.noteAskApproval(
+    nx({ name: 'maid_ask', sessionId: 'ask_none_ok', _turnId: 'tn1b', arguments: { action: 'answer', id: 'p_none_1b' } }),
+    { ok: true, id: 'p_none_1b', approval: 'none', answers: { q1: 'Y' } },
+    'ask_none_ok',
+  );
+  expect('ASK approval:none跨轮读payload.answers同意签票', gateMod.hasRecentAsk('ask_none_ok', 'gate'), true);
+
+  askMod.noteAskApproval(
+    nx({ name: 'maid_ask', sessionId: 'ask_none_no', _turnId: 'tn0', arguments: { action: 'open', questions: [{ id: 'q1', kind: 'approval', title: 'run?' }] } }),
+    { ok: true, action: 'open', id: 'p_none_2', approval: 'none' },
     'ask_none_no',
   );
-  expect('ASK approval:none回退parseAskApproval拒绝不签票', gateMod.hasRecentAsk('ask_none_no', 'gate'), false);
+  askMod.noteAskApproval(
+    nx({ name: 'maid_ask', sessionId: 'ask_none_no', _turnId: 'tn1', arguments: { action: 'answer', id: 'p_none_2' } }),
+    { ok: true, id: 'p_none_2', approval: 'none', answers: { q1: 'N' } },
+    'ask_none_no',
+  );
+  expect('ASK approval:none跨轮读payload.answers拒绝不签票', gateMod.hasRecentAsk('ask_none_no', 'gate'), false);
 
   // 同轮 open + answer 自问自答拒绝签票并记日志
   const rejectLogs = [];
@@ -595,15 +621,15 @@ expect('SG 管道尾带-r递归仍拦', Boolean(sg.check(nx({ name: 'ops_bash', 
   );
   expect('ASK maid_ask跨轮正常签gate票', gateMod.hasRecentAsk('ask_self_1', 'gate'), true);
 
-  // 非同轮open的历史面板直接answer正常签票
+  // 白名单校验:未登记面板或空turn一律拒签
   askMod.noteAskApproval(
     nx({ name: 'maid_ask', sessionId: 'ask_hist_1', _turnId: 'turn_9', arguments: { action: 'answer', id: 'panel_old_99', answers: '{"g1":"Y"}' } }),
     { ok: true, action: 'answer', id: 'panel_old_99', approval: 'approve' },
     'ask_hist_1',
   );
-  expect('ASK maid_ask历史面板正常签gate票', gateMod.hasRecentAsk('ask_hist_1', 'gate'), true);
+  expect('ASK 未命中openedPanels白名单拒签', gateMod.hasRecentAsk('ask_hist_1', 'gate'), false);
 
-  // guards/index.js 卸载 effect 调用 askLifecycle.reset() 清理 openedPanels
+  // guards/index.js 卸载 effect 调用 askLifecycle.reset() 清空 openedPanels,跨轮也因不在白名单而拒签
   let disposeGuards = null;
   let gExec = null;
   applyGuards(
@@ -619,28 +645,146 @@ expect('SG 管道尾带-r递归仍拦', Boolean(sg.check(nx({ name: 'ops_bash', 
   );
   disposeGuards();
   askMod.noteAskApproval(
-    nx({ name: 'maid_ask', sessionId: 'ask_reset_1', _turnId: 'tr_1', arguments: { action: 'answer', id: 'panel_rst_1', answers: '{"g1":"Y"}' } }),
+    nx({ name: 'maid_ask', sessionId: 'ask_reset_1', _turnId: 'tr_2', arguments: { action: 'answer', id: 'panel_rst_1' } }),
     { ok: true, action: 'answer', id: 'panel_rst_1', approval: 'approve' },
     'ask_reset_1',
   );
-  expect('ASK 卸载effect调用askLifecycle.reset清空openedPanels', gateMod.hasRecentAsk('ask_reset_1', 'gate'), true);
+  expect('ASK 卸载effect调用askLifecycle.reset清空openedPanels后拒签', gateMod.hasRecentAsk('ask_reset_1', 'gate'), false);
+
+  // 中文否定词优先于 CUSTOM_YES_RE
+  for (const phrase of ['我不同意开团', '不要确认', '不批准', '不确认', '别开团', '拒绝确认', '取消开团']) {
+    expect('ASK 中文否定词优先:' + phrase, askMod.parseAskApproval({ q1: phrase }), false);
+  }
+  askMod.noteAskApproval(
+    nx({ name: 'ask_user_question', sessionId: 'ask_neg_1', arguments: {} }),
+    { ok: true, answers: [{ id: 'maid_team_1', selected: [], custom: '我不同意开团' }] },
+    'ask_neg_1',
+  );
+  expect('ASK ask_user_question中文否定词不签team票', gateMod.hasRecentAsk('ask_neg_1', 'team'), false);
+
+  // 多题任一题拒绝即拒签
+  askMod.noteAskApproval(
+    nx({ name: 'ask_user_question', sessionId: 'ask_multi_1', arguments: {} }),
+    { ok: true, answers: [{ id: 'maid_team_1', selected: ['Y'] }, { id: 'confirm_2', selected: ['N'] }] },
+    'ask_multi_1',
+  );
+  expect('ASK 多题数组任一拒绝全拒签', !gateMod.hasRecentAsk('ask_multi_1', 'team') && !gateMod.hasRecentAsk('ask_multi_1', 'gate'), true);
+  askMod.noteAskApproval(
+    nx({ name: 'ask_user_question', sessionId: 'ask_multi_2', arguments: {} }),
+    { ok: true, answers: { maid_team_1: 'Y', confirm_2: '不要批准' } },
+    'ask_multi_2',
+  );
+  expect('ASK 多题对象任一拒绝全拒签', !gateMod.hasRecentAsk('ask_multi_2', 'team') && !gateMod.hasRecentAsk('ask_multi_2', 'gate'), true);
+
+  // 缺失真实 sid fail-closed 不签 global 票
+  askMod.noteAskApproval(
+    nx({ name: 'ask_user_question', arguments: {} }),
+    { ok: true, answers: { q1: 'Y' } },
+    'global',
+  );
+  expect('ASK 缺真实sid不签global票', gateMod.hasRecentAsk('global', 'gate'), false);
+
   askMod.reset();
   gateMod.resetCounters();
 }
 
+// ── team-gate mode.trim() 回归 ──
+{
+  const tgMod = await import('../lib/components/team-gate.js');
+  expect('TG mode带空白仍拦', Boolean(tgMod.check(nx({ name: 'maid_mode', sessionId: 'tg_trim_1', arguments: { mode: ' team ' } }))), true);
+  expect('TG duo带空白仍拦', Boolean(tgMod.check(nx({ name: 'maid_mode', sessionId: 'tg_trim_1', arguments: { mode: '\tduo\n' } }))), true);
+}
 
-// ── hash-guard 禁算哈希自证硬闸 ──
+// ── hash-guard 禁算哈希自证硬闸(一次性提问票 + 扩展检测) ──
 {
   const { check } = await import('../lib/components/hash-guard.js');
-  const mk = (tool, cmd) => ({ _tool: tool, _cmd: cmd, arguments: tool === 'run_code' ? { code: cmd } : { command: cmd } });
+  const gateMod = await import('../lib/components/gate-guard.js');
+  gateMod.resetCounters();
+  const mk = (tool, cmdStr, sid = 'hash-s0') => ({ _tool: tool, _cmd: cmdStr, _sessionId: sid, arguments: tool === 'run_code' || tool === 'code' ? { code: cmdStr } : { command: cmdStr } });
   expect('HASH 拦Get-FileHash', check(mk('ops_bash', 'Get-FileHash mod.pak -Algorithm SHA256'))?.source === 'hash-guard', true);
   expect('HASH 拦sha256sum', check(mk('ops_bash', 'sha256sum a.pak b.pak'))?.source === 'hash-guard', true);
   expect('HASH 拦md5sum', check(mk('ops_bash', 'md5sum a.pak'))?.source === 'hash-guard', true);
   expect('HASH 拦certutil -hashfile', check(mk('ops_bash', 'certutil -hashfile a.pak SHA256'))?.source === 'hash-guard', true);
   expect('HASH 拦run_code createHash', check(mk('run_code', 'const h = crypto.createHash("sha256").update(buf).digest("hex")'))?.source === 'hash-guard', true);
-  expect('HASH HASH_OK=1放行', check(mk('ops_bash', 'HASH_OK=1 sha256sum a.pak')) === null, true);
+  expect('HASH 拦code工具hashlib.new', check(mk('code', 'hashlib.new("sha256", data)'))?.source === 'hash-guard', true);
+  expect('HASH 拦动态createHash(algo)', check(mk('run_code', 'crypto.createHash(algo).update(x)'))?.source === 'hash-guard', true);
+  expect('HASH 拦.NET SHA256::Create', check(mk('pwsh', '[System.Security.Cryptography.SHA256]::Create()'))?.source === 'hash-guard', true);
+  expect('HASH 裸填HASH_OK=1无票仍拦', check(mk('ops_bash', 'HASH_OK=1 sha256sum a.pak', 'hash-s1'))?.source === 'hash-guard', true);
+  expect('HASH 注释# HASH_OK=1仍拦', check(mk('ops_bash', '# HASH_OK=1\nsha256sum a.pak', 'hash-s1'))?.source === 'hash-guard', true);
+  expect('HASH 纯注释# sha256sum放行', check(mk('ops_bash', '# sha256sum a.pak', 'hash-s1')) === null, true);
+  gateMod.markAskApproved('hash-s1', 'hash');
+  expect('HASH 持hash票首次放行', check(mk('ops_bash', 'sha256sum a.pak', 'hash-s1')) === null, true);
+  expect('HASH 一次性票消费后二次仍拦', check(mk('ops_bash', 'sha256sum a.pak', 'hash-s1'))?.source === 'hash-guard', true);
+  gateMod.markAskApproved('hash-s2', 'gate');
+  expect('HASH 兼容通用gate票一次性放行', check(mk('ops_bash', 'md5sum a.pak', 'hash-s2')) === null, true);
   expect('HASH git push放行', check(mk('ops_bash', 'git push origin main')) === null, true);
   expect('HASH 非命令工具放行', check({ _tool: 'ops_write', _cmd: '', arguments: { content: 'sha256sum' } }) === null, true);
+}
+
+// ── delete-guard 回归:RECYCLE_HINT有直删动词仍拦/run_code/find -delete/xargs/PS逗号多路径 ──
+{
+  expect('DG RECYCLE_HINT混入直删动词仍拦', Boolean(dg.decide(cmd('rm -rf src SendToRecycleBin'))), true);
+  expect('DG 纯回收站写法放行', Boolean(dg.decide(cmd("[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('a.txt','OnlyErrorDialogs','SendToRecycleBin')"))), false);
+  expect('DG run_code直删拦', Boolean(dg.decide(nx({ name: 'run_code', arguments: { code: 'rm -rf src' } }))), true);
+  expect('DG code直删拦', Boolean(dg.decide(nx({ name: 'code', arguments: { code: 'rm -rf src' } }))), true);
+  expect('DG find . -delete拦', Boolean(dg.decide(cmd('find . -name "*.log" -delete'))), true);
+  expect('DG find /tmp/a -delete放行', Boolean(dg.decide(cmd('find /tmp/a -name "*.log" -delete'))), false);
+  expect('DG xargs rm拦', Boolean(dg.decide(cmd('echo a.txt | xargs rm -f'))), true);
+  expect('DG PS逗号多路径混入非临时拦', Boolean(dg.decide(cmd('Remove-Item /tmp/a, C:\\prod\\b'))), true);
+  expect('DG PS -Path:逗号多路径混入非临时拦', Boolean(dg.decide(cmd('Remove-Item -Path:"/tmp/a","C:\\prod\\b"'))), true);
+  expect('DG PS逗号多路径全临时放行', Boolean(dg.decide(cmd('Remove-Item /tmp/a, /tmp/b'))), false);
+}
+
+// ── resident-process-guard 回归:限SHELL_TOOLS/按段防# tasklist与; Get-Process绕过/saps/start/Start-ThreadJob ──
+{
+  const rp = await import('../lib/components/resident-process-guard.js');
+  expect('RP 非命令工具write_file放行', rp.check(nx({ name: 'write_file', arguments: { path: 'a.md', content: 'Start-Process app.exe' } })) === null, true);
+  expect('RP 末尾# tasklist不绕过', Boolean(rp.check(cmd('Start-Process app.exe # tasklist'))), true);
+  expect('RP 末尾; Get-Process不绕过', Boolean(rp.check(cmd('Start-Process app.exe; Get-Process'))), true);
+  expect('RP 纯Get-Process放行', rp.check(cmd('Get-Process')) === null, true);
+  expect('RP saps拦', Boolean(rp.check(cmd('saps notepad.exe'))), true);
+  expect('RP 命令位start拦', Boolean(rp.check(cmd('start /b node server.js'))), true);
+  expect('RP npm start放行', rp.check(cmd('npm start')) === null, true);
+  expect('RP Start-ThreadJob拦', Boolean(rp.check(cmd('Start-ThreadJob { 1 }'))), true);
+}
+
+// ── repo-guard 回归:通用全局开关/run_code/script_path/大小写+./+://ops_remove resolveAnyPath ──
+{
+  expect('RG 通用git全局开关--no-optional-locks -P push -f拦', Boolean(rg.classifyShell('git --no-optional-locks -P push --force')), true);
+  expect('RG run_code内git reset --hard拦', Boolean(rg.check(nx({ name: 'run_code', arguments: { code: 'git reset --hard' } }))), true);
+  expect('RG 子命令大小写git BRANCH -D拦', Boolean(rg.classifyShell('git BRANCH -D feat')), true);
+  expect('RG 子命令大小写git RESTORE .拦', Boolean(rg.classifyShell('git RESTORE .')), true);
+  expect('RG checkout ./拦', Boolean(rg.classifyShell('git checkout ./')), true);
+  expect('RG restore :/拦', Boolean(rg.classifyShell('git restore :/')), true);
+  expect('RG ops_remove经resolveAnyPath消解cwd=.git拦', Boolean(rg.check(nx({ name: 'ops_remove', arguments: { cwd: '/repo/.git', path: 'HEAD' } }))), true);
+  expect('RG ops_remove经resolveAnyPath消解..穿越.git拦', Boolean(rg.check(nx({ name: 'ops_remove', arguments: { cwd: '/repo/sub', path: '../.git/config' } }))), true);
+  const rgTmp = mkdtempSync(join(tmpdir(), 'dsh-rg-sp-'));
+  const rgScript = join(rgTmp, 'danger.sh');
+  try {
+    writeFileSync(rgScript, 'git push --force origin main\n', 'utf8');
+    expect('RG script_path文件内容git push --force拦', Boolean(rg.check(nx({ name: 'ops_bash', arguments: { script_path: rgScript } }))), true);
+  } finally {
+    rmSync(rgTmp, { recursive: true, force: true });
+  }
+}
+
+// ── blocking-guard 回归:一次性票/多参sleep求和/无/t timeout/cat -Wait/Python while True+sleep ──
+{
+  const gateMod = await import('../lib/components/gate-guard.js');
+  gateMod.resetCounters();
+  expect('BLK 裸填BLOCKING_OK=1无票仍拦', Boolean(blk.check(nx({ name: 'bash', sessionId: 'blk-s1', arguments: { command: 'BLOCKING_OK=1 sleep 120' } }))), true);
+  gateMod.markAskApproved('blk-s1', 'blocking');
+  expect('BLK 持blocking票首次放行', blk.check(nx({ name: 'bash', sessionId: 'blk-s1', arguments: { command: 'sleep 120' } })) === null, true);
+  expect('BLK 一次性票消费后二次仍拦', Boolean(blk.check(nx({ name: 'bash', sessionId: 'blk-s1', arguments: { command: 'sleep 120' } }))), true);
+  expect('BLK 多参sleep 30 30求和>=60s拦', Boolean(blk.decide(cmd('sleep 30 30'))), true);
+  expect('BLK 多参sleep 30s 35s求和>=60s拦', Boolean(blk.decide(cmd('sleep 30s 35s'))), true);
+  expect('BLK 无/t timeout 120拦', Boolean(blk.decide(cmd('timeout 120'))), true);
+  expect('BLK 无/t timeout -1拦', Boolean(blk.decide(cmd('timeout -1'))), true);
+  expect('BLK 无/t timeout 5放行', Boolean(blk.decide(cmd('timeout 5'))), false);
+  expect('BLK cat -Wait拦', Boolean(blk.decide(cmd('cat -Wait app.log'))), true);
+  expect('BLK Python while True+sleep(5)拦', Boolean(blk.decide(code('while True:\n  time.sleep(5)'))), true);
+  expect('BLK Python while True+短轮询0.2s放行', Boolean(blk.decide(code('while True:\n  time.sleep(0.2)'))), false);
+  expect('BLK Python while True无sleep放行', Boolean(blk.decide(code('while True:\n  break'))), false);
 }
 
 console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);

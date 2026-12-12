@@ -54,7 +54,10 @@ def emit(kind, payload, path):
                 swallow("pulse_exports.emit.tmp_cleanup")
         raise
     for fn in list(_SINKS):
-        fn(out)
+        try:
+            fn(dict(out))
+        except Exception:  # noqa: BLE001
+            swallow("pulse_exports.emit.sink")
     return out
 
 

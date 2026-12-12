@@ -214,7 +214,7 @@ export function truncateText(text, meta = {}) {
   const cap = Number.isFinite(meta.hardCap) && meta.hardCap > 0 ? Math.min(HARD_CAP, Math.floor(meta.hardCap)) : HARD_CAP;
   const forceTrunc = Boolean(meta.forceTrunc);
   if (typeof text !== "string" || !text) return { changed: false, text };
-  if (text === SHORT_MARKER || MARKER_BANNER_RE.test(text) || FULL_OK_LINE_RE.test(text)) return { changed: false, text };
+  if (text === SHORT_MARKER || text.includes("\n" + SHORT_MARKER + "\n") || MARKER_BANNER_RE.test(text) || FULL_OK_LINE_RE.test(text)) return { changed: false, text };
   const check = exceedsThreshold(text, isCmd);
   if (!check.over && !(forceTrunc && text.length > cap)) return { changed: false, text };
   const validJson = isValidJsonString(text);

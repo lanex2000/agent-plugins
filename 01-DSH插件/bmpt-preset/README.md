@@ -1,41 +1,42 @@
-# dsh-bmpt-preset
+# bmpt-preset (`@local/dsh-bmpt-preset`)
 
-仅本机:私有件(private:true)，只在本机profile装配，不对外发布。
+仅本机:私有件(`private: true`),只在本机profile装配,不对外发布
 
 ## 一句话
 
-BMPT预设(Bash · Minimal · PTC · Ops-Tool):工具走代码呈现、文件操作走shell、回答与思考保持简短。
+BMPT预设(Bash · Minimal · PTC · Ops-Tool):工具走代码呈现(PTC)、文件读写走宿主工具(`@deepseek-ai/dsh-tool-fs`)与`dsh-ops`、本机检索走`dsh_find`,回答与思考保持简短
 
 ## 装法
 
-- 把包名@local/dsh-bmpt-preset加进profile的bundles列表，重启宿主。
-- 本机以软链装配:node_modules/@local/dsh-bmpt-preset指向本目录，目录名须与包名去掉scope后一致。
-- 宿主须已组合ptc-runtime，否则呈现件的ptc模式不成立。
+- 把包名`@local/dsh-bmpt-preset`加进profile的bundles列表,重启宿主
+- 本机以软链装配:`node_modules/@local/dsh-bmpt-preset`指向本目录(`01-DSH插件/bmpt-preset`)
+- 宿主须已组合`ptc-runtime`,否则呈现件的`ptc`模式不成立
 
 ## 开关
 
-- 关整件:profile的cordis.yml里把本件enabled置false，或把包名从bundles列表移除。
-- 选预设:会话把agentPreset设为bmpt即用本预设，不设则走别的预设。
-- 关单件:patch里对应条目加disabled，或整条删掉。
+- 关整件:profile的`cordis.yml`里把本件`enabled`置`false`,或把包名从bundles列表移除
+- 选预设:会话把`agentPreset`设为`bmpt`即用本预设,不设则走别的预设
+- 关单件:patch里对应条目加`disabled`,或整条删掉
 
 ## 稳定id
 
-- preset-bmpt:本包顶层entry的历史id，profile与既有会话按此装载，故保留
+- `preset-bmpt`:本包顶层entry的历史id,profile与既有会话按此装载,故保留
 
 ## 判据
 
-- npm run check:只打印包名，证明package.json可解析且无副作用。
-- 结构体检:GitHub Actions 的结构判据(本地 `_gates/` 已移除)。
-- 装完开新会话看工具清单，缺件说明patch没挂上。
+- `npm run check`:只打印包名,证明`package.json`可解析且无副作用
+- 结构体检:仓根`.github/workflows/checks.yml`双侧门禁
+- 装完开新会话看工具清单,缺件说明patch没挂上
 
 ## 说明
 
-- 不挂persona与skill/workflow/goal/schedule/present:女仆人设由maid-agent-team-dsh注入，BMPT专属规矩也在它的bmpt-rules段。
-- 已挂dsh-tool-cordis只读巡检(cordis_inspect_list/cordis_inspect_query):查活服务、槽位与主题token用。
-- 压缩阈值0.7、保留比0.16、摘要上限8192且走deepseek-flash；工具结果裁剪按8192/4096/1024(头/尾)。
+- 不挂persona与skill/workflow/goal/schedule/present:女仆人设由`maid-agent-team-dsh`注入,BMPT专属规矩也在它的`bmpt-rules`段
+- 文件读写保留`@deepseek-ai/dsh-tool-fs`(`ops_*`由profile的`dsh-ops`提供),不挂`tool-fs-search`(改走`dsh_find`)
+- 已挂`dsh-tool-cordis`只读巡检(`cordis_inspect_list`/`cordis_inspect_query`):查活服务、槽位与主题token用
+- 压缩阈值`thresholdRatio: 0.7`、保留比`retainRatio: 0.16`、余量`headroomTokens: 24576`(匹配128K窗口0.7余量)、摘要上限`maxTokens: 8192`且走`deepseek-flash`;工具结果裁剪按`8192/4096/1024`(头/尾)
 
 ## 踩过
 
-- 巡检件已按preset挂入；团队工具仍按需补，别盲加。
-- 本包只有patch/README/package.json，没有可import的代码；把它当代码包引用必然失败。
-- 预设顺序靠order 5，改成别的值会插到别的预设前面。
+- 巡检件已按preset挂入;团队工具仅补`spawn_teammate`与控制件,不挂通用subagent
+- 本包只有`cordis.patch.yml`/`README.md`/`package.json`,没有可import的代码;把它当代码包引用必然失败
+- 预设顺序靠`order: 5`,改成别的值会插到别的预设前面

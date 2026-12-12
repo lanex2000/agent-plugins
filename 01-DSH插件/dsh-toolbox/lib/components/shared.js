@@ -6,13 +6,13 @@
  * 2026-11-30(Gemini 4 Neon): 统一抽出toolName/cmdText/stripSafeQuoted/trimMap供各闸复用,消除工具名漏读、引号误拦与Map泄漏
  * 2026-12-02(Gemini 4 Neon): 修复Windows路径尾\"吞段绕过(DSH-P0-3),禁止echo剥离跨&&/||/|/;吞并后续命令,并抽出stripComments供等待闸复用
  * 2026-12-12(Gemini 4 Neon): 收口READ_TOOLS/WRITE_INVALIDATE_TOOLS/SHELL_TOOLS、extractReadPaths/extractWritePaths与hasOkFlag单一真源
+ * 2026-12-12: 重写stripDocHeredoc防注释/引号误触发吞行,未闭合定界符fail-closed回退原文
  * ⚠ 踩过:名单只许加不许改语义——删错一个名字就是某类工具整片漏拦
  */
 
 import { isAbsolute, resolve, win32 } from 'node:path';
 
 /** 承载命令的工具(各闸公共底子；子集自行再加ops_run_background/run_code) */
-// 2026-11-29:补run_command/shell/cmd/exec——宿主换工具名时整串护栏不会空
 export const COMMAND_TOOLS = ['bash', 'pwsh', 'pwsh_local', 'ops_bash', 'terminal_send', 'run_command', 'shell', 'cmd', 'exec'];
 
 /** 命令+后台+代码执行工具全集 */
@@ -66,7 +66,6 @@ export function cmdText(args) {
 /** 判断双引号内的\"是否属于Windows路径尾反斜杠闭合(而非POSIX转义引号)(Gemini 4 Neon) */
 function isWinPathClosingBackslash(s, i, _curQuoted) {
   if (s[i] !== '\\' || s[i + 1] !== '"') return false;
-  // 2026-12-03(Gemini 4 Neon):\"后紧跟空白或命令分隔符(&&/||/|/;)且前段非偶数反斜杠时视作闭合引号,封堵echo "foo\" && rm -rf绕过
   let bs = 0;
   for (let k = i; k >= 0 && s[k] === '\\'; k -= 1) bs += 1;
   if (bs % 2 === 0) return false;
@@ -297,7 +296,6 @@ export function stripComments(s, { slash = true } = {}) {
   return out;
 }
 
-// 2026-12-01(Gemini 4 Neon): POSIX单引号内反斜杠为字面量改用'[^']*',PIPE_TO_SHELL补env/iex/Invoke-Expression/eval/xargs
 const GIT_MSG_CMD = /^\s*(?:[^\s;&|]*[\\/])?git(?:\.exe)?\s+(?:(?:(?:-C|-c|--git-dir|--work-tree)(?:=|\s+)(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s]+)|--no-pager|--paginate|-p|--bare|--literal-pathspecs)\s+)*(?:commit|tag|merge|revert|notes)\b/i;
 
 /** 仅在单个echo段内按Windows路径感知规则剥安全引号,禁止跨&&/||/|/;吞并后续命令(Gemini 4 Neon) */
@@ -330,7 +328,6 @@ function stripEchoQuotesInSeg(seg, keepQuoted) {
       }
       j += 1;
     }
-    // 未闭合或引号内含命令分隔符一律保留原文,防止吞并后续命令
     if (!closed || keepQuoted(buf) || /(?:&&|\|\||[|;\n])/.test(buf)) {
       out += buf;
     } else {
@@ -356,7 +353,6 @@ export function stripSafeQuoted(cmd) {
         (m, q) => (keepQuoted(q) ? m : m.slice(0, m.length - q.length) + '""'),
       );
     } else if (/^\s*echo\s+/i.test(seg)) {
-      // 2026-12-01(Gemini 4 Neon): echo只要接管道(|)一律保留引号原文,彻底堵住| cat | sh、| env FOO=1 sh等多级转发绕过
       const nextDelim = tokens[i + 1]?.type === 'delim' ? tokens[i + 1].text : '';
       if (nextDelim !== '|') {
         seg = stripEchoQuotesInSeg(seg, keepQuoted);
@@ -379,40 +375,74 @@ export function trimMap(map, max = 256) {
   }
 }
 
-/** 2026-12-03(Gemini 4 Neon): 剥离写入 .md/.txt 的 shell heredoc 与 run_code 写盘文本字面量，避免文档引用命令/SQL误触重门禁或不可逆闸 */
+/** 扫描单行引号外区域,识别真实写入.md/.txt的heredoc定界符(忽略注释与引号内字面量) */
+function parseDocHeredocDelim(line) {
+  const clean = stripComments(line, { slash: false });
+  if (!clean.includes('<<')) return null;
+  let delim = null;
+  let hasDocTarget = false;
+  let q = '';
+  for (let i = 0; i < clean.length; i += 1) {
+    const ch = clean[i];
+    if (q) {
+      if (ch === '\\' && q === '"' && i + 1 < clean.length) { i += 1; continue; }
+      if (ch === q) q = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") { q = ch; continue; }
+    if (!delim && ch === '<' && clean[i + 1] === '<' && clean[i + 2] !== '<') {
+      const m = /^<<-?\s*(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*)(?=$|[\s;&|)]))/.exec(clean.slice(i));
+      if (m) {
+        delim = m[1] || m[2] || m[3];
+        i += m[0].length - 1;
+        continue;
+      }
+    }
+    if (!hasDocTarget && (ch === '>' || (ch === 't' && (i === 0 || /[\s|;&]/.test(clean[i - 1])) && /^tee\b/i.test(clean.slice(i))))) {
+      const m = /^(?:>>?|tee(?:\s+-[a-zA-Z]+)*)\s*(?:"([^"\n]+\.(?:md|txt))"|'([^'\n]+\.(?:md|txt))'|([^\s'"|;&)]+\.(?:md|txt)))(?=$|[\s|;&)])/i.exec(clean.slice(i));
+      if (m) {
+        hasDocTarget = true;
+        i += m[0].length - 1;
+      }
+    }
+  }
+  return delim && hasDocTarget ? delim : null;
+}
+
+/** 剥离写入 .md/.txt 的 shell heredoc 与 run_code 写盘文本字面量;未闭合定界符 fail-closed 回退原文 */
 export function stripDocHeredoc(src) {
   let s = String(src ?? '');
   if (s.includes('<<')) {
     const lines = s.replace(/\r\n/g, '\n').split('\n');
     const out = [];
     let delim = null;
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i];
+    let pending = [];
+    for (const line of lines) {
       if (delim !== null) {
         if (line.trim() === delim) {
-          delim = null;
+          for (let k = 0; k < pending.length; k += 1) out.push('');
           out.push(line);
+          delim = null;
+          pending = [];
         } else {
-          out.push('');
+          pending.push(line);
         }
         continue;
       }
       out.push(line);
-      const hm = line.match(/<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?/);
-      if (hm && /(?:>|>>|\btee\b)\s*['"]?[^\s'"]+\.(?:md|txt)\b/i.test(line)) {
-        delim = hm[1];
-      }
+      const d = parseDocHeredocDelim(line);
+      if (d) delim = d;
     }
+    if (delim !== null) out.push(...pending);
     s = out.join('\n');
   }
-  // run_code 写 .md/.txt 的字符串参数剥离 (JS writeFileSync/writeFile, Python write_text/write)
   s = s.replace(
     /(\b(?:writeFileSync|writeFile|appendFileSync)\s*\(\s*['"`][^'"`]+\.(?:md|txt)['"`]\s*,\s*)(?:`(?:[^`\\]|\\.)*`|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')/gi,
-    '$1""'
+    '$1""',
   );
   s = s.replace(
     /(\bPath\s*\(\s*['"][^'"]+\.(?:md|txt)['"]\s*\)\s*\.write_text\s*\(\s*)(?:"""[\s\S]*?"""|'''[\s\S]*?'''|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')/gi,
-    '$1""'
+    '$1""',
   );
   return s;
 }

@@ -1,15 +1,15 @@
 /**
- * 做什么:test/approval-gate.cases.mjs——审批闸探针:两类分类、普通删除反例、scratch放行、模式随链上表、日志根与落盘档位
+ * 做什么:test/approval-gate.cases.mjs——审批闸探针:两类分类、POSIX路径/-Path:/cd追踪/-r -fo缩写、普通删除反例、scratch放行、模式随链上表、日志根与落盘档位
  * 入口:node test/approval-gate.cases.mjs
- * 判据:末行CASES PASS且退出码0;红＝分类错、默认档不是warn、配置表覆盖不生效
+ * 判据:末行CASES PASS且退出码0;红=分类错、POSIX路径/-Path:漏拦、默认档不是warn、配置表覆盖不生效
  * 变更:2026-12-02 建(大人令:先warn三天)
- * 2026-12-02(复核):模式改由链上liveModes判,补defaultMode、apply读数与DSH_GATE_MODES覆盖用例
- * 2026-12-02(Gemini 4 Neon): 清理spaceCJK空格并改用mkdtempSync临时目录防非Windows遗留空目录(DSH-P0-1)
+ * 2026-12-12: 日志日期对齐obs-writer dayStamp,补POSIX路径/-Path:/-r -fo缩写与cd追踪回归用例
  * ⚠ 踩过:DSH_GATE_MODES在guards/index.js导入时读一次,所以必须写在动态import之前
  */
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { dayStamp } from '../../_shared/core/obs-writer.mjs';
 import * as gate from '../lib/components/approval-gate.js';
 
 const LOG_DIR = mkdtempSync(join(tmpdir(), 'dsh-approval-gate-test-'));
@@ -19,7 +19,6 @@ writeFileSync(MODES_FILE, JSON.stringify({ 'dsh-guards': {} }), 'utf8');
 process.env.DSH_GATE_MODES = MODES_FILE;
 const idx = await import('../lib/guards/index.js');
 
-// 拼串而不是写字面量:探针自己会被入口闸扫到(见踩过)
 const D = 'DR' + 'OP';
 const DB_FILE = 'data' + '.db';
 const SCRATCH_DB = 'E:/Dev/Cache/dsh-scratch/' + 'x' + '.db';
@@ -43,16 +42,26 @@ try {
   // 递归强删正例(Bash/PowerShell/cmd三种动词)
   expect('RM bash -rf', cls(rmrf('build')), 'rm');
   expect('RM bash -r -f 分开', cls('rm -r -f logs'), 'rm');
+  expect('RM POSIX绝对路径', cls(rmrf('/var/data/app')), 'rm');
   expect('RM PS Recurse+Force', cls(psDel('X')), 'rm');
+  expect('RM PS 缩写 -r -fo', cls('Remove-Item X -r -fo'), 'rm');
+  expect('RM PS -Path:参数', cls('Remove-Item -Path:C:\\prod\\dir -r -fo'), 'rm');
   expect('RM PS 别名 ri', cls('ri -Recurse -Force X'), 'rm');
   expect('RM cmd rd /s /q', cls('rd /s /q target'), 'rm');
   expect('RM cmd del /s /f', cls('del /s /f quiet.txt'), 'rm');
 
   // 库与数据文件正例
   expect('DB 递归强删库文件', cls(rmrf(DB_FILE)), 'db');
+  expect('DB POSIX路径删库文件', cls(rmForce('/var/data/' + DB_FILE)), 'db');
   expect('DB Remove-Item 删sqlite', cls(psDel('db/x.' + 'sqlite')), 'db');
+  expect('DB Remove-Item -Path:删db', cls('Remove-Item -Path:C:\\prod\\' + DB_FILE + ' -fo'), 'db');
   expect('DB sqlite3 销毁表', cls('sqlite3 a.db "' + D + ' TABLE sessions"'), 'db');
   expect('DB sqlite3 销毁库', cls("sqlite3 a.sqlite3 '" + D + " DATABASE main'"), 'db');
+
+  // cd追踪
+  expect('CD cd /tmp后删相对路径放行', cls('cd /tmp && ' + rmrf('scratch_dir')), 'none');
+  expect('CD cd /var后删相对路径拦', cls('cd /var && ' + rmrf('app')), 'rm');
+  expect('CD 条件分支cd /tmp || 不更新目录仍拦', cls('cd /tmp || ' + rmrf('prod')), 'rm');
 
   // 普通删除反例
   expect('NEG rm 单文件', cls('rm file.txt'), 'none');
@@ -88,9 +97,7 @@ try {
   const hitBlock = gate.check(cmd(rmrf(DB_FILE)), 'block');
   expect('CHECK block返hit', Boolean(hitBlock && hitBlock.source === gate.NAME), true);
 
-  const day = new Date();
-  const stamp = '' + day.getFullYear() + String(day.getMonth() + 1).padStart(2, '0') + String(day.getDate()).padStart(2, '0');
-  const logFile = join(LOG_DIR, 'approval-' + stamp + '.jsonl');
+  const logFile = join(LOG_DIR, 'approval-' + dayStamp() + '.jsonl');
   let warned = false;
   let blocked = false;
   if (existsSync(logFile)) {
@@ -113,7 +120,6 @@ try {
   expect('OFF 摘闸后挂载为disabled', Boolean(offEntry) && offEntry.enabled === false, true);
   delete process.env.APPROVAL_GATE_OFF;
 } finally {
-  // 收尾:清探针日志与临时表
   try { rmSync(LOG_DIR, { recursive: true, force: true }); } catch { /* 可吞:清理失败不影响判据 */ }
 }
 

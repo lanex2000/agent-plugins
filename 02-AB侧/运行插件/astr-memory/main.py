@@ -10,12 +10,13 @@
 """astr-memory —— AB 侧轻量长期记忆（vNext 5 层无环 DAG 架构）"""
 
 import asyncio
+from collections import OrderedDict
 
 from astrbot.api import star
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 
 from .pluginlog import exc, info as _info, warn
-from .memory_const import EXTRACT_EVERY, MEM_MARK, WRITE_OFF, _PAIR_TEXT_MAX, umo_hash
+from .memory_const import EXTRACT_EVERY, MEM_MARK, WRITE_OFF, _PAIR_TEXT_MAX, is_private_event, umo_hash
 from .abshared import (
     intimate_phase,
     purge_marks,
@@ -29,6 +30,14 @@ from .memory_extract import run_extract
 from .memory_pack import register as _register_pack
 
 _NO_PROVIDER_WARNED = False
+_MAX_SESSIONS = 128
+
+
+def _set_bounded(od: OrderedDict, key: str, value) -> None:
+    od[key] = value
+    od.move_to_end(key)
+    while len(od) > _MAX_SESSIONS:
+        od.popitem(last=False)
 
 
 def _purge_only(req, umo: str = "") -> None:
@@ -61,8 +70,8 @@ class AstrMemory(star.Star):
         self.config = config
         self._extract_tasks = set()
         _ensure()
-        self._turns = {}
-        self._pairs = {}
+        self._turns = OrderedDict()
+        self._pairs = OrderedDict()
         if WRITE_OFF:
             _write_off_skip("register_pack")
         else:
@@ -73,20 +82,12 @@ class AstrMemory(star.Star):
                 warn("skip", gate="memory_pack", reason="register_raise", err=str(e)[:80])
 
     async def terminate(self) -> None:
-        """卸载清理：取消并 await 后台抽取任务 → 独立强刷计数与降权侧车 → 注销 MemoryPack。"""
+        """卸载清理：取消后台抽取 → 注销并排空 MemoryPack → 强刷计数与降权侧车。"""
         tasks = list(self._extract_tasks)
         for _t in tasks:
             _t.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        try:
-            _flush_counts(force=True)
-        except Exception as e:  # noqa: BLE001
-            exc("AstrMemory.terminate.flush_counts", e)
-        try:
-            _stale_flush(force=True)
-        except Exception as e:  # noqa: BLE001
-            exc("AstrMemory.terminate.stale_flush", e)
         try:
             res = await asyncio.to_thread(unload_memory_pack, 5.0)
             _info(
@@ -98,6 +99,14 @@ class AstrMemory(star.Star):
             )
         except Exception as e:  # noqa: BLE001
             warn("skip", gate="memory_pack", reason="unregister_raise", err=str(e)[:80])
+        try:
+            await asyncio.to_thread(_flush_counts, True)
+        except Exception as e:  # noqa: BLE001
+            exc("AstrMemory.terminate.flush_counts", e)
+        try:
+            await asyncio.to_thread(_stale_flush, True)
+        except Exception as e:  # noqa: BLE001
+            exc("AstrMemory.terminate.stale_flush", e)
 
     @filter.on_llm_response(priority=-20)
     async def after_response(self, event: AstrMessageEvent, resp) -> None:
@@ -106,11 +115,7 @@ class AstrMemory(star.Star):
             _write_off_skip("after_response")
             return
         try:
-            try:
-                if not event.is_private_chat():
-                    return
-            except Exception as e:  # noqa: BLE001
-                exc("AstrMemory.after_response", e)
+            if not is_private_event(event, on_err=lambda e: exc("AstrMemory.after_response", e)):
                 return
             um = str(getattr(event, "message_str", "") or "")[:_PAIR_TEXT_MAX]
             am = ""
@@ -120,16 +125,17 @@ class AstrMemory(star.Star):
                     am = v.strip()[:_PAIR_TEXT_MAX]
                     break
             _umo_key = str(getattr(event, "unified_msg_origin", "") or "")
-            self._turns[_umo_key] = self._turns.get(_umo_key, 0) + 1
+            _turn = self._turns.get(_umo_key, 0) + 1
+            _set_bounded(self._turns, _umo_key, _turn)
             if intimate_phase(_umo_key) != "off":
-                if self._pairs.get(_umo_key) or self._turns[_umo_key] % EXTRACT_EVERY == 0:
+                if self._pairs.get(_umo_key) or _turn % EXTRACT_EVERY == 0:
                     _info("skip", reason="intimate_active", where="memory.extract")
-                self._pairs[_umo_key] = []
+                _set_bounded(self._pairs, _umo_key, [])
                 return
-            _bucket = self._pairs.setdefault(_umo_key, [])
+            _bucket = list(self._pairs.get(_umo_key) or ())
             if um:
                 _bucket.append((um, am))
-                self._pairs[_umo_key] = _bucket[-8:]
+                _set_bounded(self._pairs, _umo_key, _bucket[-8:])
             if self._turns[_umo_key] % EXTRACT_EVERY or not self._pairs[_umo_key]:
                 return
             _snap_pairs = list(self._pairs[_umo_key])
@@ -163,21 +169,17 @@ class AstrMemory(star.Star):
         """每轮注入记忆块（方法体在 memory_select.apply_inject）。"""
         if WRITE_OFF:
             _write_off_skip("inject")
-            _purge_only(req, umo=str(getattr(event, "unified_msg_origin", "") or ""))
+            await asyncio.to_thread(_purge_only, req, str(getattr(event, "unified_msg_origin", "") or ""))
             return
         await apply_inject(event, req)
 
     @filter.command("mem")
     async def mem_cmd(self, event: AstrMessageEvent, arg: str = ""):
         """记忆管理：/mem 查看 | /mem add 正文 | /mem del 序号。"""
-        try:
-            _priv = bool(event.is_private_chat())
-        except Exception:  # noqa: BLE001
-            _priv = False
-        if not _priv:
+        if not is_private_event(event, on_err=lambda e: exc("AstrMemory.mem_cmd.is_private_chat", e)):
             return
         try:
-            text = mem_cmd_text(arg or "")
+            text = await asyncio.to_thread(mem_cmd_text, arg or "")
         except MemoryReadError as e:
             await event.send(MessageChain().message("记忆文件读不出来，这次没动盘：%s" % str(e)[:80]))
             return

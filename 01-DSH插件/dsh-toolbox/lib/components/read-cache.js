@@ -8,6 +8,7 @@
  * 2026-12-12: P0修复——内层PTC仅附加非破坏性统计标记绝不剥离data.items[].content;安全区间包含(fail-closed,<8192无截断才标真full)并保留按请求键consecutiveHits逃生阀;顶层ops_read_files支持逐项部分短路
  * ⚠ 踩过:顶层 post-execute 返回可读短提示,PTC 内层 execute 严禁替换 res.value 剥离 data/items[].content(否则脚本 x.content.split('\n') 抛 TypeError);短路时不刷新lastTurn,保证原文出热窗后必放行重读
  */
+import { createHash } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 import {
@@ -35,7 +36,13 @@ function getSession(sessionId) {
   const sid = String(sessionId || 'global');
   let st = SESSIONS.get(sid);
   if (!st) {
-    st = { turn: 0, entries: new Map(), hitCounts: new Map() };
+    st = {
+      turn: 0,
+      buckets: {
+        top: { entries: new Map(), hitCounts: new Map() },
+        inner: { entries: new Map(), hitCounts: new Map() },
+      },
+    };
     SESSIONS.set(sid, st);
     trimMap(SESSIONS, MAX_SESSIONS);
   } else {
@@ -43,6 +50,43 @@ function getSession(sessionId) {
     SESSIONS.set(sid, st);
   }
   return st;
+}
+
+function getBucket(st, scope) {
+  return scope === 'inner' ? st.buckets.inner : st.buckets.top;
+}
+
+const IGNORED_EXTRA_KEYS = new Set([
+  'path', 'file_path', 'filePath', 'AbsolutePath', 'target_file',
+  'offset', 'start_line', 'startLine', 'StartLine',
+  'limit', 'lines', 'line_count', 'max_lines', 'num_lines',
+  'end_line', 'endLine', 'EndLine',
+  'view', 'mode', 'cwd', 'workdir', 'files', 'REPEAT_OK', 'repeat_ok', 'no_truncate',
+]);
+
+function stableJson(v) {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v) ?? 'null';
+  if (Array.isArray(v)) return '[' + v.map(stableJson).join(',') + ']';
+  return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + stableJson(v[k])).join(',') + '}';
+}
+
+function extraParamsHash(rawItem, topExtra = null) {
+  const merged = {};
+  let has = false;
+  for (const src of [topExtra, rawItem]) {
+    if (!src || typeof src !== 'object') continue;
+    for (const k of Object.keys(src)) {
+      if (IGNORED_EXTRA_KEYS.has(k) || src[k] === undefined) continue;
+      merged[k] = src[k];
+      has = true;
+    }
+  }
+  if (!has) return '';
+  try {
+    return createHash('sha256').update(stableJson(merged)).digest('hex').slice(0, 16);
+  } catch {
+    return createHash('sha256').update(String(merged)).digest('hex').slice(0, 16);
+  }
 }
 
 function normPathKey(rawPath, base = '') {
@@ -54,7 +98,7 @@ function normPathKey(rawPath, base = '') {
   };
 }
 
-function normalizeSpecItem(rawItem, base) {
+function normalizeSpecItem(rawItem, base, topExtra = null) {
   if (!rawItem || typeof rawItem !== 'object') return null;
   const rawPath = rawItem.path ?? rawItem.file_path ?? rawItem.filePath ?? rawItem.AbsolutePath ?? rawItem.target_file ?? '';
   if (typeof rawPath !== 'string' || !rawPath.trim()) return null;
@@ -75,6 +119,8 @@ function normalizeSpecItem(rawItem, base) {
   const rangeDesc = offset || limit
     ? ('offset=' + (offset || '1') + ',limit=' + (limit || 'all') + (view ? ',view=' + view : ''))
     : (view ? ('full,view=' + view) : 'full');
+  const extraHash = extraParamsHash(rawItem, topExtra);
+  const tail = extraHash ? ('|' + extraHash) : '';
   return {
     displayPath: rawPath.trim(),
     resolvedPath: resolved,
@@ -83,8 +129,8 @@ function normalizeSpecItem(rawItem, base) {
     limit,
     view,
     rangeDesc,
-    key: norm + '|' + offset + '|' + limit + '|' + view,
-    fullKey: norm + '|||' + view,
+    key: norm + '|' + offset + '|' + limit + '|' + view + tail,
+    fullKey: norm + '|||' + view + tail,
   };
 }
 
@@ -95,7 +141,7 @@ function extractReadSpecs(tool, exec) {
     if (!Array.isArray(args.files) || args.files.length === 0) return [];
     const specs = [];
     for (const f of args.files) {
-      const sp = normalizeSpecItem(f, base);
+      const sp = normalizeSpecItem(f, base, args);
       if (!sp) return [];
       specs.push(sp);
     }
@@ -105,16 +151,6 @@ function extractReadSpecs(tool, exec) {
   return sp ? [sp] : [];
 }
 
-function extractRevisionFromText(blocks) {
-  if (!Array.isArray(blocks)) return '';
-  for (const b of blocks) {
-    if (!b || b.type !== 'text' || typeof b.text !== 'string') continue;
-    const m = /["']?revision["']?\s*[:=]\s*["']?([A-Za-z0-9_.:@/-]{4,128})["']?/i.exec(b.text);
-    if (m && m[1]) return m[1];
-  }
-  return '';
-}
-
 function statFallbackRevision(resolvedPath) {
   if (!resolvedPath) return '';
   try {
@@ -122,12 +158,14 @@ function statFallbackRevision(resolvedPath) {
     if (!st.isFile()) return '';
     return String(st.mtimeMs) + ':' + String(st.size);
   } catch {
-    /* 可吞:测试虚拟路径或无权限文件无法stat时退回不缓存 */
+    /* 可吞:测试虚拟路径或无权限文件无法stat时回落结构化revision */
     return '';
   }
 }
 
-function extractRevision(spec, idx, totalSpecs, result, blocks) {
+function extractRevision(spec, idx, totalSpecs, result) {
+  const fromStat = statFallbackRevision(spec.resolvedPath);
+  if (fromStat) return fromStat;
   const val = result && typeof result === 'object' ? result.value : null;
   if (totalSpecs > 1 || (val?.data && Array.isArray(val.data.items)) || (result?.data && Array.isArray(result.data.items))) {
     const itemRev = val?.data?.items?.[idx]?.revision ?? result?.data?.items?.[idx]?.revision;
@@ -136,10 +174,8 @@ function extractRevision(spec, idx, totalSpecs, result, blocks) {
   if (totalSpecs === 1) {
     const direct = val?.data?.revision ?? val?.revision ?? result?.data?.revision ?? result?.revision;
     if (typeof direct === 'string' && direct.trim()) return direct.trim();
-    const fromText = extractRevisionFromText(blocks || result?.content);
-    if (fromText) return fromText;
   }
-  return statFallbackRevision(spec.resolvedPath);
+  return '';
 }
 
 function hasTruncationMarker(text) {
@@ -213,49 +249,49 @@ function isTrueFullResult(spec, idx, totalSpecs, result, blocks) {
   return false;
 }
 
-function findMatchingEntry(st, sp, hotWindow) {
-  const exact = st.entries.get(sp.key);
-  if (exact && exact.revision === sp.revision && (st.turn - exact.lastTurn) <= hotWindow) {
+function findMatchingEntry(bucket, turn, sp, hotWindow) {
+  const exact = bucket.entries.get(sp.key);
+  if (exact && exact.revision === sp.revision && (turn - exact.lastTurn) <= hotWindow) {
     return { entryKey: sp.key, entry: exact };
   }
   if (sp.key !== sp.fullKey) {
-    const fullEntry = st.entries.get(sp.fullKey);
-    if (fullEntry && fullEntry.isFull === true && fullEntry.revision === sp.revision && (st.turn - fullEntry.lastTurn) <= hotWindow) {
+    const fullEntry = bucket.entries.get(sp.fullKey);
+    if (fullEntry && fullEntry.isFull === true && fullEntry.revision === sp.revision && (turn - fullEntry.lastTurn) <= hotWindow) {
       return { entryKey: sp.fullKey, entry: fullEntry };
     }
   }
   return null;
 }
 
-function recordMiss(st, sp) {
-  st.hitCounts.delete(sp.key);
-  st.hitCounts.set(sp.key, 0);
-  trimMap(st.hitCounts, MAX_ENTRIES_PER_SESSION * 2);
+function recordMiss(bucket, turn, sp) {
+  bucket.hitCounts.delete(sp.key);
+  bucket.hitCounts.set(sp.key, 0);
+  trimMap(bucket.hitCounts, MAX_ENTRIES_PER_SESSION * 2);
   if (!sp.revision) return;
-  st.entries.delete(sp.key);
-  st.entries.set(sp.key, {
+  bucket.entries.delete(sp.key);
+  bucket.entries.set(sp.key, {
     normPath: sp.normPath,
     view: sp.view,
     revision: sp.revision,
-    lastTurn: st.turn,
+    lastTurn: turn,
     isFull: Boolean(sp.isFull),
   });
-  trimMap(st.entries, MAX_ENTRIES_PER_SESSION);
+  trimMap(bucket.entries, MAX_ENTRIES_PER_SESSION);
 }
 
-function recordHit(st, sp, matched) {
-  const prevHits = st.hitCounts.get(sp.key) || 0;
-  st.hitCounts.delete(sp.key);
-  st.hitCounts.set(sp.key, prevHits + 1);
-  trimMap(st.hitCounts, MAX_ENTRIES_PER_SESSION * 2);
+function recordHit(bucket, sp, matched) {
+  const prevHits = bucket.hitCounts.get(sp.key) || 0;
+  bucket.hitCounts.delete(sp.key);
+  bucket.hitCounts.set(sp.key, prevHits + 1);
+  trimMap(bucket.hitCounts, MAX_ENTRIES_PER_SESSION * 2);
   // 注意:短路不刷新lastTurn,保证原文出热窗(18<dedupe 24)后必放行重读
-  if (matched && st.entries.has(matched.entryKey)) {
-    st.entries.delete(matched.entryKey);
-    st.entries.set(matched.entryKey, matched.entry);
+  if (matched && bucket.entries.has(matched.entryKey)) {
+    bucket.entries.delete(matched.entryKey);
+    bucket.entries.set(matched.entryKey, matched.entry);
   }
 }
 
-function evaluateCache({ sessionId, tool, exec, result, blocks, config = {}, allowPartial = false }) {
+function evaluateCache({ sessionId, tool, exec, result, blocks, config = {}, allowPartial = false, scope = 'top' }) {
   const tn = String(tool || exec?._tool || toolName(exec) || '').toLowerCase();
   if (!READ_TOOLS.has(tn)) return { hit: false, partialHit: false, tn };
   if (result && typeof result === 'object' && result.isError === true) return { hit: false, partialHit: false, tn };
@@ -264,6 +300,7 @@ function evaluateCache({ sessionId, tool, exec, result, blocks, config = {}, all
   if (!specs.length) return { hit: false, partialHit: false, tn };
 
   const st = getSession(sessionId);
+  const bucket = getBucket(st, scope);
   const rawWin = Number(config?.hotWindow);
   const hotWindow = Number.isFinite(rawWin) && rawWin >= 1
     ? Math.min(MAX_HOT_WINDOW, Math.trunc(rawWin))
@@ -272,7 +309,7 @@ function evaluateCache({ sessionId, tool, exec, result, blocks, config = {}, all
 
   const resolvedSpecs = [];
   for (let i = 0; i < specs.length; i += 1) {
-    const rev = extractRevision(specs[i], i, specs.length, result, blocks);
+    const rev = extractRevision(specs[i], i, specs.length, result);
     if (!rev && !allowPartial) return { hit: false, partialHit: false, tn };
     const isFull = rev ? isTrueFullResult(specs[i], i, specs.length, result, blocks) : false;
     resolvedSpecs.push({ ...specs[i], revision: rev, isFull });
@@ -280,9 +317,9 @@ function evaluateCache({ sessionId, tool, exec, result, blocks, config = {}, all
 
   const itemMatches = resolvedSpecs.map((sp) => {
     if (escapeOk || !sp.revision) return null;
-    const prevHits = st.hitCounts.get(sp.key) || 0;
+    const prevHits = bucket.hitCounts.get(sp.key) || 0;
     if (prevHits >= 1) return null;
-    return findMatchingEntry(st, sp, hotWindow);
+    return findMatchingEntry(bucket, st.turn, sp, hotWindow);
   });
 
   const hitCount = itemMatches.filter(Boolean).length;
@@ -291,7 +328,7 @@ function evaluateCache({ sessionId, tool, exec, result, blocks, config = {}, all
 
   if (allHit) {
     for (let i = 0; i < resolvedSpecs.length; i += 1) {
-      recordHit(st, resolvedSpecs[i], itemMatches[i]);
+      recordHit(bucket, resolvedSpecs[i], itemMatches[i]);
     }
     return { hit: true, partialHit: false, tn, resolvedSpecs, itemHits: itemMatches.map(() => true) };
   }
@@ -305,18 +342,18 @@ function evaluateCache({ sessionId, tool, exec, result, blocks, config = {}, all
       itemHits: itemMatches.map(Boolean),
       commitPartial() {
         for (let i = 0; i < resolvedSpecs.length; i += 1) {
-          if (itemMatches[i]) recordHit(st, resolvedSpecs[i], itemMatches[i]);
-          else recordMiss(st, resolvedSpecs[i]);
+          if (itemMatches[i]) recordHit(bucket, resolvedSpecs[i], itemMatches[i]);
+          else recordMiss(bucket, st.turn, resolvedSpecs[i]);
         }
       },
       commitAllMiss() {
-        for (const sp of resolvedSpecs) recordMiss(st, sp);
+        for (const sp of resolvedSpecs) recordMiss(bucket, st.turn, sp);
       },
     };
   }
 
   // 放行全文:记录/刷新各区间缓存并归零连续短路计数
-  for (const sp of resolvedSpecs) recordMiss(st, sp);
+  for (const sp of resolvedSpecs) recordMiss(bucket, st.turn, sp);
   return { hit: false, partialHit: false, tn, resolvedSpecs, itemHits: resolvedSpecs.map(() => false) };
 }
 
@@ -384,26 +421,29 @@ export function invalidateWrite(sessionId, exec) {
   if (!WRITE_INVALIDATE_TOOLS.has(name)) return 0;
   const sid = String(sessionId || 'global');
   const st = SESSIONS.get(sid);
-  if (!st || (st.entries.size === 0 && st.hitCounts.size === 0)) return 0;
+  if (!st) return 0;
   const paths = extractWritePaths(exec);
-  if (paths.length === 0) {
-    const n = st.entries.size;
-    st.entries.clear();
-    st.hitCounts.clear();
-    return n;
-  }
-  const pathSet = new Set(paths);
+  const pathSet = paths.length ? new Set(paths) : null;
   let removed = 0;
-  for (const [k, v] of st.entries.entries()) {
-    if (pathSet.has(v.normPath)) {
-      st.entries.delete(k);
-      removed += 1;
+  for (const bucket of [st.buckets.top, st.buckets.inner]) {
+    if (bucket.entries.size === 0 && bucket.hitCounts.size === 0) continue;
+    if (!pathSet) {
+      removed += bucket.entries.size;
+      bucket.entries.clear();
+      bucket.hitCounts.clear();
+      continue;
     }
-  }
-  for (const k of st.hitCounts.keys()) {
-    const sep = k.indexOf('|');
-    const np = sep >= 0 ? k.slice(0, sep) : k;
-    if (pathSet.has(np)) st.hitCounts.delete(k);
+    for (const [k, v] of bucket.entries.entries()) {
+      if (pathSet.has(v.normPath)) {
+        bucket.entries.delete(k);
+        removed += 1;
+      }
+    }
+    for (const k of bucket.hitCounts.keys()) {
+      const sep = k.indexOf('|');
+      const np = sep >= 0 ? k.slice(0, sep) : k;
+      if (pathSet.has(np)) bucket.hitCounts.delete(k);
+    }
   }
   return removed;
 }
@@ -426,6 +466,7 @@ export function maybeShortCircuit({ sessionId, tool, exec, result, blocks, confi
     blocks,
     config,
     allowPartial: tnPre === 'ops_read_files',
+    scope: 'top',
   });
   if (ev.hit) {
     const { tn, resolvedSpecs } = ev;
@@ -477,6 +518,7 @@ export function maybeInnerShortCircuit(exec, res, opts = {}) {
     blocks: Array.isArray(res.content) ? res.content : null,
     config: opts.config || {},
     allowPartial: false,
+    scope: 'inner',
   });
   if (!ev.hit) return { shortCircuited: false, res };
 

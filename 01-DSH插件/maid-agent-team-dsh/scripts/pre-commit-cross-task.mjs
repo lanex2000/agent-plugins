@@ -5,6 +5,7 @@
  * scopes文件：{"t1":["lib/a.js"],"t2":["lib/c.js"]}；缺省读 $MAID_SCOPES或state/task-scopes.json
  * 判据：J4 ①两任务文件塞一笔→拒 ②缺「判据：」行→拒 ③正常→过；红＝rc≠0 或输出与预期不符
  * 变更：2026-10-29 P-019 新建(B3)
+ * 2026-12-12: 支持 ./ 与 . 作用域归一化，git 命令补 --end-of-options 防选项注入，清全角句号
  * ⚠ 踩过：(无)
  */
 import { execFileSync } from 'node:child_process';
@@ -18,8 +19,6 @@ const argv = process.argv.slice(2);
 const opt = (k, d = '') => { const i = argv.indexOf(k); return i >= 0 ? (argv[i + 1] ?? d) : d; };
 const commit = opt('--check');
 const staged = argv.includes('--staged');
-// 2026-11-27:头注释说默认读state/task-scopes.json,代码原来只认显式参数;
-//   缺省时tasks为空、任何改动都直接PASS,等于闸没开
 const scopesPath = opt('--scopes') || process.env.MAID_SCOPES
   || join(DATA_ROOT_DEFAULT, 'state', 'task-scopes.json');
 const CWD = process.cwd();
@@ -35,9 +34,9 @@ try {
     subject = '(staged)';
   } else {
     if (!commit) { console.error('用法：--check <commit> 或 --staged'); process.exit(2); }
-    touched = git(['show', '--pretty=format:', '--name-only', commit]).split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-    subject = git(['log', '-1', '--pretty=%s', commit]);
-    const body = git(['log', '-1', '--pretty=%B', commit]);
+    touched = git(['show', '--pretty=format:', '--name-only', '--end-of-options', commit, '--']).split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    subject = git(['log', '-1', '--pretty=%s', '--end-of-options', commit, '--']);
+    const body = git(['log', '-1', '--pretty=%B', '--end-of-options', commit, '--']);
     if (!/^(feat|fix|docs|refactor|test|chore|perf|build|ci|style|revert)\([^)]+\):/.test(subject)) fails.push('提交信息缺 type(scope): 前缀');
     if (!/判据[:：]/.test(body)) fails.push('提交信息缺「判据：」行');
   }
@@ -48,11 +47,9 @@ let scopesSource = scopesPath;
 if (scopesPath && existsSync(scopesPath)) {
   try { scopes = JSON.parse(readFileSync(scopesPath, 'utf8')); } catch { fails.push('scopes 文件不是合法 JSON'); }
 } else if (scopesPath && /^\s*\{/.test(scopesPath)) {
-  // 2026-11-30(修4):允许直接传内联JSON,单人提交不必先落文件
   try { scopes = JSON.parse(scopesPath); } catch { fails.push('内联 scopes 不是合法 JSON'); }
 }
-// 2026-11-30(修):全仓没有任何工具写state/task-scopes.json ⇒ 原来任务表为空时一路ok:true假绿。
-//   没显式给scopes时改读任务流现行的那条(scopes是maid_flow open时落的真值)
+// 没显式给 scopes 时改读任务流现行记录(scopes 是 maid_flow open 时落的真值)
 if (Object.keys(scopes).length === 0 && !opt('--scopes') && !process.env.MAID_SCOPES) {
   const flowDir = process.env.MAID_FLOW_DIR || join(DATA_ROOT_DEFAULT, 'flow');
   try {
@@ -65,11 +62,13 @@ if (Object.keys(scopes).length === 0 && !opt('--scopes') && !process.env.MAID_SC
   } catch { /* 可吞:没有任务流就落到下面的 fail-closed */ }
 }
 if (Object.keys(scopes).length === 0) {
-  // 2026-11-30(修4):fail-closed保留,但把退路写进提示
-  fails.push('没有可用的scopes来源(state/task-scopes.json与任务流都没有):越界检查无法判定。'
+  fails.push('没有可用的scopes来源(state/task-scopes.json与任务流都没有):越界检查无法判定;'
     + '单人提交可传--scopes参数,文件或内联JSON都行,也可设环境变量MAID_SCOPES');
 }
-const norm = (s) => String(s).replace(/\\/g, '/').toLowerCase();
+const norm = (s) => {
+  const p = String(s).replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '').toLowerCase();
+  return p === '.' ? '' : p;
+};
 const tasks = Object.keys(scopes);
 if (tasks.length) {
   const hitTasks = {};
@@ -77,7 +76,7 @@ if (tasks.length) {
     const nf = norm(f);
     for (const t of tasks) {
       const own = (scopes[t] || []).map(norm);
-      if (own.some((s) => nf === s || nf.startsWith(s.replace(/\/$/, '') + '/'))) (hitTasks[t] = hitTasks[t] || []).push(f);
+      if (own.some((s) => s === '' || nf === s || nf.startsWith(s + '/'))) (hitTasks[t] = hitTasks[t] || []).push(f);
     }
   }
   const ids = Object.keys(hitTasks);

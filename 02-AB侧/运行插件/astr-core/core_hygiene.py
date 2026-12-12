@@ -2,7 +2,7 @@
 # 做什么:入站洗历史(四要素剥除/前缀/时间戳/思考块/旧拒答/旧工具输出/注入副本)，另带后台 CAS 扫库、人设锚与预算观测
 # 入口:class Hygiene、_strip_block/_strip_think/_sweep_db/_block_len/_budget_check/_strip_inject_tails
 # 判据:python3 -m compileall -q astr-core 通过；_block_len 不重复计数且四要素剥除不误伤用户原话
-# 变更:2026-12-02(Gemini 4 Neon):vNext 重构；2026-12-12:合并多遍 contexts 扫描为单遍分派，_sweep_db 复用遍历原语，复用 is_private_safe 并统一 close()
+# 变更:2026-12-02(Gemini 4 Neon):vNext 重构；2026-12-12:合并多遍 contexts 扫描为单遍分派，_sweep_db 复用遍历原语，_reason_trim 防半截 UTF-8 并清理失败 .tmp，_budget_check 同步覆盖 prompt 尾易变块
 # 踩过:按行首标记截正文会误伤用户手打的「【此刻】…」；四要素全对才剥尾部块；think-only 整条不动防 tool 消息成孤儿
 # 依赖:core_const(常量与无状态判定)、abshared(cut_injected_suffix/purge_marks)、pluginlog、标准库
 # 被谁用:main
@@ -212,7 +212,8 @@ def _budget_check(req):
         for m in ("【此刻】", "【此刻状态】", "【本轮节奏避让】"):
             pulse += _block_len(t, m)
     persona = sum(
-        _block_len(sp, m)
+        _block_len(t, m)
+        for t in (sp, pr)
         for m in (_SYS_MARK_RULES, _SYS_MARK_SCENE, _SYS_MARK_COND, _SYS_MARK_INTIMATE, "【衔接】")
     )
     total = persona + mem + pulse
@@ -572,7 +573,7 @@ class Hygiene:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
     def _reason_trim(self) -> None:
-        """超 _REASON_MAX_BYTES 时保留尾部 _REASON_KEEP_BYTES 整行并原子替换。"""
+        """超 _REASON_MAX_BYTES 时保留尾部 _REASON_KEEP_BYTES 整行并原子替换；无换行边界时不写半截字节。"""
         try:
             size = os.path.getsize(self._reason_path)
         except OSError:
@@ -583,9 +584,14 @@ class Hygiene:
             f.seek(size - _REASON_KEEP_BYTES)
             tail = f.read()
         cut = tail.find(b"\n")
-        if cut >= 0:
-            tail = tail[cut + 1:]
+        tail = tail[cut + 1:] if cut >= 0 else b""
         tmp = "%s.%d.%d.tmp" % (self._reason_path, os.getpid(), time.time_ns())
-        with open(tmp, "wb") as f:
-            f.write(tail)
-        os.replace(tmp, self._reason_path)
+        try:
+            with open(tmp, "wb") as f:
+                f.write(tail)
+            os.replace(tmp, self._reason_path)
+        except OSError:
+            if os.path.exists(tmp):
+                with contextlib.suppress(OSError):
+                    os.remove(tmp)
+            raise

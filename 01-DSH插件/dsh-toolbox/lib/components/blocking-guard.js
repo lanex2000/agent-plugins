@@ -1,21 +1,19 @@
 /**
- * 做什么:components/blocking-guard.js —— 长等待闸:放行sleep 1~15s等短等(如端口就绪),拦sleep>=60s、长定时器与死循环等待
- * 入口:decide、check、mount、NAME
- * 判据:node --check;node test/guards.cases.mjs全PASS;红=该拦未拦或该放未放
- * 变更:2026-11-25建(实测长sleep与循环下载卡死会话);同日补毫秒单位
- * 2026-11-28(Gemini 4 Neon): 允许while内<=500ms短周期轮询以解开与wait-agent-guard互锁(判据:guards.cases.mjs)
- * 2026-11-30(Gemini 4 Neon): sleepRe左边界补点号覆盖Python time/asyncio.sleep,先剥块与行注释再判BLOCKING_OK=1
- * 2026-12-01(Gemini 4 Neon): 第二阶段收口——与wait-agent-guard统一60s阈值(放行sleep 1~15s等短等),支持入口归一化字段
- * 2026-12-02(Gemini 4 Neon): 先经stripSafeQuoted与stripComments防误拦提交文案与echo,补拦while true/timeout /t 120/Get-Content -Wait/tail --follow(DSH-P1-3)
- * 2026-12-03(Gemini 4 Neon): 迁入原wait-agent-guard的tail -f/-F与裸wait规则,shell阻塞等待统一收口本闸
+ * 做什么:components/blocking-guard.js —— 长等待闸:放行sleep 1~15s等短等,拦sleep>=60s、长定时器与死循环等待,须经提问工具一次性审批放行
+ * 入口:NAME、defaultMode、decide、check、mount
+ * 判据:node --check;node test/guards.cases.mjs全PASS;红=该拦未拦、裸填BLOCKING_OK=1绕过或该放未放
+ * 变更:2026-11-25建(实测长sleep与循环下载卡死会话)
+ * 2026-12-12: 移除自填BLOCKING_OK=1改为一次性提问票;补多参sleep求和、无/t timeout、cat -Wait与Python while True+sleep
  * ⚠ 踩过:wait-agent-guard曾对sleep>1s一刀切导致与本闸互锁,现两闸统一>=60s口径
  */
-import { COMMAND_TOOLS, stripComments, stripSafeQuoted } from './shared.js';
+import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
+import * as gateGuard from './gate-guard.js';
+import { COMMAND_TOOLS, SHELL_TOOLS, stripComments, stripSafeQuoted } from './shared.js';
 
 export const NAME = 'blocking-guard';
+export const defaultMode = 'block';
 
 const SHELL_ONLY = new Set([...COMMAND_TOOLS, 'ops_run_background']);
-const SHELL_TOOLS = new Set([...SHELL_ONLY, 'run_code', 'code']);
 const LIMIT_MS = 60000;
 const LIMIT_S = 60;
 const SHORT_POLL_MS = 500;
@@ -42,36 +40,39 @@ function isShortPollLoop(t) {
   return all.length > 0 && all.every((n) => n <= SHORT_POLL_MS);
 }
 
+/** 计算单条sleep/Start-Sleep语句总等待毫秒(支持GNU多参求和如sleep 30 30) */
+function sleepSegmentMs(seg) {
+  const isMsFlag = /-\s*(?:Milliseconds|ms)\b/i.test(seg);
+  const tokens = seg.replace(/[()]/g, ' ').trim().split(/\s+/).filter(Boolean);
+  let totalMs = 0;
+  for (const tok of tokens) {
+    if (/^-/.test(tok)) continue;
+    const m = /^(\d+(?:\.\d+)?)(ms|s|m|h|d)?$/i.exec(tok);
+    if (!m) break;
+    totalMs += msOf(m[1], m[2] || (isMsFlag ? 'ms' : 's'));
+  }
+  return totalMs;
+}
+
 function timedHit(t, isShell = true) {
-  // 2026-12-01(Gemini 4 Neon): 点号前缀仅匹配方法调用.sleep(...),避免app.sleep.120.log等文件名误拦
   const sleepRe = /(?:(?:^|[\s;&|('"])(sleep|Start-Sleep)\b|\.\s*(sleep)\s*(?=\())([^|;&\n]*)/gi;
   let m;
   while ((m = sleepRe.exec(t))) {
-    const seg = m[3] || '';
-    const num = Number((seg.match(/\d+(?:\.\d+)?/) || ['0'])[0]);
-    if (/-\s*(Milliseconds|ms)\b/i.test(seg)) {
-      if (num >= LIMIT_MS) return { why: 'sleep ' + num + '毫秒' };
-      continue;
+    const totalMs = sleepSegmentMs(m[3] || '');
+    if (totalMs >= LIMIT_MS) {
+      const label = totalMs % 1000 === 0 ? (totalMs / 1000) + '秒' : totalMs + '毫秒';
+      return { why: 'sleep ' + label };
     }
-    // 2026-11-30(修):2m/1h/1d这类后缀原来按秒算,sleep 2m被当2秒放行
-    const um = /(\d+(?:\.\d+)?)\s*(d|h|m)\b/i.exec(seg);
-    if (um) {
-      if (msOf(um[1], um[2]) >= LIMIT_MS) return { why: 'sleep ' + um[1] + um[2] };
-      continue;
-    }
-    if (num >= LIMIT_S) return { why: 'sleep ' + num + '秒' };
   }
-  // 2026-12-02(Gemini 4 Neon): 补拦Windows timeout /t >=60或/t -1永久等待
-  const winTimeoutRe = /(?:^|[\s;&|(`"'])timeout(?:\.exe)?\s+(?:\/[a-z]+\s+)*\/t\s+(-?\d+)/gi;
+  // 覆盖Windows timeout /t 120、timeout 120、timeout /nobreak 120、timeout -1
+  const winTimeoutRe = /(?:^|[\s;&|(`"'])timeout(?:\.exe)?\s+(?:\/[a-z]+\s+)*(?:\/t\s+)?(-?\d+)(?=\s|$|[;&|)])/gi;
   while ((m = winTimeoutRe.exec(t))) {
     const sec = Number(m[1]);
-    if (sec < 0 || sec >= LIMIT_S) return { why: 'timeout /t ' + sec + '秒' };
+    if (sec < 0 || sec >= LIMIT_S) return { why: 'timeout ' + sec + '秒' };
   }
-  // 2026-12-02(Gemini 4 Neon): 补拦Get-Content -Wait与tail --follow阻塞追踪
-  if (/(?:^|[;&|\n]\s*)(?:Get-Content|gc)\b[^\n;&|]*\s-Wait\b/i.test(t)) {
-    return { why: 'Get-Content -Wait持续阻塞' };
+  if (/(?:^|[;&|\n]\s*)(?:Get-Content|gc|cat|type)\b[^\n;&|]*\s-Wait\b/i.test(t)) {
+    return { why: 'Get-Content/cat -Wait持续阻塞' };
   }
-  // 2026-12-03(Gemini 4 Neon):合入tail -f/-F与裸wait阻塞检测,与wait-agent-guard解耦去重
   if (/(?:^|[;&|\n]\s*)tail\b[^\n;&|]*(?:\s-[a-zA-Z]*[fF]\b|\s--follow(?:=\S+)?\b)/i.test(t)) {
     return { why: 'tail持续追踪阻塞' };
   }
@@ -82,11 +83,12 @@ function timedHit(t, isShell = true) {
   while ((m = timerRe.exec(t))) {
     if (Number(m[2]) >= LIMIT_MS) return { why: '定时器 ' + m[2] + '毫秒' };
   }
-  // 2026-12-02(Gemini 4 Neon):while true规则仅作用于shell工具,不再误拦Python run_code的while True:...break
   if (isShell && /(?:^|[\s;&|])while\s+(?:true\b|:|\[\s*1\s*\]|\(\s*\$true\s*\))/i.test(t) && !isShortPollLoop(t)) {
     return { why: 'while true死循环等待' };
   }
-  // 2026-11-30(修):for(;;)这种死循环也要认,原来只认while
+  if (/\bwhile\s+True\s*:/i.test(t) && /(?:time\.|asyncio\.)?sleep\s*\(/i.test(t) && !isShortPollLoop(t)) {
+    return { why: 'Python while True循环带等待' };
+  }
   if (/\b(?:while|for)\s*\(/.test(t) && /(await\s+new\s+Promise|setTimeout|setInterval|Start-Sleep|sleep)/i.test(t) && !isShortPollLoop(t)) {
     return { why: '循环里带长等待' };
   }
@@ -94,31 +96,40 @@ function timedHit(t, isShell = true) {
   return null;
 }
 
-export function decide(exec) {
+function findHit(exec) {
   const name = exec._tool;
   if (!SHELL_TOOLS.has(name)) return null;
   const text = exec._cmd;
   if (!text) return null;
-  // 2026-12-02(Gemini 4 Neon): 先剥注释与安全引号再判豁免口令与阻塞模式,防注释绕过与文案误拦
   const clean = stripSafeQuoted(stripComments(text));
-  if (/BLOCKING_OK\s*=\s*1/.test(clean) || process.env.BLOCKING_OK === '1') return null;
   const hit = timedHit(clean, SHELL_ONLY.has(name));
   return hit ? { reason: hit.why, sample: text.replace(/\s+/g, ' ').slice(0, 90) } : null;
 }
 
-export function check(exec) {
-  const hit = decide(exec);
+export function decide(exec) {
+  if (process.env.BLOCKING_OK === '1') return null;
+  const hit = findHit(exec);
   if (!hit) return null;
+  if (gateGuard.hasRecentAsk(resolveSessionId(exec), 'blocking')) return null;
+  return hit;
+}
+
+export function check(exec) {
+  if (process.env.BLOCKING_OK === '1') return null;
+  const hit = findHit(exec);
+  if (!hit) return null;
+  if (gateGuard.consumeAskApproved(resolveSessionId(exec), 'blocking')) return null;
   return {
     source: NAME,
     detail: 'BLOCK wait ' + hit.reason + ' :: ' + hit.sample,
-    message: '[长等待闸]拦下:' + hit.reason + ';长任务改走ops_run_background后台跑,起作业后立即返回,禁止拆成多段sleep或循环等待;确需同步等就加BLOCKING_OK=1',
+    message: '[长等待闸]拦下:' + hit.reason + ';长任务改走ops_run_background后台跑,确需同步等请先调maid_ask或ask_user_question获批后一次性放行(自填BLOCKING_OK=1无效)',
   };
 }
 
 export function mount(chain, config = {}) {
   chain.push({
     name: NAME,
+    defaultMode,
     enabled: config.enabled !== false && process.env.BLOCKING_GUARD_OFF !== '1',
     check,
   });

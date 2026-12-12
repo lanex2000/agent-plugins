@@ -9,7 +9,7 @@
 # 4) 分层上下文治理：
 #    - L1(单条防爆): tool-result-pruner 8k/4k/1k 裁剪超长单条工具输出
 #    - L2(高频保缓存): dsh-toolbox/dedupe.js 跨回合清思考 + stepToolTurns=120 阶梯折旧(含热区外超长run_code入参)
-#    - L3(宿主兜底): compaction-basic 保留 thresholdRatio=0.7(保护99%+ KV缓存,避免过早整段摘要打穿前缀),摘要走flash
+#    - L3(宿主兜底): compaction-basic 保留 thresholdRatio=0.7(保护99%+ KV缓存,避免过早整段摘要打穿前缀), headroomTokens=24576(匹配128K窗口0.7余量), 摘要走flash
 # 5) 挂dsh-tool-cordis只读运行时巡检(宿主已在web-app层provide,本件只inject)
 - insert:
     - id: preset-bmpt
@@ -109,7 +109,8 @@
                 config:
                   thresholdRatio: 0.7
                   retainRatio: 0.16
-                  headroomTokens: 65536
+                  # 匹配 128K(131072) 窗口在 thresholdRatio=0.7 下的剩余空间(避免 65536 余量把实际触发点提前压到 0.5)
+                  headroomTokens: 24576
                   maxTokens: 8192
                   summarizationProvider: deepseek-account
                   summarizationModel: deepseek-flash

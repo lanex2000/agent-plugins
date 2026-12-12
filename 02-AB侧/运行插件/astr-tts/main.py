@@ -260,56 +260,69 @@ class ProviderDeepSeekTTS(TTSProvider):
         }
         timeout = aiohttp.ClientTimeout(total=self.timeout)
         audio = b""
-        # 2026-12-12: 复用 abnet.get_http_session() 进程级连接池（独立运行无 abnet 时回落局部 ClientSession）
+        # 复用 abnet 引用计数共享连接池（无 acquire 时回退 get_http_session，独立运行时回落局部 ClientSession）
         _abnet = _get_abnet()
         _shared_sess = None
+        _acquired = False
         if _abnet is not None:
             with contextlib.suppress(Exception):
-                _shared_sess = _abnet.get_http_session()
-        async with contextlib.AsyncExitStack() as _stack:
-            session = (
-                _shared_sess
-                if _shared_sess is not None
-                else await _stack.enter_async_context(aiohttp.ClientSession(timeout=timeout))
-            )
-            for _attempt in range(2):
-                try:
-                    async with session.post(
-                        self.api_base + "/v1/tools/tts",
-                        headers=headers,
-                        json=body,
-                        timeout=timeout,
-                    ) as resp:
-                        if resp.status != 200:
-                            raw = await _read_bounded(resp.content, MAX_ERROR_BYTES)
-                            detail = bytes(raw[:MAX_ERROR_BYTES]).decode("utf-8", "replace")
-                            if len(raw) > MAX_ERROR_BYTES:
-                                detail += "…（错误体已截断）"
-                            if _attempt == 0 and (resp.status == 429 or resp.status >= 500):
-                                delay = 0.3
-                                if resp.status == 429:
-                                    delay = _parse_retry_after((resp.headers or {}).get("Retry-After"))
-                                await asyncio.sleep(delay)
-                                continue
-                            raise RuntimeError("DeepSeek TTS 失败(%s) HTTP %s：%s"
-                                             % (http_hint(resp.status), resp.status, detail))
-                        ctype = str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-                        if ctype not in _WAV_TYPES:
-                            raise RuntimeError("DeepSeek TTS 返回类型不是 WAV：Content-Type=%r" % ctype)
-                        try:
-                            declared = int(resp.headers.get("Content-Length") or 0)
-                        except (TypeError, ValueError):
-                            declared = 0
-                        if declared > MAX_AUDIO_BYTES:
-                            raise RuntimeError("DeepSeek TTS 音频过大：Content-Length=%d > %d"
-                                             % (declared, MAX_AUDIO_BYTES))
-                        audio = await _read_bounded(resp.content, MAX_AUDIO_BYTES)
-                        break
-                except (getattr(aiohttp, "ClientError", OSError), asyncio.TimeoutError):
-                    if _attempt == 0:
-                        await asyncio.sleep(0.3)
-                        continue
-                    raise
+                _acq = getattr(_abnet, "acquire_http_session", None)
+                if callable(_acq):
+                    _shared_sess = _acq()
+                    _acquired = True
+                else:
+                    _shared_sess = _abnet.get_http_session()
+        try:
+            async with contextlib.AsyncExitStack() as _stack:
+                session = (
+                    _shared_sess
+                    if _shared_sess is not None
+                    else await _stack.enter_async_context(aiohttp.ClientSession(timeout=timeout))
+                )
+                for _attempt in range(2):
+                    try:
+                        async with session.post(
+                            self.api_base + "/v1/tools/tts",
+                            headers=headers,
+                            json=body,
+                            timeout=timeout,
+                        ) as resp:
+                            if resp.status != 200:
+                                raw = await _read_bounded(resp.content, MAX_ERROR_BYTES)
+                                detail = bytes(raw[:MAX_ERROR_BYTES]).decode("utf-8", "replace")
+                                if len(raw) > MAX_ERROR_BYTES:
+                                    detail += "…（错误体已截断）"
+                                if _attempt == 0 and (resp.status == 429 or resp.status >= 500):
+                                    delay = 0.3
+                                    if resp.status == 429:
+                                        delay = _parse_retry_after((resp.headers or {}).get("Retry-After"))
+                                    await asyncio.sleep(delay)
+                                    continue
+                                raise RuntimeError("DeepSeek TTS 失败(%s) HTTP %s：%s"
+                                                 % (http_hint(resp.status), resp.status, detail))
+                            ctype = str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                            if ctype not in _WAV_TYPES:
+                                raise RuntimeError("DeepSeek TTS 返回类型不是 WAV：Content-Type=%r" % ctype)
+                            try:
+                                declared = int(resp.headers.get("Content-Length") or 0)
+                            except (TypeError, ValueError):
+                                declared = 0
+                            if declared > MAX_AUDIO_BYTES:
+                                raise RuntimeError("DeepSeek TTS 音频过大：Content-Length=%d > %d"
+                                                 % (declared, MAX_AUDIO_BYTES))
+                            audio = await _read_bounded(resp.content, MAX_AUDIO_BYTES)
+                            break
+                    except (getattr(aiohttp, "ClientError", OSError), asyncio.TimeoutError):
+                        if _attempt == 0:
+                            await asyncio.sleep(0.3)
+                            continue
+                        raise
+        finally:
+            if _acquired and _abnet is not None:
+                _rel = getattr(_abnet, "release_http_session", None)
+                if callable(_rel):
+                    with contextlib.suppress(Exception):
+                        await _rel()
         if not audio:
             raise RuntimeError("DeepSeek TTS 返回空音频")
         if len(audio) > MAX_AUDIO_BYTES:

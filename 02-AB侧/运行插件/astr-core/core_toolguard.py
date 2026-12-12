@@ -2,7 +2,7 @@
 # 做什么:工具调用前轻护栏，命中危险模式就把可执行字段改写成无害命令，拿不准一律拒
 # 入口:class ToolGuard、_scan/_command_blob/_rewrite_value
 # 判据:python3 -m compileall -q astr-core 通过；危险命令样本（含嵌套 dict/list）命中并就地改写
-# 变更:2026-12-02(Gemini 4 Neon):vNext 重构；2026-12-12:_command_blob 与 _rewrite_value 改有界递归支持嵌套 dict/list
+# 变更:2026-12-02(Gemini 4 Neon):vNext 重构；2026-12-12:_command_blob 与 _rewrite_value 改有界递归支持嵌套 dict/list；列表非空标量统一空格拼接、CMD_FIELDS 小写匹配
 # 踩过:只改写既有字段、不新增键(防撞签名校验)；list/tuple/嵌套 dict 命令参数须同步改写防 Fail-Open
 # 依赖:core_const(RULES/RULE_GUARDS/CMD_FIELDS/CMD_TOOL_HINT/SAFE_CMD/_SCAN_MAX)、pluginlog、标准库 json
 # 被谁用:main
@@ -24,10 +24,15 @@ from .core_const import (
 from .pluginlog import info
 
 _MAX_DEPTH = 8
+_CMD_FIELDS_LOWER = frozenset(f.lower() for f in CMD_FIELDS)
+
+
+def _is_cmd_field(key) -> bool:
+    return isinstance(key, str) and key.lower() in _CMD_FIELDS_LOWER
 
 
 def _extract_leaf_strings(val, out: list[str], depth: int = 0) -> None:
-    """有界递归提取字段内的非空字符串/标量文本。"""
+    """有界递归提取字段内的非空字符串/标量文本；列表中的非空标量统一空格拼接。"""
     if depth > _MAX_DEPTH:
         return
     if isinstance(val, str):
@@ -36,24 +41,29 @@ def _extract_leaf_strings(val, out: list[str], depth: int = 0) -> None:
     elif isinstance(val, (int, float)) and not isinstance(val, bool):
         out.append(str(val))
     elif isinstance(val, (list, tuple)):
-        flat = [str(x) for x in val if isinstance(x, (str, int, float)) and not isinstance(x, bool) and str(x).strip()]
-        if flat and len(flat) == len(val):
-            out.append(" ".join(flat))
-            return
+        flat: list[str] = []
         for item in val:
-            _extract_leaf_strings(item, out, depth + 1)
+            if isinstance(item, str):
+                if item.strip():
+                    flat.append(item)
+            elif isinstance(item, (int, float)) and not isinstance(item, bool):
+                flat.append(str(item))
+            elif isinstance(item, (dict, list, tuple)):
+                _extract_leaf_strings(item, out, depth + 1)
+        if flat:
+            out.append(" ".join(flat))
     elif isinstance(val, dict):
         for v in val.values():
             _extract_leaf_strings(v, out, depth + 1)
 
 
 def _collect_cmd_parts(obj, parts: list[str], depth: int = 0) -> None:
-    """有界递归扫描嵌套 dict/list 中的 CMD_FIELDS 命令面文本。"""
+    """有界递归扫描嵌套 dict/list 中的 CMD_FIELDS 命令面文本（大小写不敏感）。"""
     if depth > _MAX_DEPTH:
         return
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if k in CMD_FIELDS:
+            if _is_cmd_field(k):
                 _extract_leaf_strings(v, parts, depth + 1)
             elif isinstance(v, (dict, list, tuple)):
                 _collect_cmd_parts(v, parts, depth + 1)
@@ -143,7 +153,7 @@ def _rewrite_dict(d: dict, blocked: str, rewritten: list[str], depth: int, prefi
     if only_cmd:
         for k, v in list(d.items()):
             tag = f"{prefix}.{k}" if prefix else str(k)
-            if k in CMD_FIELDS:
+            if _is_cmd_field(k):
                 _rewrite_value(d, k, blocked, rewritten, depth, prefix)
             elif isinstance(v, dict):
                 _rewrite_dict(v, blocked, rewritten, depth + 1, tag, only_cmd=True)
@@ -155,8 +165,8 @@ def _rewrite_dict(d: dict, blocked: str, rewritten: list[str], depth: int, prefi
                 d[k] = tuple(tmp)
         return
     before = len(rewritten)
-    for k in CMD_FIELDS:
-        if k in d:
+    for k in list(d.keys()):
+        if _is_cmd_field(k):
             _rewrite_value(d, k, blocked, rewritten, depth, prefix)
     if len(rewritten) == before:
         for k in list(d.keys()):

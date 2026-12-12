@@ -15,12 +15,12 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 import { fileURLToPath } from 'node:url';
-import { extractWritePaths, resolveAnyPath } from './shared.js';
+import { WRITE_INVALIDATE_TOOLS, extractWritePaths, resolveAnyPath } from './shared.js';
 
 export const NAME = 'text-guard';
 
 const CODE_EXT = /\.(js|mjs|cjs)$/i;
-const WRITE_TOOLS = new Set(['write', 'edit', 'ops_write_file', 'ops_edit_file', 'ops_replace', 'ops_batch', 'apply_patch']);
+const MAX_WARNED = 512;
 const ARCHIVE = [
   /[\\/]合并[\\/]分类[\\/]/,
   /[\\/]AB存档[\\/]/,
@@ -37,7 +37,7 @@ function normLockKey(p) {
 
 /** 2026-12-07(Gemini 4 Neon): 提取写盘工具涉及的全部目标路径(委托shared.extractWritePaths,保留resolve原大小写) */
 export function targetsOf(exec) {
-  return extractWritePaths(exec, { normalize: false, tools: WRITE_TOOLS });
+  return extractWritePaths(exec, { normalize: false, tools: WRITE_INVALIDATE_TOOLS });
 }
 
 /** 取写盘工具的目标路径(自动去前缀并统一resolve)
@@ -159,6 +159,10 @@ export function mount(ctx, config = {}) {
     const sid = resolveSessionId(exec);
     const k = sid + '|' + kind + '|' + normLockKey(target);
     if (warned.has(k)) return false;
+    if (warned.size >= MAX_WARNED) {
+      const oldest = warned.values().next().value;
+      if (oldest !== undefined) warned.delete(oldest);
+    }
     warned.add(k);
     return true;
   };
@@ -178,20 +182,19 @@ export function mount(ctx, config = {}) {
       }
       if (config.pathWarn !== false) pathWarn(target);
     }
-    const verifyEntries = targets
+    const allEntries = targets
       .map((target) => ({
         target,
         lockKey: normLockKey(target),
         needSyntax: syntaxOn && guardTarget(target),
         needCmd: CMD_EXT.test(target),
       }))
-      .filter((e) => e.needSyntax || e.needCmd)
       .sort((a, b) => a.lockKey.localeCompare(b.lockKey));
-    if (!verifyEntries.length) return next();
+    if (!allEntries.some((e) => e.needSyntax || e.needCmd)) return next();
 
-    // 2026-12-07(Gemini 4 Neon): 多目标按lockKey字典序串行加锁防死锁,任一目标语法不通过全部回滚
+    // 存在任一需验目标时，对全部 targets 串行加锁并快照，失败统一 restoreAll
     const acquired = [];
-    for (const entry of verifyEntries) {
+    for (const entry of allEntries) {
       const prev = LOCKS.get(entry.lockKey) || Promise.resolve();
       let release;
       const gate = prev.then(() => new Promise((r) => { release = r; }));
@@ -251,7 +254,7 @@ export function mount(ctx, config = {}) {
   });
   // 2026-11-29:热重载要把监听解掉，否则旧实例的回滚闸一直挂着
   if (typeof ctx?.effect === 'function') {
-    ctx.effect(() => () => { if (typeof offExecute === 'function') offExecute(); });
+    ctx.effect(() => () => { if (typeof offExecute === 'function') offExecute(); warned.clear(); });
   }
   return { enabled: true, syntax: syntaxOn, scope: scopeOn, mode: modeOf() };
 }

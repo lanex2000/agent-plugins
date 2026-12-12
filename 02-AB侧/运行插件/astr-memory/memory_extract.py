@@ -7,6 +7,7 @@
 # 踩过:外部校验可能直接读取本模块 _MECH_RE 与 _SELF_LOOK_RE，须在模块顶层导入保留
 # 依赖:标准库 + astrbot.api.logger + .pluginlog + .memory_const + .memory_store
 
+import asyncio
 import hashlib
 import re
 
@@ -81,17 +82,11 @@ async def _gen_facts(text, known=None, umo="", chat_fn=None):
     return facts[:6]
 
 
-async def run_extract(pairs, umo="", chat_fn=None) -> None:
-    """一次抽取的完整流水：闸门校验 → 调模型抽事实 → 过滤 → commit_facts 单一写事务落盘。"""
-    blob = "\n".join("用户：%s\n助手：%s" % (u, a) for u, a in pairs)
-    ok, why = _worth_recording(blob)
-    if not ok:
-        logger.debug(f"[astr-memory] 跳过提取：{why}")
-        info("extract_skip", branch="not_worth", umo=umo_hash(umo), len=len(blob), why=why)
-        return
+def _prepare_known(blob: str) -> list:
+    """在工作线程读取现有记忆与作废集，挑出与当前对话最相关的已知条目。"""
     _secs_now = _load_sections()
     _dead = superseded_ids()
-    _bkeys = extract_terms(blob, en_min=3, max_n=3, by_run=False)
+    _bkeys = extract_terms(blob, en_min=3, max_n=3, by_run=True)
     _rel_cands = []
     for _g, _bodies in _secs_now.items():
         for _b in _bodies:
@@ -119,22 +114,35 @@ async def run_extract(pairs, umo="", chat_fn=None) -> None:
         if _m not in _dead and _m not in _seen_k:
             _seen_k.add(_m)
             _known.append(_b)
+    return _known
+
+
+async def run_extract(pairs, umo="", chat_fn=None) -> None:
+    """一次抽取的完整流水：闸门校验 → 调模型抽事实 → 过滤 → commit_facts 单一写事务落盘。"""
+    blob = "\n".join("用户：%s\n助手：%s" % (u, a) for u, a in pairs)
+    ok, why = await asyncio.to_thread(_worth_recording, blob)
+    if not ok:
+        logger.debug(f"[astr-memory] 跳过提取：{why}")
+        info("extract_skip", branch="not_worth", umo=umo_hash(umo), len=len(blob), why=why)
+        return
+    _known = await asyncio.to_thread(_prepare_known, blob)
     facts = await _gen_facts(blob, _known, umo, chat_fn=chat_fn)
     if not facts:
         info("extract_skip", branch="empty_facts", umo=umo_hash(umo), len=len(blob))
         return
     candidates = []
     for raw in facts:
-        if _LIMIT_RE.search(str(raw)):
+        raw_s = str(raw or "")
+        if _LIMIT_RE.search(raw_s):
             continue
-        if _MECH_RE.search(str(raw)):
-            logger.info(f"[astr-memory] 拦下内部机制读数，不入库：len={len(str(raw))}")
+        if _MECH_RE.search(raw_s):
+            logger.info(f"[astr-memory] 拦下内部机制读数，不入库：len={len(raw_s)}")
             continue
-        f = _clip120(str(raw).strip().lstrip("- ").strip())
+        if _SENSITIVE_RE.search(raw_s):
+            logger.info(f"[astr-memory] 拦下敏感内容，不入库：len={len(raw_s)}")
+            continue
+        f = _clip120(raw_s.strip().lstrip("- ").strip())
         if not f or f == "无":
-            continue
-        if _SENSITIVE_RE.search(f):
-            logger.info(f"[astr-memory] 拦下敏感内容，不入库：len={len(f)}")
             continue
         who = ""
         group = ""
@@ -164,8 +172,8 @@ async def run_extract(pairs, umo="", chat_fn=None) -> None:
     if not candidates:
         return
     _ev = {"turn": len(pairs), "src": _src_hash(pairs), "umo": umo_hash(umo)}
-    added = commit_facts(candidates, ev=_ev, max_new=MAX_NEW_PER_RUN)
+    added = await asyncio.to_thread(commit_facts, candidates, _ev, max_new=MAX_NEW_PER_RUN)
     if not added:
         return
     logger.info(f"[astr-memory] 自动记下 {len(added)} 条")
-    _usage("extract", added=len(added))
+    await asyncio.to_thread(_usage, "extract", added=len(added))

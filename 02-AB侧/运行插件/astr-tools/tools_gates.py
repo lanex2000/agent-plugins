@@ -123,22 +123,26 @@ _MAX_CAND = GATE_MAX_CAND
 
 
 def _texts_in(payload: dict):
-    """OneBot 消息体里的全部正文候选（递归扫所有字符串值，不认键名）。"""
+    """OneBot 消息体里的全部正文候选（递归扫所有字符串值，超长串分片全量覆盖）。"""
     out = []
+    step = max(1, _MAX_CAND - 16)
+
+    def _emit(chunk: str):
+        if len(chunk) >= 2 and _TEXT_LIKE_RE.search(chunk):
+            out.append(chunk)
+        elif len(chunk) == 1 and _CJK_ONE_RE.match(chunk):
+            out.append(chunk)
 
     def _walk(node):
         if isinstance(node, str):
             s = node.strip()
             if not s or s.startswith("base64://"):
                 return
-            if len(s) > _MAX_CAND:
-                _third = _MAX_CAND // 3
-                _mid = len(s) // 2
-                s = s[:_third] + s[_mid:_mid + _third] + s[-_third:]
-            if len(s) >= 2 and _TEXT_LIKE_RE.search(s):
-                out.append(s)
-            elif len(s) == 1 and _CJK_ONE_RE.match(s):
-                out.append(s)
+            if len(s) <= _MAX_CAND:
+                _emit(s)
+            else:
+                for i in range(0, len(s), step):
+                    _emit(s[i:i + _MAX_CAND])
             return
         if isinstance(node, list):
             for item in node:
@@ -181,7 +185,7 @@ def _image_paths_in(payload: dict):
                 _walk(item)
             return
         if isinstance(node, dict):
-            if str(node.get("type")) == "image":
+            if str(node.get("type") or "").strip().lower() == "image":
                 data = node.get("data")
                 if isinstance(data, dict):
                     for k in ("file", "path", "url"):
@@ -253,7 +257,11 @@ def _bad_image_path(path: str, root: str = ARTWORKS_ROOT) -> str:
 
 
 def _is_private(event) -> bool:
-    """当前会话是不是私聊（S12 的判据，与 pulse 的 is_private_chat 同源）。"""
+    """当前会话是不是私聊（统一经 session_of(umo) 识别 temp/group，fail-closed）。"""
+    umo = str(getattr(event, "unified_msg_origin", "") or "")
+    sess = session_of(umo)
+    if sess is not None:
+        return sess[0] == "private"
     fn = getattr(event, "is_private_chat", None)
     if callable(fn):
         try:
@@ -261,8 +269,7 @@ def _is_private(event) -> bool:
         except Exception:  # noqa: BLE001
             # 可吞:判定抛异常按非私聊处理(fail-closed)，宁可不放行也不猜
             return False
-    umo = str(getattr(event, "unified_msg_origin", "") or "")
-    return "FriendMessage" in umo
+    return False
 
 
 def _is_master(event) -> bool:

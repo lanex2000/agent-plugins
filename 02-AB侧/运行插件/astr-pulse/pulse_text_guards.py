@@ -15,12 +15,18 @@ from .pulse_rules import (
 )
 
 _ACT_PAIRS = {"(": ")", "（": "）", "[": "]", "【": "】"}
+_ACT_CLOSERS = frozenset(_ACT_PAIRS.values())
 _BRACKET_PERIOD_RE = re.compile(r"。\s*(?=[）)\]】」])")
+
+
+def _norm_prior_pronoun(text):
+    """前情匹配前将「您」「主人」归一化为「你」。"""
+    return str(text or "").replace("您", "你").replace("主人", "你")
 
 
 def prior_markers_in(text):
     """这句命中了哪些前情词（保序去重）；空列表＝不指向前事，调用方据此不查语料。"""
-    t = str(text or "")
+    t = _norm_prior_pronoun(text)
     return [m for m in PRIOR_MARKERS if m in t]
 
 
@@ -31,17 +37,18 @@ def prior_corpus_set(text):
 
 def prior_unsourced(text, corpus_grams, need=None):
     """返回「带了前情词、但语料里找不到出处」的分句（空列表＝全都有出处）。"""
-    t = str(text or "")
+    t = _norm_prior_pronoun(text)
     if not prior_markers_in(t):
         return []
     need = PRIOR_EVIDENCE_BIGRAMS if need is None else int(need)
     out = []
-    for clause in re.split(r"[，。！？；、,.!?;\s]+", t):
+    for clause in re.split(r"[。！？；.!?\n]+", t):
+        clause = clause.strip()
         if not clause or not prior_markers_in(clause):
             continue
         body = clause
         for m in PRIOR_MARKERS:
-            body = body.replace(m, "")
+            body = body.replace(m, " ")
         grams = [g for g in _bigrams(body) if len(g) == 2 and g not in PRIOR_STOP_BIGRAMS]
         got = sum(1 for g in grams if g in corpus_grams)
         if got < need:
@@ -60,14 +67,23 @@ def _tidy_bracket_period(text):
 
 
 def _scene_only_guard(text, kind="daily", act=None):
-    """发前轻量守卫：整理右括号前句号并补全未闭合括号。返回 (新文本, 是否改写)。"""
+    """发前轻量守卫：整理右括号前句号并按栈式 LIFO 补全未闭合括号。返回 (新文本, 是否改写)。"""
     s0 = str(text or "").strip()
     if not s0:
         return s0, False
     s = _tidy_bracket_period(s0)
-    for _l, _r in _ACT_PAIRS.items():
-        while s.count(_l) > s.count(_r):
-            s = s.rstrip("。") + _r
+    stack = []
+    for ch in s:
+        if ch in _ACT_PAIRS:
+            stack.append(_ACT_PAIRS[ch])
+        elif ch in _ACT_CLOSERS:
+            if stack and stack[-1] == ch:
+                stack.pop()
+            elif ch in stack:
+                idx = len(stack) - 1 - stack[::-1].index(ch)
+                del stack[idx:]
+    if stack:
+        s = s.rstrip("。") + "".join(reversed(stack))
     return s, (s != s0)
 
 
@@ -89,4 +105,3 @@ def _strip_lead_action(text):
             break
         t = t[_cut + 1:].strip()
     return t
-

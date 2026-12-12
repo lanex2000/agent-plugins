@@ -61,12 +61,16 @@ function profileOfArgv(argv) {
 
 /** 技能摘要 → 可读的一行(用途＝description) */
 function brief(s) {
-  return {
-    name: s?.name ?? null,
-    provider: s?.provider ?? null,
-    source: s?.source ?? null,
-    description: typeof s?.description === 'string' ? s.description : null,
-    modelInvocable: s?.invocation?.modelInvocable ?? null,
+  try {
+    return {
+      name: s?.name ?? null,
+      provider: s?.provider ?? null,
+      source: s?.source ?? null,
+      description: typeof s?.description === 'string' ? s.description : null,
+      modelInvocable: s?.invocation?.modelInvocable ?? null,
+    }
+  } catch {
+    return { name: null, provider: null, source: null, description: null, modelInvocable: null }
   }
 }
 
@@ -125,7 +129,19 @@ export function mountObsLog(ctx, config = {}) {
     step('provide', () => { if (typeof ctx.provide === 'function') ctx.provide('dshObsLog', { snapshot }) })
 
     // 可吞:观测层旁路(快照/服务获取)失败不阻断主流程，由内层写事件兜底
-    const soon = (fn) => { try { if (typeof ctx.setTimeout === 'function') ctx.setTimeout(fn, 0); else setTimeout(fn, 0) } catch { setTimeout(fn, 0) } }
+    const soon = (fn) => {
+      try {
+        if (typeof ctx.setTimeout === 'function') {
+          const h = ctx.setTimeout(fn, 0)
+          if (typeof h === 'function') cleanups.push(h)
+          else if (h) { if (typeof h.unref === 'function') h.unref(); cleanups.push(() => clearTimeout(h)) }
+          return
+        }
+      } catch { /* 可吞:退回原生setTimeout */ }
+      const t = setTimeout(fn, 0)
+      if (t && typeof t.unref === 'function') t.unref()
+      cleanups.push(() => clearTimeout(t))
+    }
     soon(() => { try { void snapshot('after-compose') } catch (e) { write({ ev: 'snapshot-schedule-failed', error: String(e?.message ?? e) }) } })
   }
 
@@ -338,15 +354,23 @@ export function mountObsLog(ctx, config = {}) {
 function wrap(obj, method, write, onIn, onOut) {
   const raw = obj?.[method]
   if (typeof raw !== 'function') return
+  const safeMeta = (fn, arg) => {
+    try {
+      const r = fn(arg)
+      return r && typeof r === 'object' ? r : {}
+    } catch {
+      return {}
+    }
+  }
   const wrapped = function wrapped(...args) {
     if (isSelf()) return raw.apply(this, args)
-    write({ ev: 'skill-call', method, ...onIn(args) })
+    write({ ev: 'skill-call', method, ...safeMeta(onIn, args) })
     const ret = raw.apply(this, args)
     if (ret && typeof ret.then === 'function') {
-      return ret.then((v) => { write({ ev: 'skill-result', method, ...onOut(v) }); return v },
+      return ret.then((v) => { write({ ev: 'skill-result', method, ...safeMeta(onOut, v) }); return v },
         (e) => { write({ ev: 'skill-result', method, ok: false, error: String(e?.message ?? e) }); throw e })
     }
-    write({ ev: 'skill-result', method, ...onOut(ret) })
+    write({ ev: 'skill-result', method, ...safeMeta(onOut, ret) })
     return ret
   }
   obj[method] = wrapped

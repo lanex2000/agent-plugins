@@ -70,18 +70,21 @@ def log_candidates():
 
 
 def tail_lines(path: str, n: int = TAIL_N):
-    """读文件尾 n 行（容错编码）。文件不在就回空表。"""
+    """读文件尾 n 行（容错编码）；截断读时丢弃残缺首行。文件不在就回空表。"""
     try:
         with open(path, "rb") as fh:
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
             back = min(size, 64 * 1024)
+            truncated = size > back
             fh.seek(size - back)
             raw = fh.read()
     except OSError:
         return []
-    text = raw.decode("utf-8", "replace")
-    return text.splitlines()[-int(n):]
+    lines = raw.decode("utf-8", "replace").splitlines()
+    if truncated and lines:
+        lines = lines[1:]
+    return lines[-int(n):]
 
 
 def scan_offline(lines):
@@ -93,7 +96,9 @@ def scan_offline(lines):
     return hit
 
 
-_LOG_TS_RE = re.compile(r"^\s*(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})(?!\d)")
+_LOG_TS_RE = re.compile(
+    r"^\s*\[?\s*(?:(\d{4})-)?(\d{2})-(\d{2})[\sT]+(\d{2}):(\d{2}):(\d{2})(?!\d)(?:\.\d+)?\s*\]?"
+)
 
 
 def parse_offline_time(line, now=None):
@@ -102,12 +107,14 @@ def parse_offline_time(line, now=None):
     if not m:
         return None
     now = now or _now()
+    has_year = m.group(1) is not None
+    year = int(m.group(1)) if has_year else int(now.year)
     try:
-        dt = datetime(int(now.year), int(m.group(1)), int(m.group(2)),
-                      int(m.group(3)), int(m.group(4)), int(m.group(5)), tzinfo=TZ)
+        dt = datetime(year, int(m.group(2)), int(m.group(3)),
+                      int(m.group(4)), int(m.group(5)), int(m.group(6)), tzinfo=TZ)
     except ValueError:
         return None
-    if dt - now > timedelta(days=1):
+    if not has_year and dt - now > timedelta(days=1):
         try:
             dt = dt.replace(year=dt.year - 1)
         except ValueError:
@@ -170,10 +177,13 @@ def _refresh_state() -> dict:
     if not line:
         return prev
     line_short = line[:200]
-    if prev.get("line") == line_short and str(prev.get("last_offline_at") or "") == want_at:
-        return prev
+    prev_at = str(prev.get("last_offline_at") or "")
     if not want_at:
         note("watch.time_parse", "offline_line_unparsed", line=line[:80])
+        if prev_at:
+            return prev
+    if prev.get("line") == line_short and prev_at == want_at:
+        return prev
     rec = {"last_offline_at": want_at, "line": line_short}
     sp = state_path()
     tmp = "%s.tmp.%d.%s" % (sp, os.getpid(), uuid.uuid4().hex[:8])

@@ -60,12 +60,16 @@ def _state():
             mod.session = None
             mod.session_loop = None
             mod.session_refs = 0
+            mod.session_closing = False
             mod.sem = None
             mod.sem_loop = None
             mod.breakers = {}
             sys.modules[_STATE_MOD] = mod
-        elif not hasattr(mod, "session_refs"):
-            mod.session_refs = 0
+        else:
+            if not hasattr(mod, "session_refs"):
+                mod.session_refs = 0
+            if not hasattr(mod, "session_closing"):
+                mod.session_closing = False
         return mod
 
 
@@ -113,9 +117,17 @@ def read_token_cached(path: str | Path) -> str:
             box.token_cache.pop(p_str, None)
         raise
     if p_str.lower().endswith(".json"):
-        cfg = json.loads(raw)
+        try:
+            cfg = json.loads(raw)
+        except ValueError:
+            with box.lock:
+                box.token_cache.pop(p_str, None)
+            raise
         if isinstance(cfg, dict):
-            tok = ((cfg.get("network") or {}).get("httpServers") or [{}])[0].get("token")
+            net = cfg.get("network")
+            servers = net.get("httpServers") if isinstance(net, dict) else None
+            first = servers[0] if isinstance(servers, list) and servers and isinstance(servers[0], dict) else {}
+            tok = first.get("token")
             if tok is None:
                 tok = cfg.get("token")
             val = str(tok or "")
@@ -208,6 +220,8 @@ def get_http_session():
         sess = aiohttp.ClientSession(connector=connector, timeout=timeout)
         box.session = sess
         box.session_loop = loop
+        box.session_refs = 0
+        box.session_closing = False
     if old_sess is not None:
         _retire_session(old_sess, old_loop, loop)
     return sess
@@ -223,21 +237,21 @@ def acquire_http_session():
 
 
 async def release_http_session() -> bool:
-    """归还共享连接池引用；仅当引用计数归零时关闭共享池，返回是否执行了关闭。"""
+    """归还共享连接池引用；常规请求只减计数保持连接池复用，仅当已标记停机关闭且归零时才关闭共享池。"""
     box = _state()
     should_close = False
     with box.lock:
         cur = int(getattr(box, "session_refs", 0))
         nxt = max(0, cur - 1)
         box.session_refs = nxt
-        should_close = (cur > 0 and nxt == 0)
+        should_close = (nxt == 0 and bool(getattr(box, "session_closing", False)))
     if should_close:
         return await close_http_session(force=True)
     return False
 
 
 async def close_http_session(force: bool = False) -> bool:
-    """幂等优雅关闭进程级 aiohttp.ClientSession(受引用计数保护，force=True 可强制关闭)。"""
+    """幂等优雅关闭进程级 aiohttp.ClientSession(在途借用时标记待关由最后归还者收尾，force=True 可强制关闭)。"""
     try:
         cur_loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -245,16 +259,19 @@ async def close_http_session(force: bool = False) -> bool:
     box = _state()
     with box.lock:
         if not force and int(getattr(box, "session_refs", 0)) > 0:
+            box.session_closing = True
             return False
         sess = box.session
         sess_loop = box.session_loop
         if sess is None:
+            box.session_closing = False
             return False
         if sess_loop is not None and sess_loop is not cur_loop:
             return False
         box.session = None
         box.session_loop = None
         box.session_refs = 0
+        box.session_closing = False
     if getattr(sess, "closed", True):
         return False
     await _safe_close_session(sess)

@@ -21,6 +21,7 @@
 
 import { installStreamHook, registerStream } from '../stream-hook.js'
 import { makeJsonlWriter } from '../../../../_shared/core/obs-writer.mjs'
+import { resolveSessionId } from '../../../../_shared/core/session-id.mjs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -645,7 +646,7 @@ export function compactHistory(messages, state = { foldedBefore: 0, foldedAnchor
 }
 
 function sessionKeyOf(options, msgs) {
-  const direct = options?.sessionId || options?.conversationId || options?.threadId
+  const direct = resolveSessionId(options, { fallback: '' }) || options?.conversationId || options?.threadId
   if (direct) return String(direct)
   for (const m of msgs) {
     if (m?.role === 'user' && !isPureToolResultUser(m)) {

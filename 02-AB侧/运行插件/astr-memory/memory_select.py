@@ -7,8 +7,10 @@
 # 踩过:_gseen 若在 MAX_CHARS 预算前递增会导致超长被跳条目误占同组 2 条配额
 # 依赖:标准库 + astrbot.api.logger + .pluginlog + .abshared + .memory_const + .memory_store
 
+import asyncio
 import hashlib
 import re
+import threading
 import time
 
 from astrbot.api import logger
@@ -23,11 +25,11 @@ from .abshared import (
 from .memory_const import (
     INJECT_PRIORITY, KEEP_GROUPS, MAX_CHARS, MAX_CHARS_HARD, MAX_INJECT,
     MEM_MARK, PUB_MARK, _KEYS_STOP_EXTRA, _MEMO_WIN,
-    count_key, entry_weight, extract_terms, mid, pub_stripped,
+    count_key, entry_weight, extract_terms, is_private_event, mid, pub_stripped,
 )
 from .memory_store import (
     _bump_count, _entries, _entry_stale, _load, _load_counts, _load_sections,
-    _stale_touch, _usage, file_stamp, health_report, superseded_ids,
+    _stale_touch, _usage, file_stamp, health_report, superseded_ids, write_lock,
 )
 
 _MECH_WORDS = (
@@ -45,35 +47,43 @@ class MemoCache:
     def __init__(self, max_size: int = 64):
         self.max_size = max(1, int(max_size or 64))
         self._data = {}
+        self._lock = threading.RLock()
 
     def get(self, key, default=None):
-        if key not in self._data:
-            return default
-        val = self._data.pop(key)
-        self._data[key] = val
-        return val
+        with self._lock:
+            if key not in self._data:
+                return default
+            val = self._data.pop(key)
+            self._data[key] = val
+            return val
 
     def set(self, key, value) -> None:
-        self._data.pop(key, None)
-        self._data[key] = value
-        while len(self._data) > self.max_size:
-            self._data.pop(next(iter(self._data)), None)
+        with self._lock:
+            self._data.pop(key, None)
+            self._data[key] = value
+            while len(self._data) > self.max_size:
+                self._data.pop(next(iter(self._data)), None)
 
     def pop(self, key, default=None):
-        return self._data.pop(key, default)
+        with self._lock:
+            return self._data.pop(key, default)
 
     def clear(self) -> None:
-        self._data.clear()
+        with self._lock:
+            self._data.clear()
 
     def __len__(self) -> int:
-        return len(self._data)
+        with self._lock:
+            return len(self._data)
 
     def __contains__(self, key) -> bool:
-        return key in self._data
+        with self._lock:
+            return key in self._data
 
 
 _memo_cache = MemoCache(64)
-_READ_ERR_LOGGED = {"done": False}
+_READ_ERR_LOG_GAP = 300.0
+_READ_ERR_LOGGED = {"ts": 0.0}
 _HEALTH_DONE = {"done": False}
 # _LAST_KEYS 复用 MemoCache(64) 实现真 LRU；值存 (ts, set[str])，超 600s 过期不借词
 _LAST_KEYS = MemoCache(64)
@@ -145,10 +155,11 @@ def _memo_sig(keys) -> str:
 
 def pick_memo_block(keys, private, allow_meta=False, is_task=False):
     """按关键词选记忆并拼块；返回 (块文本, 条数)。空串＝本轮不注入。"""
-    items = _entries(_load())
+    with write_lock():
+        items = _entries(_load())
+        _dead = superseded_ids() if items else set()
     if not items:
         return "", 0
-    _dead = superseded_ids()
     items = [x for x in items if str(mid(x[1])) not in _dead]
     # 统计 2 字词在全库文档频次(DF)，非虚词且 DF<=3 的高区分度实体计 2 分
     _keys_2 = [k for k in keys if len(k) == 2 and k not in _KEYS_STOP]
@@ -187,7 +198,7 @@ def pick_memo_block(keys, private, allow_meta=False, is_task=False):
     scored.sort(key=_sort_key)
     _cand_n = len(scored)
     _multi_group = len({g for _, g, _ in scored}) > 1
-    picked, picked_bodies, _seen_mids, total = [], [], set(), 0
+    picked, picked_bodies, _seen_mids, total = [], [], set(), len(_MEM_BLOCK_HDR) + 1
     _gseen = {}
     for _hit, group, body in scored:
         _m = mid(body)
@@ -197,21 +208,22 @@ def pick_memo_block(keys, private, allow_meta=False, is_task=False):
             continue
         _body = pub_stripped(body)
         line = ("[%s] %s" % (group, _body)) if group else _body
-        if total + len(line) > MAX_CHARS and group not in KEEP_GROUPS:
+        cost = len(line) + 3
+        if total + cost > MAX_CHARS and group not in KEEP_GROUPS:
             continue
-        if total + len(line) > MAX_CHARS_HARD:
+        if total + cost > MAX_CHARS_HARD:
             continue
         _seen_mids.add(_m)
         _gseen[group] = _gseen.get(group, 0) + 1
         picked.append(line)
         picked_bodies.append(body)
-        total += len(line)
+        total += cost
         if len(picked) >= MAX_INJECT:
             break
     if not picked:
         return "", 0
-    for _line in picked:
-        _bump_count(_line.split("] ", 1)[-1])
+    for _b in picked_bodies:
+        _bump_count(_b)
     _stale_touch(picked_bodies)
     logger.debug("[astr-memory] 候选 %d 条、进注入 %d 条（只有后者记提及）" % (_cand_n, len(picked)))
     return _MEM_BLOCK_HDR + "\n" + "\n".join("- " + x for x in picked), len(picked)
@@ -223,16 +235,19 @@ _pick_memo_block = pick_memo_block
 def seed_block() -> str:
     """主动消息的种子块：走画像＋近况；只读，不碰缓存与计数。"""
     try:
-        secs_now = _load_sections() or {}
+        with write_lock():
+            secs_now = _load_sections() or {}
+            dead = superseded_ids()
     except Exception as e:  # noqa: BLE001
         exc("seed_block", e)
         return ""
     now_ts = time.time()
-    dead = superseded_ids()
     picked = []
     seen = set()
+    total = len(MEM_MARK)
 
     def _take(g, limit, fresh_only=False):
+        nonlocal total
         got = 0
         for body in reversed(secs_now.get(g) or ()):
             if str(mid(body)) in dead:
@@ -240,15 +255,18 @@ def seed_block() -> str:
             if fresh_only and _entry_stale(body, g, now_ts):
                 continue
             b = pub_stripped(str(body or "").strip())
-            if not b or len(b) > MAX_CHARS:
+            if not b or any(_w in b for _w in _MECH_WORDS):
                 continue
-            if any(_w in b for _w in _MECH_WORDS):
+            line = ("[%s] " % g) + b
+            cost = len(line) + 3
+            if total + cost > MAX_CHARS:
                 continue
             _k = (g, mid(body))
             if _k in seen:
                 continue
             seen.add(_k)
-            picked.append(("[%s] " % g) + b)
+            picked.append(line)
+            total += cost
             got += 1
             if got >= limit or len(picked) >= 3:
                 break
@@ -273,21 +291,24 @@ def _memo_block(keys, private, umo, now, allow_meta=False, is_task=False):
     win = int(now // _MEMO_WIN)
     sig = _memo_sig(keys)
     scene_tag = ("m1" if allow_meta else "m0") + ("t1" if is_task else "t0") + ("p1" if private else "p0")
-    stamp = file_stamp()
+    with write_lock():
+        stamp = file_stamp()
     hit = _memo_cache.get(umo_k)
     if (hit and hit["win"] == win and hit["sig"] == sig
             and hit.get("stamp") == stamp and hit.get("scene") == scene_tag):
         logger.debug(f"[cache] 记忆 复用 窗口={win} 条={hit['n']}")
         return hit["text"], hit["n"]
-    block, n = pick_memo_block(keys, private, allow_meta=allow_meta, is_task=is_task)
+    with write_lock():
+        stamp = file_stamp()
+        block, n = pick_memo_block(keys, private, allow_meta=allow_meta, is_task=is_task)
     _memo_cache.set(umo_k, {"win": win, "sig": sig, "text": block, "n": n, "stamp": stamp, "scene": scene_tag})
     logger.debug(f"[cache] 记忆 重算 窗口={win} 条={n} 字符={len(block)}")
     return block, n
 
 
 def _keys(msg):
-    """从消息里取关键词：中文 2 字＋3 字滑窗，英文数字按词。"""
-    return extract_terms(msg, en_min=3, max_n=3, by_run=False, stop=_KEYS_STOP)
+    """从消息里取关键词：中文按连续片段 2 字＋3 字滑窗，英文数字按词。"""
+    return extract_terms(msg, en_min=3, max_n=3, by_run=True, stop=_KEYS_STOP)
 
 
 def _health_once():
@@ -308,7 +329,8 @@ def _health_once():
 
 async def apply_inject(event, req) -> None:
     """一轮注入：清历史副本 → 取关键词 → 选块 → 用 push_turn 挂到当轮消息末尾。"""
-    _health_once()
+    if not _HEALTH_DONE["done"]:
+        await asyncio.to_thread(_health_once)
     try:
         umo = str(getattr(event, "unified_msg_origin", "") or "")
         purge_marks(getattr(req, "contexts", None), (MEM_MARK,))
@@ -343,21 +365,22 @@ async def apply_inject(event, req) -> None:
             return
         if not keys:
             return
-        _private = False
-        try:
-            _private = bool(event.is_private_chat())
-        except Exception as e:  # noqa: BLE001
-            exc("AstrMemory.inject", e)
-            _private = False
+        _private = is_private_event(event, on_err=lambda e: exc("AstrMemory.inject", e))
         _allow_meta = any(w in text for w in _META_ASK_WORDS) or bool(_META_AI_RE.search(text))
-        _is_task = "【条件口径】" in str(getattr(req, "system_prompt", "") or "")
-        block, n = _memo_block(keys, _private, umo, now_ts, allow_meta=_allow_meta, is_task=_is_task)
+        _is_task = (
+            "【条件口径】" in str(getattr(req, "system_prompt", "") or "")
+            or "【条件口径】" in str(getattr(req, "prompt", "") or "")
+        )
+        block, n = await asyncio.to_thread(
+            _memo_block, keys, _private, umo, now_ts, _allow_meta, _is_task,
+        )
         if block and _push_turn(req, block, umo=umo):
             logger.info(f"[astr-memory] 注入 {n} 条记忆")
-            _usage("inject", count=n, keys=sorted(keys)[:5])
+            await asyncio.to_thread(_usage, "inject", count=n, keys=sorted(keys)[:5])
     except Exception as e:  # noqa: BLE001
-        if not _READ_ERR_LOGGED["done"]:
-            _READ_ERR_LOGGED["done"] = True
+        now_err = time.time()
+        if now_err - float(_READ_ERR_LOGGED.get("ts") or 0.0) >= _READ_ERR_LOG_GAP:
+            _READ_ERR_LOGGED["ts"] = now_err
             logger.warning(f"[astr-memory] 注入失败，本轮不注入: {type(e).__name__}: {e}")
         else:
             logger.debug(f"[astr-memory] 注入失败: {type(e).__name__}: {e}")
