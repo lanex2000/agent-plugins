@@ -1,12 +1,14 @@
 /**
- * 做什么:components/read-cache.js —— 顶层直调重复读短路缓存(P0降噪保窗,防与dedupe折旧撞车)
- * 入口:NAME、READ_CACHE_TOOLS、WRITE_INVALIDATE_TOOLS、DEFAULT_HOT_WINDOW、noteTopCall、invalidateWrite、invalidateSession、maybeShortCircuit、reset、extractWritePaths
- * 判据:node --check本文件;node test/read-cache.cases.mjs末行CASES PASS;红=同revision未短路/写后未失效/超热窗误短路/二次逃生失效/误伤PTC内层
+ * 做什么:components/read-cache.js —— 顶层直调与 PTC 内层重复读短路缓存(P0降噪保窗,防与dedupe折旧撞车)
+ * 入口:NAME、READ_CACHE_TOOLS、WRITE_INVALIDATE_TOOLS、DEFAULT_HOT_WINDOW、noteTopCall、invalidateWrite、invalidateSession、maybeShortCircuit、maybeInnerShortCircuit、reset、extractWritePaths
+ * 判据:node --check本文件;node test/read-cache.cases.mjs末行CASES PASS;红=同revision未短路/写后未失效/超热窗误短路/二次逃生失效/破坏PTC内层value契约
  * 变更:2026-12-07(Gemini 4 Neon): 新建顶层重复读短路组件(热窗18<dedupe 24、写盘失效、连续第2次/REPEAT_OK=1逃生放行)
  * 2026-12-12(Gemini 4 Neon): 复用shared.js的READ_TOOLS/WRITE_INVALIDATE_TOOLS/extractWritePaths与hasOkFlag(兼容repeat_ok=1/'1')
- * ⚠ 踩过:只作用于tools/post-execute顶层直调(!isInnerCall),绝不碰PTC内层结构化返回;短路时不刷新lastTurn,保证原文出热窗后必放行重读
+ * 2026-12-12: 新增 maybeInnerShortCircuit(exec, res) 支持 PTC 内层结构化短路({cached:true,unchanged:true,revision,path,hint}),严守宿主 value 对象契约
+ * ⚠ 踩过:顶层 post-execute 返回可读短提示,PTC 内层 execute 短路必须保留 value 对象结构(严禁改为纯文本);短路时不刷新lastTurn,保证原文出热窗后必放行重读
  */
 import { statSync } from 'node:fs';
+import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 import {
   READ_TOOLS,
   WRITE_INVALIDATE_TOOLS,
@@ -124,7 +126,7 @@ function statFallbackRevision(resolvedPath) {
 
 function extractRevision(spec, idx, totalSpecs, result, blocks) {
   const val = result && typeof result === 'object' ? result.value : null;
-  if (totalSpecs > 1 || (val?.data && Array.isArray(val.data.items))) {
+  if (totalSpecs > 1 || (val?.data && Array.isArray(val.data.items)) || (result?.data && Array.isArray(result.data.items))) {
     const itemRev = val?.data?.items?.[idx]?.revision ?? result?.data?.items?.[idx]?.revision;
     if (typeof itemRev === 'string' && itemRev.trim()) return itemRev.trim();
   }
@@ -135,6 +137,64 @@ function extractRevision(spec, idx, totalSpecs, result, blocks) {
     if (fromText) return fromText;
   }
   return statFallbackRevision(spec.resolvedPath);
+}
+
+function evaluateCache({ sessionId, tool, exec, result, blocks, config = {} }) {
+  const tn = String(tool || exec?._tool || toolName(exec) || '').toLowerCase();
+  if (!READ_TOOLS.has(tn)) return { hit: false, tn };
+  if (result && typeof result === 'object' && result.isError === true) return { hit: false, tn };
+
+  const specs = extractReadSpecs(tn, exec);
+  if (!specs.length) return { hit: false, tn };
+
+  const st = getSession(sessionId);
+  const rawWin = Number(config?.hotWindow);
+  const hotWindow = Number.isFinite(rawWin) && rawWin >= 1
+    ? Math.min(MAX_HOT_WINDOW, Math.trunc(rawWin))
+    : DEFAULT_HOT_WINDOW;
+  const escapeOk = hasOkFlag('REPEAT_OK', exec?.arguments);
+
+  const resolvedSpecs = [];
+  for (let i = 0; i < specs.length; i += 1) {
+    const rev = extractRevision(specs[i], i, specs.length, result, blocks);
+    if (!rev) return { hit: false, tn };
+    resolvedSpecs.push({ ...specs[i], revision: rev });
+  }
+
+  let allHit = !escapeOk;
+  if (allHit) {
+    for (const sp of resolvedSpecs) {
+      const entry = st.entries.get(sp.key);
+      if (!entry || entry.revision !== sp.revision || (st.turn - entry.lastTurn) > hotWindow || entry.consecutiveHits >= 1) {
+        allHit = false;
+        break;
+      }
+    }
+  }
+
+  if (allHit) {
+    for (const sp of resolvedSpecs) {
+      const entry = st.entries.get(sp.key);
+      entry.consecutiveHits += 1;
+      // 注意:短路不刷新lastTurn,保证原文出热窗(18<dedupe 24)后必放行重读
+      st.entries.delete(sp.key);
+      st.entries.set(sp.key, entry);
+    }
+    return { hit: true, tn, resolvedSpecs };
+  }
+
+  // 放行全文:记录/刷新各区间缓存并归零连续短路计数
+  for (const sp of resolvedSpecs) {
+    st.entries.delete(sp.key);
+    st.entries.set(sp.key, {
+      normPath: sp.normPath,
+      revision: sp.revision,
+      lastTurn: st.turn,
+      consecutiveHits: 0,
+    });
+    trimMap(st.entries, MAX_ENTRIES_PER_SESSION);
+  }
+  return { hit: false, tn, resolvedSpecs };
 }
 
 /** 每次顶层工具调用出口递增会话热窗计数 */
@@ -174,72 +234,88 @@ export function invalidateSession(sessionId) {
 
 /**
  * 顶层直调 post-execute 出口判定是否短路重复读
- * @returns {{ shortCircuited: boolean, blocks?: Array<{type:string,text:string}>, detail?: string }}
+ * @returns {{ shortCircuited: boolean, blocks?: Array<{type:string,text:string}>, detail?: string, fixHint?: string }}
  */
 export function maybeShortCircuit({ sessionId, tool, exec, result, blocks, config = {} } = {}) {
-  const tn = String(tool || exec?._tool || toolName(exec) || '').toLowerCase();
-  if (!READ_TOOLS.has(tn)) return { shortCircuited: false };
-  if (result && typeof result === 'object' && result.isError === true) return { shortCircuited: false };
+  const ev = evaluateCache({ sessionId, tool, exec, result, blocks, config });
+  if (!ev.hit) return { shortCircuited: false };
+  const { tn, resolvedSpecs } = ev;
+  const msg = resolvedSpecs.length === 1
+    ? '[read-cache 重复读短路] 文件未变(' + resolvedSpecs[0].displayPath + ', 行段:' + resolvedSpecs[0].rangeDesc + ', revision:' + resolvedSpecs[0].revision + '); 内容仍在近期上下文热区内; 若确需重看再读一次将放行全文'
+    : '[read-cache 重复读短路] 以下' + resolvedSpecs.length + '个文件均未变且仍在近期上下文热区内; 若确需重看再读一次将放行全文\n'
+      + resolvedSpecs.map((s) => '- ' + s.displayPath + ' (' + s.rangeDesc + ', revision:' + s.revision + ')').join('\n');
+  return {
+    shortCircuited: true,
+    blocks: [{ type: 'text', text: msg }],
+    detail: 'SHORT_CIRCUIT ' + tn + ' ' + resolvedSpecs.map((s) => s.displayPath).join(','),
+    fixHint: '文件未变可直接复用上下文内容,确需重读请传 repeat_ok:true 或再读一次',
+  };
+}
 
-  const specs = extractReadSpecs(tn, exec);
-  if (!specs.length) return { shortCircuited: false };
-
-  const st = getSession(sessionId);
-  const rawWin = Number(config?.hotWindow);
-  const hotWindow = Number.isFinite(rawWin) && rawWin >= 1
-    ? Math.min(MAX_HOT_WINDOW, Math.trunc(rawWin))
-    : DEFAULT_HOT_WINDOW;
-  const escapeOk = hasOkFlag('REPEAT_OK', exec?.arguments);
-
-  const resolvedSpecs = [];
-  for (let i = 0; i < specs.length; i += 1) {
-    const rev = extractRevision(specs[i], i, specs.length, result, blocks);
-    if (!rev) return { shortCircuited: false };
-    resolvedSpecs.push({ ...specs[i], revision: rev });
+/**
+ * PTC 内层 execute 出口结构化短路:保留宿主 value 对象契约,严禁降级为纯文本
+ * @returns {{ shortCircuited: boolean, res: any, value?: object, detail?: string, fixHint?: string }}
+ */
+export function maybeInnerShortCircuit(exec, res, opts = {}) {
+  if (!exec || typeof exec !== 'object' || !res || typeof res !== 'object' || Array.isArray(res)) {
+    return { shortCircuited: false, res };
   }
+  const sid = opts.sessionId || exec._sessionId || resolveSessionId(exec);
+  const ev = evaluateCache({
+    sessionId: sid,
+    tool: opts.tool || exec._tool || toolName(exec),
+    exec,
+    result: res,
+    blocks: Array.isArray(res.content) ? res.content : null,
+    config: opts.config || {},
+  });
+  if (!ev.hit) return { shortCircuited: false, res };
 
-  let allHit = !escapeOk;
-  if (allHit) {
-    for (const sp of resolvedSpecs) {
-      const entry = st.entries.get(sp.key);
-      if (!entry || entry.revision !== sp.revision || (st.turn - entry.lastTurn) > hotWindow || entry.consecutiveHits >= 1) {
-        allHit = false;
-        break;
-      }
+  const { tn, resolvedSpecs } = ev;
+  const compact = resolvedSpecs.length === 1
+    ? {
+      cached: true,
+      unchanged: true,
+      revision: resolvedSpecs[0].revision,
+      path: resolvedSpecs[0].displayPath,
+      hint: '文件未变(revision:' + resolvedSpecs[0].revision + '),复用前文已读结果,确需重读传 repeat_ok:true 或再读一次',
     }
-  }
-
-  if (allHit) {
-    for (const sp of resolvedSpecs) {
-      const entry = st.entries.get(sp.key);
-      entry.consecutiveHits += 1;
-      // 注意:短路不刷新lastTurn,保证原文出热窗(18<dedupe 24)后必放行重读
-      st.entries.delete(sp.key);
-      st.entries.set(sp.key, entry);
-    }
-    const msg = resolvedSpecs.length === 1
-      ? '[read-cache 重复读短路] 文件未变(' + resolvedSpecs[0].displayPath + ', 行段:' + resolvedSpecs[0].rangeDesc + ', revision:' + resolvedSpecs[0].revision + '); 内容仍在近期上下文热区内; 若确需重看再读一次将放行全文'
-      : '[read-cache 重复读短路] 以下' + resolvedSpecs.length + '个文件均未变且仍在近期上下文热区内; 若确需重看再读一次将放行全文\n'
-        + resolvedSpecs.map((s) => '- ' + s.displayPath + ' (' + s.rangeDesc + ', revision:' + s.revision + ')').join('\n');
-    return {
-      shortCircuited: true,
-      blocks: [{ type: 'text', text: msg }],
-      detail: 'SHORT_CIRCUIT ' + tn + ' ' + resolvedSpecs.map((s) => s.displayPath).join(','),
+    : {
+      cached: true,
+      unchanged: true,
+      revision: resolvedSpecs.map((s) => s.revision).join(','),
+      path: resolvedSpecs.map((s) => s.displayPath).join(','),
+      hint: '全部' + resolvedSpecs.length + '个文件未变,复用前文已读结果,确需重读传 repeat_ok:true 或再读一次',
+      items: resolvedSpecs.map((s) => ({
+        cached: true,
+        unchanged: true,
+        revision: s.revision,
+        path: s.displayPath,
+        hint: '文件未变(revision:' + s.revision + '),复用前文已读结果',
+      })),
     };
+
+  const hasHostEnvelope = Object.hasOwn(res, 'isError') && Object.hasOwn(res, 'value');
+  let nextRes;
+  if (hasHostEnvelope) {
+    nextRes = {
+      ...res,
+      value: compact,
+      ...(Array.isArray(res.content) ? { content: [{ type: 'text', text: JSON.stringify(compact) }] } : {}),
+    };
+  } else if (Object.hasOwn(res, 'value')) {
+    nextRes = { ...res, value: compact };
+  } else {
+    nextRes = compact;
   }
 
-  // 放行全文:记录/刷新各区间缓存并归零连续短路计数
-  for (const sp of resolvedSpecs) {
-    st.entries.delete(sp.key);
-    st.entries.set(sp.key, {
-      normPath: sp.normPath,
-      revision: sp.revision,
-      lastTurn: st.turn,
-      consecutiveHits: 0,
-    });
-    trimMap(st.entries, MAX_ENTRIES_PER_SESSION);
-  }
-  return { shortCircuited: false };
+  return {
+    shortCircuited: true,
+    res: nextRes,
+    value: compact,
+    detail: 'INNER_SHORT_CIRCUIT ' + tn + ' ' + resolvedSpecs.map((s) => s.displayPath).join(','),
+    fixHint: compact.hint,
+  };
 }
 
 /** 探针/单测清状态 */

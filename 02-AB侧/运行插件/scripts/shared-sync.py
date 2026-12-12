@@ -1,5 +1,5 @@
 # shared-sync.py —— 四插件共享件的唯一同步入口(以 astr-core 为真源)
-# 做什么：abshared.py/pluginlog.py 四件各存一份，本脚本只做一件事——比 sha256，或把 astr-core 的版本覆盖另三份
+# 做什么：abshared.py/pluginlog.py/abnet.py 四件各存一份，本脚本只做一件事——比 sha256，或把 astr-core 的版本覆盖另三份
 # 入口：py -3 -X utf8 scripts/shared-sync.py [--check|--write|--selftest]；默认 --check
 # 判据：--check 四份 sha 全等 exit 0，不等打印差异表 exit 1；--write 后 --check 必须 exit 0；--selftest 造一对不等必须报红
 # 变更：2026-12-02(Gemini 4 Neon) 四份全缺时判分叉报错(exit 1)而非误报同源；补充全缺 selftest
@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 PLUGINS = ('astr-core', 'astr-memory', 'astr-pulse', 'astr-tools')
-SHARED = ('abshared.py', 'pluginlog.py')
+SHARED = ('abshared.py', 'pluginlog.py', 'abnet.py')
 SOURCE = 'astr-core'
 
 

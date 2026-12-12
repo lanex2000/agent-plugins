@@ -14,6 +14,7 @@ import logging
 import time
 from datetime import datetime, timedelta
 
+from .abnet import anapcat_post
 from .abshared import _napcat_post
 
 _log = logging.getLogger(__name__)
@@ -31,13 +32,8 @@ PROBE_CACHE_S = 30.0    # 2026-11-24:拍长 5 秒，探活结果缓存 30 秒，
 _probe_cache = {"at": None, "ok": False}
 
 
-def napcat_login_ok(timeout=2) -> bool:
-    """只读探活：调 get_login_info，status=ok 且 retcode=0 且 data.user_id>0 才 True。"""
-    try:
-        payload = _napcat_post("/get_login_info", None, timeout=timeout)
-    except Exception as e:  # noqa: BLE001
-        _log.warning("napcat_login_ok 请求失败 %s", type(e).__name__)
-        return False
+def _check_login_payload(payload) -> bool:
+    """校验 get_login_info 返回体：status=ok 且 retcode=0 且 data.user_id>0 才 True。"""
     if not isinstance(payload, dict):
         _log.warning("napcat_login_ok 响应不是对象")
         return False
@@ -60,6 +56,37 @@ def napcat_login_ok(timeout=2) -> bool:
     if not ok:
         _log.warning("napcat_login_ok data.user_id 无效")
     return bool(ok)
+
+
+async def anapcat_login_ok(timeout: float = 2.0) -> bool:
+    """异步只读探活：经 abnet.anapcat_post(retry_read=True) 调 get_login_info。"""
+    try:
+        payload = await anapcat_post("/get_login_info", None, timeout=float(timeout), retry_read=True)
+    except Exception as e:  # noqa: BLE001
+        _log.warning("napcat_login_ok 请求失败 %s", type(e).__name__)
+        return False
+    return _check_login_payload(payload)
+
+
+def napcat_login_ok(timeout=2) -> bool:
+    """同步只读探活（兼容同步调用方与线程池调用）：调 get_login_info 校验登录态。"""
+    try:
+        payload = _napcat_post("/get_login_info", None, timeout=timeout)
+    except Exception as e:  # noqa: BLE001
+        _log.warning("napcat_login_ok 请求失败 %s", type(e).__name__)
+        return False
+    return _check_login_payload(payload)
+
+
+async def aprobe_transport(timeout: float = PROBE_TIMEOUT_S) -> bool:
+    """异步只读探活 NapCat：`anapcat_login_ok` 有效才 True（共用 30 秒缓存）。"""
+    _now = time.monotonic()
+    if _probe_cache["at"] is not None and _now - _probe_cache["at"] < PROBE_CACHE_S:
+        return _probe_cache["ok"]
+    ok = await anapcat_login_ok(timeout=float(timeout))
+    _probe_cache["ok"] = ok
+    _probe_cache["at"] = time.monotonic()
+    return ok
 
 
 def probe_transport(timeout=PROBE_TIMEOUT_S):

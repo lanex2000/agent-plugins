@@ -1,17 +1,17 @@
-# tools_search.py —— 网页搜索与抓取(DeepSeek /v1/tools/{search,fetch} 直连)
-# 做什么:网页搜索与抓取，直连 DeepSeek /v1/tools/{search,fetch}，不经 MCP
-# 入口:_get_key _redact _mask_query _post _time_clause _short_date _format_results web_search web_fetch
+# tools_search.py —— 网页搜索与抓取(DeepSeek /v1/tools/{search,fetch} 直连 + 投影缓存 + abnet 异步通道)
+# 做什么:网页搜索与抓取，直连 DeepSeek /v1/tools/{search,fetch}，返回紧凑结构化投影并做短窗 TTL 缓存
+# 入口:_get_key _redact _mask_query _post _time_clause _short_date project_search_results project_fetch_result _format_results web_search web_fetch
 # 判据:py -3 -m compileall -q astr-tools ＋ 重启后 web_search/web_fetch 可用
 # 变更:2026-10-27/11-28/29 搬出方法体、对齐默认条数20、web_fetch目标主机校验
 # 变更:2026-12-02(Gemini 4 Neon): 复用abshared.env_or_winreg移除重复winreg实现，接入safe_int；_time_clause 改用 now_bj().date()
+# 变更:2026-12-12: AB 大优化 5 引入搜索/抓取结构化投影与 TTLCache，异步 HTTP 接入 abnet.ahttp_post（未同步时回落 urllib）
 # 踩过:web_fetch 必须先检 URL 长度再异步解析 DNS，收口 ipv4_mapped 与 is_global 防 SSRF
-# 依赖:abshared.py(env_or_winreg)、tools_const.py、tools_gates.py(safe_int)、pluginlog
+# 依赖:abshared.py(env_or_winreg)、tools_cache.py、tools_const.py、tools_gates.py(safe_int)、pluginlog、abnet(懒导入)
 # 被谁用:main.py(AstrToolsPlugin 的 web_search/web_fetch 委托到这里)
 # 不许做:不定义 star.Star 子类、不碰 NapCat、不写库
-"""DeepSeek 网页搜索/抓取（/v1/tools/search、/v1/tools/fetch），Key 复用 abshared.env_or_winreg。"""
+"""DeepSeek 网页搜索/抓取（/v1/tools/search、/v1/tools/fetch），投影缓存 + 懒导入 abnet。"""
 
 import asyncio
-import contextlib
 import datetime
 import hashlib
 import ipaddress
@@ -27,6 +27,7 @@ from astrbot.api.event import AstrMessageEvent
 
 from .abshared import env_or_winreg, now_bj
 from .pluginlog import exc, info, warn
+from .tools_cache import TTLCache
 from .tools_const import (
     CHARS_DEFAULT, CHARS_MAX, CHARS_MIN, ERROR_HINTS, FETCH_URL, HTTP_TIMEOUT,
     NUM_DEFAULT, NUM_MAX, NUM_MIN, OUT_MAX, SEARCH_QUERY_MAX, SEARCH_URL, SEARCH_URL_MAX,
@@ -34,6 +35,18 @@ from .tools_const import (
 from .tools_gates import safe_int
 
 MAX_BYTES = 2 * 1024 * 1024   # bytes:上游搜索/抓取响应体硬上限，防异常巨型包撑爆内存
+
+_SEARCH_CACHE = TTLCache(max_items=32, default_ttl=180.0)
+_FETCH_CACHE = TTLCache(max_items=16, default_ttl=300.0)
+
+
+def _load_abnet():
+    """懒导入同目录共享异步网络模块 abnet；未同步时返回 None 并平滑回落 urllib。"""
+    try:
+        from . import abnet  # type: ignore[attr-defined]
+        return abnet
+    except ImportError:
+        return None
 
 
 def _get_key() -> str:
@@ -69,8 +82,22 @@ def _mask_query(q: str) -> str:
     return "query#%s(len=%d)" % (h, len(q))
 
 
+def _format_http_err(status: int, raw_b: bytes) -> str:
+    raw = (raw_b or b"")[:MAX_BYTES].decode("utf-8", "replace")
+    detail = ""
+    try:
+        detail = ((json.loads(raw).get("error") or {}).get("message") or "").strip()
+    except Exception:
+        # 可吞:错误体不是 JSON(网关返回 HTML)就丢弃 detail
+        detail = ""
+    text = "HTTP %s %s" % (status, ERROR_HINTS.get(status, "请求失败"))
+    if detail:
+        text += "（%s）" % _redact(detail)[:200]
+    return text
+
+
 def _post_sync(url: str, payload: dict):
-    """同步 POST，返回 (body, err)；调用方经 asyncio.to_thread 执行。"""
+    """同步 POST 回落实现，返回 (body, err)；调用方经 asyncio.to_thread 执行。"""
     key = _get_key()
     if not key:
         return None, "未取到 DeepSeek API Key（环境变量 DEEPSEEK_API_KEY）"
@@ -91,20 +118,11 @@ def _post_sync(url: str, payload: dict):
     except urllib.error.HTTPError as e:
         exc("_post_sync.http", e, status=e.code)
         try:
-            raw = e.read(MAX_BYTES + 1)[:MAX_BYTES].decode("utf-8", "replace")
+            raw_b = e.read(MAX_BYTES + 1)[:MAX_BYTES]
         except Exception:
             # 可吞:错误体读不出来就当空；外层已 exc 记了 HTTP 状态码
-            raw = ""
-        detail = ""
-        try:
-            detail = ((json.loads(raw).get("error") or {}).get("message") or "").strip()
-        except Exception:
-            # 可吞:错误体不是 JSON(网关返回 HTML)就丢弃 detail
-            detail = ""
-        text = "HTTP %s %s" % (e.code, ERROR_HINTS.get(e.code, "请求失败"))
-        if detail:
-            text += "（%s）" % _redact(detail)[:200]
-        return None, text
+            raw_b = b""
+        return None, _format_http_err(e.code, raw_b)
     except urllib.error.URLError as e:
         exc("_post_sync.net", e)
         return None, "网络不可达：%s" % _redact(str(getattr(e, "reason", e)))[:200]
@@ -114,7 +132,42 @@ def _post_sync(url: str, payload: dict):
 
 
 async def _post(url: str, payload: dict):
-    return await asyncio.to_thread(_post_sync, url, payload)
+    """异步 POST：优先走共享 abnet.ahttp_post，未同步时回落 urllib 线程池。"""
+    abnet = _load_abnet()
+    if abnet is None or not hasattr(abnet, "ahttp_post") or getattr(abnet, "aiohttp", None) is None:
+        return await asyncio.to_thread(_post_sync, url, payload)
+    key = _get_key()
+    if not key:
+        return None, "未取到 DeepSeek API Key（环境变量 DEEPSEEK_API_KEY）"
+    headers = {
+        "Authorization": "Bearer " + key,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "astr-websearch/1.0",
+    }
+    try:
+        status, raw_b, _resp_headers = await abnet.ahttp_post(
+            url,
+            json_body=payload,
+            headers=headers,
+            timeout=float(HTTP_TIMEOUT),
+            retry_read=False,
+            max_bytes=MAX_BYTES,
+            breaker_key="deepseek_tools",
+        )
+    except Exception as e:
+        exc("_post.abnet", e)
+        return None, "%s: %s" % (type(e).__name__, _redact(str(e))[:200])
+    if len(raw_b) > MAX_BYTES:
+        return None, "响应体超过 %d 字节上限" % MAX_BYTES
+    if 200 <= int(status) < 300:
+        try:
+            raw = raw_b.decode("utf-8", "replace")
+            return json.loads(raw or "{}"), None
+        except Exception as e:
+            exc("_post.abnet.json", e)
+            return None, "%s: %s" % (type(e).__name__, _redact(str(e))[:200])
+    return None, _format_http_err(int(status), raw_b)
 
 
 def _time_clause(time_range: str) -> str:
@@ -134,35 +187,45 @@ def _short_date(value):
     return "%s-%s-%s" % m.groups() if m else value[:19]
 
 
-def _format_results(query: str, results: list, time_filtered: bool) -> str:
-    out = ["搜索：%s（%d 条，来源：DeepSeek 网页搜索）" % (query, len(results))]
-    if time_filtered:
-        out[-1] += " · 已附加日期限定"
-    for i, it in enumerate(results, 1):
-        title = (it.get("title") or "").strip() or "(无标题)"
-        url = (it.get("url") or "").strip()
-        site = (it.get("site_name") or "").strip()
-        date = _short_date(it.get("date"))
-        meta = []
-        if site:
-            meta.append(site)
-        if date:
-            meta.append(date)
-        with contextlib.suppress(ValueError, TypeError):
-            meta.append("分数%.2f" % float(it.get("rerank_score")))
-        with contextlib.suppress(ValueError, TypeError):
-            if int(it.get("authority")) >= 0:
-                meta.append("权威%s" % int(it.get("authority")))
+def project_search_results(results: list) -> list:
+    """搜索结果紧凑投影：title / url / site / date / snippet_160。"""
+    items = []
+    for it in (results or []):
+        if not isinstance(it, dict):
+            continue
         body = (it.get("summary") or "").strip() or (it.get("snippet") or "").strip()
-        body = re.sub(r"\s+", " ", body)
-        out.append("%d、%s" % (i, title))
-        if url:
-            out.append("   %s" % url)
-        if meta:
-            out.append("   %s" % " · ".join(meta))
-        if body:
-            out.append("   %s" % body)
-    text = "\n".join(out)
+        snippet = re.sub(r"\s+", " ", body)[:160]
+        items.append({
+            "title": (it.get("title") or "").strip() or "(无标题)",
+            "url": (it.get("url") or "").strip(),
+            "site": (it.get("site_name") or it.get("site") or "").strip(),
+            "date": _short_date(it.get("date")),
+            "snippet_160": snippet,
+        })
+    return items
+
+
+def project_fetch_result(url: str, title: str, content: str, max_chars: int) -> dict:
+    """网页抓取紧凑投影：title / url / excerpt。"""
+    body = str(content or "").strip()
+    if len(body) > max_chars:
+        body = body[:max_chars] + "\n…（已截断，可加大 max_chars）"
+    return {
+        "title": str(title or "").strip(),
+        "url": str(url or "").strip(),
+        "excerpt": body,
+    }
+
+
+def _format_results(query: str, results: list, time_filtered: bool) -> str:
+    items = project_search_results(results)
+    payload = {
+        "query": query,
+        "count": len(items),
+        "time_filtered": bool(time_filtered),
+        "results": items,
+    }
+    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     if len(text) > OUT_MAX:
         text = text[:OUT_MAX] + "\n…（输出已截断）"
     return text
@@ -171,7 +234,7 @@ def _format_results(query: str, results: list, time_filtered: bool) -> str:
 async def web_search(self, event: AstrMessageEvent, query: str,
                      num_results: int = NUM_DEFAULT, time_range: str = "all",
                      site: str = "") -> str:
-    """联网搜索（DeepSeek 网页搜索，按次计费）。"""
+    """联网搜索（DeepSeek 网页搜索，按次计费；180s LRU 32 缓存）。"""
     q = ("" if query is None else str(query)).strip()
     s = ("" if site is None else str(site)).strip()
     if not q and not s:
@@ -189,6 +252,11 @@ async def web_search(self, event: AstrMessageEvent, query: str,
     if len(final) > SEARCH_QUERY_MAX:
         return "错误：查询词超过 %d 字符（含站点与时间限定后为 %d）" % (SEARCH_QUERY_MAX, len(final))
     qid = _mask_query(final)
+    ck = ("search", final, count)
+    cached = _SEARCH_CACHE.get(ck)
+    if cached is not None:
+        info("tool", name="web_search", ok=1, cache="hit", qid=qid)
+        return cached
     body, err = await _post(SEARCH_URL, {"query": final, "count": count,
                                          "need_content": False})
     if err:
@@ -198,8 +266,10 @@ async def web_search(self, event: AstrMessageEvent, query: str,
     if not results:
         info("tool", name="web_search", ok=1, n=0, qid=qid)
         return "搜索无结果（query=%s）" % final
+    out = _format_results(final, results, bool(clause))
+    _SEARCH_CACHE.set(ck, out, ttl=180.0)
     info("tool", name="web_search", ok=1, n=len(results), qid=qid)
-    return _format_results(final, results, bool(clause))
+    return out
 
 
 def _host_blocked(u: str) -> str:
@@ -231,7 +301,7 @@ def _host_blocked(u: str) -> str:
 
 async def web_fetch(self, event: AstrMessageEvent, url: str,
                     max_chars: int = CHARS_DEFAULT) -> str:
-    """抓取网页正文并以 Markdown 返回（DeepSeek 网页抓取，按次计费）。"""
+    """抓取网页正文并返回紧凑投影（title/url/excerpt；300s LRU 16 缓存）。"""
     u = ("" if url is None else str(url)).strip()
     if not u:
         return "错误：url 不能为空"
@@ -242,6 +312,11 @@ async def web_fetch(self, event: AstrMessageEvent, url: str,
         warn("tool", name="web_fetch", ok=0, err=_blocked[:120])
         return "错误：" + _blocked
     cap = safe_int(max_chars, CHARS_DEFAULT, lo=CHARS_MIN, hi=CHARS_MAX)
+    ck = ("fetch", u, cap)
+    cached = _FETCH_CACHE.get(ck)
+    if cached is not None:
+        info("tool", name="web_fetch", ok=1, cache="hit", chars=len(cached))
+        return cached
     body, err = await _post(FETCH_URL, {"url": u})
     if err:
         warn("tool", name="web_fetch", ok=0, err=err[:120])
@@ -250,8 +325,8 @@ async def web_fetch(self, event: AstrMessageEvent, url: str,
     content = (body or {}).get("content") or ""
     if not content.strip():
         return "页面无可提取正文（title=%s）" % (title.strip() or "空")
-    text = ("# %s\n\n%s" % (title.strip(), content)) if title.strip() else content
-    if len(text) > cap:
-        text = text[:cap] + "\n…（已截断，可加大 max_chars）"
-    info("tool", name="web_fetch", ok=1, chars=len(text))
-    return text
+    proj = project_fetch_result(u, title, content, cap)
+    out = json.dumps(proj, ensure_ascii=False, separators=(",", ":"))
+    _FETCH_CACHE.set(ck, out, ttl=300.0)
+    info("tool", name="web_fetch", ok=1, chars=len(out))
+    return out

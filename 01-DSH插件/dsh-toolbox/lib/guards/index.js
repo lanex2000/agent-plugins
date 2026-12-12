@@ -9,7 +9,7 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { bjTimestamp } from "../../../_shared/core/obs-writer.mjs";
+import { bjTimestamp, resolveRootCallId, runWithRootCallId, sanitizeFixHint } from "../../../_shared/core/obs-writer.mjs";
 import { resolveSessionId } from "../../../_shared/core/session-id.mjs";
 import { gateSection } from "../../../_shared/gate-modes.mjs";
 import * as approvalGate from "../components/approval-gate.js";
@@ -28,7 +28,7 @@ import * as repeatGuard from "../components/repeat-guard.js";
 import * as repoGuard from "../components/repo-guard.js";
 import * as residentProcessGuard from "../components/resident-process-guard.js";
 import * as searchGuard from "../components/search-guard.js";
-import { JOB_TOOLS, WRITE_INVALIDATE_TOOLS, cmdText, extractWritePaths, toolName } from "../components/shared.js";
+import { JOB_TOOLS, READ_TOOLS, WRITE_INVALIDATE_TOOLS, cmdText, extractWritePaths, toolName } from "../components/shared.js";
 import * as teamGate from "../components/team-gate.js";
 import * as textGuard from "../components/text-guard.js";
 import * as waitAgentGuard from "../components/wait-agent-guard.js";
@@ -50,21 +50,30 @@ function emit(hit) {
   try {
     const p = LOG();
     mkdirSync(dirname(p), { recursive: true });
-    appendFileSync(p, bjTimestamp() + " [" + hit.source + "] " + hit.detail + "\n");
+    const extras = [];
+    if (hit?.rootCallId) extras.push("root=" + String(hit.rootCallId));
+    if (hit?.shortCircuit) extras.push("shortCircuit=1");
+    const fh = sanitizeFixHint(hit?.fixHint);
+    if (typeof fh === "string") extras.push("fixHint=" + fh);
+    const tail = extras.length ? (" | " + extras.join(" ")) : "";
+    appendFileSync(p, bjTimestamp() + " [" + hit.source + "] " + hit.detail + tail + "\n");
   } catch { /* 可吞:留痕失败不许反过来挡住拦截 */ }
 }
 
 export function normalizeExec(exec) {
   const raw = exec && typeof exec === "object" ? exec : {};
   const args = raw.arguments && typeof raw.arguments === "object" ? raw.arguments : {};
+  const rootCallId = resolveRootCallId(raw) || "";
   return {
     ...raw,
+    ...(rootCallId && !raw.rootCallId ? { rootCallId } : {}),
     arguments: args,
     _normalized: true,
     _tool: toolName(raw),
     _cmd: cmdText(args),
     _sessionId: resolveSessionId(raw),
-    _turnId: String(raw?._turnId || raw?.rootCallId || raw?.turnId || raw?.agent?.turnId || ""),
+    _rootCallId: rootCallId,
+    _turnId: String(raw?._turnId || rootCallId || raw?.turnId || raw?.agent?.turnId || ""),
     _ts: typeof raw?._ts === "number" && Number.isFinite(raw._ts) ? raw._ts : Date.now(),
   };
 }
@@ -142,6 +151,9 @@ export function apply(ctx, config = {}) {
   const offExecute = ctx.on("tools/execute", async (exec, next) => {
     const liveModes = liveModesOf();
     const normExec = { ...normalizeExec(exec), _requireAskTicket: true };
+    if (normExec._rootCallId && exec && typeof exec === "object" && !exec.rootCallId) {
+      try { exec.rootCallId = normExec._rootCallId; } catch { /* 可吞:宿主冻结exec时不强写 */ }
+    }
     noteInnerReadRepeat(exec, normExec, state);
     normalizeJobArgs(exec, normExec);
 
@@ -154,29 +166,40 @@ export function apply(ctx, config = {}) {
       if (mode === "off") continue;
       const hit = c.check(normExec, mode);
       if (!hit) continue;
-      emit(hit);
+      const cleanHint = sanitizeFixHint(hit.fixHint);
+      const hintLine = typeof cleanHint === "string" ? cleanHint : "";
+      emit({ ...hit, ...(normExec._rootCallId ? { rootCallId: normExec._rootCallId } : {}), ...(hintLine ? { fixHint: hintLine } : {}) });
       if (mode === "warn" || hit.action === "warn") {
-        if (!hit.logOnly && (hit.message || hit.detail)) warnHints.push(String(hit.message || hit.detail));
+        if (!hit.logOnly && (hit.message || hit.detail)) {
+          const baseWarn = String(hit.message || hit.detail);
+          warnHints.push(hintLine && !baseWarn.includes(hintLine) ? (baseWarn + "\n[fixHint] " + hintLine) : baseWarn);
+        }
         continue;
       }
       if (mode === "warn-once") {
         const key = c.name + "|" + sid;
         if (!state.warnedOnce.has(key)) {
           addBoundedSet(state.warnedOnce, key, 512);
-          if (hit.message || hit.detail) warnHints.push(String(hit.message || hit.detail));
+          if (hit.message || hit.detail) {
+            const baseWarn = String(hit.message || hit.detail);
+            warnHints.push(hintLine && !baseWarn.includes(hintLine) ? (baseWarn + "\n[fixHint] " + hintLine) : baseWarn);
+          }
           continue;
         }
-        emit({ source: c.name + ":block", detail: hit.detail });
+        emit({ source: c.name + ":block", detail: hit.detail, ...(normExec._rootCallId ? { rootCallId: normExec._rootCallId } : {}), ...(hintLine ? { fixHint: hintLine } : {}) });
       }
       if (c.name === searchGuard.NAME) state.lastSearchBlock.set(sid, { ts: normExec._ts, steps: 0, blockedOnce: false, detail: hit.detail });
       const skey = sid + "|" + c.name;
       const prevS = state.guardBlockStreaks.get(skey);
       const streak = (prevS && (normExec._ts - prevS.ts) <= STOP_RETRY_WINDOW_MS) ? (prevS.count + 1) : 1;
       state.guardBlockStreaks.set(skey, { ts: normExec._ts, count: streak });
-      const msg = streak >= 2
+      const baseMsg = streak >= 2
         ? ("[STOP-RETRY] 本会话已连续 " + streak + " 次撞到 " + c.name + ",禁止换写法继续重试,请立即改用合规工具或如实汇报阻塞\n" + hit.message)
         : hit.message;
-      throw new Error(msg);
+      const msg = hintLine && !String(baseMsg).includes(hintLine) ? (baseMsg + "\n[fixHint] " + hintLine) : baseMsg;
+      const blockErr = new Error(msg);
+      if (hintLine) blockErr.fixHint = hintLine;
+      throw blockErr;
     }
 
     for (const c of chain) state.guardBlockStreaks.delete(sid + "|" + c.name);
@@ -184,7 +207,7 @@ export function apply(ctx, config = {}) {
 
     let res;
     try {
-      res = await next();
+      res = await runWithRootCallId(normExec._rootCallId, () => next());
     } catch (err) {
       repeatGuard.noteOutcome?.(normExec, { ok: false, error: err });
       const saved = saveAskPartial(normExec, null, err);
@@ -196,6 +219,22 @@ export function apply(ctx, config = {}) {
         throw wrapped;
       }
       throw err;
+    }
+
+    const isInnerCall = exec?.parent !== undefined && exec?.parent !== null;
+    const rcLiveMode = liveModes[readCache.NAME] || rcCfg.mode || "block";
+    if (isInnerCall && rcEnabled && process.env.READ_CACHE_OFF !== "1" && rcLiveMode !== "off" && READ_TOOLS.has(normExec._tool)) {
+      const innerRc = readCache.maybeInnerShortCircuit(normExec, res, { sessionId: sid, config: rcCfg });
+      if (innerRc?.shortCircuited) {
+        res = innerRc.res;
+        emit({
+          source: readCache.NAME,
+          detail: innerRc.detail || ("INNER_SHORT_CIRCUIT " + normExec._tool),
+          ...(normExec._rootCallId ? { rootCallId: normExec._rootCallId } : {}),
+          shortCircuit: true,
+          ...(innerRc.fixHint ? { fixHint: innerRc.fixHint } : {}),
+        });
+      }
     }
 
     warnHints.push(...collectPostExecHints(normExec, res, emit));

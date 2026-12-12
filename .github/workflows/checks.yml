@@ -55,3 +55,5 @@ jobs:
         run: python 02-AB侧/运行插件/scripts/shared-sync.py --check
       - name: prune-logs selftest
         run: python 02-AB侧/运行插件/scripts/prune-logs.py --selftest
+      - name: ab-cli selftest
+        run: python3 02-AB侧/运行插件/scripts/ab-cli.py selftest

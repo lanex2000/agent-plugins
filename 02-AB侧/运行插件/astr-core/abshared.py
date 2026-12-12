@@ -327,10 +327,19 @@ _NAPCAT_MAX_HTTP_BYTES = 2 * 1024 * 1024  # 2MB：OneBot 响应有界上限
 
 
 def _napcat_token():
-    """从 NapCat 的 onebot11 配置里取 HTTP token。"""
+    """从 NapCat 的 onebot11 配置里取 HTTP token（优先复用 abnet.read_token_cached 按 mtime 缓存）。"""
     cfg_path = napcat_cfg_path()
     if not cfg_path:
         raise FileNotFoundError("未找到 NapCat 配置文件（请设置 AB_NAPCAT_CFG 或 AB_BOT_ID）")
+    try:
+        from .abnet import read_token_cached
+        return read_token_cached(cfg_path)
+    except ImportError:
+        try:
+            import abnet as _abnet  # type: ignore[import-not-found]
+            return _abnet.read_token_cached(cfg_path)
+        except ImportError:
+            pass
     with open(cfg_path, encoding="utf-8") as f:
         cfg = json.load(f)
     return str(((cfg.get("network") or {}).get("httpServers") or [{}])[0].get("token") or "")

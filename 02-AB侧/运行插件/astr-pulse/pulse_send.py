@@ -17,6 +17,7 @@ from astrbot.api.event import MessageChain
 from astrbot.api.message_components import Plain
 
 from . import abshared as _abshared
+from .abnet import CircuitOpenError, anapcat_post
 from .abshared import (
     _napcat_post,
     _napcat_token,
@@ -74,7 +75,7 @@ _RELIEF_MAP = {
 
 
 def napcat_delete(message_id, timeout=8):
-    """撤回一条私聊消息：返回 True；失败 raise。"""
+    """撤回一条私聊消息（同步兼容版）：返回 True；失败 raise。"""
     mid = str(message_id or "").strip()
     if not mid.isdigit():
         raise ValueError("napcat_delete: message_id 必须是数字（拿到的是 %r）" % (message_id,))
@@ -85,6 +86,26 @@ def napcat_delete(message_id, timeout=8):
         _log.error("napcat_delete 失败 mid=%s err=%s: %s", mid, type(e).__name__, e)
         raise RuntimeError("napcat_delete 失败：%s: %s" % (type(e).__name__, e))
     if str(payload.get("status") or "").lower() != "ok" or int(payload.get("retcode") or 0) != 0:
+        raise RuntimeError("napcat_delete 被拒：%r" % (payload,))
+    _log.info("napcat_delete ok message_id=%s", mid)
+    return True
+
+
+async def anapcat_delete(message_id, timeout: float = 8.0) -> bool:
+    """异步撤回一条私聊消息（写操作 retry_read=False，绝不重试）：返回 True；失败 raise。"""
+    mid = str(message_id or "").strip()
+    if not mid.isdigit():
+        raise ValueError("napcat_delete: message_id 必须是数字（拿到的是 %r）" % (message_id,))
+    try:
+        payload = await anapcat_post(
+            "/delete_msg", {"message_id": int(mid)}, timeout=float(timeout), retry_read=False
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        _log.error("napcat_delete 失败 mid=%s err=%s: %s", mid, type(e).__name__, e)
+        raise RuntimeError("napcat_delete 失败：%s: %s" % (type(e).__name__, e))
+    if not isinstance(payload, dict) or str(payload.get("status") or "").lower() != "ok" or int(payload.get("retcode") or 0) != 0:
         raise RuntimeError("napcat_delete 被拒：%r" % (payload,))
     _log.info("napcat_delete ok message_id=%s", mid)
     return True
@@ -232,7 +253,7 @@ def _napcat_failure_kind(err):
     for _tok in _NAPCAT_NOT_SENT_TOKENS:
         if _tok in low or _tok in s:
             return SEND_FAIL
-    if isinstance(err, (ValueError, FileNotFoundError, PermissionError)):
+    if isinstance(err, (CircuitOpenError, ValueError, FileNotFoundError, PermissionError)):
         return SEND_FAIL
     return SEND_UNKNOWN
 
@@ -251,7 +272,7 @@ def _napcat_not_ready(why):
 
 class SendMixin:
     async def _send_via_napcat(self, text, umo=""):
-        """NapCat 直发（唯一实现＝abshared.napcat_send）。返回 (message_id, "") 或 (None, why)。"""
+        """NapCat 异步直发（经 abnet.anapcat_post，写操作 retry_read=False；保留 CancelledError 传播）。"""
         _umo_s = str(umo or self._umo or "")
         _parts = _umo_s.split(":")
         _kind = _parts[1] if len(_parts) >= 3 else ""
@@ -261,19 +282,28 @@ class SendMixin:
         if not uid.isdigit():
             return None, "umo_not_numeric"
         try:
-            def _call_napcat(u, body, umo_val):
-                try:
-                    _params = inspect.signature(napcat_send).parameters
-                    _has_umo = ("umo" in _params) or any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD for p in _params.values()
-                    )
-                except (TypeError, ValueError):
-                    _has_umo = False
-                if _has_umo:
-                    return napcat_send(u, body, umo=umo_val)
-                return napcat_send(u, body)
-
-            mid = await asyncio.to_thread(_call_napcat, uid, str(text), _umo_s)
+            body_text = outgoing_text(str(text), umo_kind="friend", umo=_umo_s)
+            payload = await anapcat_post(
+                "/send_private_msg",
+                {"user_id": int(uid), "message": body_text},
+                timeout=8.0,
+                retry_read=False,
+            )
+            if not isinstance(payload, dict) or str(payload.get("status") or "").lower() != "ok" or int(payload.get("retcode") or 0) != 0:
+                raise RuntimeError("napcat_send 状态失败：%r" % (payload,))
+            raw_mid = (payload.get("data") or {}).get("message_id")
+            if not raw_mid:
+                raise RuntimeError("napcat_send 没拿到 message_id：%r" % (payload,))
+            mid = int(raw_mid)
+            box = _abshared._pack_box()
+            with box._init_lock:
+                box.last_napcat_sent = (mid, body_text)
+                _abshared._put_bounded(
+                    "last_napcat_sent_map", str(mid), body_text,
+                    _abshared._NAPCAT_SENT_MAX, box=box, locked=True,
+                )
+        except asyncio.CancelledError:
+            raise
         except Exception as e:  # noqa: BLE001
             _why = "%s: %s" % (type(e).__name__, str(e)[:120])
             _okind = _outgoing_err_kind(e)
@@ -281,9 +311,9 @@ class SendMixin:
                 return None, "suppress:" + _why
             if _okind == "not_ready":
                 return None, "not_ready:" + _why
-            _kind = _napcat_failure_kind(e)
-            return None, ("unknown:" + _why) if _kind == SEND_UNKNOWN else _why
-        _sent_body = last_napcat_sent_text(mid) or str(text)
+            _fkind = _napcat_failure_kind(e)
+            return None, ("unknown:" + _why) if _fkind == SEND_UNKNOWN else _why
+        _sent_body = last_napcat_sent_text(mid) or body_text
         try:
             await asyncio.to_thread(
                 archive_direct, _umo_s, "assistant", _sent_body,
@@ -321,7 +351,7 @@ class SendMixin:
         if gap > self.RECALL_WINDOW_S:
             return False, "过了两分钟窗口（%.0f 秒）" % gap
         try:
-            await asyncio.to_thread(napcat_delete, int(mid))
+            await anapcat_delete(int(mid))
         except Exception as e:  # noqa: BLE001
             exc("_recall_last.delete", e)
             return False, "撤回通道拒绝：%s" % str(e)[:80]

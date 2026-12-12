@@ -1,0 +1,522 @@
+# abnet.py —— 四件共用异步外部通道层(单一真源＝astr-core，经 scripts/shared-sync.py 同步至各件，勿手改副本)
+# 做什么:统一异步 HTTP 连接池、并发限流、短窗熔断、有界流读、读重试/写不重试红线、Token mtime 缓存与 NapCat 异步封装
+# 入口:read_token_cached/get_http_session/close_http_session/ahttp_post/ahttp_get/anapcat_post/anapcat_send/CircuitOpenError
+# 判据:四份副本 sha256 相同(shared-sync.py --check exit 0)；compileall 与离线冒烟验证通过
+# 变更:2026-12-12:新建统一异步外部通道层(AB 大优化 4)
+# 踩过:跨插件同进程存在多份模块副本，会话池/限流/熔断/Token 缓存须存进程级公共格(sys.modules["abnet_state"])并自动感知事件循环切换
+# 依赖:标准库 asyncio/datetime/email.utils/json/logging/math/os/pathlib/sys/threading/time/types；可选 aiohttp(AstrBot 运行时自带)
+# 被谁用:astr-core / astr-memory / astr-pulse / astr-tools / astr-tts
+# 不许做:写操作(retry_read=False)绝不重试；不吞 asyncio.CancelledError；不写入业务状态
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+import types
+
+try:
+    import aiohttp
+except ImportError:  # pragma: no cover - 离线最小环境无 aiohttp 时允许导入纯函数与打桩测试
+    aiohttp = None  # type: ignore[assignment]
+
+_log = logging.getLogger("abnet")
+
+_STATE_MOD = "abnet_state"
+_SHARED_MOD = "abnet_shared"
+_INIT_LOCK = threading.Lock()
+
+DEFAULT_MAX_BYTES = 2 * 1024 * 1024   # 2MB：响应体有界上限
+DEFAULT_CONCURRENCY = 10              # 默认并发信号量上限(8-12 区间)
+TOKEN_CACHE_MAX = 64                  # Token 缓存有界条数
+
+BREAKER_FAIL_THRESHOLD = 3            # 连续网络/5xx 失败触发短窗熔断
+BREAKER_COOLDOWN_S = 15.0             # 短窗熔断冷却秒数(到期自动半开)
+RETRY_MAX_ATTEMPTS = 3                # retry_read=True 最大总尝试次数(1 + 2 次退避)
+RETRY_BASE_S = 0.3                    # 指数退避基数(秒)
+RETRY_CAP_S = 2.0                     # Retry-After 与退避上限(秒)
+
+
+class CircuitOpenError(RuntimeError):
+    """短窗熔断开启时直接拒绝外呼，不发出网络请求。"""
+
+
+def _state():
+    """进程级共享状态格：确保四件副本与 astr-tts 共用同一连接池、熔断表与 Token 缓存。"""
+    with _INIT_LOCK:
+        mod = sys.modules.get(_STATE_MOD)
+        if mod is None:
+            mod = types.ModuleType(_STATE_MOD)
+            mod.lock = threading.Lock()
+            mod.token_cache = {}
+            mod.session = None
+            mod.session_loop = None
+            mod.sem = None
+            mod.sem_loop = None
+            mod.breakers = {}
+            sys.modules[_STATE_MOD] = mod
+        return mod
+
+
+# 注册跨插件定位入口(供 astr-tts 等独立插件复用)
+sys.modules.setdefault(_SHARED_MOD, sys.modules[__name__])
+
+
+def _concurrency_limit() -> int:
+    raw = (os.environ.get("AB_HTTP_CONCURRENCY") or "").strip()
+    if raw:
+        try:
+            return max(1, min(64, int(raw)))
+        except ValueError:
+            pass
+    return DEFAULT_CONCURRENCY
+
+
+def read_token_cached(path: str | Path) -> str:
+    """按 (str(path), st_mtime_ns) 缓存 OneBot/API Token 文件内容，避免每次 HTTP 请求读盘。"""
+    p_str = os.fspath(path) if path is not None else ""
+    if not isinstance(p_str, str) or not p_str.strip():
+        raise FileNotFoundError("read_token_cached: token 路径为空")
+    p_str = p_str.strip()
+    st = os.stat(p_str)
+    mtime_ns = st.st_mtime_ns
+    box = _state()
+    with box.lock:
+        hit = box.token_cache.get(p_str)
+        if hit is not None and hit[0] == mtime_ns:
+            return hit[1]
+    with open(p_str, encoding="utf-8") as f:
+        raw = f.read()
+    if p_str.lower().endswith(".json"):
+        cfg = json.loads(raw)
+        if isinstance(cfg, dict):
+            tok = ((cfg.get("network") or {}).get("httpServers") or [{}])[0].get("token")
+            if tok is None:
+                tok = cfg.get("token")
+            val = str(tok or "")
+        else:
+            val = ""
+    else:
+        val = raw.strip()
+    with box.lock:
+        box.token_cache[p_str] = (mtime_ns, val)
+        while len(box.token_cache) > TOKEN_CACHE_MAX:
+            box.token_cache.pop(next(iter(box.token_cache)))
+    return val
+
+
+def clear_token_cache() -> None:
+    """清空进程级 Token 缓存(测试/重载辅助)。"""
+    box = _state()
+    with box.lock:
+        box.token_cache.clear()
+
+
+def reset_breakers(key: str = "") -> None:
+    """重置指定或全部短窗熔断状态(测试/运维辅助)。"""
+    box = _state()
+    with box.lock:
+        if key:
+            box.breakers.pop(key, None)
+        else:
+            box.breakers.clear()
+
+
+def _get_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    box = _state()
+    if box.sem is None or box.sem_loop is not loop:
+        box.sem = asyncio.Semaphore(_concurrency_limit())
+        box.sem_loop = loop
+    return box.sem
+
+
+def get_http_session():
+    """进程/事件循环级复用 aiohttp.ClientSession 连接池(自动感知 loop 切换防止跨 loop 报错)。"""
+    if aiohttp is None:
+        raise RuntimeError("aiohttp 未安装，无法创建异步 HTTP 会话")
+    loop = asyncio.get_running_loop()
+    box = _state()
+    sess = box.session
+    if sess is not None and not getattr(sess, "closed", True) and box.session_loop is loop:
+        return sess
+    connector = aiohttp.TCPConnector(limit=32, limit_per_host=12, ttl_dns_cache=300)
+    timeout = aiohttp.ClientTimeout(total=15.0)
+    sess = aiohttp.ClientSession(connector=connector, timeout=timeout)
+    box.session = sess
+    box.session_loop = loop
+    return sess
+
+
+async def close_http_session() -> None:
+    """幂等优雅关闭进程级 aiohttp.ClientSession(供插件 terminate() 调用)。"""
+    try:
+        cur_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        cur_loop = None
+    box = _state()
+    with box.lock:
+        sess = box.session
+        sess_loop = box.session_loop
+        if sess is None:
+            return
+        if sess_loop is not None and sess_loop is not cur_loop:
+            return
+        box.session = None
+        box.session_loop = None
+    if getattr(sess, "closed", True):
+        return
+    try:
+        await sess.close()
+    except Exception as e:  # noqa: BLE001
+        _log.debug("close_http_session ignored %s: %s", type(e).__name__, e)
+
+
+def _parse_retry_after(raw, default: float = RETRY_BASE_S, cap: float = RETRY_CAP_S) -> float:
+    """解析 Retry-After(支持非负秒数与 HTTP-date)，夹取到 [0, cap]；无效回落 default。"""
+    ra = str(raw or "").strip()
+    if not ra:
+        return min(cap, max(0.0, default))
+    try:
+        sec = float(ra)
+        if math.isfinite(sec) and sec >= 0:
+            return min(cap, sec)
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(ra)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        sec = (dt - datetime.now(timezone.utc)).total_seconds()
+        if math.isfinite(sec):
+            return min(cap, max(0.0, sec))
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return min(cap, max(0.0, default))
+
+
+async def _read_bounded(content, limit: int, chunk_size: int = 65536) -> bytes:
+    """分块有界读取流至 EOF 或 limit+1 字节，防大响应 OOM 与单次短读截断。"""
+    cap = max(0, int(limit)) + 1
+    step = max(1, int(chunk_size))
+    buf = bytearray()
+    while len(buf) < cap:
+        chunk = await content.read(min(step, cap - len(buf)))
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _breaker_check(breaker_key: str) -> bool:
+    """检查熔断状态；返回 True 表示当前请求占用了半开单探测槽位。"""
+    if not breaker_key:
+        return False
+    now = time.monotonic()
+    box = _state()
+    with box.lock:
+        rec = box.breakers.get(breaker_key)
+        if not rec:
+            return False
+        if rec.get("probing"):
+            raise CircuitOpenError("abnet breaker half-open probing(拒绝): %s" % breaker_key)
+        open_until = float(rec.get("open_until") or 0.0)
+        if open_until > 0.0:
+            if now < open_until:
+                raise CircuitOpenError("abnet breaker open(拒绝): %s" % breaker_key)
+            # 冷却到期，转半开单探测占位
+            rec["open_until"] = 0.0
+            rec["half_open"] = True
+            rec["probing"] = True
+            return True
+        if rec.get("half_open"):
+            rec["probing"] = True
+            return True
+        return False
+
+
+def _breaker_release_probe(breaker_key: str) -> None:
+    """半开探测未决退出（如取消或 429）时释放单探测占位。"""
+    if not breaker_key:
+        return
+    box = _state()
+    with box.lock:
+        rec = box.breakers.get(breaker_key)
+        if rec and rec.get("probing"):
+            rec["probing"] = False
+
+
+def _breaker_note_ok(breaker_key: str) -> None:
+    if not breaker_key:
+        return
+    box = _state()
+    with box.lock:
+        rec = box.breakers.get(breaker_key)
+        if rec:
+            rec["fails"] = 0
+            rec["open_until"] = 0.0
+            rec["half_open"] = False
+            rec["probing"] = False
+
+
+def _breaker_note_fail(breaker_key: str) -> None:
+    if not breaker_key:
+        return
+    now = time.monotonic()
+    box = _state()
+    with box.lock:
+        rec = box.breakers.get(breaker_key)
+        if rec is None:
+            rec = {"fails": 0, "open_until": 0.0, "half_open": False, "probing": False}
+            box.breakers[breaker_key] = rec
+        rec["fails"] = int(rec.get("fails") or 0) + 1
+        if rec.get("half_open") or rec.get("probing") or rec["fails"] >= BREAKER_FAIL_THRESHOLD:
+            rec["fails"] = 0
+            rec["half_open"] = False
+            rec["probing"] = False
+            rec["open_until"] = now + BREAKER_COOLDOWN_S
+
+
+def _is_network_err(err: BaseException) -> bool:
+    if isinstance(err, (asyncio.TimeoutError, TimeoutError, OSError)):
+        return True
+    if aiohttp is not None and isinstance(err, getattr(aiohttp, "ClientError", ())):
+        return True
+    return False
+
+
+def _make_timeout(timeout: float):
+    t = max(0.1, float(timeout))
+    if aiohttp is not None:
+        return aiohttp.ClientTimeout(total=t)
+    return t
+
+
+async def _ahttp_request(
+    method: str,
+    url: str,
+    *,
+    json_body=None,
+    data=None,
+    headers=None,
+    timeout: float = 15.0,
+    retry_read: bool = False,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    breaker_key: str = "",
+) -> tuple[int, bytes, dict]:
+    """统一异步 HTTP 请求内核：信号量限流 + 短窗熔断 + 2MB 有界流读 + 读重试/写不重试。"""
+    is_probe = _breaker_check(breaker_key)
+    settled = False
+    max_attempts = RETRY_MAX_ATTEMPTS if retry_read else 1
+    sem = _get_semaphore()
+    req_timeout = _make_timeout(timeout)
+
+    try:
+        for attempt in range(max_attempts):
+            try:
+                async with sem:
+                    session = get_http_session()
+                    req_kw: dict = {"timeout": req_timeout}
+                    if headers is not None:
+                        req_kw["headers"] = headers
+                    if json_body is not None:
+                        req_kw["json"] = json_body
+                    elif data is not None:
+                        req_kw["data"] = data
+                    async with session.request(method, url, **req_kw) as resp:
+                        status = int(resp.status)
+                        resp_headers = {str(k): str(v) for k, v in (resp.headers or {}).items()}
+                        raw = await _read_bounded(resp.content, max_bytes)
+                        if len(raw) > max_bytes:
+                            raise ValueError("HTTP 响应体超过上限 %d 字节" % max_bytes)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                if _is_network_err(e):
+                    if retry_read and attempt + 1 < max_attempts:
+                        delay = min(RETRY_CAP_S, RETRY_BASE_S * (2 ** attempt))
+                        await asyncio.sleep(delay)
+                        continue
+                    _breaker_note_fail(breaker_key)
+                    settled = True
+                raise
+
+            if status == 429 or 500 <= status < 600:
+                if retry_read and attempt + 1 < max_attempts:
+                    base_delay = min(RETRY_CAP_S, RETRY_BASE_S * (2 ** attempt))
+                    if status == 429:
+                        lower_headers = {k.lower(): v for k, v in resp_headers.items()}
+                        ra = lower_headers.get("retry-after")
+                        delay = _parse_retry_after(ra, default=base_delay, cap=RETRY_CAP_S)
+                    else:
+                        delay = base_delay
+                    await asyncio.sleep(delay)
+                    continue
+                if 500 <= status < 600:
+                    _breaker_note_fail(breaker_key)
+                    settled = True
+                return status, raw, resp_headers
+
+            _breaker_note_ok(breaker_key)
+            settled = True
+            return status, raw, resp_headers
+
+        raise RuntimeError("abnet: unreachable retry loop end")
+    finally:
+        if is_probe and not settled:
+            _breaker_release_probe(breaker_key)
+
+
+async def ahttp_post(
+    url: str,
+    *,
+    json_body=None,
+    data=None,
+    headers=None,
+    timeout: float = 15.0,
+    retry_read: bool = False,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    breaker_key: str = "",
+) -> tuple[int, bytes, dict]:
+    """异步 HTTP POST：默认 retry_read=False(写操作绝不重试)。"""
+    return await _ahttp_request(
+        "POST",
+        url,
+        json_body=json_body,
+        data=data,
+        headers=headers,
+        timeout=timeout,
+        retry_read=retry_read,
+        max_bytes=max_bytes,
+        breaker_key=breaker_key,
+    )
+
+
+async def ahttp_get(
+    url: str,
+    *,
+    headers=None,
+    timeout: float = 15.0,
+    retry_read: bool = True,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    breaker_key: str = "",
+) -> tuple[int, bytes, dict]:
+    """异步 HTTP GET：默认 retry_read=True(读操作允许网络/429/5xx 退避重试)。"""
+    return await _ahttp_request(
+        "GET",
+        url,
+        headers=headers,
+        timeout=timeout,
+        retry_read=retry_read,
+        max_bytes=max_bytes,
+        breaker_key=breaker_key,
+    )
+
+
+def _resolve_napcat_base(base_url: str = "") -> str:
+    if base_url and str(base_url).strip():
+        return str(base_url).strip().rstrip("/")
+    try:
+        from .abshared import napcat_base
+        return napcat_base()
+    except ImportError:
+        pass
+    return (
+        os.environ.get("AB_NAPCAT_BASE")
+        or os.environ.get("NAPCAT_BASE")
+        or "http://127.0.0.1:3000"
+    ).strip().rstrip("/")
+
+
+def _resolve_napcat_token(token: str = "") -> str:
+    if token:
+        return str(token)
+    cfg_path = ""
+    try:
+        from .abshared import napcat_cfg_path
+        cfg_path = napcat_cfg_path()
+    except ImportError:
+        cfg_path = (os.environ.get("AB_NAPCAT_CFG") or "").strip()
+    if not cfg_path:
+        raise FileNotFoundError("未找到 NapCat 配置文件（请设置 AB_NAPCAT_CFG 或 AB_BOT_ID）")
+    return read_token_cached(cfg_path)
+
+
+async def anapcat_post(
+    action: str,
+    payload: dict | None = None,
+    *,
+    base_url: str = "",
+    token: str = "",
+    timeout: float = 10.0,
+    retry_read: bool = False,
+) -> dict | None:
+    """异步调用 NapCat OneBot v11 HTTP 接口：复用 ahttp_post + read_token_cached。"""
+    act = str(action or "").strip()
+    if not act:
+        raise ValueError("anapcat_post: action 不能为空")
+    ep = act if act.startswith("/") else ("/" + act)
+    base = _resolve_napcat_base(base_url)
+    tok = _resolve_napcat_token(token)
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + tok,
+    }
+    status, body, _ = await ahttp_post(
+        base + ep,
+        json_body=payload,
+        headers=headers,
+        timeout=timeout,
+        retry_read=retry_read,
+        max_bytes=DEFAULT_MAX_BYTES,
+        breaker_key="napcat",
+    )
+    if status < 200 or status >= 300:
+        detail = body[:200].decode("utf-8", "replace")
+        raise RuntimeError("NapCat HTTP %d: %s" % (status, detail))
+    if not body:
+        return None
+    parsed = json.loads(body.decode("utf-8", "replace"))
+    return parsed if isinstance(parsed, dict) else {"data": parsed}
+
+
+async def anapcat_send(
+    target_type: str,
+    target_id: str | int,
+    message,
+    *,
+    base_url: str = "",
+    token: str = "",
+    timeout: float = 10.0,
+) -> dict | None:
+    """异步发送 NapCat 私聊/群聊消息(写操作固定 retry_read=False，绝不重试)。"""
+    kind = str(target_type or "").strip().lower()
+    tid = str(target_id or "").strip()
+    if not tid.isdigit():
+        raise ValueError("anapcat_send: target_id 必须是数字 ID（拿到的是 %r）" % (target_id,))
+    if isinstance(message, str) and not message.strip():
+        raise ValueError("anapcat_send: 空文本不发")
+    if kind in ("private", "friend"):
+        ep = "/send_private_msg"
+        body = {"user_id": int(tid), "message": message}
+    elif kind == "group":
+        ep = "/send_group_msg"
+        body = {"group_id": int(tid), "message": message}
+    else:
+        raise ValueError("anapcat_send: 不支持的 target_type=%r（仅支持 private/friend/group）" % (target_type,))
+    return await anapcat_post(
+        ep,
+        body,
+        base_url=base_url,
+        token=token,
+        timeout=timeout,
+        retry_read=False,
+    )

@@ -314,7 +314,7 @@ export function renderSection(state) {
     (isTeam && !isStandby) ? '· [执行态禁早退] 子格吐纯文本即刻休眠;收到派单后把单内能修的项一次性改完验绿再汇报,严禁每改一点就写「下一步…」停步交权;女仆长见一次骂一次' : '',
     '· 叫人三判据(**同时**成立才叫):①可切互不依赖的块 ②每块都改盘 ③单人串行明显更慢;全体≤6,**同文件禁双写**,缺验收标准不派',
     '· 三级链路:长定计划→助理拆解直派→女仆执行报账→长与助理共验;**长不直连女仆**,女仆不直报长',
-    '· 桌面分工:`spawn_teammate`由长调;`team_task_create`/`send_message`可由助理执行;任务板为唯一进度真源;助理用`maid_board`汇总催办、派前核作用域与验收并做初验,不改源码且不对用户开口',
+    '· 桌面分工:`spawn_teammate`由长调;`team_task_create`/`send_message`可由助理执行;任务板为唯一进度真源;助理用`maid_team(action=board)`汇总催办、派前核作用域与验收并做初验,不改源码且不对用户开口',
     '· 本窗名册(name仅用英文slug,中文名号进任务描述,禁自造代号):' + rosterLine() + '',
     '· 切换与拉人票:`maid_mode`(读=无参,写=带mode;切duo/team须`confirm=true`并默认进待命只读锁,开工调`maid_mode({ standby: false })`解锁;应急`MAID_NEW_SLOT=1`);可选:' + others + '',
     state.updatedAt ? '· 上次切换:' + state.updatedAt + (state.reason ? '(' + state.reason + ')' : '') + (state.by === 'model' ? '｜**本模式由模型自授,非大人点名**' : '') : '',

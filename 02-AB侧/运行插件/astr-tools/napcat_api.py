@@ -13,6 +13,7 @@ import os
 import re
 import time
 
+from .abnet import anapcat_post
 from .abshared import _napcat_post, _napcat_token, napcat_cfg_path
 from .pluginlog import exc
 
@@ -100,8 +101,57 @@ def resolve_bot_id() -> int:
 _MAX_HTTP_BYTES = 2 * 1024 * 1024  # 2MB：OneBot 响应有界上限
 
 
+_READ_ACTION_PREFIXES = ("get_", "fetch_", "can_send_", "_get_")
+
+
+def _is_read_action(ep: str) -> bool:
+    """判定 OneBot action 是否只读（get_*/fetch_* 等允许 retry_read=True，写操作一律 False）。"""
+    name = str(ep or "").strip().lstrip("/").lower()
+    return name.startswith(_READ_ACTION_PREFIXES)
+
+
 def _call(ep: str, payload: dict, timeout: int = 8) -> dict:
     return _napcat_post(ep, payload, timeout=timeout, max_bytes=_MAX_HTTP_BYTES, token=_token())
+
+
+async def acall(
+    ep: str,
+    payload: dict | None = None,
+    timeout: float = 8.0,
+    *,
+    retry_read: bool | None = None,
+) -> dict:
+    """异步热路径调用 NapCat：读 action 默认 retry_read=True，写 action 默认 retry_read=False。"""
+    rr = _is_read_action(ep) if retry_read is None else bool(retry_read)
+    res = await anapcat_post(ep, payload, timeout=float(timeout), retry_read=rr)
+    return res if isinstance(res, dict) else {}
+
+
+async def aresolve_bot_id() -> int:
+    """异步版三层兜底取本人 QQ 号：环境变量 → 扫配置 → anapcat_post(/get_login_info) + 60s 负缓存。"""
+    raw = (os.environ.get("AB_BOT_ID") or os.environ.get("BOT_ID") or "").strip()
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    if _BOT_CACHE["id"] > 0:
+        return _BOT_CACHE["id"]
+    now = time.time()
+    if _BOT_CACHE["miss_at"] and now - _BOT_CACHE["miss_at"] < _BOT_MISS_TTL:
+        return 0
+    for bid, _path in _scan_cfgs():
+        if bid > 0:
+            _BOT_CACHE["id"] = bid
+            return bid
+    try:
+        data = (await acall("/get_login_info", {}, timeout=3.0, retry_read=True)).get("data") or {}
+        bid = int(data.get("user_id") or 0)
+    except Exception as e:  # noqa: BLE001
+        exc("napcat_api.aresolve_bot_id", e)
+        bid = 0
+    if bid > 0:
+        _BOT_CACHE["id"] = bid
+    else:
+        _BOT_CACHE["miss_at"] = now
+    return bid
 
 
 def _ctx(event):
@@ -133,3 +183,20 @@ def _pull(kind: str, target: str, count: int):
     if kind == "group":
         return _call("/get_group_msg_history", {"group_id": int(target), "count": int(count)})
     return _call("/get_friend_msg_history", {"user_id": int(target), "count": int(count)})
+
+
+async def apull(kind: str, target: str, count: int, timeout: float = 8.0) -> dict:
+    """异步拉取群/私聊历史消息（只读，启用 retry_read=True）。"""
+    if kind == "group":
+        return await acall(
+            "/get_group_msg_history",
+            {"group_id": int(target), "count": int(count)},
+            timeout=timeout,
+            retry_read=True,
+        )
+    return await acall(
+        "/get_friend_msg_history",
+        {"user_id": int(target), "count": int(count)},
+        timeout=timeout,
+        retry_read=True,
+    )

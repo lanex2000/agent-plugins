@@ -39,7 +39,6 @@ const COMPACT_EXEMPT_EXACT = new Set([
   'ask_user_question',
   'exit_plan_mode',
   'skill',
-  'skill_load',
 ])
 
 function isCompactExemptTool(name) {

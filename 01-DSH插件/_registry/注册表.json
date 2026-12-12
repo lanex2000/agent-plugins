@@ -158,18 +158,13 @@
       ],
       "tools": [
         "maid_ask",
-        "maid_board",
-        "maid_change_scope",
         "maid_flow",
         "maid_git",
         "maid_mode",
         "maid_review",
-        "maid_split",
-        "session_list",
-        "session_read",
-        "session_send",
-        "skill",
-        "skill_load"
+        "maid_session",
+        "maid_team",
+        "skill"
       ],
       "calls": {},
       "skills": [

@@ -45,7 +45,7 @@ node scripts/review-selftest.mjs
 
 远端全仓体检见 GitHub Actions `checks.yml`(手动触发)
 
-`npm run check` 打印面读数(lib 文件 35 件、工具 13 件、注入段 2 段),并静态校验 exports 简式与目标存在、头块五键、README 节口径、patch 三注与 entry id 前缀、scripts/files 目标存在
+`npm run check` 打印实时面读数(lib 文件数、工具数、注入段数),并静态校验 exports 简式与目标存在、头块五键、README 节口径、patch 三注与 entry id 前缀、scripts/files 目标存在
 
 ## 踩过
 
@@ -74,15 +74,14 @@ node scripts/review-selftest.mjs
 
 ## 工具面
 
-共 13 件(总数与名单以 `npm run check` 输出为准):
+总数与名单以 `npm run check` 输出为准(详见 `docs/工具面.md`):
 
-- 分工:`maid_mode`、`maid_split`
-- 交付:`maid_review`、`maid_change_scope`、`maid_git`
-- 助理:`maid_board`
+- 分工与团队:`maid_mode`、`maid_team`(`board` 看板汇总 / `split` 分工四判据闸)
+- 交付与裁决:`maid_review`(`verdict` 裁决 / `scope` 改动卡)、`maid_git`
 - 改动流:`maid_flow`(`open` 的 `inquiry` 为可选参数,直通车免开,重量改动可传)
-- 技能:`skill`、`skill_load`
+- 技能:`skill`(无 `name` 列清单,有 `name` 默认加载正文并支持 `maxLines` 截断,`load=false` 仅返路径与摘要)
 - 问询:`maid_ask`(不阻塞选项题面板:open/answer/status/close,答案逐条落盘,超时不丢已答项;参数 `questions` 与 `answers` 传 JSON 字符串)
-- 会话互通:`session_list`、`session_send`、`session_read`(走本机 `dsh-inbox` MCP `127.0.0.1:8799`,单次响应上限 256KB)
+- 会话互通:`maid_session`(`list`/`send`/`read`,走本机 `dsh-inbox` MCP `127.0.0.1:8799`,单次响应上限 256KB;`send` 支持 `waitMs` 0~8000ms 短等回执)
 
 ## 注入面
 

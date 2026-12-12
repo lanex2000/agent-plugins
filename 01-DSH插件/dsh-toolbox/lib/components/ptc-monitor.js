@@ -5,6 +5,7 @@
  * 变更:2026-12-12[Neon小姐] 自 lib/guards/index.js 拆出
  * ⚠ 踩过:内层写失效必须覆盖 ops_batch/apply_patch,避免 PTC 重复读误报
  */
+import { resolveRootCallId } from "../../../_shared/core/obs-writer.mjs";
 import { resolveSessionId } from "../../../_shared/core/session-id.mjs";
 import { addBoundedSet } from "./guard-state.js";
 import * as outputGuard from "./output-guard.js";
@@ -23,14 +24,14 @@ import {
 const MAX_PTC_HINTS_PER_SESSION = 8;
 const PTC_READ_HOT_TURNS = 12;
 const EVASION_WINDOW_MS = 90_000;
-const SINGLE_SHOT_EXEMPT = new Set(["maid_ask", "ask_user_question", "exit_plan_mode", "session_send", "session_read"]);
+const SINGLE_SHOT_EXEMPT = new Set(["maid_ask", "ask_user_question", "exit_plan_mode", "maid_session"]);
 const SEARCH_LEGIT_TOOLS = new Set(["dsh_find", "read_image", ...READ_TOOLS]);
 const REMOVE_TOOLS = new Set(["remove", "ops_remove", "delete_file", "ops_delete_file"]);
 
 /** 顶层 run_code 的内层读操作按 rootCallId 归组计次 */
 export function noteInnerReadRepeat(exec, normExec, state) {
   if (!(exec && exec.parent && READ_TOOLS.has(normExec._tool))) return;
-  const rk0 = String(exec.rootCallId || exec.callId || "");
+  const rk0 = String(normExec?._rootCallId || resolveRootCallId(exec) || "");
   const paths0 = rk0 ? extractReadPaths(exec.arguments) : [];
   if (!paths0.length) return;
   const m0 = state.readRepeat.ensure(rk0, () => new Map());
@@ -86,9 +87,11 @@ export function trackInnerPostExecute(exec, rootKey, ownHints, state) {
   const innerSid = resolveSessionId(exec);
   const innerTool = toolName(exec);
   if (WRITE_INVALIDATE_TOOLS.has(innerTool)) {
+    const writeExec = { _tool: innerTool, arguments: exec?.arguments || {} };
+    readCache.invalidateWrite(innerSid, writeExec);
     const sReads = state.ptcRecentReads.get(innerSid);
     if (sReads) {
-      for (const wt of extractWritePaths({ _tool: innerTool, arguments: exec?.arguments || {} })) sReads.delete(wt);
+      for (const wt of extractWritePaths(writeExec)) sReads.delete(wt);
     }
   } else if (READ_TOOLS.has(innerTool)) {
     const sReads = state.ptcRecentReads.ensure(innerSid, () => new Map());
@@ -163,7 +166,8 @@ export function finishRunCodePostExecute(exec, rootKey, postSid, state, emit) {
 /** post-execute 顶层主处理:串联 output-guard、read-cache 与 PTC/提示回填 */
 export function runPostExecute(exec, result, downstream, { state, outCfg, rcCfg, getModes, emit }) {
   if (downstream && typeof downstream === "object" && (downstream.kind === "block" || Object.hasOwn(downstream, "value"))) return downstream;
-  const rootKey = String(exec?.rootCallId || exec?.callId || "");
+  const rootKey = resolveRootCallId(exec) || "";
+  const scopedEmit = (hit) => emit({ ...(rootKey ? { rootCallId: rootKey } : {}), ...hit });
   const ownHints = state.takePendingHints(exec);
   if (exec?.parent !== undefined && exec?.parent !== null) {
     trackInnerPostExecute(exec, rootKey, ownHints, state);
@@ -177,7 +181,7 @@ export function runPostExecute(exec, result, downstream, { state, outCfg, rcCfg,
   const postMode = pm[outputGuard.NAME] || outCfg.mode || "block";
   const tn = toolName(exec) || String(exec?.toolName || "").toLowerCase();
   const guarded = (outCfg.enabled !== false && postMode !== "off")
-    ? outputGuard.guardResult({ _tool: tn, arguments: exec?.arguments ?? {} }, base, { ...outCfg, mode: postMode, emit })
+    ? outputGuard.guardResult({ _tool: tn, arguments: exec?.arguments ?? {} }, base, { ...outCfg, mode: postMode, emit: scopedEmit })
     : base;
   let blocks = Array.isArray(guarded) ? guarded : base;
 
@@ -188,7 +192,12 @@ export function runPostExecute(exec, result, downstream, { state, outCfg, rcCfg,
     const rcHit = readCache.maybeShortCircuit({ sessionId: postSid, tool: tn, exec, result, blocks, config: rcCfg });
     if (rcHit?.shortCircuited && Array.isArray(rcHit.blocks)) {
       blocks = rcHit.blocks;
-      emit({ source: readCache.NAME, detail: rcHit.detail || ("SHORT_CIRCUIT " + tn) });
+      scopedEmit({
+        source: readCache.NAME,
+        detail: rcHit.detail || ("SHORT_CIRCUIT " + tn),
+        shortCircuit: true,
+        ...(rcHit.fixHint ? { fixHint: rcHit.fixHint } : {}),
+      });
     }
   }
 
@@ -196,7 +205,7 @@ export function runPostExecute(exec, result, downstream, { state, outCfg, rcCfg,
   const hints = [...(state.rootHintStash.get(rootKey) || []), ...ownHints];
   if (rootKey) state.rootHintStash.delete(rootKey);
   if (hints.length) trailingTexts.push(hints.join("\n"));
-  const ptcLine = finishRunCodePostExecute(exec, rootKey, postSid, state, emit);
+  const ptcLine = finishRunCodePostExecute(exec, rootKey, postSid, state, scopedEmit);
   if (ptcLine) trailingTexts.push(ptcLine);
   if (trailingTexts.length) blocks = [...blocks, ...trailingTexts.map((text) => ({ type: "text", text }))];
 

@@ -76,7 +76,7 @@ try {
   // 7) 豁免矩阵:文件读写、协议/技能、dsh_find、非命令合法JSON、cmd/exec识别为命令工具
   expect("EXEMPT ops_read_file豁免", og.guardResult({ name: "ops_read_file" }, bigLines, { spillRoot }) === bigLines);
   expect("EXEMPT maid_mode豁免", og.guardResult({ name: "maid_mode" }, bigLines, { spillRoot }) === bigLines);
-  expect("EXEMPT skill_load豁免", og.guardResult({ name: "skill_load" }, bigLines, { spillRoot }) === bigLines);
+  expect("EXEMPT skill豁免", og.guardResult({ name: "skill" }, bigLines, { spillRoot }) === bigLines);
   expect("EXEMPT dsh_find豁免", og.guardResult({ name: "dsh_find" }, bigLines, { spillRoot }) === bigLines);
   expect("CMD cmd与exec识别为命令工具", og.isCommandTool("cmd") && og.isCommandTool("exec"));
   const bigJson = JSON.stringify({ items: Array.from({ length: 400 }, (_, i) => ({ id: i, v: "a".repeat(25) })) });
@@ -172,6 +172,15 @@ try {
   const inner = await postHandler({ name: "ops_bash", arguments: {}, parent: Symbol("p"), callId: "c2", rootCallId: "c1" }, { isError: false, value: {}, content: [{ type: "text", text: bigLines }] }, async () => ({ kind: "accept" }));
   const innerText = Array.isArray(inner && inner.content) ? inner.content.map((x) => (x && x.text) || "").join("") : "";
   expect("INTEGRATION 内层子调用不截断", !innerText.includes(og.MARKER));
+  // 12) fixHint: truncateText 与 guardResult.emit 均附带单行无全角句号的自愈提示
+  const tWithSpill = og.truncateText(bigLines, { tool: "run_code", spillRoot });
+  expect("FIXHINT truncateText(落盘)含单行无句号fixHint", typeof tWithSpill.fixHint === "string" && tWithSpill.fixHint.includes("ops_read_file") && !/[\r\n。]/.test(tWithSpill.fixHint));
+  const tSkipSpill = og.truncateText(bigLines, { tool: "run_code", skipSpill: true });
+  expect("FIXHINT truncateText(跳过落盘)含单行无句号fixHint", typeof tSkipSpill.fixHint === "string" && tSkipSpill.fixHint.includes("no_truncate") && !/[\r\n。]/.test(tSkipSpill.fixHint));
+  const emittedOg = [];
+  og.guardResult({ name: "run_code" }, bigLines, { mode: "warn", spillRoot, emit: (h) => emittedOg.push(h) });
+  expect("FIXHINT guardResult(warn)向emit透传fixHint", emittedOg.length === 1 && typeof emittedOg[0].fixHint === "string" && !/[\r\n。]/.test(emittedOg[0].fixHint));
+
   if (typeof effectDispose === "function") effectDispose();
   expect("INTEGRATION ctx.effect卸载清除监听", handler === null && postHandler === null);
 } finally {

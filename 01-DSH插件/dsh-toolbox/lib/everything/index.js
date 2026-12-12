@@ -8,6 +8,7 @@
  * 2026-11-01 失败不再静默:es有stderr(如Error 8 IPC not found)一律抛，别把连不上当没找到
  * 2026-12-03(搜索闸白名单化): 内容检索回退(content.js)、结果分页(total/nextOffset)、同参3秒缓存、超时16s→8s;新增paths多目录数组入参
  * 2026-12-12: 删除死壳defineTool与var补丁,拆parseRows/formatRows消除多目录二次JSON编解码与重复IPC正则
+ * 2026-12-12: 新增queries[]批量检索(上限10条/去重/batch[]统计)与统一结构化files[]输出,直喂ops_read_files
  * ⚠ 踩过:es.exe输出编码随系统区域变化(UTF-8 / GBK都见过)——解码要两级兜底，不许只写一种
  *
  * 只读边界:不删、不改、不打开、不起GUI、不重建索引。查询失败只回错误，不动文件系统。
@@ -39,10 +40,12 @@ const RE_ES_IPC = /IPC not found|Error 8/i;
 const FILETIME_EPOCH = 116444736000000000n;
 const NUM_DEFAULT = 20;
 const NUM_MAX = 128;
+export const BATCH_QUERIES_MAX = 10;
 const TIMEOUT_MS = 8000;
 const OUT_MAX = 8192;
 const CACHE_TTL = 3000;
 const CACHE = new Map();
+const FATAL_BATCH_REASONS = new Set(['es-missing', 'es-ipc', 'path-required', 'path-missing']);
 
 function cacheGet(key) {
   const v = CACHE.get(key);
@@ -162,6 +165,7 @@ function decode(buf) {
 
 /** FILETIME(1601 起 100ns) → 'YYYY-MM-DD HH:mm'。 */
 function filetimeToText(v) {
+  if (v === undefined || v === null || v === '') return '';
   try {
     const n = BigInt(v);
     const ms = Number((n - FILETIME_EPOCH) / 10000n);
@@ -183,15 +187,54 @@ function fmtSize(n) {
   return `${(v / 1024 / 1024 / 1024).toFixed(2)} GB`;
 }
 
+function clampLimit(v) {
+  let n = Number(v ?? NUM_DEFAULT);
+  if (!Number.isFinite(n)) n = NUM_DEFAULT;
+  return Math.max(1, Math.min(NUM_MAX, Math.trunc(n)));
+}
+
+function dedupFileKey(p) {
+  const norm = String(p || '').replace(/\\/g, '/');
+  return process.platform === 'win32' ? norm.toLowerCase() : norm;
+}
+
+function formatFileLine(f) {
+  if (f.line !== undefined) {
+    return `${f.path}:${f.line}${f.preview ? `  ${f.preview}` : ''}`;
+  }
+  const tail = [f.size !== undefined ? fmtSize(f.size) : '', f.mtime || ''].filter(Boolean).join(' · ');
+  return `${f.path}${tail ? `  (${tail})` : ''}`;
+}
+
+/** 校验并清洗批量查询词数组(纯函数) */
+export function normalizeQueries(rawQueries) {
+  if (!Array.isArray(rawQueries)) {
+    return { ok: false, reason: 'invalid-args', note: 'queries 必须是字符串数组' };
+  }
+  if (rawQueries.length > BATCH_QUERIES_MAX) {
+    return { ok: false, reason: 'queries-limit', note: `queries 最多支持 ${BATCH_QUERIES_MAX} 条（当前 ${rawQueries.length} 条）` };
+  }
+  const queries = [];
+  const seen = new Set();
+  for (const item of rawQueries) {
+    const q = String(item ?? '').trim();
+    if (!q || seen.has(q)) continue;
+    seen.add(q);
+    queries.push(q);
+  }
+  if (queries.length === 0) {
+    return { ok: false, reason: 'invalid-args', note: 'queries 不能为空（至少提供 1 条非空搜索词）' };
+  }
+  return { ok: true, queries };
+}
+
 /** 组装es参数(供execute与离线探针共用；纯函数) */
 export function buildArgs(args = {}) {
   const q = String(args.query ?? '').trim();
   if (/parent:/i.test(q)) {
     throw new Error('[dsh_find]查询词里别手写 parent:;限定目录请传 path 或 paths 数组');
   }
-  let n = Number(args.max ?? NUM_DEFAULT);
-  if (!Number.isFinite(n)) n = NUM_DEFAULT;
-  n = Math.max(1, Math.min(NUM_MAX, Math.trunc(n)));
+  const n = clampLimit(args.max);
 
   let offset = Number(args.offset ?? 0);
   if (!Number.isFinite(offset) || offset < 0) offset = 0;
@@ -262,20 +305,31 @@ export function parseRows(raw) {
   }
 }
 
-/** 将es记录数组格式化为展示文本行(纯函数) */
+/** 将es记录数组格式化为展示文本行与结构化files[](纯函数) */
 export function formatRows(rows, limit) {
-  if (!Array.isArray(rows) || !rows.length) return { count: 0, lines: [] };
-  const lines = rows.slice(0, limit).map((r) => {
-    const tail = [fmtSize(r.size), filetimeToText(r.date_modified)].filter(Boolean).join(' · ');
-    return `${r.filename || ''}${tail ? `  (${tail})` : ''}`;
-  });
-  return { count: rows.length, lines };
+  if (!Array.isArray(rows) || !rows.length) return { count: 0, lines: [], files: [] };
+  const slice = rows.slice(0, limit);
+  const lines = [];
+  const files = [];
+  for (const r of slice) {
+    const path = String(r?.filename || '');
+    const hasSize = r?.size !== undefined && r?.size !== null && r?.size !== '' && Number.isFinite(Number(r.size));
+    const size = hasSize ? Number(r.size) : undefined;
+    const mtime = filetimeToText(r?.date_modified) || undefined;
+    const entry = { path };
+    if (size !== undefined) entry.size = size;
+    if (mtime !== undefined) entry.mtime = mtime;
+    files.push(entry);
+    const tail = [size !== undefined ? fmtSize(size) : '', mtime || ''].filter(Boolean).join(' · ');
+    lines.push(`${path}${tail ? `  (${tail})` : ''}`);
+  }
+  return { count: rows.length, lines, files };
 }
 
-/** 兼容入口:解析es的JSON输出 → 文本行(供探针直接测) */
+/** 兼容入口:解析es的JSON输出 → 文本行与结构化files[](供探针直接测) */
 export function renderRows(raw, limit) {
   const parsed = parseRows(raw);
-  if (!parsed.ok) return { count: -1, lines: [parsed.raw] };
+  if (!parsed.ok) return { count: -1, lines: [parsed.raw], files: [] };
   return formatRows(parsed.rows, limit);
 }
 
@@ -303,23 +357,212 @@ export function apply(ctx, config = {}) {
     return { enabled: false, reason: 'no-tools' };
   }
 
-  const es = esPath(config);
+  const customRunEs = typeof config?.runEs === 'function' ? config.runEs : null;
+  const es = customRunEs ? (config?.esPath || 'mock-es') : esPath(config);
+  const execEs = customRunEs || runEsWithRevive;
   if (!es) logger.warn?.('[dsh-everything] 没找到 es.exe，dsh_find 会在调用时报错（可用 config.esPath 或 DSH_EVERYTHING_ES 指定）');
+
+  async function runFilenameQuery(safeArgs) {
+    let built;
+    try {
+      built = buildArgs(safeArgs);
+    } catch (e) {
+      return { ok: false, count: 0, lines: '', files: [], note: String(e?.message ?? e), reason: 'invalid-args' };
+    }
+    const { argv, limit, offset, query, paths } = built;
+    if (!query) {
+      return { ok: false, count: 0, lines: '', files: [], note: '搜索词为空（名字检索给query/queries，内容检索给content+path/paths）' };
+    }
+    if (!es) {
+      return { ok: false, count: 0, lines: '', files: [], note: '没找到es.exe（Everything命令行版）；用config.esPath或DSH_EVERYTHING_ES指定', reason: 'es-missing' };
+    }
+    const cacheKey = es + '\u0000' + argv.join('\u0001') + '\u0002' + (paths || []).join('\u0003') + '\u0002' + offset + '\u0002' + String(Boolean(safeArgs.desc));
+    const cached = cacheGet(cacheKey);
+    if (cached) return cached;
+    try {
+      let rendered;
+      let multiTotal = null;
+      let multiSubCapped = false;
+      if (Array.isArray(paths) && paths.length > 1) {
+        const merged = [];
+        const seenFile = new Set();
+        const subCap = Math.min(NUM_MAX, offset + limit);
+        for (const dir of paths) {
+          const sub = buildArgs({ ...safeArgs, path: dir, paths: undefined, offset: 0, max: subCap });
+          const buf = await execEs(es, sub.argv);
+          const parsed = parseRows(decode(buf));
+          if (!parsed.ok) {
+            return { ok: false, count: 0, lines: parsed.raw, files: [], note: 'es输出不是JSON，原文截一段', reason: 'es-bad-json' };
+          }
+          if (parsed.rows.length >= subCap) multiSubCapped = true;
+          for (const row of parsed.rows) {
+            const fn = String(row?.filename || '');
+            if (fn && seenFile.has(fn)) continue;
+            if (fn) seenFile.add(fn);
+            merged.push(row);
+          }
+        }
+        const sortMode = String(safeArgs.sort || 'path').toLowerCase();
+        const dirSign = safeArgs.desc ? -1 : 1;
+        merged.sort((a, b) => {
+          if (sortMode === 'size') return cmpNum(a?.size, b?.size) * dirSign;
+          if (sortMode === 'date') return cmpNum(a?.date_modified, b?.date_modified) * dirSign;
+          return String(a?.filename || '').localeCompare(String(b?.filename || '')) * dirSign;
+        });
+        multiTotal = merged.length;
+        rendered = formatRows(merged.slice(offset, offset + limit), limit);
+      } else {
+        const buf = await execEs(es, argv);
+        const parsed = parseRows(decode(buf));
+        if (!parsed.ok) {
+          return { ok: false, count: 0, lines: parsed.raw, files: [], note: 'es输出不是JSON，原文截一段', reason: 'es-bad-json' };
+        }
+        rendered = formatRows(parsed.rows, limit);
+      }
+      const { count, lines, files } = rendered;
+      const done = count
+        ? {
+            ok: true,
+            count,
+            lines: (() => { const body = lines.join('\n'); return body.length > OUT_MAX ? body.slice(0, OUT_MAX) + '\n……（截断）' : body; })(),
+            files,
+            note: count >= limit ? `es=${es}｜已到上限 ${limit} 条，可能还有更多（收窄 query 或加更准的片段）` : `es=${es}`,
+            total: multiTotal ?? count,
+            truncated: multiTotal !== null ? (offset + count < multiTotal || multiSubCapped) : (count >= limit),
+            nextOffset: count >= limit ? offset + limit : offset + count,
+          }
+        : { ok: true, count: 0, lines: '', files: [], note: '没找到', total: 0, truncated: false, nextOffset: 0 };
+      if (done.ok) cacheSet(cacheKey, done);
+      return done;
+    } catch (err) {
+      const msg = String(err?.message || err);
+      const reason = RE_ES_IPC.test(msg) ? 'es-ipc' : 'es-error';
+      return { ok: false, count: 0, lines: '', files: [], note: msg, reason };
+    }
+  }
+
+  async function runBatch(safeArgs) {
+    const norm = normalizeQueries(safeArgs.queries);
+    if (!norm.ok) {
+      return { ok: false, count: 0, lines: '', files: [], batch: [], reason: norm.reason, note: norm.note };
+    }
+    const limit = clampLimit(safeArgs.max);
+    const isContentMode = String(safeArgs.mode || '').toLowerCase() === 'content';
+    const seenMap = new Map();
+    const allDeduped = [];
+    const displayedFiles = [];
+    const batch = [];
+    const groupLines = [];
+    let anySubTruncated = false;
+    let succeeded = 0;
+    let firstErr = null;
+
+    for (let i = 0; i < norm.queries.length; i += 1) {
+      const q = norm.queries[i];
+      const contentMatch = /^content:(.*)$/i.exec(q);
+      let subRes;
+      if (contentMatch) {
+        subRes = searchContent({ ...safeArgs, queries: undefined, query: undefined, content: contentMatch[1].trim(), offset: 0, max: limit });
+      } else if (isContentMode) {
+        subRes = searchContent({ ...safeArgs, queries: undefined, query: undefined, content: q, offset: 0, max: limit });
+      } else {
+        subRes = await runFilenameQuery({ ...safeArgs, queries: undefined, content: undefined, query: q, offset: 0, max: limit });
+      }
+
+      if (!subRes.ok) {
+        if (FATAL_BATCH_REASONS.has(subRes.reason)) {
+          return { ...subRes, files: [], batch };
+        }
+        if (!firstErr) firstErr = subRes;
+        batch.push({ query: q, count: 0, truncated: false, error: subRes.note || subRes.reason || 'failed' });
+        groupLines.push(`[${i + 1}/${norm.queries.length}] query=${JSON.stringify(q)} (失败: ${subRes.note || subRes.reason})`);
+        continue;
+      }
+
+      succeeded += 1;
+      const subTrunc = Boolean(subRes.truncated);
+      if (subTrunc) anySubTruncated = true;
+      batch.push({ query: q, count: subRes.count, truncated: subTrunc });
+
+      const subFiles = Array.isArray(subRes.files) ? subRes.files : [];
+      const groupAdded = [];
+      let dedupAddedCount = 0;
+      for (const f of subFiles) {
+        if (!f || !f.path) continue;
+        const key = dedupFileKey(f.path);
+        const existing = seenMap.get(key);
+        if (existing) {
+          if (existing.line === undefined && f.line !== undefined) {
+            existing.line = f.line;
+            if (f.preview !== undefined) existing.preview = f.preview;
+          }
+          continue;
+        }
+        const entry = { ...f };
+        seenMap.set(key, entry);
+        allDeduped.push(entry);
+        dedupAddedCount += 1;
+        if (displayedFiles.length < limit) {
+          displayedFiles.push(entry);
+          groupAdded.push(entry);
+        }
+      }
+
+      const dupSuffix = dedupAddedCount !== subFiles.length ? `，去重新增 ${dedupAddedCount} 条` : '';
+      groupLines.push(`[${i + 1}/${norm.queries.length}] query=${JSON.stringify(q)} (${subRes.count} 条${dupSuffix})`);
+      for (const item of groupAdded) {
+        groupLines.push(formatFileLine(item));
+      }
+    }
+
+    if (succeeded === 0 && firstErr) {
+      return {
+        ok: false,
+        count: 0,
+        lines: '',
+        files: [],
+        batch,
+        reason: firstErr.reason || 'batch-failed',
+        note: firstErr.note || '批量查询全部失败',
+      };
+    }
+
+    const rawBody = groupLines.join('\n');
+    const textTruncated = rawBody.length > OUT_MAX;
+    const lines = textTruncated ? rawBody.slice(0, OUT_MAX) + '\n……（截断）' : rawBody;
+    const truncated = anySubTruncated || allDeduped.length > displayedFiles.length || textTruncated;
+    const note = displayedFiles.length
+      ? `批量 ${norm.queries.length} 组查询，去重后 ${displayedFiles.length}/${allDeduped.length} 条${truncated ? '（已达上限或部分截断）' : ''}`
+      : `批量 ${norm.queries.length} 组查询，均未命中`;
+
+    return {
+      ok: true,
+      count: displayedFiles.length,
+      total: allDeduped.length,
+      lines,
+      files: displayedFiles,
+      batch,
+      truncated,
+      nextOffset: displayedFiles.length,
+      note,
+    };
+  }
 
   // 直传已编译JSON Schema给ctx.tools.register(避免模块级TLA导致bundle启用失败)
   const disposeTool = ctx.tools.register({
     name: 'dsh_find',
-    description: '本机文件检索(Everything索引,只读):按名字/正则找文件、按内容词检索、看某目录里有什么、按修改时间或大小排序;并列词建议用|合并查完,如query:"foo|bar"或content:"foo|bar",literal:false;多目录传paths:["dirA","dirB"](不拆分号);内容检索必须给path或paths,走受限本地扫描(maxFiles/maxBytesPerFile可调),不会全盘扫;结果可翻页(offset/nextOffset);连不上Everything会明确报ok=false,别把报错当「没找到」;不删、不改、不打开文件',
+    description: '本机文件检索(Everything索引,只读):按名字/正则找文件、按内容词检索、看某目录里有什么、按修改时间或大小排序;并列词建议用|合并查完,如query:"foo|bar"或content:"foo|bar",literal:false;支持queries:["q1","q2"]批量检索(最多10条,按路径去重并附batch统计);多目录传paths:["dirA","dirB"](不拆分号);内容检索必须给path或paths,走受限本地扫描(maxFiles/maxBytesPerFile可调),不会全盘扫;结果统一返回结构化files:[{path,size?,mtime?,line?,preview?}]可直接喂ops_read_files;结果可翻页(offset/nextOffset);连不上Everything会明确报ok=false,别把报错当「没找到」;不删、不改、不打开文件',
     parameters: {
       type: 'object',
       additionalProperties: false,
       required: [],
       properties: {
         query: { type: 'string', description: '搜索词，支持Everything语法：ext:py、空格=与、|=或（如foo|bar）、!=非、path:、size:>10mb' },
+        queries: { type: 'array', items: { type: 'string' }, description: `批量搜索词数组（最多 ${BATCH_QUERIES_MAX} 条；默认文件名检索，配合 mode:"content" 或 "content:词" 走批量内容检索，按路径去重并附 batch[] 统计）` },
         path: { type: 'string', description: '限定单个目录，例如E:/Dev；留空＝全盘' },
         paths: { type: 'array', items: { type: 'string' }, description: '限定多个目录数组，如["E:/Dev/a","E:/Dev/b"]（不拆分号）' },
         max: { type: 'number', description: '返回条数，默认 20，上限 128' },
-        mode: { type: 'string', description: 'name=按名字（默认）／path=匹配全路径／regex=正则' },
+        mode: { type: 'string', description: 'name=按名字（默认）／path=匹配全路径／regex=正则／content=按内容（配合 queries 批量内容检索）' },
         dirs: { type: 'string', description: 'no=只要文件（默认）／only=只要文件夹／both=都要' },
         sort: { type: 'string', description: 'path=按路径（默认）／date=按修改时间／size=按大小' },
         desc: { type: 'boolean', description: 'sort 为 date 或 size 时是否倒序（默认正序）' },
@@ -346,7 +589,35 @@ export function apply(ctx, config = {}) {
           total: { type: 'number' },
           truncated: { type: 'boolean' },
           nextOffset: { type: 'number' },
-          files: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          files: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: true,
+              required: ['path'],
+              properties: {
+                path: { type: 'string' },
+                size: { type: 'number' },
+                mtime: { type: 'string' },
+                line: { type: 'number' },
+                preview: { type: 'string' },
+              },
+            },
+          },
+          batch: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['query', 'count'],
+              properties: {
+                query: { type: 'string' },
+                count: { type: 'number' },
+                truncated: { type: 'boolean' },
+                error: { type: 'string' },
+              },
+            },
+          },
         },
       },
       render: (_args, value) => [{
@@ -358,87 +629,25 @@ export function apply(ctx, config = {}) {
     },
     async execute(args) {
       const safeArgs = (args && typeof args === 'object') ? args : {};
+      if (safeArgs.queries !== undefined) {
+        return runBatch(safeArgs);
+      }
       let contentQuery = String(safeArgs.content || '').trim();
+      const rawQ = String(safeArgs.query || '').trim();
+      const contentPrefix = /^content:(.*)$/i.exec(rawQ);
+      const isContentMode = String(safeArgs.mode || '').toLowerCase() === 'content';
       if (!contentQuery) {
-        const m = /^content:(.*)$/i.exec(String(safeArgs.query || '').trim());
-        if (m) contentQuery = m[1].trim();
+        if (contentPrefix) contentQuery = contentPrefix[1].trim();
+        else if (isContentMode && rawQ) contentQuery = rawQ;
+      }
+      if (contentPrefix || isContentMode) {
+        if (!contentQuery) {
+          return { ok: false, count: 0, lines: '', files: [], reason: 'invalid-args', note: '内容检索缺少关键词(content/query 不能为空)' };
+        }
+        return searchContent({ ...safeArgs, content: contentQuery });
       }
       if (contentQuery) return searchContent({ ...safeArgs, content: contentQuery });
-      let built;
-      try {
-        built = buildArgs(safeArgs);
-      } catch (e) {
-        return { ok: false, count: 0, lines: '', note: String(e?.message ?? e), reason: 'invalid-args' };
-      }
-      const { argv, limit, offset, query, paths } = built;
-      if (!query) {
-        return { ok: false, count: 0, lines: '', note: '搜索词为空（名字检索给query，内容检索给content+path/paths）' };
-      }
-      if (!es) {
-        return { ok: false, count: 0, lines: '', note: '没找到es.exe（Everything命令行版）；用config.esPath或DSH_EVERYTHING_ES指定', reason: 'es-missing' };
-      }
-      const cacheKey = argv.join('\u0001') + '\u0002' + (paths || []).join('\u0003') + '\u0002' + offset + '\u0002' + String(Boolean(safeArgs.desc));
-      const cached = cacheGet(cacheKey);
-      if (cached) return cached;
-      try {
-        let rendered;
-        let multiTotal = null;
-        let multiSubCapped = false;
-        if (Array.isArray(paths) && paths.length > 1) {
-          const merged = [];
-          const seenFile = new Set();
-          const subCap = Math.min(NUM_MAX, offset + limit);
-          for (const dir of paths) {
-            const sub = buildArgs({ ...safeArgs, path: dir, paths: undefined, offset: 0, max: subCap });
-            const buf = await runEsWithRevive(es, sub.argv);
-            const parsed = parseRows(decode(buf));
-            if (!parsed.ok) {
-              return { ok: false, count: 0, lines: parsed.raw, note: 'es输出不是JSON，原文截一段', reason: 'es-bad-json' };
-            }
-            if (parsed.rows.length >= subCap) multiSubCapped = true;
-            for (const row of parsed.rows) {
-              const fn = String(row?.filename || '');
-              if (fn && seenFile.has(fn)) continue;
-              if (fn) seenFile.add(fn);
-              merged.push(row);
-            }
-          }
-          const sortMode = String(safeArgs.sort || 'path').toLowerCase();
-          const dirSign = safeArgs.desc ? -1 : 1;
-          merged.sort((a, b) => {
-            if (sortMode === 'size') return cmpNum(a?.size, b?.size) * dirSign;
-            if (sortMode === 'date') return cmpNum(a?.date_modified, b?.date_modified) * dirSign;
-            return String(a?.filename || '').localeCompare(String(b?.filename || '')) * dirSign;
-          });
-          multiTotal = merged.length;
-          rendered = formatRows(merged.slice(offset, offset + limit), limit);
-        } else {
-          const buf = await runEsWithRevive(es, argv);
-          const parsed = parseRows(decode(buf));
-          if (!parsed.ok) {
-            return { ok: false, count: 0, lines: parsed.raw, note: 'es输出不是JSON，原文截一段', reason: 'es-bad-json' };
-          }
-          rendered = formatRows(parsed.rows, limit);
-        }
-        const { count, lines } = rendered;
-        const done = count
-          ? {
-              ok: true,
-              count,
-              lines: (() => { const body = lines.join('\n'); return body.length > OUT_MAX ? body.slice(0, OUT_MAX) + '\n……（截断）' : body; })(),
-              note: count >= limit ? `es=${es}｜已到上限 ${limit} 条，可能还有更多（收窄 query 或加更准的片段）` : `es=${es}`,
-              total: multiTotal ?? count,
-              truncated: multiTotal !== null ? (offset + count < multiTotal || multiSubCapped) : (count >= limit),
-              nextOffset: count >= limit ? offset + limit : offset + count,
-            }
-          : { ok: true, count: 0, lines: '', note: '没找到', total: 0, truncated: false, nextOffset: 0 };
-        if (done.ok) cacheSet(cacheKey, done);
-        return done;
-      } catch (err) {
-        const msg = String(err?.message || err);
-        const reason = RE_ES_IPC.test(msg) ? 'es-ipc' : 'es-error';
-        return { ok: false, count: 0, lines: '', note: msg, reason };
-      }
+      return runFilenameQuery(safeArgs);
     },
     presentCall: (args) => ({ card: 'generic', title: 'dsh_find 检索', kind: 'other', rawInput: args }),
   });

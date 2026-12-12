@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import importlib.util
 import math
 import os
 import re
@@ -30,6 +31,28 @@ from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
 from astrbot.core.utils.datetime_utils import generate_timestamp_id
 
 ADAPTER_TYPE = "deepseek_tts_api"
+
+
+def _get_abnet():
+    """获取同进程共享 abnet 模块（优先 sys.modules，其次同级 astr-core/abnet.py，缺失返回 None）。"""
+    mod = sys.modules.get("abnet_shared")
+    if mod is not None and hasattr(mod, "get_http_session"):
+        return mod
+    for name, m in list(sys.modules.items()):
+        if m is not None and (name == "abnet" or name.endswith(".abnet")) and hasattr(m, "get_http_session"):
+            return m
+    cand = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "astr-core", "abnet.py")
+    if os.path.isfile(cand):
+        try:
+            spec = importlib.util.spec_from_file_location("abnet_shared", cand)
+            if spec and spec.loader:
+                m = importlib.util.module_from_spec(spec)
+                sys.modules["abnet_shared"] = m
+                spec.loader.exec_module(m)
+                return m
+        except Exception:  # noqa: BLE001
+            return None
+    return None
 MAX_TEXT_CHARS = 2000      # chars:单次合成文本硬上限，超了截断
 DEFAULT_API_BASE = "https://api.deepseek.com"
 DEFAULT_VOICE = "stella"
@@ -237,11 +260,26 @@ class ProviderDeepSeekTTS(TTSProvider):
         }
         timeout = aiohttp.ClientTimeout(total=self.timeout)
         audio = b""
-        # 2026-12-07(Gemini 4 Neon): ClientSession 提至重试循环外层复用；HTTP 429 优先尊重 Retry-After（上限 2s）
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        # 2026-12-12: 复用 abnet.get_http_session() 进程级连接池（独立运行无 abnet 时回落局部 ClientSession）
+        _abnet = _get_abnet()
+        _shared_sess = None
+        if _abnet is not None:
+            with contextlib.suppress(Exception):
+                _shared_sess = _abnet.get_http_session()
+        async with contextlib.AsyncExitStack() as _stack:
+            session = (
+                _shared_sess
+                if _shared_sess is not None
+                else await _stack.enter_async_context(aiohttp.ClientSession(timeout=timeout))
+            )
             for _attempt in range(2):
                 try:
-                    async with session.post(self.api_base + "/v1/tools/tts", headers=headers, json=body) as resp:
+                    async with session.post(
+                        self.api_base + "/v1/tools/tts",
+                        headers=headers,
+                        json=body,
+                        timeout=timeout,
+                    ) as resp:
                         if resp.status != 200:
                             raw = await _read_bounded(resp.content, MAX_ERROR_BYTES)
                             detail = bytes(raw[:MAX_ERROR_BYTES]).decode("utf-8", "replace")
@@ -335,3 +373,7 @@ class AstrTTS(star.Star):
     async def terminate(self) -> None:
         if _is_our_adapter(provider_cls_map.get(ADAPTER_TYPE)):
             provider_cls_map.pop(ADAPTER_TYPE, None)
+        _abnet = _get_abnet()
+        if _abnet is not None:
+            with contextlib.suppress(Exception):
+                await _abnet.close_http_session()

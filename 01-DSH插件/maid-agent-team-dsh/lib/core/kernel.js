@@ -1,9 +1,10 @@
 /**
- * 做什么:本包内核载体——技能注册、六段纪律、技能路由(2026-10-28由lane-rules-dsh/skill-router-dsh并入core-skills-dsh,2026-11-23随三包并入本包)
+ * 做什么:本包内核载体——技能注册、六段纪律、技能路由与统一 skill 工具(2026-10-28由lane-rules-dsh/skill-router-dsh并入core-skills-dsh,2026-11-23随三包并入本包)
  * 入口:cordis插件lib/index.js；导出name/inject/apply/registerSkillsFrom/applyRulesOnly/applyRouter/enumerateSkills/buildPointer/findSkill/registerSkillTools/SKILL_ROOTS/RULE_GUARD_NAMES
  * 判据:node --check；apply注册数＝有效技能目录数；路由表点到的技能件数＝skills目录枚举数；check-section-owners与check-surface通过
  * 变更:2026-11-23三包并入maid-agent-team-dsh；2026-11-28 findSkill加白名单与references读取；2026-12-01/08 精简路由并清零注入串全角句号
  * 2026-12-12 抽 bindFoldDispose 合并两处重复折叠卸载包装，合并 applyRouter 重复注入日志
+ * 2026-12-12(Neon小姐): 合并 skill/skill_load 为统一入口 skill({name?, load?, maxLines?})，无 name 列清单，有 name 默认加载正文并支持 maxLines 截断
  * ⚠ 踩过:10-28 CJS→ESM合并时漏inject声明 ⇒ 整件activate失败；脱离接收者调用ctx.logger.info会丢this抛TypeError
  */
 import { readFileSync, readdirSync, existsSync } from "node:fs";
@@ -223,7 +224,7 @@ export async function applyRouter(ctx, config = {}) {
     hint: {
       name: "skill-router:hint",
       order,
-      text: "【技能路由】动手前先按需 " + BQ + "skill" + BQ + " / " + BQ + "skill_load" + BQ + " 取对应技能件（路由表见 " + SELF + " 的 buildPointer）",
+      text: "【技能路由】动手前先按需 " + BQ + "skill" + BQ + " 取对应技能件（路由表见 " + SELF + " 的 buildPointer）",
     },
   });
   bindFoldDispose(ctx, folded, "skill-router-dsh", "路由表", logger);
@@ -263,20 +264,23 @@ export function findSkill(name, roots = SKILL_ROOTS) {
   return null;
 }
 
-/** 把 skill / skill_load 注册进工具面 */
+/** 把统一入口 skill 注册进工具面 */
 export async function registerSkillTools(ctx, logger = console) {
   const tools = typeof ctx?.get === "function" ? ctx.get("tools") : null;
   if (typeof tools?.register !== "function") {
-    logger.info?.("[core-skills] 工具面不可用（ctx.get(tools).register 缺失）⇒ skill／skill_load 未注册");
+    logger.info?.("[core-skills] 工具面不可用（ctx.get(tools).register 缺失）⇒ skill 未注册");
     return 0;
   }
-  let n = 0;
   const renderText = (_args, value) => [{ type: "text", text: String(value?.text ?? "") + (value?.summary ? "\n" + String(value.summary) : "") }];
 
   tools.register(defineTool({
     name: "skill",
-    description: "列出全部技能（按插件分组）；给 name 则返回该技能的 SKILL.md 绝对路径与首行说明",
-    parameters: { name: { type: "string", description: "技能名，例如 code-quality；留空＝列全部" } },
+    description: "技能清单与正文读取统一入口：留空 name 列全部技能；给 name 默认加载 SKILL.md 或 references 正文（默认最多 400 行，可用 maxLines 截断）；传 load=false 时仅返绝对路径与摘要",
+    parameters: {
+      name: { type: "string", description: "技能名，例如 dev-workflow 或 dev-workflow/references/01；留空＝列全部" },
+      load: { type: "boolean", description: "给 name 时是否读取正文，默认 true；传 false 仅返路径与摘要" },
+      maxLines: { type: "number", description: "加载正文时最多返回多少行，默认 400" },
+    },
     output: {
       schema: {
         type: "object",
@@ -285,10 +289,12 @@ export async function registerSkillTools(ctx, logger = console) {
           ok: { type: "boolean", required: true },
           found: { type: "boolean", required: true },
           text: { type: "string", required: true },
-          total: { type: "number", required: true },
+          total: { type: "number" },
           file: { type: "string" },
           provider: { type: "string" },
           summary: { type: "string" },
+          lines: { type: "number" },
+          truncated: { type: "boolean" },
         },
       },
       render: renderText,
@@ -302,50 +308,23 @@ export async function registerSkillTools(ctx, logger = console) {
         return { ok: true, found: true, text, total };
       }
       const hit = findSkill(want);
-      if (!hit) return { ok: true, found: false, text: "找不到技能：" + want + "（扫 " + SKILL_ROOTS.length + " 个技能根）", total: 0 };
-      let summary = "";
-      try { summary = parseSkillFile(readFileSync(hit.file, "utf8"), want).description || ""; } catch { summary = ""; }
-      return { ok: true, found: true, text: hit.file, total: 1, file: hit.file, provider: hit.provider, summary };
-    },
-  }));
-  n += 1;
-
-  tools.register(defineTool({
-    name: "skill_load",
-    description: "读某技能的 SKILL.md 正文（默认最多 400 行，防大件吃满上下文）",
-    parameters: {
-      name: { type: "string", description: "技能名，例如 dev-workflow", required: true },
-      maxLines: { type: "number", description: "最多返回多少行，默认 400" },
-    },
-    output: {
-      schema: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          ok: { type: "boolean", required: true },
-          found: { type: "boolean", required: true },
-          text: { type: "string", required: true },
-          file: { type: "string" },
-          lines: { type: "number", required: true },
-          truncated: { type: "boolean", required: true },
-        },
-      },
-      render: renderText,
-    },
-    async execute(args = {}) {
-      const want = String(args.name ?? "").trim();
-      const hit = findSkill(want);
-      if (!hit) return { ok: true, found: false, text: "找不到技能：" + want, lines: 0, truncated: false };
-      const cap = Number.isFinite(Number(args.maxLines)) && Number(args.maxLines) > 0 ? Number(args.maxLines) : 400;
+      if (!hit) {
+        return { ok: true, found: false, text: "找不到技能：" + want + "（扫 " + SKILL_ROOTS.length + " 个技能根）", total: 0, lines: 0, truncated: false };
+      }
+      if (args.load === false) {
+        let summary = "";
+        try { summary = parseSkillFile(readFileSync(hit.file, "utf8"), want).description || ""; } catch { summary = ""; }
+        return { ok: true, found: true, text: hit.file, total: 1, file: hit.file, provider: hit.provider, summary };
+      }
+      const cap = Number.isFinite(Number(args.maxLines)) && Number(args.maxLines) > 0 ? Math.trunc(Number(args.maxLines)) : 400;
       const lines = readFileSync(hit.file, "utf8").split("\n");
       const body = lines.slice(0, cap).join("\n");
-      return { ok: true, found: true, text: body, file: hit.file, lines: Math.min(cap, lines.length), truncated: lines.length > cap };
+      return { ok: true, found: true, text: body, total: 1, file: hit.file, provider: hit.provider, lines: Math.min(cap, lines.length), truncated: lines.length > cap };
     },
   }));
-  n += 1;
 
-  logger.info?.("[core-skills] 工具面已注册：skill／skill_load（" + n + " 件）");
-  return n;
+  logger.info?.("[core-skills] 工具面已注册：skill（1 件）");
+  return 1;
 }
 
 export async function apply(ctx, config = {}) {

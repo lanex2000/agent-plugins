@@ -30,7 +30,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { makeJsonlWriter } from '../../../../_shared/core/obs-writer.mjs'
+import { makeJsonlWriter, resolveRootCallId, runWithRootCallId, sanitizeFixHint } from '../../../../_shared/core/obs-writer.mjs'
 
 /** 包名(自识别用):旧件与自身那条plugin-load都不用重复记。 */
 const SELF_NAME = 'dsh-obs'
@@ -217,7 +217,42 @@ export function mountObsLog(ctx, config = {}) {
     }
   }
 
-  // ── 工具面(只记argKeys，不记值)──────────────────────────────────────────
+  // ── 工具面(只记argKeys，不记值；串联 rootCallId、shortCircuit 与 fixHint) ──
+  const detectShortCircuit = (res) => {
+    try {
+      if (!res || typeof res !== 'object') return false
+      if (res.cached === true && res.unchanged === true) return true
+      if (res.value && typeof res.value === 'object' && res.value.cached === true && res.value.unchanged === true) return true
+      if (Array.isArray(res.content)) {
+        return res.content.some((b) => b && b.type === 'text' && typeof b.text === 'string' && b.text.includes('[read-cache 重复读短路]'))
+      }
+      return false
+    } catch { return false }
+  }
+  const extractFixHintTag = (res, err) => {
+    try {
+      if (err && typeof err === 'object' && err.fixHint) return sanitizeFixHint(err.fixHint)
+      if (err && typeof err?.message === 'string') {
+        const m = /\[fixHint\]\s*([^\r\n]+)/.exec(err.message)
+        if (m && m[1]) return sanitizeFixHint(m[1])
+      }
+      if (!res || typeof res !== 'object') return null
+      if (typeof res.fixHint === 'string') return sanitizeFixHint(res.fixHint)
+      if (res.value && typeof res.value === 'object' && res.value.cached === true && typeof res.value.hint === 'string') {
+        return sanitizeFixHint(res.value.hint)
+      }
+      if (Array.isArray(res.content)) {
+        for (const b of res.content) {
+          if (b && b.type === 'text' && typeof b.text === 'string') {
+            const m = /\[fixHint\]\s*([^\r\n]+)/.exec(b.text)
+            if (m && m[1]) return sanitizeFixHint(m[1])
+          }
+        }
+      }
+      return null
+    } catch { return null }
+  }
+
   if (typeof ctx.on === 'function') {
     try {
       const offTools = ctx.on('tools/execute', async (exec, next) => {
@@ -225,21 +260,75 @@ export function mountObsLog(ctx, config = {}) {
         const tool = exec?.name ?? exec?.tool?.name ?? 'unknown'
         const t0 = Date.now()
         const isSkillTool = /^skill/i.test(String(tool))
-        write({ ev: 'tool-call', tool, skillTool: isSkillTool, argKeys: Object.keys(exec?.arguments ?? {}).slice(0, 8) })
+        const rootCallId = resolveRootCallId(exec)
+        const isInner = exec?.parent !== undefined && exec?.parent !== null
+        write({
+          ev: 'tool-call',
+          tool,
+          skillTool: isSkillTool,
+          argKeys: Object.keys(exec?.arguments ?? {}).slice(0, 8),
+          ...(rootCallId ? { rootCallId } : {}),
+          ...(isInner ? { inner: true } : {}),
+        })
         try {
-          const res = await next()
+          const res = await runWithRootCallId(rootCallId, () => next())
+          const shortCircuit = detectShortCircuit(res)
+          const fixHint = extractFixHintTag(res, null)
           // 可吞:此处catch内已write一条tool-done(含ok=false语义)，本身即留痕
-          write({ ev: 'tool-done', tool, skillTool: isSkillTool, ms: Date.now() - t0, ok: true })
+          write({
+            ev: 'tool-done',
+            tool,
+            skillTool: isSkillTool,
+            ms: Date.now() - t0,
+            ok: true,
+            ...(rootCallId ? { rootCallId } : {}),
+            ...(shortCircuit ? { shortCircuit: true } : {}),
+            ...(fixHint ? { fixHint } : {}),
+          })
           return res
         // 可吞:观测层旁路(快照/服务获取)失败不阻断主流程，由内层写事件兜底
         } catch (e) {
-          write({ ev: 'tool-done', tool, skillTool: isSkillTool, ms: Date.now() - t0, ok: false, error: String(e?.message ?? e) })
+          const fixHint = extractFixHintTag(null, e)
+          write({
+            ev: 'tool-done',
+            tool,
+            skillTool: isSkillTool,
+            ms: Date.now() - t0,
+            ok: false,
+            error: String(e?.message ?? e),
+            ...(rootCallId ? { rootCallId } : {}),
+            ...(fixHint ? { fixHint } : {}),
+          })
           throw e
         }
       })
       if (typeof offTools === 'function') cleanups.push(offTools)
     } catch (e) {
       write({ ev: 'hook-failed', where: 'tools/execute', error: String(e?.message ?? e) })
+    }
+    try {
+      const offPost = ctx.on('tools/post-execute', async (exec, result, next) => {
+        const out = typeof next === 'function' ? await next() : { kind: 'accept' }
+        try {
+          const shortCircuit = detectShortCircuit(out)
+          const fixHint = extractFixHintTag(out, null)
+          if (shortCircuit || fixHint) {
+            const tool = exec?.name ?? exec?.tool?.name ?? 'unknown'
+            const rootCallId = resolveRootCallId(exec)
+            write({
+              ev: 'tool-post',
+              tool,
+              ...(rootCallId ? { rootCallId } : {}),
+              ...(shortCircuit ? { shortCircuit: true } : {}),
+              ...(fixHint ? { fixHint } : {}),
+            })
+          }
+        } catch { /* 可吞:观测层post-execute提取失败不阻断返回 */ }
+        return out
+      })
+      if (typeof offPost === 'function') cleanups.push(offPost)
+    } catch (e) {
+      write({ ev: 'hook-failed', where: 'tools/post-execute', error: String(e?.message ?? e) })
     }
   }
 }

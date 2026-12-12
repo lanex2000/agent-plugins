@@ -199,6 +199,11 @@ function checkTrackB(st, exec, name, turnId, now) {
       isBlock
         ? '[重复闸]作业' + jid + '已达第' + attempt + '次空轮询且仍在运行;请停止轮询,改为等待执行结束后回报结果;确需强查请加REPEAT_OK=1'
         : '[重复闸]作业' + jid + '第' + attempt + '次空轮询(无新增输出且仍在运行);建议先等执行结束后再回报结果,第3次将拦截',
+      {
+        fixHint: isBlock
+          ? '停止轮询作业 ' + jid + ',等后台结束后再回报结果,确需强查传 repeat_ok:true'
+          : '暂缓轮询作业 ' + jid + ',等待产生新输出或结束后再查',
+      },
     );
   }
 
@@ -242,7 +247,10 @@ function checkTrackB(st, exec, name, turnId, now) {
         const msg = prev.count === 2
           ? '[重复闸]同目录第2次拆查;下次建议一次带上全部并列词:' + suggestion
           : '[重复闸]同目录连续拆查dsh_find(第' + prev.count + '次);建议列齐同义词并用|合并为一次调用:' + suggestion;
-        return trackBHit('warn', 'find-fragment', name, prev.count, 'WARN find-fragment x' + prev.count + ' ' + suggestion, msg, { suggestion });
+        return trackBHit('warn', 'find-fragment', name, prev.count, 'WARN find-fragment x' + prev.count + ' ' + suggestion, msg, {
+          suggestion,
+          fixHint: '合并为单次 dsh_find(' + suggestion + ') 检索',
+        });
       }
     }
     prev.lastTs = now;
@@ -281,7 +289,7 @@ function checkTrackB(st, exec, name, turnId, now) {
         'block', 'cmd-fragment', name, prev.count,
         'BLOCK cmd-fragment x' + prev.count,
         '[重复闸]跨轮第' + prev.count + '次单发短只读命令;请合并为一条:' + merged + ';确需单发加REPEAT_OK=1',
-        { suggestion: merged },
+        { suggestion: merged, fixHint: '合并为单条只读命令执行: ' + merged },
       );
     }
     return null;
@@ -321,7 +329,9 @@ function checkTrackB(st, exec, name, turnId, now) {
       const msg = narrow
         ? '[重复闸]跨轮第' + count + '次对同一文件做<=20行极窄切片读取(' + target + ');建议加大单次读取行数减少往返'
         : '[重复闸]跨轮第' + count + '次小步分段读同一文件(' + target + ');建议扩大单次读取窗口减少往返';
-      return trackBHit('warn', kind, name, count, 'WARN ' + kind + ' ' + target + ' x' + count, msg);
+      return trackBHit('warn', kind, name, count, 'WARN ' + kind + ' ' + target + ' x' + count, msg, {
+        fixHint: '增大单次读取窗口(如 limit:200)减少对 ' + target + ' 的分段往返',
+      });
     }
     return null;
   }
@@ -353,6 +363,7 @@ function checkTrackB(st, exec, name, turnId, now) {
         'warn', 'edit-fragment', name, prev.count,
         'WARN edit-fragment ' + target + ' x' + prev.count,
         '[重复闸]跨轮连续第' + prev.count + '次改同一文件(' + target + ')且未穿插校验;' + advice,
+        { fixHint: '合并 ' + target + ' 剩余修改或先运行语法/单测校验再继续改' },
       );
     }
     return null;
@@ -479,6 +490,7 @@ export function check(exec) {
       action: hit.action || 'block',
       detail: hit.detail || ('BLOCK ' + hit.kind + ' ' + hit.name + ' x' + hit.count),
       message: hit.message,
+      ...(hit.fixHint ? { fixHint: hit.fixHint } : {}),
     };
   }
   return {
@@ -486,6 +498,7 @@ export function check(exec) {
     action: 'block',
     detail: 'BLOCK repeat ' + hit.name + ' x' + hit.count,
     message: '[重复闸]同一调用已连续第' + hit.count + '次:' + hit.name + ';先读上次结果再决定,确实要重发请加REPEAT_OK=1或传repeat_ok=true',
+    fixHint: '先核对上次 ' + hit.name + ' 结果并调整参数,确需重发传 repeat_ok:true',
   };
 }
 

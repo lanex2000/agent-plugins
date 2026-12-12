@@ -453,5 +453,49 @@ expect('SG 管道尾带-r递归仍拦', Boolean(sg.check(nx({ name: 'ops_bash', 
   expect('SG ops_load_sdk加载非搜索工具放行', Boolean(h3), false);
 }
 
+// 2026-12-12: DSH大优化3 护栏自愈 fixHint + 统一遥测 obs-writer/obs-log 回归
+{
+  const tgMod = await import('../lib/components/team-gate.js');
+  const rpMod = await import('../lib/components/resident-process-guard.js');
+  const obsW = await import('../../_shared/core/obs-writer.mjs');
+  const isCleanHint = (h) => typeof h === 'string' && h.length > 0 && !/[\r\n。]/.test(h);
+
+  const tgBlock = tgMod.check(nx({ name: 'maid_mode', sessionId: 'fh_tg_1', arguments: { mode: 'team' } }));
+  expect('FIXHINT team-gate拦截附带单行无句号fixHint', isCleanHint(tgBlock?.fixHint), true);
+  const tgWarn = tgMod.check(nx({ name: 'maid_mode', sessionId: 'fh_tg_1', arguments: { mode: 'duo', confirm: true } }));
+  expect('FIXHINT team-gate告警附带单行无句号fixHint', isCleanHint(tgWarn?.fixHint), true);
+
+  const rpHit = rpMod.check(nx({ name: 'pwsh', sessionId: 'fh_rp_1', arguments: { command: 'Start-Process notepad.exe' } }));
+  expect('FIXHINT resident-process拦截附带单行无句号fixHint', isCleanHint(rpHit?.fixHint), true);
+
+  rep.reset('fh_rep_1');
+  for (let i = 0; i < 4; i += 1) rep.check(nx({ name: 'bash', sessionId: 'fh_rep_1', arguments: { command: 'echo hi' } }));
+  const repHitA = rep.check(nx({ name: 'bash', sessionId: 'fh_rep_1', arguments: { command: 'echo hi' } }));
+  expect('FIXHINT repeat-guard A轨拦截附带单行无句号fixHint', isCleanHint(repHitA?.fixHint), true);
+
+  rep.reset('fh_rep_b');
+  rep.check(nx({ name: 'dsh_find', sessionId: 'fh_rep_b', arguments: { path: 'src', query: 'alpha' } }));
+  const repHitB = rep.check(nx({ name: 'dsh_find', sessionId: 'fh_rep_b', arguments: { path: 'src', query: 'beta' } }));
+  expect('FIXHINT repeat-guard B轨告警附带单行无句号fixHint', isCleanHint(repHitB?.fixHint), true);
+
+  // guards/index.js 拦截抛错附带 err.fixHint 与 [fixHint] 行
+  let execH = null;
+  applyGuards({ on: (ev, fn) => { if (ev === 'tools/execute') execH = fn; return () => {}; } }, { textGuard: { enabled: false }, outputGuard: { enabled: false }, readCache: { enabled: false } });
+  let caughtErr = null;
+  try {
+    await execH({ name: 'pwsh', callId: 'c-fh-1', sessionId: 'fh_idx_1', arguments: { command: 'Start-Process calc.exe' } }, async () => 'ok');
+  } catch (e) { caughtErr = e; }
+  expect('FIXHINT guards/index抛错含fixHint属性与文案行', isCleanHint(caughtErr?.fixHint) && String(caughtErr?.message || '').includes('[fixHint] '), true);
+
+  // obs-writer 统一遥测字段规范化(截断超长fixHint且去句号/换行)
+  const normObs = obsW.normalizeObsFields({
+    ev: 'tool-done',
+    rootCallId: '  root-42 ',
+    shortCircuit: 1,
+    fixHint: '第一行。\n第二行' + 'x'.repeat(200),
+  });
+  expect('OBS normalizeObsFields规整rootCallId/shortCircuit/fixHint', normObs.rootCallId === 'root-42' && normObs.shortCircuit === true && normObs.fixHint.length <= 120 && !/[\r\n。]/.test(normObs.fixHint), true);
+}
+
 console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);
 process.exit(bad === 0 ? 0 : 1);

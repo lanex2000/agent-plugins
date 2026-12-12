@@ -4,7 +4,7 @@ description: Use when about to run tools one call at a time — batch searches, 
 ---
 # 工具调用手艺（PTC 批处理）
 
-> 2026-12-12: 判据对齐 `ptc-monitor.js`，补 `ops_batch`/`apply_patch` 写失效说明防重复读误报
+> 2026-12-12(Neon小姐): 同步工具面精简口径——跨会话互通收口为 `maid_session`（`send` 支持 `waitMs` 0~8000ms 短等回执），技能收口为 `skill`
 
 ## 何时用
 每次要动工具前先扫一眼：这一步里的搜、读、改、验，能不能塞进同一个 `run_code`
@@ -18,6 +18,8 @@ description: Use when about to run tools one call at a time — batch searches, 
 | `ops_inspect_local_file` | `data.items[j].text` |
 | `ops_bash` | `stdout.text` / `exitCode` / `kind` |
 | `ops_stat` | `data.bytes` / `data.revision` |
+| `maid_session` | `{ ok, detail }`；`action='send'` 可带 `waitMs`（0~8000ms）直接带回即时回执 |
+| `skill` | `{ ok, found, text, total?, file?, lines?, truncated? }`；无 `name` 列清单，有 `name` 默认读正文 |
 
 ## 范式 A 搜 → 筛 → 读，一轮闭环
 
@@ -55,7 +57,7 @@ console.log(rows.join("\n"))
 ```
 
 ## 什么时候允许单步
-交互阻塞（`maid_ask` / `ask_user_question` / `exit_plan_mode` / `session_send` / `session_read`）与纯计算（0 个子调用）不算碎步；其余「搜一壳、读一壳、验一壳」都该合进同一个脚本
+交互阻塞（`maid_ask` / `ask_user_question` / `exit_plan_mode` / `maid_session`）与纯计算（0 个子调用）不算碎步；其余「搜一壳、读一壳、验一壳」都该合进同一个脚本
 
 ## 三条硬纪律
 

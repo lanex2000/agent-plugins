@@ -12,6 +12,7 @@ from astrbot.api import star
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.event.filter import EventMessageType
 
+from . import abnet
 from .abshared import (
     register_intimate_abandon_consumer,
     register_intimate_phase_checker,
@@ -61,6 +62,7 @@ class AstrCorePlugin(Hygiene, Inject, OutputGuard, ToolGuard, MsgMerge, ChatArch
         await MsgMerge.close(self)
         await Hygiene.close(self)
         await ChatArchive.close(self)
+        await abnet.close_http_session()
 
     @filter.event_message_type(EventMessageType.ALL, priority=10)
     async def on_msg(self, event: AstrMessageEvent):

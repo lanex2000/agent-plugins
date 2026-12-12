@@ -4,17 +4,17 @@ description: 任务级裁决(对应GitHub PR Review)——审什么、怎么写�
 ---
 # 任务级裁决
 
-> 2026-12-12:移除`pre-commit-cross-task.mjs`硬卡，判据对齐仓根`.github/workflows/checks.yml`双侧命令与`01-DSH插件/`根前缀
+> 2026-12-12(Neon小姐): 同步改动卡入口为 `maid_review(action=scope)`，裁决为 `maid_review(action=verdict)`
 
 ## 何时用
 改动完工、置complete之前；跨任务提交前
 
 ## 输入
 - task_id、commit短号、声明的写作用域
-- 改动卡(`maid_change_scope`)与校验读数(T0/直通车为改动文件局部检查；完整流程为仓根`.github/workflows/checks.yml`双侧校验读数)
+- 改动卡(`maid_review(action=scope)`)与校验读数(T0/直通车为改动文件局部检查；完整流程为仓根`.github/workflows/checks.yml`双侧校验读数)
 
 ## 步骤
-1. 跑`maid_change_scope`看改动卡：件数、命中作用域、越界清单
+1. 跑`maid_review(action=scope)`看改动卡：件数、命中作用域、越界清单
 2. 按档复跑验真：T0/直通车仅跑改动文件局部检查(严禁触发整仓 `CI 检查`)；完整流程复跑对应侧固定集并贴原文读数
 3. 审六条：判据复跑｜越界为空｜diff逐条删除行去向已核(防修A抹B)｜被改函数或正则附套件或三样本手测读数｜同表阈值与调用方签名全扫｜正本回灌后工作树已clean
 4. 出裁决：`maid_review(verdict=approved|changes_requested, notes)`；退回每条带`文件:行号`

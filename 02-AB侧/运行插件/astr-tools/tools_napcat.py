@@ -1,14 +1,16 @@
-# tools_napcat.py —— NapCat/OneBot 业务通道:拉历史、撤回、透传动作与 S4/S8/S10/S11/S12 闸
-# 做什么:NapCat 通道的业务面——撤回、透传动作、S12 截断 future_task，判据与调用分开
-# 入口:gate_future_task recall_messages onebot_action _read_guard _refresh_one
-# 判据:python3 -m compileall -q astr-tools 通过；发送闸与撤回复检全量生效
+# tools_napcat.py —— NapCat/OneBot 业务通道:拉历史、撤回、透传动作、结构化投影缓存与 4 个轻工具
+# 做什么:NapCat 通道的业务面——撤回、透传动作、只读投影缓存、高频轻工具、S12 截断 future_task
+# 入口:gate_future_task recall_messages onebot_action qq_get_msg qq_get_history qq_list_groups qq_react
+#   _read_guard _refresh_one project_group_list project_friend_list project_group_member_list project_message project_msg_history
+# 判据:python3 -m compileall -q astr-tools 通过；发送闸、撤回复检、投影缓存与写后失效全量生效
 # 变更:2026-10-27/11-27 搬出方法体、读接口绑UMO、撤回三锚重读与原子认领、异步to_thread
-# 变更:2026-12-02(Gemini 4 Neon): _guard_payload_text跳过空文本段防OneBot分段误拒；OB_ALLOW切直导tools_gates，删死分支与冗余扫描；2026-12-12: onebot_action(delete_msg) 复检收口复用 _refresh_one
+# 变更:2026-12-02(Gemini 4 Neon): _guard_payload_text跳过空文本段防OneBot分段误拒；OB_ALLOW切直导tools_gates，删死分支与冗余扫描
+# 变更:2026-12-12: onebot_action(delete_msg) 复检收口复用 _refresh_one；AB 大优化 5/6a 引入 TTLCache 投影缓存、写后前缀失效与 4 个强类型轻工具
 # ⚠ 踩过:黑名单永远补不全 ⇒ 坚持 OB_ALLOW 25项白名单默认拒；无会话只读动作不触 _ctx
-# 依赖:abshared.py、tools_const.py、tools_gates.py、napcat_api.py、tools_recall.py、pluginlog
-# 被谁用:main.py(AstrToolsPlugin 的 gate_future_task/recall_messages/onebot_action 委托到这里)
+# 依赖:abshared.py、tools_const.py、tools_gates.py、tools_cache.py、napcat_api.py、tools_recall.py、pluginlog
+# 被谁用:main.py(AstrToolsPlugin 的 gate_future_task/recall_messages/onebot_action/qq_* 委托到这里)
 # 不许做:不定义 star.Star 子类、不碰 req.system_prompt
-"""NapCat（OneBot v11 HTTP）业务通道：S4-D1 / S8 / S10 / S11 / S11' / S12 硬闸实现。"""
+"""NapCat（OneBot v11 HTTP）业务通道：S4-D1 / S8 / S10 / S11 / S11' / S12 硬闸 + 结构化投影缓存。"""
 
 import asyncio
 import json
@@ -20,6 +22,7 @@ from astrbot.api.event import AstrMessageEvent
 from .abshared import archive_direct, last_napcat_sent_text, napcat_send, now_bj, outgoing_text
 from .napcat_api import _call, _ctx, _pull, resolve_bot_id
 from .pluginlog import exc, info, warn
+from .tools_cache import TTLCache
 from .tools_const import (
     ARTWORKS_ROOT, BATCH, DEL_BUDGET, DEL_TIMEOUT, HIST_COUNT, ID_MAX,
     ONEBOT_CALL_TIMEOUT, RECALL_CAND_MAX, SEND_RETRY_MAX, SEND_RETRY_SLEEP,
@@ -39,6 +42,161 @@ _SEND_ACTS = frozenset({
     "send_private_msg", "send_group_msg", "send_msg",
     "send_private_forward_msg", "send_group_forward_msg", "send_forward_msg",
 })
+_WRITE_ACTS = _SEND_ACTS | frozenset({"delete_msg", "set_msg_emoji_like"})
+
+_OB_CACHE = TTLCache(max_items=64, default_ttl=30.0)
+_CACHE_TTL = {
+    "get_group_list": 60.0,
+    "get_friend_list": 60.0,
+    "get_group_member_list": 30.0,
+    "get_msg": 5.0,
+    "get_group_msg_history": 5.0,
+    "get_friend_msg_history": 5.0,
+}
+
+
+def _extract_msg_text(m: dict) -> str:
+    """从 OneBot 消息对象提取单行预览正文（上限 80 字）。"""
+    raw = m.get("raw_message")
+    if isinstance(raw, str) and raw.strip():
+        text = raw
+    else:
+        msg = m.get("message")
+        if isinstance(msg, str):
+            text = msg
+        elif isinstance(msg, list):
+            parts = []
+            for seg in msg:
+                if not isinstance(seg, dict):
+                    continue
+                t = str(seg.get("type") or "")
+                d = seg.get("data") if isinstance(seg.get("data"), dict) else {}
+                if t == "text":
+                    parts.append(str(d.get("text") or ""))
+                elif t:
+                    parts.append("[%s]" % t)
+            text = "".join(parts)
+        else:
+            text = ""
+    return re.sub(r"\s+", " ", str(text or "")).strip()[:80]
+
+
+def project_group_list(data) -> list:
+    """群列表投影：id / name / count。"""
+    if not isinstance(data, list):
+        return []
+    return [
+        {
+            "id": g.get("group_id"),
+            "name": str(g.get("group_name") or "").strip(),
+            "count": g.get("member_count", 0),
+        }
+        for g in data if isinstance(g, dict)
+    ]
+
+
+def project_friend_list(data) -> list:
+    """好友列表投影：id / name / remark。"""
+    if not isinstance(data, list):
+        return []
+    return [
+        {
+            "id": f.get("user_id"),
+            "name": str(f.get("nickname") or "").strip(),
+            "remark": str(f.get("remark") or "").strip(),
+        }
+        for f in data if isinstance(f, dict)
+    ]
+
+
+def project_group_member_list(data) -> list:
+    """群成员列表投影：uid / card / role。"""
+    if not isinstance(data, list):
+        return []
+    return [
+        {
+            "uid": u.get("user_id"),
+            "card": str(u.get("card") or u.get("nickname") or "").strip(),
+            "role": str(u.get("role") or "").strip(),
+        }
+        for u in data if isinstance(u, dict)
+    ]
+
+
+def project_message(m) -> dict:
+    """单条消息投影：mid / time / sender / text_80。"""
+    if not isinstance(m, dict):
+        return {}
+    s = m.get("sender") if isinstance(m.get("sender"), dict) else {}
+    sender = str(s.get("card") or s.get("nickname") or s.get("user_id") or "").strip()
+    return {
+        "mid": m.get("message_id"),
+        "time": m.get("time", 0),
+        "sender": sender,
+        "text_80": _extract_msg_text(m),
+    }
+
+
+def project_msg_history(data) -> list:
+    """历史消息列表投影：每条为 mid / time / sender / text_80。"""
+    msgs = data.get("messages") if isinstance(data, dict) else data
+    if not isinstance(msgs, list):
+        return []
+    return [project_message(m) for m in msgs if isinstance(m, dict)]
+
+
+def project_onebot_response(act: str, res: dict) -> dict:
+    """对高频只读 OneBot 响应做紧凑结构化投影，保留 status/retcode/data 顶层结构。"""
+    if not isinstance(res, dict) or act not in _CACHE_TTL:
+        return res
+    data = res.get("data")
+    if act == "get_group_list":
+        proj = project_group_list(data)
+    elif act == "get_friend_list":
+        proj = project_friend_list(data)
+    elif act == "get_group_member_list":
+        proj = project_group_member_list(data)
+    elif act == "get_msg":
+        proj = project_message(data)
+    elif act in ("get_group_msg_history", "get_friend_msg_history"):
+        proj = project_msg_history(data)
+    else:
+        return res
+    return {
+        "status": res.get("status"),
+        "retcode": res.get("retcode"),
+        "data": proj,
+    }
+
+
+def _cache_key(act: str, payload: dict, umo: str) -> str:
+    """构造带会话前缀的缓存键，确保写后按 umo 前缀精准失效。"""
+    if act in ("get_group_list", "get_friend_list"):
+        return "global:%s" % act
+    if act == "get_group_member_list":
+        return "sess:%s:%s:%s" % (umo, act, payload.get("group_id", ""))
+    if act == "get_msg":
+        if not umo:
+            return ""
+        return "sess:%s:%s:%s" % (umo, act, str(payload.get("message_id", "")).strip())
+    if act == "get_group_msg_history":
+        return "sess:%s:%s:%s:%s:%s" % (
+            umo, act, payload.get("group_id", ""),
+            payload.get("count", ""), payload.get("message_seq", ""),
+        )
+    if act == "get_friend_msg_history":
+        return "sess:%s:%s:%s:%s:%s" % (
+            umo, act, payload.get("user_id", ""),
+            payload.get("count", ""), payload.get("message_seq", ""),
+        )
+    return ""
+
+
+def _invalidate_session_cache(umo: str) -> int:
+    """写操作后立即失效当前会话（umo）前缀下的全部只读缓存。"""
+    if not umo:
+        return 0
+    return _OB_CACHE.invalidate_prefix("sess:%s:" % umo)
 
 
 def _text_fields(payload: dict):
@@ -164,7 +322,7 @@ def _refresh_one(mid, win, kind, target):
     return (age, mid, text), ""
 
 
-async def _read_guard(act, payload, umo, event):
+async def _read_guard(act, payload, umo, event, prefetched=None):
     """读接口/表情的会话绑定：参数级 → 消息级；无会话参数的媒体/转发读接口仅私聊放行，群聊一律拒绝。"""
     a = str(act or "")
     if not read_scope_param(a, payload, umo):
@@ -191,6 +349,8 @@ async def _read_guard(act, payload, umo, event):
         if not _msg_in_session(got.get("data") or {}, kind, target):
             warn("gate", rule="S4-read", action="reject_scope", umo=umo, act=a)
             return "已拒绝（S4 读接口绑会话）：这条消息不属于当前会话。"
+        if a == "get_msg" and isinstance(prefetched, dict):
+            prefetched["res"] = got
         return ""
     # 无会话参数的 4 个读媒体/转发接口：仅私聊放行，群聊一律拒绝（不再拉 120 条历史做全量扫描）
     if kind != "friend":
@@ -445,6 +605,8 @@ async def recall_messages(self, event: AstrMessageEvent,
                                 text=_text_by_mid.get(str(_u[1]), ""), at_iso=_at_iso, umo=umo)
 
     ok_n = sum(1 for x in results if x[2])
+    if ok_n > 0:
+        _invalidate_session_cache(umo)
     bad = [x for x in results if not x[2]]
     retried = sum(1 for x in results if x[2] and x[4] > 0)
     detail = "；".join("id=%s 龄%ss 重试2次仍失败：%s" % (x[0], x[1], x[3]) for x in bad)[:300]
@@ -473,7 +635,7 @@ async def recall_messages(self, event: AstrMessageEvent,
 
 async def onebot_action(self, event: AstrMessageEvent,
                         action: str, params: str = "{}") -> str:
-    """直接调 NapCat 的 OneBot 动作（OB_ALLOW 白名单 + S4-D1/S4-read/S8/S10/S11' 闸）。"""
+    """直接调 NapCat 的 OneBot 动作（OB_ALLOW 白名单 + S4-D1/S4-read/S8/S10/S11' 闸 + 投影缓存）。"""
     act = ("" if action is None else str(action)).strip().lstrip("/")
     umo = str(getattr(event, "unified_msg_origin", "") or "")
     if not act or not re.match(r"^[A-Za-z0-9_.]{1,64}$", act):
@@ -491,7 +653,15 @@ async def onebot_action(self, event: AstrMessageEvent,
         # 可吞:错误已并入返回给模型的失败明细
         return "参数不合法：params 解析失败（%s）" % e
 
-    _denied = await _read_guard(act, payload, umo, event)
+    _ck = _cache_key(act, payload, umo) if act in _CACHE_TTL else ""
+    if act == "get_msg" and umo and _ck:
+        _hit = _OB_CACHE.get(_ck)
+        if _hit is not None:
+            info("tool", name="onebot_action", ok=1, ms=0, err="", cache="hit")
+            return _hit
+
+    _prefetched = {}
+    _denied = await _read_guard(act, payload, umo, event, prefetched=_prefetched)
     if _denied:
         warn("tool", name="onebot_action", ok=0, err="read_scope_reject:" + act)
         return _denied
@@ -562,23 +732,36 @@ async def onebot_action(self, event: AstrMessageEvent,
         except Exception as e:
             warn("tool", name="send_private_msg", ok=0, err=str(e)[:120])
             return "发送失败：%s" % e
+        _invalidate_session_cache(umo)
         _arch_txt = last_napcat_sent_text(_mid) or _visible_text(payload)
         # 2026-12-07(Gemini 4 Neon): archive_direct 放线程池执行，避免阻塞事件循环
         await asyncio.to_thread(_archive_tool_send, umo, _arch_txt, _mid, "ab-tools-direct")
         info("tool", name="send_private_msg", ok=1, message_id=_mid)
         return "已发送（私聊 user_id=%s，message_id=%s）" % (_priv_uid, _mid)
 
+    if _ck:
+        _hit = _OB_CACHE.get(_ck)
+        if _hit is not None:
+            info("tool", name="onebot_action", ok=1, ms=0, err="", cache="hit")
+            return _hit
+
     t0 = time.perf_counter()
-    try:
-        res = await asyncio.to_thread(_call, "/" + act, payload, ONEBOT_CALL_TIMEOUT)
-    except Exception as e:
-        warn("tool", name="onebot_action", ok=0,
-             ms=int((time.perf_counter() - t0) * 1000),
-             err="%s:%s" % (type(e).__name__, str(e)[:80]))
-        return "调用失败：%s（%s: %s）" % (act, type(e).__name__, e)
+    if act == "get_msg" and "res" in _prefetched:
+        res = _prefetched["res"]
+    else:
+        try:
+            res = await asyncio.to_thread(_call, "/" + act, payload, ONEBOT_CALL_TIMEOUT)
+        except Exception as e:
+            warn("tool", name="onebot_action", ok=0,
+                 ms=int((time.perf_counter() - t0) * 1000),
+                 err="%s:%s" % (type(e).__name__, str(e)[:80]))
+            return "调用失败：%s（%s: %s）" % (act, type(e).__name__, e)
     _ms = int((time.perf_counter() - t0) * 1000)
-    if str(res.get("status") or "").lower() == "ok" and int(res.get("retcode") or 0) == 0:
+    _ok = str(res.get("status") or "").lower() == "ok" and int(res.get("retcode") or 0) == 0
+    if _ok:
         info("tool", name="onebot_action", ok=1, ms=_ms, err="")
+        if act in _WRITE_ACTS:
+            _invalidate_session_cache(umo)
         if act in _SEND_ACTS:
             _mid = (res.get("data") or {}).get("message_id")
             # 2026-12-07(Gemini 4 Neon): archive_direct 放线程池执行，避免阻塞事件循环
@@ -589,5 +772,58 @@ async def onebot_action(self, event: AstrMessageEvent,
     else:
         warn("tool", name="onebot_action", ok=0, ms=_ms,
              err=str(res.get("retcode") or res.get("message") or "status!=ok")[:80])
+    if _ok and act in _CACHE_TTL:
+        out = json.dumps(project_onebot_response(act, res), ensure_ascii=False, separators=(",", ":"))
+        out = out[:TOOL_OUT_MSG_MAX] + ("…（已截断）" if len(out) > TOOL_OUT_MSG_MAX else "")
+        if _ck:
+            _OB_CACHE.set(_ck, out, ttl=_CACHE_TTL[act])
+        return out
     out = json.dumps(res, ensure_ascii=False)
     return out[:TOOL_OUT_MSG_MAX] + ("…（已截断）" if len(out) > TOOL_OUT_MSG_MAX else "")
+
+
+async def qq_get_msg(self, event: AstrMessageEvent, message_id: str) -> str:
+    """按 message_id 查当前会话内的单条消息（复用 S4 会话绑定与 5s 投影缓存）"""
+    try:
+        mid_i = int(str(message_id).strip())
+    except (TypeError, ValueError):
+        return "参数不合法：message_id 必须是整数"
+    return await onebot_action(self, event, "get_msg", json.dumps({"message_id": mid_i}))
+
+
+async def qq_get_history(self, event: AstrMessageEvent, count: int = 15) -> str:
+    """拉取当前会话最近 count 条消息历史（强制绑定当前 UMO，防越权查别群）"""
+    n = safe_int(count, 15, lo=1, hi=50, zero_as_default=True)
+    try:
+        kind, target = _ctx(event)
+    except ValueError as e:
+        return "已拒绝（S4 读接口绑会话）：无法识别当前会话（%s）" % e
+    try:
+        tid = int(str(target).strip())
+    except (TypeError, ValueError):
+        return "已拒绝（S4 读接口绑会话）：会话目标 ID 非法（%s）" % target
+    if kind == "group":
+        act, payload = "get_group_msg_history", {"group_id": tid, "count": n}
+    else:
+        act, payload = "get_friend_msg_history", {"user_id": tid, "count": n}
+    return await onebot_action(self, event, act, json.dumps(payload))
+
+
+async def qq_list_groups(self, event: AstrMessageEvent) -> str:
+    """列出已加入的 QQ 群摘要（id/name/count，60s 缓存）"""
+    return await onebot_action(self, event, "get_group_list", "{}")
+
+
+async def qq_react(self, event: AstrMessageEvent, message_id: str, emoji_id: str) -> str:
+    """给当前会话内指定消息贴表情回应（复用 S4 校验，写后自动失效会话缓存）"""
+    try:
+        mid_i = int(str(message_id).strip())
+    except (TypeError, ValueError):
+        return "参数不合法：message_id 必须是整数"
+    eid = ("" if emoji_id is None else str(emoji_id)).strip()
+    if not eid:
+        return "参数不合法：emoji_id 不能为空"
+    return await onebot_action(
+        self, event, "set_msg_emoji_like",
+        json.dumps({"message_id": mid_i, "emoji_id": eid}),
+    )

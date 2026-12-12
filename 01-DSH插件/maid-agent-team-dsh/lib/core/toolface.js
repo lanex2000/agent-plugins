@@ -1,16 +1,17 @@
 /**
- * 做什么:工具面注册——maid_git/maid_board/maid_ask(vNext剪枝后精简为3件,总工具面10件)
+ * 做什么:工具面注册——maid_git/maid_team(board+split)/maid_ask
  * 入口:registerToolFace(ctx, { LOGGER, DATA_ROOT, config })
  * 判据:桩ctx抓注册名单与check-surface.mjs输出一致;红=注册名单漂移
  * 变更:2026-11-25加maid_ask(不阻塞选项题面板,替代宿主ask_user_question)
- * 变更:2026-11-04大人令「长不执行」:2026-11-03桌面优先重构:删maid_probe;defineTool改静态import
  * 2026-12-01(Gemini 4 Neon): maid_board描述staleMinutes默认值对齐deskassist的24分钟(判据:check-surface.mjs)
- * 2026-12-02(Gemini 4 Neon): vNext第1剪——移除toolface-collab(8件)、maid_target、maid_assign,保留maid_board共10件工具面
+ * 2026-12-02(Gemini 4 Neon): vNext第1剪——移除toolface-collab(8件)、maid_target、maid_assign
  * 2026-12-03(Gemini 4 Neon): 优化maid_ask工具描述,明确多题/慢看优先用maid_ask与approval快捷Y/N/D确认
+ * 2026-12-12(Neon小姐): 合并低频只读团队工具 maid_split 与 maid_board 为统一入口 maid_team(action=split|board)
  * ⚠ 踩过:工具注册必须经由ctx.tools.register，否则调用不进calls日志(本仓早期漏包过，审计面整段空)
  */
 import * as gitx from '../modules/gitx.js';
 import * as deskassist from '../modules/deskassist.js';
+import * as division from '../modules/division.js';
 import * as ask from '../modules/ask.js';
 import { toolSpec } from './tool-spec.js';
 import { defineTool } from './define-tool.js';
@@ -21,7 +22,7 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
     if (typeof ctx.tools?.register === 'function') {
       ctx.tools.register(defineTool(toolSpec(
         'maid_git',
-        'git 闸：status（默认）读分支/HEAD/脏项与未跟踪；classify 按仓内六类判路径归属；commit 仅在非 main 提交（allowMain 只给大人明示时），message 写产物与判据。返回 ok/action/text。',
+        'git 闸：status（默认）读分支/HEAD/脏项与未跟踪；classify 按仓内六类判路径归属；commit 仅在非 main 提交（allowMain 只给大人明示时），message 写产物与判据;返回 ok/action/text',
         {
           action: { type: 'string', description: 'status（默认）| classify | commit' },
           path: { type: 'string', description: '目标路径或目录（默认当前工作目录）；classify/commit 都按它定仓' },
@@ -54,27 +55,63 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
     }
   } catch (e) { LOGGER.warn('maid_git 注册失败：' + String((e && e.message) || e)); }
 
- // ── 桌面端助理职责:没有窗格、没有回件线 ⇒ 用任务板当底座 ──
+ // ── 团队只读辅助:分工四判据闸(split) + 任务板汇总(board) 合一 ──
   try {
     if (typeof ctx.tools?.register === 'function') {
-      ctx.tools.register(defineTool(toolSpec(
-        'maid_board',
-        '看板汇总（只读）：把 team_task_list 的 tasks 压成待办/在办/已完成、谁在做什么、停滞超时该催；staleMinutes 默认 24。返回 total/text/nudgeCount。',
-        {
-          tasks: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'team_task_list 返回的 tasks 原样传入（只读汇总）' },
-          staleMinutes: { type: 'integer', description: '停滞阈值（分钟），默认 24。' },
+      ctx.tools.register(defineTool({
+        name: 'maid_team',
+        description: '团队只读辅助统一入口(不改盘):action=board 汇总 team_task_list 任务板(待办/在办/已完成/超时催办,staleMinutes 默认 24);action=split 跑分工四判据闸(块数>=2/每块改盘/串行更慢/写域不重叠,块>=3 或现役>=4 走 team 其余 duo,判据齐仍须大人点名)',
+        parameters: {
+          action: { type: 'string', required: true, description: 'board | split' },
+          tasks: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'board 用:team_task_list 返回的 tasks 原样传入' },
+          staleMinutes: { type: 'integer', description: 'board 用:停滞阈值(分钟),默认 24' },
+          blocks: { type: 'integer', description: 'split 用:能切出的互不依赖的块数' },
+          allWrite: { type: 'boolean', description: 'split 用:每块都要动手改盘吗' },
+          serialSlower: { type: 'boolean', description: 'split 用:一个人串行做是否明显更慢' },
+          sameFile: { type: 'boolean', description: 'split 用:是否有两块要写同一个文件(仅未给 scopesA/B 时兼容兜底)' },
+          scopesA: { type: 'array', items: { type: 'string' }, description: 'split 用:A 块写作用域前缀列表' },
+          scopesB: { type: 'array', items: { type: 'string' }, description: 'split 用:B 块写作用域前缀列表' },
+          members: { type: 'integer', description: 'split 用:现役人数(含长):块数>=3 或现役>=4 走 team,其余 duo' },
         },
-        [['total', 'integer'], ['text', 'string'], ['nudgeCount', 'integer']],
-        (_a, v) => [{ type: 'text', text: 'maid_board｜' + v.text }],
-        function (args) {
-          const s = deskassist.summarize(args.tasks, { staleMinutes: args.staleMinutes });
-          return Promise.resolve({ total: s.total, text: s.text, nudgeCount: s.nudge.length });
+        output: {
+          schema: {
+            type: 'object',
+            additionalProperties: true,
+            properties: {
+              ok: { type: 'boolean', required: true },
+              action: { type: 'string', required: true },
+              text: { type: 'string', required: true },
+              total: { type: 'integer' },
+              nudgeCount: { type: 'integer' },
+              verdict: { type: 'string' },
+              mode: { type: 'string' },
+              fails: { type: 'array', items: { type: 'string' } },
+              note: { type: 'string' },
+            },
+          },
+          render: (_a, v) => [{ type: 'text', text: 'maid_team｜' + String(v?.action ?? '') + '｜' + String(v?.text ?? '') }],
         },
-        undefined
-      )));
-      LOGGER.info('桌面端助理：maid_board 已注册（只读；不改盘）');
+        execute(args = {}) {
+          const action = String(args.action || '').trim().toLowerCase();
+          if (action === 'board') {
+            const s = deskassist.summarize(args.tasks, { staleMinutes: args.staleMinutes });
+            return Promise.resolve({ ok: true, action: 'board', total: s.total, text: s.text, nudgeCount: s.nudge.length });
+          }
+          if (action === 'split') {
+            const scopes = (Array.isArray(args.scopesA) || Array.isArray(args.scopesB))
+              ? { a: Array.isArray(args.scopesA) ? args.scopesA : [], b: Array.isArray(args.scopesB) ? args.scopesB : [] }
+              : null;
+            const r = division.judge({ ...args, scopes, members: args.members });
+            const note = r.fails.length ? 'hold：判据不齐，先自己动手（违 ' + r.fails.length + ' 条）' : '三条判据齐，仍须大人点名才开团';
+            const text = r.verdict + ' → ' + r.mode + (r.fails.length ? '｜' + r.fails.join('；') : '');
+            return Promise.resolve({ ok: true, action: 'split', verdict: r.verdict, mode: r.mode, fails: r.fails, note, text });
+          }
+          return Promise.resolve({ ok: false, action: action || '(空)', text: '未知 action（仅支持 board／split）' });
+        },
+      }));
+      LOGGER.info('团队辅助：maid_team 已注册（board／split，只读不改盘）');
     }
-  } catch (e) { LOGGER.warn('助理工具注册失败：' + String((e && e.message) || e)); }
+  } catch (e) { LOGGER.warn('团队辅助工具注册失败：' + String((e && e.message) || e)); }
 
   // ── 选项题面板:不阻塞,开完就走,答案随时回填,不会因超时丢已答项 ──
   try {

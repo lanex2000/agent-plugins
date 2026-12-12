@@ -43,7 +43,7 @@ const TEXT_SLOTS = ["stdout", "stderr", "output", "text", "content", "result", "
 const EXEMPT_EXACT = new Set([
   "read", "read_file", "view_file", "ops_read_file", "ops_read_files", "ops_inspect_local_file",
   "write", "edit", "ops_write_file", "ops_edit_file", "ops_replace", "ops_batch", "apply_patch",
-  "ask_user_question", "exit_plan_mode", "spawn_teammate", "skill", "skill_load",
+  "ask_user_question", "exit_plan_mode", "spawn_teammate", "skill",
   "dsh_find",
 ]);
 const CMD_TOOL_RE = /^(run_code|shell|bash|pwsh|pwsh_local|ops_bash|ops_job_output|job_output|terminal_send|run_command|cmd|exec)$/i;
@@ -242,6 +242,9 @@ export function truncateText(text, meta = {}) {
   }
   // 2026-12-02(Gemini 4 Neon):删除死分支maxBody,极窄预算(avail===0)保留完整极简标记保障幂等
   const out = avail > 0 ? (head + banner + tail) : SHORT_MARKER;
+  const fixHint = spillPath
+    ? '用 ops_read_file(path:"' + spillPath + '",offset:1,limit:120) 分片读落盘全文,或传 no_truncate:true 重跑'
+    : '缩小输出范围或传 no_truncate:true / 首行加 FULL_OUTPUT_OK 重跑';
   return {
     changed: true,
     text: avail > 0 ? (out.length <= cap ? out : safeSliceHead(out, cap)) : out,
@@ -249,6 +252,7 @@ export function truncateText(text, meta = {}) {
     chars: check.chars,
     lines: check.lines.length,
     spillPath,
+    fixHint,
   };
 }
 
@@ -313,6 +317,7 @@ export function guardResult(exec, res, opts = {}) {
         opts.emit({
           source: warnOnly ? (NAME + ":warn") : NAME,
           detail: (warnOnly ? "WARN " : "TRUNC ") + tool + " " + r.bytes + "B/" + r.chars + "c/" + r.lines + "L" + (r.spillPath ? (" -> " + r.spillPath) : ""),
+          ...(r.fixHint ? { fixHint: r.fixHint } : {}),
         });
       }
     };

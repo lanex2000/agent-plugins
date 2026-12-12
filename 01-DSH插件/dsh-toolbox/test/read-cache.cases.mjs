@@ -370,4 +370,104 @@ await test('pendingHints按callId存取:execute与post-execute传不同exec对�
   assert.match(postRes.content[1].text, /删除闸|回收站|rm/);
 });
 
+await test('PTC内层重复读在tools/execute短路保留宿主value结构契约,写工具立即失效', async () => {
+  readCache.reset();
+  const { ctx, runExecute, disposeAll } = makeFakeHost();
+  apply(ctx, { readCache: { enabled: true }, textGuard: { enabled: false }, periodGuard: { enabled: false } });
+
+  const innerExec = {
+    name: 'ops_read_file',
+    callId: 'ptc-in-1',
+    parent: { callId: 'ptc-root-1' },
+    sessionId: 'sess-ptc-inner',
+    arguments: { path: '/repo/inner.js', offset: 1, limit: 100 },
+  };
+  const fullBody = 'LINE_1\n' + 'x'.repeat(2000);
+  const fullEnvelope = {
+    isError: false,
+    value: { data: { path: '/repo/inner.js', revision: 'rev-in-1', content: fullBody } },
+    content: [{ type: 'text', text: fullBody }],
+  };
+
+  // 第1次内层读: 放行全文并入缓存, 同时从 parent.callId 透传 rootCallId
+  const r1 = await runExecute({ ...innerExec }, async () => fullEnvelope);
+  assert.equal(r1.value.data.content, fullBody);
+
+  // 第2次内层读: 短路为结构化 {cached:true,unchanged:true,revision,path,hint}, 保留 isError/value 对象契约
+  const exec2 = { ...innerExec, callId: 'ptc-in-2' };
+  const r2 = await runExecute(exec2, async () => fullEnvelope);
+  assert.equal(r2.isError, false);
+  assert.equal(typeof r2.value, 'object');
+  assert.equal(r2.value.cached, true);
+  assert.equal(r2.value.unchanged, true);
+  assert.equal(r2.value.revision, 'rev-in-1');
+  assert.equal(r2.value.path, '/repo/inner.js');
+  assert.equal(typeof r2.value.hint, 'string');
+  assert.ok(!/[\r\n。]/.test(r2.value.hint));
+  assert.equal(JSON.parse(r2.content[0].text).cached, true);
+  assert.equal(exec2.rootCallId, 'ptc-root-1');
+
+  // 内层写工具立即失效缓存 -> 再次内层读必须放行全文
+  await runExecute({
+    name: 'ops_edit_file',
+    callId: 'ptc-w-1',
+    parent: { callId: 'ptc-root-1' },
+    sessionId: 'sess-ptc-inner',
+    arguments: { path: '/repo/inner.js' },
+  }, async () => ({ isError: false, value: { ok: true }, content: [] }));
+
+  const r3 = await runExecute({ ...innerExec, callId: 'ptc-in-3' }, async () => fullEnvelope);
+  assert.equal(r3.value.data.content, fullBody);
+  assert.equal(r3.value.cached, undefined);
+
+  disposeAll();
+});
+
+await test('外层run_code通过AsyncLocalStorage向内层透传rootCallId,且obs-log统一记录rootCallId/shortCircuit/fixHint', async () => {
+  readCache.reset();
+  const { mountObsLog } = await import('../lib/obs/components/obs-log.js');
+  const { readdirSync, readFileSync } = await import('node:fs');
+  const logDir = mkdtempSync(join(tmpdir(), 'dsh-obs-rc-'));
+  try {
+    const { ctx, runExecute, disposeAll } = makeFakeHost();
+    mountObsLog(ctx, { dir: logDir, enabled: true });
+    apply(ctx, { readCache: { enabled: true }, textGuard: { enabled: false }, periodGuard: { enabled: false } });
+
+    const innerRes = {
+      isError: false,
+      value: { data: { path: '/repo/nested.js', revision: 'rev-nest-1', content: 'BIG_CONTENT' } },
+      content: [{ type: 'text', text: 'BIG_CONTENT' }],
+    };
+
+    const innerExec1 = { name: 'read', callId: 'c-in-1', parent: {}, sessionId: 'sess-als', arguments: { path: '/repo/nested.js' } };
+    const innerExec2 = { name: 'read', callId: 'c-in-2', parent: {}, sessionId: 'sess-als', arguments: { path: '/repo/nested.js' } };
+
+    await runExecute(
+      { name: 'run_code', callId: 'root-als-99', sessionId: 'sess-als', arguments: { code: '1+1' } },
+      async () => {
+        await runExecute(innerExec1, async () => innerRes);
+        const hitRes = await runExecute(innerExec2, async () => innerRes);
+        assert.equal(hitRes.value.cached, true);
+        assert.equal(hitRes.value.unchanged, true);
+        return { isError: false, value: { ok: true }, content: [{ type: 'text', text: 'done' }] };
+      },
+    );
+
+    assert.equal(innerExec1.rootCallId, 'root-als-99');
+    assert.equal(innerExec2.rootCallId, 'root-als-99');
+
+    const files = readdirSync(logDir).filter((f) => f.startsWith('obs-') && f.endsWith('.jsonl'));
+    assert.equal(files.length, 1);
+    const rows = readFileSync(join(logDir, files[0]), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const scRow = rows.find((r) => r.ev === 'tool-done' && r.tool === 'read' && r.shortCircuit === true);
+    assert.ok(scRow, 'obs-log should record shortCircuit=true for inner read-cache hit');
+    assert.equal(scRow.rootCallId, 'root-als-99');
+    assert.equal(typeof scRow.fixHint, 'string');
+    assert.ok(!/[\r\n。]/.test(scRow.fixHint));
+    disposeAll();
+  } finally {
+    rmSync(logDir, { recursive: true, force: true });
+  }
+});
+
 console.log('CASES PASS total=' + passed);

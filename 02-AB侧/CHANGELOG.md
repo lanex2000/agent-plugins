@@ -2,8 +2,9 @@
 
 > 只收feat/fix/perf/refactor/chore
 
-## [未发布]（2026-12-12 全量重构与复核：Neon小姐）
+## [未发布]（2026-12-12 全量重构、工具层三大优化与复核：Neon小姐）
 
+- 2026-12-12 `feat(abnet,tools,scripts)`: AB 工具层三大优化与二次审查修补（Neon小姐）——新增四件共享异步外部通道层`abnet.py`（进程级`aiohttp.ClientSession`连接池、并发限流、短窗熔断半开单探测占位`probing`、大小写无关`Retry-After`、2MB有界流读、写不重试红线、Token mtime缓存与跨loop安全关闭）；`astr-tools`新增`tools_cache.py`投影缓存与4个强类型OneBot轻工具（`qq_get_msg`/`qq_get_history`/`qq_list_groups`/`qq_react`），`get_msg`/`qq_get_msg`命中0 RPC且未命中复用`_read_guard`响应消除双RPC，`tools_search`无`aiohttp`环境优雅回落`urllib`；新增`scripts/ab-cli.py`统一运维CLI与CI常驻离线`selftest`
 - 2026-12-12 `refactor(abshared,core)`: `abshared.py`方案2深度瘦身——下沉`sha12`/`purge_injected_turns`(至`memory_select`)、`push_system`(至`core_inject`)、`napcat_delete`(至`pulse_send`)、`napcat_login_ok`(至`pulse_breaker`)、`is_intimate`(至`astr-pulse/main`),槽位化`reply_guard`至新建`astr-core/core_reply_guard.py`(公共格收口为19键);`astr-core`合并`core_group.py`入`core_const.py`,合并多遍洗历史为单遍分派,`core_intimate`五字典合单dict `_sessions`,`core_toolguard`改有界递归,`terminate()`统一调用`close()`回收资源
 - 2026-12-12 `refactor(memory)`: 收口单一写事务`commit_facts`根治双库撕裂,抽`_JsonSidecar`,补`usage.jsonl`截断与`/mem compact`同步压缩`assertions.jsonl`;`_LAST_KEYS`改用`MemoCache(64)`真LRU
 - 2026-12-12 `refactor(pulse)`: 拆出`pulse_remind.py`(提醒解析与`RemindMixin`)与`pulse_send.py`(外发门禁与`SendMixin`)形成5-Mixin装配;新增惰性单线程异步DB执行器`_run_db`,启动一次建齐6表与迁移,`terminate()`优雅关闭DB池;`pulse_watch`新增`refresh_and_hint`消灭单轮双读

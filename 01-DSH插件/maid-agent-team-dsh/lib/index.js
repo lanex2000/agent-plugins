@@ -6,6 +6,7 @@
  * 2026-12-07 spawnGate.reserve 复核 <=6 硬上限并持久化 usedSlugs；2026-12-08 maid_mode 接入 standby 待命只读锁
  * 2026-12-09 P0 越权物理硬闸——挂 llm/stream 记用户消息指纹,硬拒 solo->duo/team 同次 standby=false 与同回合自助补票解锁
  * 2026-12-12 改用统一 resolveSessionId 与 extractLastUser；合并 maid_mode 重复 standby 分支；readSpawnTickets 全补 sid；git show 补 timeout:15000
+ * 2026-12-12(Neon小姐): 工具面精简合并——maid_change_scope 并入 maid_review(action=verdict|scope)，maid_split 并入 toolface 的 maid_team
  * ⚠ 踩过:v0.3.0→0.3.1 不写ctx属性(曾致装配中止)；日志不许先于事实说「已注册」；llm/stream 曾漏取 options?.agent?.session?.id
  */
 import { readFileSync } from 'node:fs';
@@ -362,40 +363,7 @@ export async function apply(ctx, config = {}) {
           }
         },
       }));
-      ctx.tools.register(defineTool({
-        name: 'maid_split',
-        description: '分工判据闸：四判据（块数≥2／每块都改盘／串行明显更慢／写作用域不重叠）判「可以叫/不叫(hold)」；scopesA/B 给数组时实算前缀重叠（优先于 sameFile 兼容位），块数≥3 或现役≥4 走 team、其余走 duo。判据齐也只报可以叫，开团须大人点名。返回 verdict/mode/fails/note。',
-        parameters: {
-          blocks: { type: 'integer', description: '能切出的互不依赖的块数。' },
-          allWrite: { type: 'boolean', description: '每块都要动手改盘吗。' },
-          serialSlower: { type: 'boolean', description: '一个人串行做是否明显更慢。' },
-          sameFile: { type: 'boolean', description: '是否有两块要写同一个文件；仅在未给 scopesA/B 时作兼容兜底。' },
-          scopesA: { type: 'array', items: { type: 'string' }, description: 'A 块写作用域前缀列表(与 scopesB 比重叠)。' },
-          scopesB: { type: 'array', items: { type: 'string' }, description: 'B 块写作用域前缀列表。' },
-          members: { type: 'integer', description: '现役人数(含长)：块数≥3 或现役≥4 走 team，其余走 duo。' },
-        },
-        output: {
-          schema: {
-            type: 'object',
-            additionalProperties: false,
-            properties: {
-              verdict: { type: 'string', required: true },
-              mode: { type: 'string', required: true },
-              fails: { type: 'array', items: { type: 'string' }, required: true },
-              note: { type: 'string', required: true },
-            },
-          },
-          render: (_args, value) => [{ type: 'text', text: 'maid_split｜' + value.verdict + ' → ' + value.mode + (value.fails.length ? '｜' + value.fails.join('；') : '') }],
-        },
-        execute(args) {
-          const scopes = (Array.isArray(args.scopesA) || Array.isArray(args.scopesB))
-            ? { a: Array.isArray(args.scopesA) ? args.scopesA : [], b: Array.isArray(args.scopesB) ? args.scopesB : [] }
-            : null;
-          const r = division.judge({ ...args, scopes, members: args.members });
-          return Promise.resolve({ verdict: r.verdict, mode: r.mode, fails: r.fails, note: r.fails.length ? 'hold：判据不齐，先自己动手（违 ' + r.fails.length + ' 条）' : '三条判据齐，仍须大人点名才开团' });
-        },
-      }));
-      LOGGER.info('分工工具已注册：maid_mode／maid_split');
+      LOGGER.info('分工工具已注册：maid_mode');
     }
   } catch (e) { LOGGER.warn('分工工具注册失败：' + String((e && e.message) || e)); }
 
@@ -403,61 +371,74 @@ export async function apply(ctx, config = {}) {
     if (typeof ctx.tools?.register === 'function') {
       ctx.tools.register(defineTool({
         name: 'maid_review',
-        description: '任务级裁决（PR Review）：approved|changes_requested|pending；退回 notes 至少 1 条且带「文件:行号」。落 <DATA_ROOT>/state/reviews-<task>.jsonl，一行一轮；reviewer 默认「女仆长」。返回 ok/taskId/verdict/round/file/note。',
+        description: '任务级裁决与改动卡统一入口:action=verdict(默认)记 PR Review 裁决(approved|changes_requested|pending,退回 notes 至少 1 条且带 文件:行号,落 reviews-<task>.jsonl);action=scope 跑改动卡(git show --stat 摘要+声明写作用域命中/越界计数)',
         parameters: {
-          task_id: { type: 'string', description: '任务 id（宿主任务板 id）' },
-          verdict: { type: 'string', description: 'approved / changes_requested / pending' },
-          notes: { type: 'array', items: { type: 'string' }, description: '退回理由与判据读数；changes_requested 时至少 1 条且带 文件:行号' },
-          reviewer: { type: 'string', description: '裁决人（默认「女仆长」）' },
+          action: { type: 'string', description: 'verdict(默认) | scope' },
+          task_id: { type: 'string', description: '任务 id(宿主任务板 id)' },
+          verdict: { type: 'string', description: 'verdict 用:approved / changes_requested / pending' },
+          notes: { type: 'array', items: { type: 'string' }, description: 'verdict 用:退回理由与判据读数;changes_requested 时至少 1 条且带 文件:行号' },
+          reviewer: { type: 'string', description: 'verdict 用:裁决人(默认「女仆长」)' },
+          commit: { type: 'string', description: 'scope 用:commit 短号或全号(缺省 HEAD)' },
+          scopes: { type: 'array', items: { type: 'string' }, description: 'scope 用:声明的写作用域前缀;未声明的改动计入 outOfScope' },
+          repo: { type: 'string', description: 'scope 用:仓路径(默认当前工作目录)' },
         },
         output: {
           schema: {
-            type: 'object', additionalProperties: false,
-            properties: { ok: { type: 'boolean', required: true }, taskId: { type: 'string', required: true }, verdict: { type: 'string', required: true }, round: { type: 'number', required: true }, file: { type: 'string', required: true }, note: { type: 'string', required: true } },
+            type: 'object', additionalProperties: true,
+            properties: {
+              ok: { type: 'boolean', required: true },
+              action: { type: 'string' },
+              taskId: { type: 'string' },
+              verdict: { type: 'string' },
+              round: { type: 'number' },
+              file: { type: 'string' },
+              note: { type: 'string' },
+              commit: { type: 'string' },
+              files: { type: 'number' },
+              hit: { type: 'number' },
+              outOfScope: { type: 'array', items: { type: 'string' } },
+              text: { type: 'string' },
+            },
           },
-          render: (_a, v) => [{ type: 'text', text: 'maid_review｜' + v.taskId + ' → ' + v.verdict + '（第 ' + v.round + ' 轮）｜' + v.note }],
+          render: (_a, v) => [{
+            type: 'text',
+            text: v?.action === 'scope'
+              ? String(v?.text ?? '')
+              : ('maid_review｜' + String(v?.taskId ?? '') + ' → ' + String(v?.verdict ?? '') + '（第 ' + String(v?.round ?? 0) + ' 轮）｜' + String(v?.note ?? '')),
+          }],
         },
-        execute(args) {
+        async execute(args = {}) {
+          const action = String(args.action || 'verdict').trim().toLowerCase();
+          if (action === 'scope') {
+            try {
+              const cp = await import('node:child_process');
+              const repo = String(args.repo || process.cwd());
+              const commit = String(args.commit || 'HEAD');
+              if (commit.startsWith('-') || !/^[0-9A-Za-z._/~^-]+$/.test(commit)) {
+                return { ok: false, action: 'scope', commit, files: 0, hit: 0, outOfScope: [], text: '改动卡失败：commit 只接受单个提交名' };
+              }
+              const stat = await new Promise((resolve, reject) => {
+                cp.execFile('git', ['-C', repo, 'show', '--stat', '--oneline', '--no-renames', '--end-of-options', commit],
+                  { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, timeout: 15000 },
+                  (err, out) => (err ? reject(err) : resolve(out)));
+              });
+              return { action: 'scope', ...review.changeCard({ taskId: String(args.task_id || ''), commit, statLines: stat.split('\n'), scopes: Array.isArray(args.scopes) ? args.scopes : [] }) };
+            } catch (e) {
+              return { ok: false, action: 'scope', commit: String(args.commit || ''), files: 0, hit: 0, outOfScope: [], text: '改动卡失败：' + String((e && e.message) || e) };
+            }
+          }
+          if (action !== 'verdict') {
+            return { ok: false, action, taskId: String(args.task_id || ''), verdict: '', round: 0, file: '', note: '未知 action：' + action + '（仅支持 verdict／scope）' };
+          }
           try {
             const row = review.record(DATA_ROOT, { taskId: String(args.task_id || ''), verdict: String(args.verdict || ''), notes: Array.isArray(args.notes) ? args.notes : [], reviewer: String(args.reviewer || '女仆长') });
-            return Promise.resolve({ ok: true, taskId: row.taskId, verdict: row.verdict, round: row.round, file: 'state/reviews-' + row.taskId + '.jsonl', note: review.completeAllowed(DATA_ROOT, row.taskId).why });
-          } catch (e) { return Promise.resolve({ ok: false, taskId: String(args.task_id || ''), verdict: String(args.verdict || ''), round: 0, file: '', note: String((e && e.message) || e) }); }
+            return { ok: true, action: 'verdict', taskId: row.taskId, verdict: row.verdict, round: row.round, file: 'state/reviews-' + row.taskId + '.jsonl', note: review.completeAllowed(DATA_ROOT, row.taskId).why };
+          } catch (e) {
+            return { ok: false, action: 'verdict', taskId: String(args.task_id || ''), verdict: String(args.verdict || ''), round: 0, file: '', note: String((e && e.message) || e) };
+          }
         },
       }));
-      ctx.tools.register(defineTool({
-        name: 'maid_change_scope',
-        description: '改动卡：git show --stat 摘要＋声明写作用域命中/越界计数＋commit 号。commit 缺省 HEAD，repo 缺省当前工作目录；scopes 传声明前缀（文件或目录）。返回 ok/commit/files/hit/outOfScope/text。',
-        parameters: {
-          task_id: { type: 'string', description: '任务 id' },
-          commit: { type: 'string', description: 'commit 短号或全号' },
-          scopes: { type: 'array', items: { type: 'string' }, description: '声明的写作用域前缀；未声明的改动计入 outOfScope' },
-          repo: { type: 'string', description: '仓路径（默认当前工作目录）' },
-        },
-        output: {
-          schema: {
-            type: 'object', additionalProperties: false,
-            properties: { ok: { type: 'boolean', required: true }, commit: { type: 'string', required: true }, files: { type: 'number', required: true }, hit: { type: 'number', required: true }, outOfScope: { type: 'array', items: { type: 'string' }, required: true }, text: { type: 'string', required: true } },
-          },
-          render: (_a, v) => [{ type: 'text', text: v.text }],
-        },
-        async execute(args) {
-          try {
-            const cp = await import('node:child_process');
-            const repo = String(args.repo || process.cwd());
-            const commit = String(args.commit || 'HEAD');
-            if (commit.startsWith('-') || !/^[0-9A-Za-z._/~^-]+$/.test(commit)) {
-              return Promise.resolve({ ok: false, commit, files: 0, hit: 0, outOfScope: [], text: '改动卡失败：commit 只接受单个提交名' });
-            }
-            const stat = await new Promise((resolve, reject) => {
-              cp.execFile('git', ['-C', repo, 'show', '--stat', '--oneline', '--no-renames', '--end-of-options', commit],
-                { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, timeout: 15000 },
-                (err, out) => (err ? reject(err) : resolve(out)));
-            });
-            return Promise.resolve(review.changeCard({ taskId: String(args.task_id || ''), commit, statLines: stat.split('\n'), scopes: Array.isArray(args.scopes) ? args.scopes : [] }));
-          } catch (e) { return Promise.resolve({ ok: false, commit: String(args.commit || ''), files: 0, hit: 0, outOfScope: [], text: '改动卡失败：' + String((e && e.message) || e) }); }
-        },
-      }));
-      LOGGER.info('Review 工具已注册：maid_review／maid_change_scope');
+      LOGGER.info('Review 工具已注册：maid_review（verdict／scope）');
     }
   } catch (e) { LOGGER.warn('Review 工具注册失败：' + String((e && e.message) || e)); }
 
@@ -465,7 +446,7 @@ export async function apply(ctx, config = {}) {
   try {
     const offBridge = registerSessionBridge(ctx, { LOGGER });
     if (typeof ctx.effect === 'function' && typeof offBridge === 'function') ctx.effect(() => offBridge);
-    LOGGER.info('会话互通已注册：session_list／session_send／session_read');
+    LOGGER.info('会话互通已注册：maid_session（list／send／read）');
   } catch (e) { LOGGER.warn('会话互通挂载失败：' + String((e && e.message) || e)); }
   await _flow.apply(ctx);
 
