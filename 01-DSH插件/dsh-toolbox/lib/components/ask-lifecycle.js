@@ -138,7 +138,18 @@ export function noteAskApproval(normExec, res, sid, savedPartial = null, emit = 
         return;
       }
       if (key) openedPanels.delete(key);
-      gateGuard.markAskApproved?.(sid, "gate");
+      let isTeam = payload?.teamApproved === true
+        || String(payload?.dedupeKey || normExec.arguments?.dedupeKey || "").startsWith("maid_team");
+      if (!isTeam) {
+        let ansObj = normExec.arguments?.answers;
+        if (typeof ansObj === "string") {
+          try { ansObj = JSON.parse(ansObj); } catch { ansObj = null; }
+        }
+        if (ansObj && typeof ansObj === "object" && !Array.isArray(ansObj)) {
+          isTeam = Object.keys(ansObj).some((k) => String(k).startsWith("maid_team"));
+        }
+      }
+      gateGuard.markAskApproved?.(sid, isTeam ? "team" : "gate");
     }
     return;
   }

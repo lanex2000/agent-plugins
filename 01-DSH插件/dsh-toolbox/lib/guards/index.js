@@ -19,6 +19,7 @@ import * as blockingGuard from "../components/blocking-guard.js";
 import * as deleteGuard from "../components/delete-guard.js";
 import * as foreground from "../components/foreground.js";
 import * as gateGuard from "../components/gate-guard.js";
+import * as hashGuard from "../components/hash-guard.js";
 import { addBoundedSet, appendHintToRes, createGuardState } from "../components/guard-state.js";
 import * as irreversibleGuard from "../components/irreversible-guard.js";
 import * as outputGuard from "../components/output-guard.js";
@@ -94,6 +95,7 @@ export function mountDeleteGuard(chain, config = {}) { return deleteGuard.mount(
 export function mountWaitAgentGuard(chain, config = {}) { return waitAgentGuard.mount(chain, config); }
 export function mountSearchGuard(chain, config = {}) { return searchGuard.mount(chain, config); }
 export function mountGateGuard(chain, config = {}) { return gateGuard.mount(chain, config); }
+export function mountHashGuard(chain, config = {}) { return hashGuard.mount(chain, config); }
 export function mountPeriodGuard(chain, config = {}) { return periodGuard.mount(chain, config); }
 
 /** 组装拦截链(纯函数，供探针直接量顺序与启用态) */
@@ -110,6 +112,7 @@ export function buildChain(config = {}) {
   mountWaitAgentGuard(chain, config.waitAgentGuard || {});
   mountSearchGuard(chain, config.searchGuard || {});
   mountGateGuard(chain, config.gateGuard || {});
+  mountHashGuard(chain, config.hashGuard || {});
   mountPeriodGuard(chain, config.periodGuard || {});
   mountRepeatGuard(chain, config.repeatGuard || {});
   return chain;

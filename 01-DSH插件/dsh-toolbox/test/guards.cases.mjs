@@ -366,8 +366,33 @@ expect('SG 管道尾带-r递归仍拦', Boolean(sg.check(nx({ name: 'ops_bash', 
   }
   expect('IDX team-gate 未传confirm且无team票仍拦', teamNoConfirmBlocked, true);
 
-  const teamConfirmRes = await execHandler({ name: 'maid_mode', sessionId: 'tg_s1', arguments: { mode: 'team', confirm: true } }, async () => ({ ok: true }));
-  expect('IDX team-gate 已带confirm=true记warn放行不再双弹窗', teamConfirmRes?.ok === true, true);
+  let teamConfirmStillBlocked = false;
+  try {
+    await execHandler({ name: 'maid_mode', sessionId: 'tg_s1', arguments: { mode: 'team', confirm: true } }, async () => ({ ok: true }));
+  } catch (e) {
+    teamConfirmStillBlocked = String(e?.message || e).includes('confirm=true 不可绕过');
+  }
+  expect('IDX team-gate 仅带confirm=true无team票也硬拦', teamConfirmStillBlocked, true);
+
+  // maid_ask 跨轮 maid_team 同意签发一次性 team 票: 放行一次后即销
+  await execHandler(
+    { name: 'maid_ask', sessionId: 'tg_s1', turnId: 'tg_t1', arguments: { action: 'open', dedupeKey: 'maid_team_confirm', questions: [{ id: 'maid_team_confirm', kind: 'approval', title: '开团?' }] } },
+    async () => ({ ok: true, action: 'open', id: 'ask-team-1', approval: 'none', teamApproved: false, dedupeKey: 'maid_team_confirm' }),
+  );
+  await execHandler(
+    { name: 'maid_ask', sessionId: 'tg_s1', turnId: 'tg_t2', arguments: { action: 'answer', id: 'ask-team-1', answers: { maid_team_confirm: 'Y' } } },
+    async () => ({ ok: true, action: 'answer', id: 'ask-team-1', approval: 'approve', teamApproved: true, dedupeKey: 'maid_team_confirm' }),
+  );
+  const teamAfterAskRes = await execHandler({ name: 'maid_mode', sessionId: 'tg_s1', arguments: { mode: 'team', confirm: true } }, async () => ({ ok: true }));
+  expect('IDX team-gate 持maid_ask跨轮team票放行一次', teamAfterAskRes?.ok === true, true);
+
+  let teamReplayBlocked = false;
+  try {
+    await execHandler({ name: 'maid_mode', sessionId: 'tg_s1', arguments: { mode: 'team', confirm: true } }, async () => ({ ok: true }));
+  } catch (e) {
+    teamReplayBlocked = String(e?.message || e).includes('开团要先问过大人');
+  }
+  expect('IDX team-gate team票一次性消费防重复白嫖', teamReplayBlocked, true);
 
   const standbyRes = await execHandler({ name: 'maid_mode', sessionId: 'tg_s1', arguments: { standby: false } }, async () => ({ ok: true }));
   expect('IDX team-gate 仅切standby=false不受阻拦', standbyRes?.ok === true, true);
@@ -427,11 +452,32 @@ expect('SG 管道尾带-r递归仍拦', Boolean(sg.check(nx({ name: 'ops_bash', 
     }
     expect('STANDBY standby=true硬拦子格run_code写盘', subRunCodeBlocked, true);
 
-    const subReadOk = await cgHandler({ name: 'read', agent: { isSubagent: true, name: 'maid1' }, arguments: { file_path: join(stRoot, 'a.js') } }, async () => 'read-ok');
-    expect('STANDBY standby=true放行子格只读', subReadOk === 'read-ok', true);
+    let subReadBlocked = false;
+    try {
+      await cgHandler({ name: 'read', agent: { isSubagent: true, name: 'maid1' }, arguments: { file_path: join(stRoot, 'a.js') } }, async () => 'read-ok');
+    } catch (e) {
+      subReadBlocked = String(e?.message || e).includes('[待命只读锁]');
+    }
+    expect('STANDBY standby=true硬拦子格只读工具', subReadBlocked, true);
 
-    const leadEditOk = await cgHandler({ name: 'edit', agent: { name: 'lead' }, arguments: { file_path: join(stRoot, 'a.js') } }, async () => 'lead-ok');
-    expect('STANDBY standby=true不拦主格', leadEditOk === 'lead-ok', true);
+    let leadDispatchBlocked = false;
+    try {
+      await cgHandler({ name: 'team_task_create', agent: { name: 'lead' }, arguments: { title: '解析数据表' } }, async () => 'ok');
+    } catch (e) {
+      leadDispatchBlocked = String(e?.message || e).includes('[待命只读锁]');
+    }
+    expect('STANDBY standby=true硬拦主格team_task_create派活', leadDispatchBlocked, true);
+
+    let leadSendBlocked = false;
+    try {
+      await cgHandler({ name: 'maid_session', agent: { name: 'lead' }, arguments: { action: 'send', to: 'maid1', text: '解析数据表' } }, async () => 'ok');
+    } catch (e) {
+      leadSendBlocked = String(e?.message || e).includes('[待命只读锁]');
+    }
+    expect('STANDBY standby=true硬拦主格maid_session(send)派活', leadSendBlocked, true);
+
+    const leadListOk = await cgHandler({ name: 'maid_session', agent: { name: 'lead' }, arguments: { action: 'list' } }, async () => 'list-ok');
+    expect('STANDBY standby=true放行主格maid_session(list)查状态', leadListOk === 'list-ok', true);
 
     const unlocked = div.setStandby(stRoot, false);
     expect('STANDBY setStandby(false)保留mode与usedSlugs', unlocked.mode === 'team' && unlocked.standby === false && unlocked.usedSlugs.includes('assistant'), true);
@@ -462,8 +508,8 @@ expect('SG 管道尾带-r递归仍拦', Boolean(sg.check(nx({ name: 'ops_bash', 
 
   const tgBlock = tgMod.check(nx({ name: 'maid_mode', sessionId: 'fh_tg_1', arguments: { mode: 'team' } }));
   expect('FIXHINT team-gate拦截附带单行无句号fixHint', isCleanHint(tgBlock?.fixHint), true);
-  const tgWarn = tgMod.check(nx({ name: 'maid_mode', sessionId: 'fh_tg_1', arguments: { mode: 'duo', confirm: true } }));
-  expect('FIXHINT team-gate告警附带单行无句号fixHint', isCleanHint(tgWarn?.fixHint), true);
+  const tgConfirmBlock = tgMod.check(nx({ name: 'maid_mode', sessionId: 'fh_tg_1', arguments: { mode: 'duo', confirm: true } }));
+  expect('FIXHINT team-gate带confirm拦截附带单行无句号fixHint', isCleanHint(tgConfirmBlock?.fixHint) && !tgConfirmBlock?.logOnly, true);
 
   const rpHit = rpMod.check(nx({ name: 'pwsh', sessionId: 'fh_rp_1', arguments: { command: 'Start-Process notepad.exe' } }));
   expect('FIXHINT resident-process拦截附带单行无句号fixHint', isCleanHint(rpHit?.fixHint), true);
@@ -580,6 +626,21 @@ expect('SG 管道尾带-r递归仍拦', Boolean(sg.check(nx({ name: 'ops_bash', 
   expect('ASK 卸载effect调用askLifecycle.reset清空openedPanels', gateMod.hasRecentAsk('ask_reset_1', 'gate'), true);
   askMod.reset();
   gateMod.resetCounters();
+}
+
+
+// ── hash-guard 禁算哈希自证硬闸 ──
+{
+  const { check } = await import('../lib/components/hash-guard.js');
+  const mk = (tool, cmd) => ({ _tool: tool, _cmd: cmd, arguments: tool === 'run_code' ? { code: cmd } : { command: cmd } });
+  expect('HASH 拦Get-FileHash', check(mk('ops_bash', 'Get-FileHash mod.pak -Algorithm SHA256'))?.source === 'hash-guard', true);
+  expect('HASH 拦sha256sum', check(mk('ops_bash', 'sha256sum a.pak b.pak'))?.source === 'hash-guard', true);
+  expect('HASH 拦md5sum', check(mk('ops_bash', 'md5sum a.pak'))?.source === 'hash-guard', true);
+  expect('HASH 拦certutil -hashfile', check(mk('ops_bash', 'certutil -hashfile a.pak SHA256'))?.source === 'hash-guard', true);
+  expect('HASH 拦run_code createHash', check(mk('run_code', 'const h = crypto.createHash("sha256").update(buf).digest("hex")'))?.source === 'hash-guard', true);
+  expect('HASH HASH_OK=1放行', check(mk('ops_bash', 'HASH_OK=1 sha256sum a.pak')) === null, true);
+  expect('HASH git push放行', check(mk('ops_bash', 'git push origin main')) === null, true);
+  expect('HASH 非命令工具放行', check({ _tool: 'ops_write', _cmd: '', arguments: { content: 'sha256sum' } }) === null, true);
 }
 
 console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);

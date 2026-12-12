@@ -54,6 +54,17 @@ export function hasRecentAsk(sid = 'global', scope = 'gate', now = Date.now()) {
   return typeof ts === 'number' && (now - ts) <= ASK_APPROVAL_TTL_MS;
 }
 
+/** 一次性消费提问同意票(用于 team 开团票,用完即销防10分钟内重复白嫖开票) */
+export function consumeAskApproved(sid = 'global', scope = 'gate', now = Date.now()) {
+  const key = String(sid || 'global') + "|" + String(scope || 'gate');
+  const ts = askApprovedAt.get(key);
+  if (typeof ts === 'number' && (now - ts) <= ASK_APPROVAL_TTL_MS) {
+    askApprovedAt.delete(key);
+    return true;
+  }
+  return false;
+}
+
 export function resetCounters() {
   subagentCounts.clear();
   askApprovedAt.clear();

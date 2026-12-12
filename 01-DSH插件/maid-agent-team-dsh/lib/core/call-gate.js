@@ -22,8 +22,9 @@ import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 
 const SUBAGENT_NAME_RE = /(?:^|[\s:/_-])(?:assistant|maid[-_]?\d+|subagent|worker)(?:$|[\s:/_-])|女仆助理|女仆\d+|支援\d+/i;
 const LEAD_ROLES = new Set(['lead', 'main', 'master', 'primary', 'head', '女仆长']);
-const GIT_WRITE_SUB_RE = /^(?:add|commit|rm|mv|restore|reset|clean|apply|merge|rebase|cherry-pick|revert|push|pull|fetch|clone|init|switch|checkout|gc|prune|stash|tag)$/i;
-const STANDBY_BLOCK_MSG = '[待命只读锁] 当前团队处于待命/分工阶段(standby=true),严禁子格写盘改码;请只做纸面分工,等大人下开工令并由女仆长调 maid_mode(standby=false) 解锁后再动盘';
+const STANDBY_DISPATCH_RE = /(?:^|[:/.])(?:team_task_create|send_message|session_send)$/i;
+const STANDBY_BLOCK_MSG = '[待命只读锁] 当前团队处于待命/分工阶段(standby=true),严禁子格执行任何读写/摸底/改盘工具;请只回纯文本报到「人齐待命」,等大人下开工令并由女仆长调 maid_mode(standby=false) 解锁后再干活';
+const STANDBY_DISPATCH_BLOCK_MSG = '[待命只读锁] 当前团队处于待命/分工阶段(standby=true),严禁向子格派发任何任务(含只读摸底/盘点/改盘);请只做纸面分工并报「人齐待命」,等大人下开工令并由女仆长调 maid_mode({ standby: false }) 解锁后再派活';
 
 /** 识别女仆子格(非主格),供待命只读锁精准拦截 */
 export function isMaidSubagent(exec) {
@@ -130,16 +131,20 @@ export function mountCallGate(ctx, config, deps) {
           const maidModes = sharedMaidModes();
           // ── F3写盘识别(三档:确定写拦/opaque warn/读放行)──
           const wr = classifyWrite(tn, args);
-          // 待命只读锁:非 solo 且 standby=true 时物理硬拦子格写盘/suspect/改码/git写
-          const isGitWriteTool = /(?:^|[:/.])maid_git$/i.test(String(tn))
-            && GIT_WRITE_SUB_RE.test(String(args.action ?? args.subcommand ?? args.cmd ?? args.op ?? '').trim());
-          const isWriteOp = wr.verdict === 'write' || wr.verdict === 'suspect' || isFileTool || isGitWriteTool;
-          if (isWriteOp && isMaidSubagent(exec)) {
+          // 待命全锁:非 solo 且 standby=true 时,双端物理硬拦(主格禁派活 + 子格禁一切工具执行)
+          const isSub = isMaidSubagent(exec);
+          const isStandbyDispatch = !isSub && (
+            STANDBY_DISPATCH_RE.test(String(tn))
+            || (/(?:^|[:/.])maid_session$/i.test(String(tn)) && String(args.action ?? '').trim().toLowerCase() === 'send')
+            || (/(?:^|[:/.])maid_flow$/i.test(String(tn)) && String(args.action ?? 'open').trim().toLowerCase() === 'open')
+          );
+          if (isSub || isStandbyDispatch) {
             const modeState = division.readMode(DATA_ROOT);
             if (modeState.mode !== 'solo' && modeState.standby === true) {
-              safeNote(`待命只读锁｜block｜mode=${modeState.mode}｜tool=${tn}`);
-              CALLS?.tool(tn, '拦下', 'standby-readonly ' + summarizeArgs(args));
-              throw new Error(STANDBY_BLOCK_MSG);
+              const kind = isSub ? 'subagent-any' : 'lead-dispatch';
+              safeNote(`待命只读锁｜block｜${kind}｜mode=${modeState.mode}｜tool=${tn}`);
+              CALLS?.tool(tn, '拦下', 'standby-' + kind + ' ' + summarizeArgs(args));
+              throw new Error(isSub ? STANDBY_BLOCK_MSG : STANDBY_DISPATCH_BLOCK_MSG);
             }
           }
           if (wr.verdict === 'write') {

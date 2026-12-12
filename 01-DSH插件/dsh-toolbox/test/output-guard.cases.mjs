@@ -157,6 +157,7 @@ try {
     searchGuard: { enabled: false },
     // 2026-12-03(Gemini 4 Neon):补关新增的gateGuard与periodGuard以测空前置链
     gateGuard: { enabled: false },
+    hashGuard: { enabled: false },
     periodGuard: { enabled: false },
     repeatGuard: { enabled: false },
     textGuard: { enabled: false },

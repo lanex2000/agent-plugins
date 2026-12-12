@@ -123,6 +123,22 @@ try {
   }
   assert.equal(suspectBlocked, true, '待命态下子格 suspect 工具调用必须被硬拦');
 
+  let subReadBlocked = false;
+  try {
+    await fireToolExec('ops_read_files', { path: 'README.md' }, { agent: { session: { id: sid }, name: 'maid1', isSubagent: true } });
+  } catch (e) {
+    subReadBlocked = String(e?.message || e).includes('[待命只读锁]');
+  }
+  assert.equal(subReadBlocked, true, '待命态下子格只读摸底工具也必须被硬拦');
+
+  let leadDispatchBlocked = false;
+  try {
+    await fireToolExec('maid_session', { action: 'send', to: 'maid1', text: '解析数据表' }, { agent: { session: { id: sid }, name: 'lead' } });
+  } catch (e) {
+    leadDispatchBlocked = String(e?.message || e).includes('[待命只读锁]');
+  }
+  assert.equal(leadDispatchBlocked, true, '待命态下主格 maid_session(send) 派活必须被硬拦');
+
   // 用例 3: 余票 0 时真实触发 call-gate 拦截 spawn_teammate -> 自动上锁,同回合禁止自助补票/解锁
   division.grantSpawnTickets(tempRoot, 0, 'exhausted', sid);
   let blocked = false;

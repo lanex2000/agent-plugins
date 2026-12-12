@@ -175,5 +175,16 @@ const dedupedAns = ask.answerAsk(strictPanel.id, {
 if (dedupedAns.answers.m2.choice.join(',') !== 'a,b') throw new Error('multi未去重:' + JSON.stringify(dedupedAns.answers.m2.choice));
 if (dedupedAns.answers.c2.choice.join(',') !== 'x') throw new Error('choice_extra未去重:' + JSON.stringify(dedupedAns.answers.c2.choice));
 
+// 2026-12-12: isTeamPanel 与 openedTurnSeq 同轮自答硬拒回归
+const teamPanel = ask.openAsk(
+  [{ id: 'maid_team_confirm', kind: 'approval', title: '确认开团?' }],
+  { dedupeKey: 'maid_team_confirm', turnSeq: 7 },
+);
+if (!ask.isTeamPanel(teamPanel)) throw new Error('maid_team 面板未被 isTeamPanel 识别');
+if (ask.isTeamPanel(strictPanel)) throw new Error('非 maid_team 面板被误判为 isTeamPanel');
+mustThrow(() => ask.answerAsk(teamPanel.id, { maid_team_confirm: 'Y' }, undefined, { turnSeq: 7 }), '同轮自答未拒');
+const crossTurnAns = ask.answerAsk(teamPanel.id, { maid_team_confirm: 'Y' }, undefined, { turnSeq: 8 });
+if (ask.summarizeApproval(crossTurnAns) !== 'approve') throw new Error('跨轮回填审批未通过');
+
 rmSync(dir, { recursive: true, force: true });
 console.log('ASK SELFTEST PASS ' + JSON.stringify({ answered: s.answered, remaining: s.remaining, concurrentPanels: opened.length, concurrentAnswers: ms.answered.length }));

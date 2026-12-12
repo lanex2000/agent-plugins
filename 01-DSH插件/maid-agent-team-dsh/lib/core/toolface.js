@@ -13,6 +13,7 @@ import * as gitx from '../modules/gitx.js';
 import * as deskassist from '../modules/deskassist.js';
 import * as division from '../modules/division.js';
 import * as ask from '../modules/ask.js';
+import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 import { toolSpec } from './tool-spec.js';
 import { defineTool } from './define-tool.js';
 
@@ -138,25 +139,32 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
           dedupeKey: { type: 'string', description: 'open 用:同类动作同一目标的去重键,同键仍待答时复用旧卡' },
           author: { type: 'string', description: 'open 用:出题者名,缺省女仆长' },
         },
-        [['ok', 'boolean'], ['action', 'string'], ['id', 'string'], ['text', 'string'], ['approval', 'string']],
+        [['ok', 'boolean'], ['action', 'string'], ['id', 'string'], ['text', 'string'], ['approval', 'string'], ['teamApproved', 'boolean'], ['dedupeKey', 'string']],
         (_a, v) => [{ type: 'text', text: 'maid_ask｜' + v.action + '｜' + v.text }],
-        function (args) {
+        function (args, execCtx) {
           const action = String(args.action || 'open').toLowerCase();
+          const sid = resolveSessionId(execCtx, { fallback: 'global' });
+          const curTurnSeq = division.getUserTurnSeq(sid);
+          const turnSeq = curTurnSeq > 0 ? curTurnSeq : null;
           try {
             if (action === 'open') {
-              const qs = typeof args.questions === 'string' ? JSON.parse(args.questions) : args.questions;
+              const rawQs = typeof args.questions === 'string' ? JSON.parse(args.questions) : args.questions;
+              const qs = (rawQs && !Array.isArray(rawQs) && typeof rawQs === 'object') ? [rawQs] : rawQs;
               const st = ask.openAsk(qs, {
                 dedupeKey: String(args.dedupeKey || ''),
                 author: { kind: 'maid', name: String(args.author || '女仆长') },
+                turnSeq,
               });
-              return Promise.resolve({ ok: true, action, id: st.id, text: ask.renderAsk(st), approval: 'none' });
+              const openText = ask.renderAsk(st) + '\n[待回复] 请把上述选项展示给大人并停步等回复,严禁同轮自答或继续开团/派活';
+              return Promise.resolve({ ok: true, action, id: st.id, text: openText, approval: 'none', teamApproved: false, dedupeKey: st.dedupeKey || '' });
             }
             if (action === 'answer') {
               const ans = typeof args.answers === 'string' ? JSON.parse(args.answers) : args.answers;
-              const st = ask.answerAsk(args.id, ans);
+              const st = ask.answerAsk(args.id, ans, undefined, { turnSeq });
               // 2026-12-06: 带出结构化审批结论, 门禁据此判票, 不再正则猜 answers 形态
               const approval = ask.summarizeApproval(st);
-              return Promise.resolve({ ok: true, action, id: st.id, approval, text: ask.renderAsk(st) });
+              const teamApproved = approval === 'approve' && ask.isTeamPanel(st);
+              return Promise.resolve({ ok: true, action, id: st.id, approval, teamApproved, dedupeKey: st.dedupeKey || '', text: ask.renderAsk(st) });
             }
             if (action === 'skip') {
               const items = typeof args.items === 'string' ? (args.items.trim() ? JSON.parse(args.items) : []) : (args.items || []);

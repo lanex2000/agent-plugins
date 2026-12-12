@@ -313,7 +313,7 @@ export function renderSection(state) {
   return [
     '【女仆·分工模式】现行=`' + state.mode + '`(' + m.label + '):' + m.who + ';' + m.rule,
     isTeam ? '· 硬规则H0(长不执行):女仆长不做执行性改盘(写码/改配置/跑构建/批量替换/删文件);执行落女仆,长只做规划、派单、验收、汇报' : '',
-    isStandby ? '· [待命只读锁] standby=true(待命/分工期):物理禁子格写盘改码,仅做纸面分工;等大人下开工令并由女仆长调 `maid_mode({ standby: false })` 解锁后再动盘' : '',
+    isStandby ? '· [待命只读锁] standby=true(待命/分工期):物理禁主格派活与子格一切读写/执行工具,仅做纸面分工并报「人齐待命」;等大人下开工令并由女仆长调 `maid_mode({ standby: false })` 解锁后再派活' : '',
     (isTeam && !isStandby) ? '· [执行态禁早退] 子格吐纯文本即刻休眠;收到派单后把单内能修的项一次性改完验绿再汇报,严禁每改一点就写「下一步…」停步交权;女仆长见一次骂一次' : '',
     '· 叫人三判据(**同时**成立才叫):①可切互不依赖的块 ②每块都改盘 ③单人串行明显更慢;全体≤6,**同文件禁双写**,缺验收标准不派',
     '· 三级链路:长定计划→助理拆解直派→女仆执行报账→长与助理共验;**长不直连女仆**,女仆不直报长',
@@ -418,6 +418,12 @@ export function isSpawnGrantText(text) {
 export function getUserGrantLevel(sessionId) {
   const st = TURN_AUTH.get(normSid(sessionId));
   return st ? Number(st.grantLevel || 0) : 0;
+}
+
+/** 本会话当前记录的真实用户轮次序号(无记录返回 0) */
+export function getUserTurnSeq(sessionId) {
+  const st = TURN_AUTH.get(normSid(sessionId));
+  return st ? Number(st.userTurnSeq || 0) : 0;
 }
 
 /** 本回合大人原话是否含至少 level 1 授权词 */

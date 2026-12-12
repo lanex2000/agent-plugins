@@ -240,6 +240,7 @@ export function openAsk(questions, meta = {}) {
       expiresAt: new Date(now.getTime() + KEEP_MS).toISOString(),
       author: meta.author || { kind: 'maid', name: '女仆长' },
       dedupeKey,
+      openedTurnSeq: meta.turnSeq != null ? Number(meta.turnSeq) : null,
       triggerCount: 1,
       rev: 0,
       closed: false,
@@ -301,10 +302,14 @@ function normAnswer(item, v) {
   return { choice, text, verdict, skipped: false, at: new Date().toISOString() };
 }
 
-export function answerAsk(id, answers, by = { kind: 'user', name: '大人' }) {
+export function answerAsk(id, answers, by = { kind: 'user', name: '大人' }, opts = {}) {
   return withLock(panelKey(id), () => {
     const state = read(id);
     if (state.closed) throw new Error('面板已收口关闭,禁止继续写入:' + id);
+    if (opts && opts.turnSeq != null && state.openedTurnSeq != null && Number(opts.turnSeq) === Number(state.openedTurnSeq)) {
+      noteReject(id, 'same-turn-self-answer');
+      throw new Error('同轮禁止自答刚开的面板:请先停步等大人回复后再回填答案:' + id);
+    }
     if (!answers || typeof answers !== 'object' || Array.isArray(answers)) throw new Error('answers必须是对象');
 
     const next = {};
@@ -353,6 +358,13 @@ export function skipAsk(id, itemIds = [], by = { kind: 'user', name: '大人' })
     emit('skip', state, ids);
     return state;
   });
+}
+
+/** 判定面板是否属于开团/拉人审批域(dedupeKey 或任意题 id 以 maid_team 开头) */
+export function isTeamPanel(state) {
+  if (!state || typeof state !== 'object') return false;
+  if (String(state.dedupeKey || '').startsWith('maid_team')) return true;
+  return Array.isArray(state.items) && state.items.some((q) => String(q?.id || '').startsWith('maid_team'));
 }
 
 /** 扫整张面板的非可选审批题, 任一 deny→deny; 有 defer 或未答→defer; 全 approve 才 approve */
