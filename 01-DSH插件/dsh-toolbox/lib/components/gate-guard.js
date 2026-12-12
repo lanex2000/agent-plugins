@@ -8,8 +8,9 @@
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { bjTimestamp, dayStamp } from '../obs/obs-writer.js';
-import { COMMAND_TOOLS, cmdText, commandSegments, stripComments, stripDocHeredoc, stripSafeQuoted, toolName, trimMap } from './shared.js';
+import { bjTimestamp, dayStamp } from '../../../_shared/core/obs-writer.mjs';
+import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
+import { COMMAND_TOOLS, commandSegments, stripComments, stripDocHeredoc, stripSafeQuoted, trimMap } from './shared.js';
 
 export const NAME = 'gate-guard';
 export const defaultMode = 'block';
@@ -87,9 +88,9 @@ export function isWhitelisted(seg) {
 
 /** 纯判定:返回null或{tool,matched,subagent,okToken,sid} */
 export function decide(exec) {
-  const tn = exec?._tool || toolName(exec);
+  const tn = exec._tool;
   if (!SHELL_TOOLS.has(tn)) return null;
-  const cmd = exec?._normalized ? exec._cmd : cmdText(exec?.arguments);
+  const cmd = exec._cmd;
   if (!cmd) return null;
   const uncommented = stripComments(stripDocHeredoc(cmd));
   const scan = stripSafeQuoted(uncommented);
@@ -106,8 +107,8 @@ export function decide(exec) {
   const sub = isSubagent(exec);
   const envOk = process.env.GATE_RUN_OK === '1';
   const inlineOk = /(?:^|[\s;&|(])(?:\$env:)?GATE_RUN_OK\s*=\s*["']?1["']?(?=$|[\s;&|)])/.test(uncommented);
-  const okToken = envOk || (inlineOk && (!exec?._requireAskTicket || hasRecentAsk(String(exec?._sessionId || exec?.agent?.session?.id || exec?.sessionId || 'global'))));
-  const sid = String(exec?._sessionId || exec?.agent?.session?.id || exec?.sessionId || 'global');
+  const sid = resolveSessionId(exec);
+  const okToken = envOk || (inlineOk && (!exec?._requireAskTicket || hasRecentAsk(sid)));
   return { tool: tn, matched, subagent: sub, okToken, sid };
 }
 

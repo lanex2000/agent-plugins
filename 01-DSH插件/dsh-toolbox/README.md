@@ -2,74 +2,82 @@
 
 ## 一句话
 
-五件合一: 观测、拦截链、流去重、本机检索、外部入站口, 一个包、五条子路径、一份cordis patch。
+五件合一:观测、拦截链、流去重与阶梯折旧、本机检索、外部入站口,一个包、五条子路径、一份 cordis patch
 
-2026-11-05: 输出侧归一(text-clean)已摘除。
-2026-12-03: stream补阶梯折旧(跨回合清旧思考链+整块折旧旧工具结果), 与去重并列为两件。
+- 2026-11-05:输出侧归一(`text-clean`)已摘除
+- 2026-12-03:`stream` 补阶梯折旧(跨回合清旧思考链 + 整块折旧旧工具结果),与去重并列为两件
+- 2026-12-12:`guards/index.js` 纯编排器化(拆出 `team-gate`、`resident-process-guard`、`ask-lifecycle`、`ptc-monitor`、`guard-state` 五件),删除冗余壳 `lib/obs/obs-writer.js`,观测/会话 ID/原子写盘统一复用 `_shared/core/`
 
 ## 装法
 
-本机件, 走link装配:
+本机件,走 link 装配:
 
-- 在profile的package.json里加 "dsh-toolbox": "link:E:/Dev/DSH-Plugins/dsh-toolbox"
-- 在dsh.profile.bundles里写dsh-toolbox一条, 位置放在maid-agent-team-dsh之前
-- 在profile目录跑pnpm install, 确认node_modules/dsh-toolbox存在
+- 在 profile 的 `package.json` 里加 `"dsh-toolbox": "link:E:/Dev/DSH-Plugins/dsh-toolbox"`
+- 在 `dsh.profile.bundles` 里写 `dsh-toolbox` 一条,位置放在 `maid-agent-team-dsh` 之前
+- 在 profile 目录跑 `pnpm install`,确认 `node_modules/dsh-toolbox` 存在
 
 ## 开关
 
-每个条目在cordis.patch.yml里各自独立:
+每个条目在 `cordis.patch.yml` 里各自独立:
 
-- dsh-toolbox-obs: config.obsLog.enabled
-- dsh-toolbox-guards: config.foreground.enabled与config.repoGuard.enabled;各闸模式在_shared/gate-modes.json的dsh-guards段按名字给block/warn/warn-once/off
-- dsh-toolbox-stream: config.enabled(关整件); 去重config.dedupe.enabled; 折旧config.dedupe.compact(对象,false关)或环境变量CTX_COMPACT_DISABLED=1; 整件关CTX_DEDUPE_DISABLED=1
-- dsh-toolbox-everything: config.enabled; esPath可指定es.exe
-- dsh-toolbox-inbox: config.enabled; port与sessionId
+- `dsh-toolbox-obs`:`config.obsLog.enabled`
+- `dsh-toolbox-guards`:`config.foreground.enabled` 与 `config.repoGuard.enabled`;各闸模式在 `_shared/gate-modes.json` 的 `dsh-guards` 段按名字给 `block`/`warn`/`warn-once`/`off`
+- `dsh-toolbox-stream`:`config.enabled`(关整件);去重 `config.dedupe.enabled`;折旧 `config.dedupe.compact`(对象,`false` 关)或环境变量 `CTX_COMPACT_DISABLED=1`;整件关 `CTX_DEDUPE_DISABLED=1`
+- `dsh-toolbox-everything`:`config.enabled`;`esPath` 可指定 `es.exe`
+- `dsh-toolbox-inbox`:`config.enabled`;`port` 与 `sessionId`
 
 ## 判据
 
-- 判据:GitHub Actions `checks.yml`(手动触发;本地不再保留 `_gates/` 与 `test/`)
-- 活源:node check.mjs对lib下全部js/mjs跑node --check,末行打印PASS files/failed计数
-- 语法:node --check 逐个过(CI 里跑 105 件)
-- 文本:CI 文本判据(全角句号/全角括号/连续空格)在 CI 里跑
+- 本地活源语法:`node dsh-toolbox/check.mjs` 对 `lib/` 下全部 32 件 `.js`/`.mjs` 跑 `node --check` 并验证 5 条 exports 子路径导入,末行打印 `PASS files=32 failed=0`
+- 本地闸与折旧探针:`dsh-toolbox/test/` 下 9 套 `*.cases.mjs` 全绿(`approval-gate`、`ctx-compact`、`everything`、`gate-guard`、`guards`、`irreversible-repeat`、`output-guard`、`period-guard`、`read-cache`)
+- 远端 CI:GitHub Actions `checks.yml`(手动触发),覆盖全仓语法、9 套探针与文本卫生判据
 
-## 闸一览(2026-12-01 Gemini 4 Neon对齐二阶段现码)
+## 闸一览(2026-12-12 对齐纯编排器现码)
 
-| 闸 | 拦什么 | 放行口 |
+`lib/guards/index.js` 作为纯编排器按 `buildChain` 顺序串联各闸组件,并由 `ask-lifecycle`、`ptc-monitor`、`guard-state`、`read-cache`、`output-guard`、`text-guard` 协同完成全生命周期防护:
+
+| 闸/组件 | 拦什么或管什么 | 放行口 |
 | --- | --- | --- |
-| foreground | 长耗时黑名单(包安装/容器构建/长驻server命令位/watch/heavy-build) | 日常短命令(`node`/`npm test`/`pytest`/`git`/`2>&1`/`vite build`等)或后台开关/`FG_BAN_OFF=1` |
-| irreversible-guard | DELETE FROM/VACUUM/DROP/TRUNCATE/format/diskpart/mkfs/dd/删.db | `IRREVERSIBLE_OK` |
-| repeat-guard | 同一会话内同一工具同一参数连续第5次 | `REPEAT_OK`或取结果类豁免 |
-| blocking-guard | 一次调用里sleep或定时器≥60秒、while轮询、for循环下载 | `BLOCKING_OK` |
-| delete-guard | 直删命令 | 回收站写法或scratch与Temp |
-| repo-guard | 6条危险git(`push -f`/`reset --hard`/`clean -f`/`branch -D`/`checkout .`/删`.git`) | 普通commit无需判据文案直接放行 |
-| search-guard | 白名单化:只放dsh_find/read/read_image、特殊用途命令(git/hg/svn整类)、其余程序天然放行;搜索程序(grep系/rg/find/fd/ls/dir/du/tree/where/jq/yq/sg/semgrep/ctags/es等)与包装器(bash -c/cmd /c/env/xargs/npx/pnpm-exec)一律拦;读盘/遍历API与执行词在命令层与代码层同拦 | 特殊用途命令整类放行;壳类剥壳后递归判;唯一总开关SEARCH_GUARD_OFF=1 |
-| text-guard | 写后文本卫生与.js语法检查(失败回滚) | 达标即放 |
-| wait-agent-guard | `wait_agent`/阻塞`job_output`/`sleep>=60s`/裸`wait`/`tail -f` | 短等`sleep 1~15s`放行或非BMPT档 |
-| output-guard | 写时超长输出(>10KB/命令>8KB/>7168字/>180行)落盘至`dsh-scratch/tool-outputs`并截断至<=6800字 | 文件读写/协议工具/`dsh_find`/`FULL_OUTPUT_OK`/`no_truncate:true`/`OUTPUT_GUARD_OFF=1` |
+| `team-gate` | 切 `duo`/`team` 且无近期 team 同意票时,未带 `confirm=true` 硬拦 | `confirm=true`(记 warn)或已有近期 team 票;仅切 `standby=false` 不拦 |
+| `resident-process-guard` | 禁从工具层以 `Start-Process`/`cmd start`/`nohup`/`setsid`/`Start-Job` 挂常驻子进程 | `RESIDENT_PROC_OK=1`;只读查询(`Get-Process`/`tasklist`)不拦 |
+| `foreground` | 长耗时黑名单(包安装/容器构建/长驻 server 命令位/watch/heavy-build) | 日常短命令(`node`/`npm test`/`pytest`/`git`/`2>&1`/`vite build` 等)或后台开关/`FG_BAN_OFF=1` |
+| `repo-guard` | 6 条危险 git(`push -f`/`reset --hard`/`clean -f`/`branch -D`/`checkout .`/删 `.git`) | 普通 commit 直接放行 |
+| `irreversible-guard` | `DELETE FROM`/`VACUUM`/`DROP`/`TRUNCATE`/`format`/`diskpart`/`mkfs`/`dd`/删 `.db` | `IRREVERSIBLE_OK` |
+| `blocking-guard` | 一次调用里 `sleep` 或定时器 >=60 秒、`while` 轮询、`for` 循环下载 | `BLOCKING_OK` |
+| `repeat-guard` | 同一会话内同一工具同一参数连续第 5 次及小步碎读提醒 | `REPEAT_OK` 或取结果类豁免 |
+| `approval-gate` | 跨批高风险变更/写盘需审批确认 | 审批票或 `APPROVAL_GATE_OFF=1` |
+| `delete-guard` | 直删命令(`rm`/`Remove-Item` 等) | 回收站写法或 scratch 与 Temp |
+| `wait-agent-guard` | `wait_agent`/阻塞 `job_output`/`sleep>=60s`/裸 `wait`/`tail -f` | 短等 `sleep 1~15s` 放行或非 BMPT 档 |
+| `search-guard` | 白名单化:拦搜索程序(`grep`/`rg`/`find`/`fd`/`ls`/`dir`/`tree`/`jq`/`es` 等)、包装器与 `ops_load_sdk` 拉 `glob`/`grep` | `dsh_find`/`read`/`read_image`、特殊用途命令(`git`/`hg`/`svn`),总开关 `SEARCH_GUARD_OFF=1` |
+| `gate-guard` | 拦重门禁命令与跨边界批跑,保护主会话不被长门禁卡死 | 单文件 `node --check`、`gen-persona.mjs --write`、单条定向 `.cases.mjs` 或近期 gate 票 |
+| `period-guard` | 拦写入/编辑 `.md`/`.txt` 正文时净新增全角句号 | 归档/第三方/test/spec 目录豁免 |
+| `text-guard` | 写后文本卫生与 `.js` 语法检查(失败回滚,覆盖 `ops_batch`/`apply_patch`) | 达标即放 |
+| `output-guard` | 写时超长输出(>10KB/命令>8KB/>7168字/>180行)落盘至 `dsh-scratch/tool-outputs` 并截断至 <=6800 字 | 文件读写/协议工具/`dsh_find`/`FULL_OUTPUT_OK`/`no_truncate:true`/`OUTPUT_GUARD_OFF=1` |
+| `read-cache` | `tools/post-execute` 顶层直调重复读短路(热区窗口 18,写盘失效,连续二次放行逃生,PTC 内层跳过) | 内容变更/写盘失效/连续二次强读 |
+| `ask-lifecycle` / `ptc-monitor` / `guard-state` | 提问超时部分答案落盘与审批票签发、PTC 批量度提示(`[ptc-hint]`)与二连熔断(`[STOP-RETRY]`)、有界运行期状态表 | 编排支撑组件 |
 
-模式在`_shared/gate-modes.json`的`dsh-guards`段按闸名配置：不可逆、重复(5次)、长等待、前台长耗时黑名单、仓库守卫(6条危险git)、搜索闸(白名单硬拦)、等待闸(60s)与超长输出落盘截断(`output-guard`)现役生效。
+模式在 `_shared/gate-modes.json` 的 `dsh-guards` 段按闸名配置,通过 `_shared/gate-modes.mjs` 按 mtime 缓存读取
 
-探针:`guards.cases.mjs`、`irreversible-repeat.cases.mjs`、`output-guard.cases.mjs`、`approval-gate.cases.mjs`、`everything.cases.mjs`与`ctx-compact.cases.mjs`(末行均`CASES PASS`)；六件都挂进`CI 检查`的闸探针行。
+## stream 阶梯折旧(2026-12-09 对齐现码)
 
-## stream阶梯折旧(2026-12-03)
+- 判据:`node dsh-toolbox/test/ctx-compact.cases.mjs`,末行 `CASES PASS total=11`
+- 默认:`hotToolTurns 24`、`stepToolTurns 120`、`minWatermarkStep 120`、`watermarkChars 1800000`、`foldMinChars 1200`、`maxSessions 64`
+- 规则:system 去重改为**正序保留首次出现**保 KV Prefix Cache;跨用户回合清旧思考链;工具结果按步长或字符水位整块折到热区之前(热区 24 条与短于 1200 字不动),水位线推进时同步折叠热区外超长 `run_code` 代码入参(`>1200` 字)并保留 `description`
+- 占位符:`[ctx-compact已折旧|工具:read|原长:N字|需要时请重读]`,不含时间戳;锚点用 `tool_call_id`,宿主前裁不下标漂移
+- 关:config `compact:false` 或 `CTX_COMPACT_DISABLED=1`
 
-- 判据:`CI checks`,末行`CASES PASS total=6`
-- 默认:`hotToolTurns 24`、`stepToolTurns 180`、`minWatermarkStep 120`、`watermarkChars 1800000`、`foldMinChars 1200`、`maxSessions 64`
-- 规则:跨用户回合清旧思考链;工具结果只在攒够步长或过水位时整块折到热区之前,热区24条与短于1200字的结果不动
-- 占位符:`[ctx-compact已折旧|工具:read|原长:N字|需要时请重读]`,不含时间戳;锚点用`tool_call_id`,宿主前裁不下标漂移
-- 目的:少改前缀、少打穿KV缓存;实测27个闲置长会话99.65%命中、99个工作区会话99.219%命中,阈值取折叠次数与常驻字符的帕累托膝点
-- 关:config `compact:false`或`CTX_COMPACT_DISABLED=1`
+## 共享原语与辅助件
 
-## 辅助件放在哪
-
-2026-11-19起两件辅助件并入库内，2026-11-29统一扩展名为`.js`：`obs-writer.js`落在`lib/obs/`，`stream-hook.js`落在`lib/stream/`。`package.json`的files已去`_shared`(2026-11-26 D-3)。
+- 观测写入器统一直引 `_shared/core/obs-writer.mjs`(原 `lib/obs/obs-writer.js` 壳已于 2026-12-12 删除)
+- 会话 ID 解析统一直引 `_shared/core/session-id.mjs`,原子写盘统一直引 `_shared/core/atomic-fs.mjs`,路径真源直引 `_shared/core/dsh-paths.mjs`
+- `stream-hook.js` 位于 `lib/stream/stream-hook.js`,供 `stream` 挂接 `llm/stream` 瀑布流
 
 ## 踩过
 
-- guards只挂一个tools/execute钩子, 链数组顺序即拦截顺序; 加闸要进buildChain, 别另挂钩子。
-- delete-guard的命令工具集不含`run_code`(`delete-guard.js:23`),代码里fs删除由`irreversible-guard`兜;别以为删除闸能管住`run_code`。
-- 内层工具调用同样过tools/execute(ops_bash实测被foreground拦),不经过的是代码里直接fs操作。
-- everything的es调用有IPC not found自愈: 先自拉Everything再重试一次, 两次都失败才报。
-- inbox重投按「会话+模式+正文」的sha256键去重; 键改了等于关掉去重。
-- stream去重后必须原样next(), 不改造流。
-- 写盘告警白名单含`E:/Dev/工作`、`E:/Dev/文档`(2026-11-26自决):只影响path-warn日志,不拦写盘。
+- `guards` 只挂一个 `tools/execute` 钩子,链数组顺序即拦截顺序;加闸要进 `buildChain`,别另挂钩子;`textGuard.mount(ctx)` 须位于 `ctx.on("tools/execute")` 之前
+- `delete-guard` 的命令工具集不含 `run_code`,代码里 fs 删除由 `irreversible-guard` 兜;别以为删除闸能管住 `run_code`
+- 内层工具调用同样过 `tools/execute`(`ops_bash` 实测被 `foreground` 拦),不经过的是代码里直接 fs 操作
+- `everything` 的 es 调用有 IPC not found 自愈:先自拉 Everything 再重试一次,两次都失败才报
+- `inbox` 重投按「会话+模式+正文」的 sha256 键去重;键改了等于关掉去重
+- `stream` 去重后必须原样 `next()`,不改造流
+- 写盘告警白名单含 `E:/Dev/工作`、`E:/Dev/文档`(2026-11-26 自决):只影响 `path-warn` 日志,不拦写盘

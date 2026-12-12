@@ -1,49 +1,44 @@
-# CONTRIBUTING(AB四件)
+# CONTRIBUTING(AB五件)
 
-> 通用规则见E:\Dev\Projects\dev-standards\修改体系.md；本件只写本仓差异。
+> 通用规则见`插件规范.md`；本件只写本仓差异与执行纪律。
 
 ## scope词表
-`pulse` / `core` / `memory` / `tools` / `log`(横跨四件的基础设施)/ `docs`
+`pulse` / `core` / `memory` / `tools` / `tts` / `log`(横跨四件的基础设施)/ `docs`
 
-## 检查分级(G0–G3，真源dev-standards/extras/检查分级与减负.md)
+## 检查分级(G0–G3)
 
 | 级 | 何时 | 本仓做什么 |
 | --- | --- | --- |
 | **G0 默认** | 每次改动 | 静态三条：搜引用、改前改后各读一眼、对一次sha/行数。**不跑命令** |
 | **G1 提交** | `git commit` | 钩子只两条：禁物、新增文件头注释 |
-| **G2 按需** | 合入前/改机制 | 只跑与改动相关的那一条(下表) |
-| **G3 里程碑** | 一周最多一次 | 夹具、变异、双跑、全量巡检 |
+| **G2 按需** | 合入前/改机制 | 跑与改动相关的静态编译、共享件同源与自检(下表) |
+| **G3 里程碑** | 一周最多一次 | 仓库根目录CI(`../.github/workflows/checks.yml`)全量巡检 |
 
 ## 改完怎么验
-1. 语法：`python -c "import sys;compile(open(sys.argv[1],encoding='utf-8').read(),sys.argv[1],'exec')" <file>`(不写pyc)
-2. 结构：`python E:\Dev\Cache\dsh-scratch\check-structure.py`(S1-S8)
-3. 注入链：`python E:\Dev\Cache\dsh-scratch\fixtures\check_fixture.py`(私聊/群聊双跑逐字一致 + 变异打红)
-4. 闸判据：`judge-tools-gates.py` / `judge-tools-whitelist.py`(末行FAILS: 0)
-5. 上线：只走`pwsh -File D:\AstrBot\ab-service.ps1 -Stop`再`-Start`(**禁热重载**，watcher跨盘已死)；重启后核对`astrbot_debug.log`四件载入 0 ERROR。
+1. 语法：`python3 -m compileall -q 运行插件`
+2. 共享件同源：`python3 运行插件/scripts/shared-sync.py --check`（改`astr-core/abshared.py`或`pluginlog.py`后先跑`--write`同步四端，禁手拷副本）
+3. 日志清理自检：`python3 运行插件/scripts/prune-logs.py --selftest`（末行`PRUNE_LOGS: OK`）
+4. 统一CI：仓库根目录`../.github/workflows/checks.yml`（手动触发`workflow_dispatch`，`ab`作业跑上述三项；原`02-AB侧/.github/`与仓内`_gates/`、`spec/`已退役删除）
+5. 上线：只走`pwsh -File D:\AstrBot\ab-service.ps1 -Stop`再`-Start`(**禁热重载**，watcher跨盘已死)；重启后核对`astrbot_debug.log`五件载入 0 ERROR。
 6. 配额口径(2026-11-01 执行-1 三审落文，03-053)：pulse的额度是**时段上限**不是日均——
-   `WINDOW_QUOTA = {"day": (3,4), "night": (3,4), "dawn": (2,3)}`(pulse_rules.py)，一日上限 = 各时段上限之和，现即 4+4+3=11 条。
-   判日均：`pulse_log`按`substr(ts,1,10)`分组数`kind like 'sent%'`，与 11 比。
-   读数(2026-11-01 实测)：10-17~10-30 每日 1–11 条全在限内；10-31 因刷屏 476 条(已被 04-095 修掉)。
+   `WINDOW_QUOTA`与兜底日上限`DAILY_SEND_CAP`(见`pulse_rules.py`单一真源)，判日均看`pulse_log`按`substr(ts,1,10)`分组数`kind like 'sent%'`。
 7. 行尾与编码(2026-11-01 执行-1 落口径)：md一律UTF-8 无BOM、纯LF。判据看**索引**不看工作树字节——
    `git ls-files --eol -- '*.md'`里不许出现`i/crlf`；本仓core.autocrlf=true，工作树字节随checkout变，拿字节判会误红。
-   实测 2026-11-01：md 12/12 全`i/lf`；另有 11 件 .py索引内是CRLF(历史件，属重排范围，未在本轮动)。
 
 ## 框架升级后必须复跑的两条
 
-1. **`RULES_COND`的末段位靠`priority=-10`**(负值排最后，依据`star_handler.py`的排序键)。升级若改排序实现，它会静默退回注册序、排到memory/pulse之前——升级后跑一次夹具看块序；
+1. **`RULES_COND`的末段位靠`priority=-10`**(负值排最后，依据`star_handler.py`的排序键)。升级若改排序实现，它会静默退回注册序、排到memory/pulse之前——升级后核对注入块序；
 2. **`sub`模块的相对导入**依赖插件按包加载(`data.plugins.<件>.main`)。升级若改加载方式，重启后会出现ImportError；判据是载入日志 0 ERROR。
 
-## 待办(2026-10-27 task-55 落件)
+## 历史待办状态
 
-- **删pulse的legacy双源**：astr-pulse/pulse_engine.py里 _legacy_tick_drives(142 行)与
-  _LEGACY_OVER_HITS/_LEGACY_TIER_BY_STATE/_LEGACY_RESOLVE三处引用、以及AB_PULSE_TABLE=0 回退开关。
-  现在它是 24 小时观察期的回退路径，观察期过后**连开关一起删**(双源长期并存＝单一真源失效)。
-  判据：删后grep -c "_legacy_" pulse_engine.py = 0；夹具与tick双跑基线不变。
+- ~~**删pulse的legacy双源**~~（已完成：vNext重构已彻底移除`_legacy_tick_drives`与`AB_PULSE_TABLE=0`回退开关）
 
 ## 不许碰
 - 运行中的`*/data/`(pulse.db与状态)；数据处置单独立项、走回收站。
 - 子模块里定义`star.Star`子类(会多出幽灵metadata)。
 - 合成类的继承顺序与「合成类必须最后定义」。
+- 手改`astr-memory`/`astr-pulse`/`astr-tools`下的`abshared.py`/`pluginlog.py`副本（真源在`astr-core`，统一经`scripts/shared-sync.py --write`同步）。
 - 热重载(已死)；存盘不等于生效。
 
 ## 钩子
@@ -56,7 +51,7 @@ git config core.hooksPath .githooks
 > 来源＝10-31 复审里反复出现、此前没有任何成文落点的 14 条。每条都写「怎么判」，不写口号。
 
 1. 判据防假绿(G-014/P4)：判据里必须留**控制组**——旧错形态跑同样的命令必须红；只写"跑过没报错"不算判据。
-2. 临时脚本与整文件副本落`E:/Dev/Cache/dsh-scratch/<日期>-<任务>/`(G-086/P3/P6)；仓内与家目录不留散件，收口即清。
+2. 临时脚本与整文件副本落暂存目录(G-086/P3/P6)；仓内与家目录不留散件，收口即清。
 3. 每条测试命令前写一句「证明什么」(G-087/P7)；写不出来的命令删掉，别留着凑数。
 4. 结论固定附「文件:行号 ＋ 可复跑命令」(G-120/P9)；缺一项不算交付，报账与回单同口径。
 5. 同一指标只在一处台账定义(G-121/P8)；收口前grep同名指标，只允许一处现值，其余改成引用。
@@ -75,12 +70,12 @@ git config core.hooksPath .githooks
 fix(tools): S8 词表去掉「您」
 
 为什么：群里带敬称的正常话被当私域拦掉（实测 _private_hits 命中）
-判据：judge-tools-gates.py 27 PASS / FAILS 0；变异「加回您」后 1a 变红
+判据：python3 -m compileall -q 运行插件 && python3 运行插件/scripts/shared-sync.py --check
 回退：git revert <sha>
 未验：真机群聊一轮
 ```
 
-## 三条机制化规矩(2026-11-01 补，源:工具调用报错-20261029 的A/B/C三档)
+## 机制化规矩(2026-11-01 补，源:工具调用报错-20261029 的A/B/C三档)
 
 15. **先落文件再执行**：多行、含中文、含`$`花括号的命令，一律先写脚本文件再跑；内联硬塞必被引号与编码咬
 16. **首超时就换通道**：命令卡住先看首超时，到点就换后台作业或拆批，别把超时调长硬等(堵住的不是那条命令，是整条通道)

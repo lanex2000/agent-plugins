@@ -2,15 +2,17 @@
 # main.py —— astr-tts 插件入口:注册 DeepSeek 语音合成适配器
 # 做什么:给 AstrBot 装一个 DeepSeek 语音合成适配器(类型 deepseek_tts_api)，零共享依赖单文件
 # 入口:AstrTTS(加载即注册适配器)/ProviderDeepSeekTTS.get_audio(text)
-# 判据:py -3 astr-tts/spec/test-f-tts.py 全绿；重启后日志出现 deepseek_tts_api 注册成功
+# 判据:python3 -m compileall -q astr-tts 通过；重启后日志出现 deepseek_tts_api 注册成功
 # 变更:2026-11-22/27/29 建适配器、有界流读与原子写、terminate 撤适配器与文本硬上限
-# 变更:2026-12-02(Gemini 4 Neon): 补self.config=config，修复_strip_stage_parens 4项契约(保留\n/放行中文序号/迭代剥嵌套/剥空括号)
+# 变更:2026-12-02(Gemini 4 Neon): 补self.config=config，修复_strip_stage_parens 4项契约(保留\n/放行中文序号/迭代剥嵌套/剥空括号)；2026-12-12: 新增 _parse_retry_after 支持 Retry-After 秒数与 HTTP-date 解析
 # 踩过:中文间去空白用\s+会吞掉多行中文间的换行停顿，必须限定为[ \t\f\v]+
-# 依赖:aiohttp(AstrBot自带)、astrbot核心provider接口；标准库asyncio/os/re/uuid
+# 依赖:aiohttp(AstrBot自带)、astrbot核心provider接口；标准库asyncio/contextlib/datetime/email.utils/math/os/re/uuid
 # 被谁用:AstrBot的provider管理(按配置type=deepseek_tts_api实例化)与provider_tts_settings选的provider_id
 # 不许做:不改AstrBot内核、不写别人的目录、不碰密钥——api_key写$ENV_NAME时由本件自己解析环境变量
 import asyncio
 import contextlib
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import math
 import os
 import re
@@ -124,6 +126,28 @@ def _write_wav_atomic(audio, final_path):
         raise
 
 
+def _parse_retry_after(raw, default: float = 0.3, cap: float = 2.0) -> float:
+    """解析 Retry-After（支持非负秒数与 HTTP-date），夹取到 [0, cap]；无效回落 default。"""
+    ra = str(raw or "").strip()
+    if not ra:
+        return default
+    try:
+        sec = float(ra)
+        return min(cap, sec) if math.isfinite(sec) and sec >= 0 else default
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(ra)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        sec = (dt - datetime.now(timezone.utc)).total_seconds()
+        if math.isfinite(sec):
+            return min(cap, max(0.0, sec))
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return default
+
+
 def http_hint(status) -> str:
     """错误分类短因：按状态码给一句短因，别让排障人翻整段响应。"""
     try:
@@ -226,12 +250,7 @@ class ProviderDeepSeekTTS(TTSProvider):
                             if _attempt == 0 and (resp.status == 429 or resp.status >= 500):
                                 delay = 0.3
                                 if resp.status == 429:
-                                    ra = str((resp.headers or {}).get("Retry-After") or "").strip()
-                                    if ra:
-                                        with contextlib.suppress(ValueError):
-                                            sec = float(ra)
-                                            if math.isfinite(sec) and sec >= 0:
-                                                delay = min(2.0, sec)
+                                    delay = _parse_retry_after((resp.headers or {}).get("Retry-After"))
                                 await asyncio.sleep(delay)
                                 continue
                             raise RuntimeError("DeepSeek TTS 失败(%s) HTTP %s：%s"

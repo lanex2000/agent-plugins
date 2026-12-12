@@ -145,6 +145,8 @@ try {
     effect(fn) { effectDispose = fn(); },
   };
   const applied = apply(fakeCtx, {
+    teamGate: { enabled: false },
+    residentProcessGuard: { enabled: false },
     foreground: { enabled: false },
     irreversibleGuard: { enabled: false },
     blockingGuard: { enabled: false },

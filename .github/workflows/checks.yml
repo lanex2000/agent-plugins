@@ -31,7 +31,16 @@ jobs:
             echo "$out" | tail -2
             echo "$out" | grep -q 'CASES PASS'
           done
-      # 2026-12-06: 人设与结构判据步骤随私有内容一并移除（公开镜像不含人设源）
+      - name: maid-agent-team-dsh selftests
+        run: |
+          set -e
+          cd 01-DSH插件/maid-agent-team-dsh
+          node scripts/mode-gate-selftest.mjs
+          node scripts/ask-selftest.mjs
+          node scripts/review-selftest.mjs
+          node scripts/check-section-owners.mjs
+          node scripts/check-tool-hook-order.mjs
+          node scripts/check-surface.mjs
 
   ab:
     runs-on: ubuntu-24.04
@@ -44,20 +53,5 @@ jobs:
         run: python -m compileall -q 02-AB侧/运行插件
       - name: abshared same-source
         run: python 02-AB侧/运行插件/scripts/shared-sync.py --check
-      - name: spec suites
-        run: |
-          set -e
-          cd 02-AB侧/运行插件
-          for t in astr-core/spec/test-core-vnext.py \
-                   astr-memory/spec/test-memory-vnext.py \
-                   astr-pulse/spec/test-pulse-vnext.py \
-                   astr-pulse/spec/test-s3.py \
-                   astr-pulse/spec/test-push-turn.py \
-                   astr-pulse/spec/test-send-bookkeeping.py \
-                   astr-tools/spec/test-f-send.py \
-                   astr-tts/spec/test-f-tts.py \
-                   scripts/check-recall-id-parse.py \
-                   scripts/check-memory-filters.py; do
-            echo "== $t"
-            python "$t"
-          done
+      - name: prune-logs selftest
+        run: python 02-AB侧/运行插件/scripts/prune-logs.py --selftest

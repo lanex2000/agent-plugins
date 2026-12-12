@@ -1,7 +1,7 @@
 /**
  * 做什么:components/delete-guard.js —— 删除闸:直删命令一律拦，要求走回收站
  * 入口:check、mount、NAME、decide(纯判定)
- * 判据:node --check；探针test/delete-guard.cases.mjs(rm/Remove-Item拦，回收站写法放行，scratch放行)；红＝拦截/放行与用例不符
+ * 判据:node --check；探针test/guards.cases.mjs(rm/Remove-Item拦，回收站写法放行，scratch放行)；红＝拦截/放行与用例不符
  * 变更:2026-11-01 大人令新建(AGENTS第三条「删除一律走回收站」的机器化)
  * 2026-11-28(Gemini 4 Neon): 纳入ops_run_background与ops_remove直删拦截(判据:node --check)
  * 2026-11-30(Gemini 4 Neon): 先经stripSafeQuoted并剥行尾#注释防文案误拦与注释绕过,inTemp兼容cwd/workdir并在Windows放行/tmp
@@ -17,7 +17,7 @@
 
 import { isAbsolute, posix, resolve, win32 } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
-import { COMMAND_TOOLS, cmdText, resolveAnyPath, splitKeepingDelims, stripComments, stripSafeQuoted, toolName } from './shared.js';
+import { COMMAND_TOOLS, resolveAnyPath, splitKeepingDelims, stripComments, stripSafeQuoted } from './shared.js';
 
 export const NAME = 'delete-guard';
 
@@ -100,10 +100,11 @@ function targetsOf(seg) {
 
 /** 纯判定:返回null或 { reason, sample } */
 export function decide(exec) {
-  const tn = toolName(exec);
-  const baseDir = String(exec?.arguments?.cwd ?? exec?.arguments?.workdir ?? exec?.cwd ?? '').trim();
+  const tn = exec._tool;
+  const args = exec.arguments;
+  const baseDir = String(args.cwd ?? args.workdir ?? exec.cwd ?? '').trim();
   if (tn === 'ops_remove') {
-    const raw = exec?.arguments?.paths ?? [exec?.arguments?.path ?? exec?.arguments?.file_path ?? ''];
+    const raw = args.paths ?? [args.path ?? args.file_path ?? ''];
     const targets = (Array.isArray(raw) ? raw : [raw]).map((x) => String(x || '').trim()).filter(Boolean);
     const badTarget = targets.find((t) => !inTemp(t, baseDir));
     if (!badTarget) return null;
@@ -113,7 +114,7 @@ export function decide(exec) {
     };
   }
   if (!SHELL_TOOLS.has(tn)) return null;
-  const cmd = cmdText(exec?.arguments);
+  const cmd = exec._cmd;
   // 2026-11-30(Gemini 4 Neon): 先剥git commit -m/echo安全引号再判,消除提交文案带rm/del误拦
   const cleanCmd = stripSafeQuoted(cmd);
   if (!cleanCmd) return null;

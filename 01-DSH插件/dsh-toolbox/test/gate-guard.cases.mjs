@@ -15,6 +15,8 @@ const MODES_FILE = join(LOG_DIR, 'gate-modes.json');
 process.env.GATE_GUARD_LOG_DIR = LOG_DIR;
 writeFileSync(MODES_FILE, JSON.stringify({ 'dsh-guards': { 'gate-guard': 'block' } }), 'utf8');
 process.env.DSH_GATE_MODES = MODES_FILE;
+const idx = await import('../lib/guards/index.js');
+const nx = idx.normalizeExec;
 
 let bad = 0;
 let total = 0;
@@ -25,8 +27,8 @@ function expect(label, got, want) {
   else console.log('PASS ' + label);
 }
 
-const leadCmd = (s, tool = 'ops_bash') => ({ name: tool, arguments: { command: s }, sessionId: 'lead-s1' });
-const subCmd = (s, extra = {}) => ({ name: 'ops_bash', arguments: { command: s }, sessionId: 'sub-s1', agent: { isSubagent: true, preset: 'maid1', ...extra } });
+const leadCmd = (s, tool = 'ops_bash') => nx({ name: tool, arguments: { command: s }, sessionId: 'lead-s1' });
+const subCmd = (s, extra = {}) => nx({ name: 'ops_bash', arguments: { command: s }, sessionId: 'sub-s1', agent: { isSubagent: true, preset: 'maid1', ...extra } });
 
 try {
   gate.resetCounters();
@@ -84,7 +86,6 @@ try {
   expect('LOG 含子格block与allow行', rows.some((r) => r.role === 'subagent' && r.decision === 'subagent-block') && rows.some((r) => r.role === 'subagent' && r.decision === 'subagent-allow'), true);
 
   // 6.链挂载检查
-  const idx = await import('../lib/guards/index.js');
   const entry = idx.buildChain({}).find((c) => c.name === gate.NAME);
   expect('CHAIN 已挂入guards拦截链', Boolean(entry) && entry.defaultMode === 'block', true);
 } finally {
@@ -93,20 +94,20 @@ try {
 
 
 // 2026-12-03(Gemini 4 Neon): 补run_code、npm.cmd/pnpm/--prefix、maid5/支援1、注释防绕过、PS引号与审批票闭环用例
-expect('GG run_code内跑run-gates拦', Boolean(gate.decide({ name: 'run_code', arguments: { code: 'exec("node _gates/run-gates.mjs")' } })), true);
-expect('GG npm --prefix run check拦', Boolean(gate.decide({ name: 'bash', arguments: { command: 'npm --prefix dsh-toolbox run check' } })), true);
-expect('GG npm.cmd run check拦', Boolean(gate.decide({ name: 'cmd', arguments: { command: 'npm.cmd run check' } })), true);
-expect('GG pnpm run check拦', Boolean(gate.decide({ name: 'bash', arguments: { command: 'pnpm run check' } })), true);
-expect('GG 注释里写# GATE_RUN_OK=1不放行', gate.decide({ name: 'bash', arguments: { command: 'node _gates/run-gates.mjs # GATE_RUN_OK=1' } })?.okToken, false);
+expect('GG run_code内跑run-gates拦', Boolean(gate.decide(nx({ name: 'run_code', arguments: { code: 'exec("node _gates/run-gates.mjs")' } }))), true);
+expect('GG npm --prefix run check拦', Boolean(gate.decide(nx({ name: 'bash', arguments: { command: 'npm --prefix dsh-toolbox run check' } }))), true);
+expect('GG npm.cmd run check拦', Boolean(gate.decide(nx({ name: 'cmd', arguments: { command: 'npm.cmd run check' } }))), true);
+expect('GG pnpm run check拦', Boolean(gate.decide(nx({ name: 'bash', arguments: { command: 'pnpm run check' } }))), true);
+expect('GG 注释里写# GATE_RUN_OK=1不放行', gate.decide(nx({ name: 'bash', arguments: { command: 'node _gates/run-gates.mjs # GATE_RUN_OK=1' } }))?.okToken, false);
 expect('GG maid5判子格', gate.isSubagent({ agent: { name: 'maid5' } }), true);
 expect('GG 支援1判子格', gate.isSubagent({ agent: { name: '支援1' } }), true);
-expect('GG PS引号$env:GATE_RUN_OK="1"认', gate.decide({ name: 'pwsh', arguments: { command: '$env:GATE_RUN_OK="1"; node _gates/run-gates.mjs' } })?.okToken, true);
+expect('GG PS引号$env:GATE_RUN_OK="1"认', gate.decide(nx({ name: 'pwsh', arguments: { command: '$env:GATE_RUN_OK="1"; node _gates/run-gates.mjs' } }))?.okToken, true);
 gate.resetCounters();
-expect('GG 未经提问自填GATE_RUN_OK=1在_requireAskTicket下拒放行', gate.decide({ name: 'bash', sessionId: 's_noask', _requireAskTicket: true, arguments: { command: 'GATE_RUN_OK=1 node _gates/run-gates.mjs' } })?.okToken, false);
+expect('GG 未经提问自填GATE_RUN_OK=1在_requireAskTicket下拒放行', gate.decide(nx({ name: 'bash', sessionId: 's_noask', _requireAskTicket: true, arguments: { command: 'GATE_RUN_OK=1 node _gates/run-gates.mjs' } }))?.okToken, false);
 gate.markAskApproved('s_noask');
-expect('GG 经提问批准后带GATE_RUN_OK=1放行', gate.decide({ name: 'bash', sessionId: 's_noask', _requireAskTicket: true, arguments: { command: 'GATE_RUN_OK=1 node _gates/run-gates.mjs' } })?.okToken, true);
+expect('GG 经提问批准后带GATE_RUN_OK=1放行', gate.decide(nx({ name: 'bash', sessionId: 's_noask', _requireAskTicket: true, arguments: { command: 'GATE_RUN_OK=1 node _gates/run-gates.mjs' } }))?.okToken, true);
 
-expect('GG 写md的heredoc正文引用run-gates放行', gate.decide({ name: 'ops_bash', arguments: { command: "cat <<'EOF' > report.md\nnode _gates/run-gates.mjs\nEOF" } }), null);
-expect('GG run_code写md正文引用run-gates放行', gate.decide({ name: 'run_code', arguments: { code: "writeFileSync('report.md', 'node _gates/run-gates.mjs')" } }), null);
+expect('GG 写md的heredoc正文引用run-gates放行', gate.decide(nx({ name: 'ops_bash', arguments: { command: "cat <<'EOF' > report.md\nnode _gates/run-gates.mjs\nEOF" } })), null);
+expect('GG run_code写md正文引用run-gates放行', gate.decide(nx({ name: 'run_code', arguments: { code: "writeFileSync('report.md', 'node _gates/run-gates.mjs')" } })), null);
 console.log(bad ? 'CASES FAIL bad=' + bad + '/' + total : 'CASES PASS total=' + total);
 process.exit(bad ? 1 : 0);

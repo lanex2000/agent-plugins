@@ -1,7 +1,7 @@
 # pulse_alert.py —— 静默 except 的留痕闸(B-S3):同一 key 每天至多一条
 # 做什么:给「可吞」的异常补一行日志，但按 key 每天限流——5 秒拍路径一天 53.6 万行的事故不许重演
 # 入口:note(key, event, level="warn", **kv) -> bool(True＝本条真的写出去了)
-# 判据:同一 key 连调 N 次只出 1 行；跨 key 各出 1 行；见 spec/check-b-s3.py
+# 判据:python3 -m compileall -q astr-pulse；同一 key 连调 N 次只出 1 行，跨 key 各出 1 行
 # 变更:2026-12-02(Gemini 4 Neon): _today 改用 abshared.now_bj() 统一东八区
 # 踩过:限流计数只在进程内——重启会重置，这是有意的(重启本身就是一次需要看见的事件)
 # 不变:不吞掉原异常、不改调用方返回值；写日志失败也静默(日志不许挡业务)

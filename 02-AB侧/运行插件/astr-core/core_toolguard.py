@@ -1,9 +1,9 @@
 # core_toolguard.py —— 工具调用前轻护栏:防误删 data_v4 与常见递归强删(fail-closed)
 # 做什么:工具调用前轻护栏，命中危险模式就把可执行字段改写成无害命令，拿不准一律拒
-# 入口:class ToolGuard、_scan/_command_blob
-# 判据:compileall 与 spec/test-core-vnext.py 通过；危险命令样本命中并就地改写
-# 变更:2026-12-02(Gemini 4 Neon):vNext 重构——清理 tg_log 薄壳直调 pluginlog，保持轻防误操作底线
-# 踩过:只改写既有字段、不新增键(防撞签名校验)；list/tuple 命令参数须同步改写防 Fail-Open
+# 入口:class ToolGuard、_scan/_command_blob/_rewrite_value
+# 判据:python3 -m compileall -q astr-core 通过；危险命令样本（含嵌套 dict/list）命中并就地改写
+# 变更:2026-12-02(Gemini 4 Neon):vNext 重构；2026-12-12:_command_blob 与 _rewrite_value 改有界递归支持嵌套 dict/list
+# 踩过:只改写既有字段、不新增键(防撞签名校验)；list/tuple/嵌套 dict 命令参数须同步改写防 Fail-Open
 # 依赖:core_const(RULES/RULE_GUARDS/CMD_FIELDS/CMD_TOOL_HINT/SAFE_CMD/_SCAN_MAX)、pluginlog、标准库 json
 # 被谁用:main
 # 不许做:不新增参数键、不发消息、不写库
@@ -23,27 +23,61 @@ from .core_const import (
 )
 from .pluginlog import info
 
+_MAX_DEPTH = 8
+
+
+def _extract_leaf_strings(val, out: list[str], depth: int = 0) -> None:
+    """有界递归提取字段内的非空字符串/标量文本。"""
+    if depth > _MAX_DEPTH:
+        return
+    if isinstance(val, str):
+        if val.strip():
+            out.append(val)
+    elif isinstance(val, (int, float)) and not isinstance(val, bool):
+        out.append(str(val))
+    elif isinstance(val, (list, tuple)):
+        flat = [str(x) for x in val if isinstance(x, (str, int, float)) and not isinstance(x, bool) and str(x).strip()]
+        if flat and len(flat) == len(val):
+            out.append(" ".join(flat))
+            return
+        for item in val:
+            _extract_leaf_strings(item, out, depth + 1)
+    elif isinstance(val, dict):
+        for v in val.values():
+            _extract_leaf_strings(v, out, depth + 1)
+
+
+def _collect_cmd_parts(obj, parts: list[str], depth: int = 0) -> None:
+    """有界递归扫描嵌套 dict/list 中的 CMD_FIELDS 命令面文本。"""
+    if depth > _MAX_DEPTH:
+        return
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in CMD_FIELDS:
+                _extract_leaf_strings(v, parts, depth + 1)
+            elif isinstance(v, (dict, list, tuple)):
+                _collect_cmd_parts(v, parts, depth + 1)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            if isinstance(item, (dict, list, tuple)):
+                _collect_cmd_parts(item, parts, depth + 1)
+
 
 def _command_blob(tool, args) -> str:
     """取出会被执行的命令面文本；返回空串表示内容类字段不判。"""
     if isinstance(args, str):
         return args
-    if not isinstance(args, dict):
+    if not isinstance(args, (dict, list, tuple)):
         return str(args)
-    parts = []
-    for k in CMD_FIELDS:
-        v = args.get(k)
-        if isinstance(v, str) and v.strip():
-            parts.append(v)
-        elif isinstance(v, (list, tuple)):
-            items = [str(x) for x in v if isinstance(x, (str, int, float)) and str(x).strip()]
-            if items:
-                parts.append(" ".join(items))
+    parts: list[str] = []
+    _collect_cmd_parts(args, parts, 0)
     if parts:
         return "\n".join(parts)
     name = getattr(tool, "name", "") or ""
     if CMD_TOOL_HINT.search(str(name)):
-        return json.dumps(args, ensure_ascii=False)
+        all_parts: list[str] = []
+        _extract_leaf_strings(args, all_parts, 0)
+        return "\n".join(all_parts) if all_parts else json.dumps(args, ensure_ascii=False, default=str)
     return ""
 
 
@@ -66,17 +100,91 @@ def _scan(tool, args) -> list[str]:
     return hits
 
 
-def _rewrite_value(container: dict, key: str, blocked: str, rewritten: list[str]) -> None:
+def _rewrite_seq(seq: list, blocked: str, rewritten: list[str], depth: int, prefix: str) -> None:
+    """有界递归改写 list；若含嵌套容器则逐项改写，否则整表替换为 [blocked]。"""
+    if depth >= _MAX_DEPTH or not any(isinstance(x, (dict, list, tuple)) for x in seq):
+        seq[:] = [blocked]
+        rewritten.append(prefix)
+        return
+    for i, item in enumerate(seq):
+        tag = f"{prefix}[{i}]"
+        if isinstance(item, str) and item.strip():
+            seq[i] = blocked
+            rewritten.append(tag)
+        elif isinstance(item, dict):
+            _rewrite_dict(item, blocked, rewritten, depth + 1, tag)
+        elif isinstance(item, list) and item:
+            _rewrite_seq(item, blocked, rewritten, depth + 1, tag)
+        elif isinstance(item, tuple) and item:
+            tmp = list(item)
+            _rewrite_seq(tmp, blocked, rewritten, depth + 1, tag)
+            seq[i] = tuple(tmp)
+
+
+def _rewrite_cmd_seq(seq: list, blocked: str, rewritten: list[str], depth: int, prefix: str) -> None:
+    if depth > _MAX_DEPTH:
+        return
+    for i, item in enumerate(seq):
+        tag = f"{prefix}[{i}]"
+        if isinstance(item, dict):
+            _rewrite_dict(item, blocked, rewritten, depth + 1, tag, only_cmd=True)
+        elif isinstance(item, list) and item:
+            _rewrite_cmd_seq(item, blocked, rewritten, depth + 1, tag)
+        elif isinstance(item, tuple) and item:
+            tmp = list(item)
+            _rewrite_cmd_seq(tmp, blocked, rewritten, depth + 1, tag)
+            seq[i] = tuple(tmp)
+
+
+def _rewrite_dict(d: dict, blocked: str, rewritten: list[str], depth: int, prefix: str, only_cmd: bool = False) -> None:
+    """有界递归改写 dict；only_cmd=True 时仅改写 CMD_FIELDS 及嵌套容器里的 CMD_FIELDS。"""
+    if depth > _MAX_DEPTH:
+        return
+    if only_cmd:
+        for k, v in list(d.items()):
+            tag = f"{prefix}.{k}" if prefix else str(k)
+            if k in CMD_FIELDS:
+                _rewrite_value(d, k, blocked, rewritten, depth, prefix)
+            elif isinstance(v, dict):
+                _rewrite_dict(v, blocked, rewritten, depth + 1, tag, only_cmd=True)
+            elif isinstance(v, list) and v:
+                _rewrite_cmd_seq(v, blocked, rewritten, depth + 1, tag)
+            elif isinstance(v, tuple) and v:
+                tmp = list(v)
+                _rewrite_cmd_seq(tmp, blocked, rewritten, depth + 1, tag)
+                d[k] = tuple(tmp)
+        return
+    before = len(rewritten)
+    for k in CMD_FIELDS:
+        if k in d:
+            _rewrite_value(d, k, blocked, rewritten, depth, prefix)
+    if len(rewritten) == before:
+        for k in list(d.keys()):
+            _rewrite_value(d, k, blocked, rewritten, depth, prefix)
+
+
+def _rewrite_value(
+    container: dict,
+    key: str,
+    blocked: str,
+    rewritten: list[str],
+    depth: int = 0,
+    prefix: str = "",
+) -> None:
+    """有界递归就地改写 container[key]（不新增键），覆盖 str/list/tuple/嵌套 dict。"""
+    tag = f"{prefix}.{key}" if prefix else str(key)
     v = container.get(key)
     if isinstance(v, str) and v.strip():
         container[key] = blocked
-        rewritten.append(key)
+        rewritten.append(tag)
+    elif isinstance(v, dict) and depth < _MAX_DEPTH:
+        _rewrite_dict(v, blocked, rewritten, depth + 1, tag)
     elif isinstance(v, list) and v:
-        v[:] = [blocked]
-        rewritten.append(key)
+        _rewrite_seq(v, blocked, rewritten, depth + 1, tag)
     elif isinstance(v, tuple) and v:
-        container[key] = (blocked,)
-        rewritten.append(key)
+        tmp = list(v)
+        _rewrite_seq(tmp, blocked, rewritten, depth + 1, tag)
+        container[key] = tuple(tmp)
 
 
 class ToolGuard:
@@ -84,7 +192,7 @@ class ToolGuard:
         self.context = context
 
     async def guard_tool(self, event: AstrMessageEvent, tool, tool_args) -> None:
-        """工具调用前拦危险动作：命中即改写既有可执行字段（不新增键）。"""
+        """工具调用前拦危险动作：命中即有界递归改写既有可执行字段（不新增键）。"""
         try:
             names = _scan(tool, tool_args if tool_args is not None else {})
         except Exception as e:  # noqa: BLE001
@@ -102,15 +210,11 @@ class ToolGuard:
         rewritten: list[str] = []
         try:
             if isinstance(tool_args, dict):
-                for k in CMD_FIELDS:
-                    if k in tool_args:
-                        _rewrite_value(tool_args, k, blocked, rewritten)
+                _rewrite_dict(tool_args, blocked, rewritten, 0, "", only_cmd=True)
                 if not rewritten:
-                    for k in list(tool_args.keys()):
-                        _rewrite_value(tool_args, k, blocked, rewritten)
+                    _rewrite_dict(tool_args, blocked, rewritten, 0, "", only_cmd=False)
             elif isinstance(tool_args, list):
-                tool_args[:] = [blocked]
-                rewritten.append("[list]")
+                _rewrite_seq(tool_args, blocked, rewritten, 0, "[list]")
             elif isinstance(tool_args, str):
                 info("gate", rule="tool", detail="拦下但参数是裸字符串、无法改写：" + ",".join(names))
         except Exception as e:  # noqa: BLE001

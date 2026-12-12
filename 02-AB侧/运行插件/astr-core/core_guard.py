@@ -1,10 +1,10 @@
 # core_guard.py —— 输出侧规范器:半角标点/全角斜杠/Markdown/尾巴问句/密文打码 + 同回合去重 + 泄漏思考块兜底
 # 做什么:出口规范器——标点归一、去 Markdown 残迹、尾巴问句、密文打码、同回合去重、跨回合重复闸与思考块兜底
 # 入口:class OutputGuard、normalize/fix_punct/_protect/_restore/_is_dup_send/_close_bracket_has_cjk
-# 判据:compileall 与 spec/test-core-vnext.py 通过；仅在 guard 跑单次 normalize，代码块与行内码完好
-# 变更:2026-12-02(Gemini 4 Neon):vNext 重构——polish_response 仅剥 _is_think_blob 严禁调 normalize，fix_punct 改配对括号内汉字检测保护 arr[0], arr[1] / foo(bar).，empty_reply_fallback 在 reject_en/not cand 统一兜底「我在」，清理 _is_peak/_norm_log/4条只记正则/_reply_guard_fn/og_log；2026-12-03(Gemini 4 Neon):出站句号闸——fix_punct 停转 "." 为 "。"，normalize._clean_body 将剩余句中 "。" 统一替换为 "." 并记 hits
+# 判据:python3 -m compileall -q astr-core 通过；仅在 guard 跑单次 normalize，代码块与行内码完好
+# 变更:2026-12-02(Gemini 4 Neon):vNext 重构；2026-12-03(Gemini 4 Neon):出站句号闸；2026-12-12:预编译正则、单次围栏拆装、波浪号前移至句号剥离前、删死字符、抽 _join_texts/_strip_leak 并复用 is_private_safe
 # 踩过:polish_response 与 guard 双跑 normalize 会剥掉围栏并破坏代码块 # 注释；fix_punct 扫整段前缀会误改代码标点
-# 依赖:core_const、core_intimate、abshared(reply_guard/last_user_text/remember_user_text/archive_direct)、pluginlog、标准库
+# 依赖:core_const、core_intimate、core_reply_guard(reply_guard)、abshared(last_user_text/remember_user_text/archive_direct)、pluginlog、标准库
 # 被谁用:main
 # 不许做:不改结构、不另发消息、不碰 req、不写库
 
@@ -15,13 +15,14 @@ import time
 
 from astrbot.api import star
 from astrbot.api.event import AstrMessageEvent
+from astrbot.api.message_components import Plain
 
 from .abshared import (
     archive_direct as _ab_archive_direct,
     last_user_text,
     remember_user_text,
-    reply_guard,
 )
+from .core_reply_guard import reply_guard
 from .core_const import (
     OG_MAX_LEN,
     SECRETS,
@@ -35,6 +36,7 @@ from .core_const import (
     _TERMS_SORTED,
     _THINK_INLINE_RE,
     _is_think_blob,
+    is_private_safe,
 )
 from .core_intimate import (
     active as intimate_active,
@@ -52,7 +54,6 @@ _RECENT_KEEP = 6
 _LAST_SENT: dict[str, tuple[str, float]] = {}
 _REPEAT_ASK_RE = re.compile(r"没看清|没听清|再说一|再说|重复|重发|啥意思|你说啥|说什么")
 _BRACKET_OPEN = {")": "(", "]": "[", "）": "（", "】": "【", "」": "「", "》": "《"}
-# 2026-12-02(Gemini 4 Neon): 出站剥离 XML 思考/提醒标签、句中 JSON 思考片段与行首系统块标记
 _XML_THINK_TAG_RE = re.compile(
     r"<(?:think|thought|system_reminder)\b[^>]*>[\s\S]*?(?:</(?:think|thought|system_reminder)>|$)",
     re.I,
@@ -62,55 +63,89 @@ _SYS_BLOCK_LINE_RE = re.compile(
     r"【余韵】|【衔接】|【强制载入】|【本轮节奏避让】|【此刻状态】|【你还记得】)[^\n]*\n?"
 )
 _CODE_SAFE_SECRET_NAMES = frozenset(("进程号", "端口号", "进程号-中文语境"))
-# 2026-12-07(Gemini 4 Neon): 优先保护含中文/参数 URL，避免 ?/, 被改全角或前后空格粘连
+# 优先保护含中文/参数 URL，避免 ?/, 被改全角或前后空格粘连
 _URL_RE = re.compile(r"https?://[^\s<>\"'，。；：！？（）【】「」]+")
 
+# ── 预编译规范化正则 ──────────────────────────────────────────────────
+_FENCE_PAIR_RE = re.compile(r"```[\s\S]*?```")
+_FENCE_OPEN_RE = re.compile(r"```[\s\S]*$")
+_WS_RE = re.compile(r"\s+")
+_INLINE_CODE_RE = re.compile(r"`[^`]*`")
+_RESTORE_RE = re.compile(r"@@(?:C(\d+)|U(\d+)U)@@")
+_ELLIPSIS_DOT_RE = re.compile(r"\.{3,}")
+_MD_HIT_RE = re.compile(r"(\*\*|##?\s|^\s*[-*]\s)", re.M)
+_MD_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
+_MD_HEAD_RE = re.compile(r"(?m)^#{1,6}\s*")
+_MD_LIST_RE = re.compile(r"(?m)^\s*[-*]\s+")
+_TILDE_END_RE = re.compile(r"[~～]+([ \t]*)$", re.M)
+_TILDE_PUNCT_RE = re.compile(r"[~～]+(?=[，。、；：！？])")
+_ELLIPSIS_CJK_RE = re.compile(r"。{3,}")
+_TAIL_PERIOD_RE = re.compile(r"。([ \t]*)$", re.M)
+_TAIL_INVITE_RE = re.compile(
+    r"(?:^|\n)[ \t]*[^\n]{0,12}(?:"
+    r"需要我进一步|需要我帮您|如果您?需要|有任何(?:其他)?(?:问题|需要)|"
+    r"随时告诉我|随时(?:联系|吩咐)我|请(?:您)?确认一下|需要(?:我|您)?确认一下|"
+    r"还有什么(?:可以|需要|能)帮"
+    r")[^\n]*[ \t]*$"
+)
+_SP_AFTER_CJK_RE = re.compile(r"([\u4e00-\u9fff，、；：？！「」《》【】])[ \t]+(?!@@U\d+U@@)")
+_SP_BEFORE_CJK_RE = re.compile(r"(?<!U@@)[ \t]+([\u4e00-\u9fff，、；：？！「」《》【】])")
+_SP_BEFORE_BRK_RE = re.compile(
+    r"(?<!U@@)[ \t]+(\([^()\n]*[\u4e00-\u9fff][^()\n]*\)|\[[^\[\]\n]*[\u4e00-\u9fff][^\[\]\n]*\])"
+)
+_SP_AFTER_BRK_RE = re.compile(
+    r"(\([^()\n]*[\u4e00-\u9fff][^()\n]*\)|\[[^\[\]\n]*[\u4e00-\u9fff][^\[\]\n]*\])[ \t]+(?!@@U\d+U@@)"
+)
+_MULTI_SP_RE = re.compile(r"[ \t]{2,}")
+_EMPTY_MARKER_RE = re.compile(r"(?im)^[ \t]*(?:end|END|草稿[:：]|最终回复[:：]|回复[:：])[ \t]*$")
 
-def _with_fences_masked(text: str, fn):
-    """2026-12-07(Gemini 4 Neon): 统一围栏代码块拆装，偶数个保护完整块，奇数个额外保护最后一个 ``` 到文末半截代码块。"""
+
+def _mask_fences(text: str) -> tuple[str, list[str]]:
+    """统一围栏代码块拆装：偶数个保护完整块，奇数个额外保护最后一个 ``` 到文末半截代码块。"""
     if not isinstance(text, str) or "```" not in text:
-        return fn(text)
-    fences = []
+        return text, []
+    fences: list[str] = []
 
     def _hold(m):
         fences.append(m.group(0))
         return "\x00FENCE%d\x00" % (len(fences) - 1)
 
-    masked = re.sub(r"```[\s\S]*?```", _hold, text)
+    masked = _FENCE_PAIR_RE.sub(_hold, text)
     if "```" in masked:
-        masked = re.sub(r"```[\s\S]*$", _hold, masked)
-    out = fn(masked)
-    if isinstance(out, tuple):
-        head, *rest = out
-        if isinstance(head, str):
-            for idx, fb in enumerate(fences):
-                head = head.replace("\x00FENCE%d\x00" % idx, fb)
-        return (head, *rest)
-    if isinstance(out, str):
-        for idx, fb in enumerate(fences):
-            out = out.replace("\x00FENCE%d\x00" % idx, fb)
-    return out
+        masked = _FENCE_OPEN_RE.sub(_hold, masked)
+    return masked, fences
+
+
+def _unmask_fences(text: str, fences: list[str]) -> str:
+    if not fences or not isinstance(text, str):
+        return text
+    for idx, fb in enumerate(fences):
+        text = text.replace("\x00FENCE%d\x00" % idx, fb)
+    return text
+
+
+def _strip_leaked_tags_raw(work: str) -> tuple[str, list[str]]:
+    """在已屏蔽围栏的文本上剥离 XML 思考/提醒标签、句中 JSON 思考片段与行首系统块标记。"""
+    hits = []
+    if _XML_THINK_TAG_RE.search(work):
+        work = _XML_THINK_TAG_RE.sub("", work)
+        hits.append("XML思考/提醒标签")
+    if _THINK_INLINE_RE.search(work):
+        work = _THINK_INLINE_RE.sub("", work)
+        hits.append("JSON思考片段")
+    if _SYS_BLOCK_LINE_RE.search(work):
+        work = _SYS_BLOCK_LINE_RE.sub("", work)
+        hits.append("系统块标记")
+    return work, hits
 
 
 def _strip_leaked_tags(text: str) -> tuple[str, list[str]]:
     """剥离围栏代码块外的 XML 思考/提醒标签、句中 JSON 思考片段与行首系统块标记。"""
     if not isinstance(text, str) or not text:
         return text, []
-
-    def _strip(work: str):
-        hits = []
-        if _XML_THINK_TAG_RE.search(work):
-            work = _XML_THINK_TAG_RE.sub("", work)
-            hits.append("XML思考/提醒标签")
-        if _THINK_INLINE_RE.search(work):
-            work = _THINK_INLINE_RE.sub("", work)
-            hits.append("JSON思考片段")
-        if _SYS_BLOCK_LINE_RE.search(work):
-            work = _SYS_BLOCK_LINE_RE.sub("", work)
-            hits.append("系统块标记")
-        return work, hits
-
-    return _with_fences_masked(text, _strip)
+    masked, fences = _mask_fences(text)
+    work, hits = _strip_leaked_tags_raw(masked)
+    return _unmask_fences(work, fences), hits
 
 
 def _prune_pending(now=None) -> None:
@@ -122,7 +157,28 @@ def _prune_pending(now=None) -> None:
 
 
 def _squeeze_ws(t: str) -> str:
-    return re.sub(r"\s+", "", t or "")
+    return _WS_RE.sub("", t or "")
+
+
+def _join_texts(chain) -> str:
+    """拼接消息链中的全部文本组件并 strip。"""
+    return "".join(c.text for c in chain if isinstance(getattr(c, "text", None), str)).strip()
+
+
+def _strip_leak(event, txt: str, label: str) -> tuple[str, bool]:
+    """剥离泄漏思考块或泄漏标签，返回 (新文本, 是否有改动)。"""
+    if _is_think_blob(txt):
+        info("gate", rule="output", detail="剥掉泄漏思考块（%s）%d 字符" % (label, len(txt)))
+        event.set_extra("astr_think_blob", True)
+        return "", True
+    cleaned, thits = _strip_leaked_tags(txt)
+    if not thits:
+        return txt, False
+    new = cleaned.strip()
+    info("gate", rule="output", detail="剥掉泄漏标签（%s:%s）%d→%d 字符" % (label, ",".join(thits), len(txt), len(new)))
+    if not new:
+        event.set_extra("astr_think_blob", True)
+    return new, True
 
 
 def _looks_like_indexed(raw) -> list:
@@ -201,11 +257,7 @@ def _remember_sent(event, text: str) -> None:
 
 def _umo_kind(event) -> str:
     """私聊=friend / 群聊=group；判定失败按 group(fail-closed)。"""
-    try:
-        return "friend" if event.is_private_chat() else "group"
-    except Exception as e:  # noqa: BLE001
-        exc("OutputGuard.umo_kind", e)
-        return "group"
+    return "friend" if is_private_safe(event, "OutputGuard.umo_kind", exc) else "group"
 
 
 def _blank_texts(chain) -> None:
@@ -235,8 +287,8 @@ def _protect(text: str):
         return f"@@U{len(holds) - 1}U@@"
 
     t = text.replace("@@C", "@@CC").replace("@@U", "@@UU")
-    t = re.sub(r"`[^`]*`", _stash, t)
-    # 2026-12-07(Gemini 4 Neon): _URL_RE 优先于 _PATH_RE，独立占位符防前后空格被删粘连
+    t = _INLINE_CODE_RE.sub(_stash, t)
+    # _URL_RE 优先于 _PATH_RE，独立占位符防前后空格被删粘连
     t = _URL_RE.sub(_stash_url, t)
     t = _PATH_RE.sub(_stash, t)
     for term in _TERMS_SORTED:
@@ -247,8 +299,7 @@ def _protect(text: str):
 
 
 def _restore(text: str, holds) -> str:
-    out = re.sub(
-        r"@@(?:C(\d+)|U(\d+)U)@@",
+    out = _RESTORE_RE.sub(
         lambda m: (
             holds[int(m.group(1) or m.group(2))]
             if int(m.group(1) or m.group(2)) < len(holds)
@@ -297,10 +348,10 @@ def _close_bracket_has_cjk(text: str, li: int) -> bool:
 
 
 def fix_punct(text: str) -> str:
-    """2026-12-03(Gemini 4 Neon): 半角标点出现在中文语境 → 全角（不含 "."，保留 ... → …）；代码/路径/英文括号内容保留半角。"""
+    """半角标点出现在中文语境 → 全角（不含 "."，保留 ... → …）；代码/路径/英文括号内容保留半角。"""
     if not text:
         return text
-    text = re.sub(r"\.{3,}", "…", text)
+    text = _ELLIPSIS_DOT_RE.sub("…", text)
     out = []
     for i, ch in enumerate(text):
         if ch in _FULL:
@@ -326,94 +377,89 @@ def fix_punct(text: str) -> str:
 
 
 def normalize(text: str, intimate: bool = False) -> tuple[str, list[str]]:
-    """单次规范化：先剥泄漏标签并做 SECRETS 打码（代码块豁免 pid/port），再在非保护段清洗格式。"""
-    hits = []
-    text, tag_hits = _strip_leaked_tags(text)
+    """单次规范化（单次围栏拆装）：先剥泄漏标签并做 SECRETS 打码（代码块豁免 pid/port），再在非保护段清洗格式。"""
+    hits: list[str] = []
+    if not isinstance(text, str) or not text:
+        return text, hits
+
+    cleaned, tag_hits = _strip_leaked_tags_raw(text)
     hits.extend(tag_hits)
-    long = len(text) > OG_MAX_LEN
+    masked, fences = _mask_fences(cleaned)
+
+    cur_len = len(masked) + sum(len(fb) - len("\x00FENCE%d\x00" % i) for i, fb in enumerate(fences))
+    is_long = cur_len > OG_MAX_LEN
+
     for name, rx in SECRETS:
-        if name in _CODE_SAFE_SECRET_NAMES:
-            continue
-        if rx.search(text):
+        matched = False
+        if rx.search(masked):
+            masked = rx.sub("【已打码】", masked)
+            matched = True
+        if name not in _CODE_SAFE_SECRET_NAMES and fences:
+            for idx, fb in enumerate(fences):
+                if rx.search(fb):
+                    fences[idx] = rx.sub("【已打码】", fb)
+                    matched = True
+        if matched:
             hits.append(name)
-            text = rx.sub("【已打码】", text)
-    def _mask_code_safe(seg: str) -> str:
-        for name, rx in SECRETS:
-            if name not in _CODE_SAFE_SECRET_NAMES:
-                continue
-            if rx.search(seg):
-                hits.append(name)
-                seg = rx.sub("【已打码】", seg)
-        return seg
 
-    text = _with_fences_masked(text, _mask_code_safe)
-    if long:
-        hits.append("超长跳过正则（%d 字符）" % len(text))
-        return text.replace("／", "/"), hits
+    if is_long:
+        out = _unmask_fences(masked, fences)
+        hits.append("超长跳过正则（%d 字符）" % len(out))
+        return out.replace("／", "/"), hits
 
-    def _clean_body(seg: str) -> str:
-        body, holds = _protect(seg)
-        md = re.search(r"(\*\*|##?\s|^\s*[-*]\s)", body, re.M)
-        if md:
-            hits.append("Markdown记号:" + repr(md.group(0))[:20])
-        if body.count("**") % 2 == 0:
-            body = re.sub(r"\*\*(.+?)\*\*", r"\1", body)
-        else:
-            body = body.replace("**", "")
-        body = re.sub(r"(?m)^#{1,6}\s*", "", body)
-        body = re.sub(r"(?m)^\s*[-*]\s+", "", body)
-        body = fix_punct(body)
+    body, holds = _protect(masked)
+    md = _MD_HIT_RE.search(body)
+    if md:
+        hits.append("Markdown记号:" + repr(md.group(0))[:20])
+    if body.count("**") % 2 == 0:
+        body = _MD_BOLD_RE.sub(r"\1", body)
+    else:
+        body = body.replace("**", "")
+    body = _MD_HEAD_RE.sub("", body)
+    body = _MD_LIST_RE.sub("", body)
+    body = fix_punct(body)
 
-        if "／" in body:
-            hits.append("全角斜杠")
-        if "（" in body or "）" in body:
-            hits.append("全角括号")
-        body = body.replace("／", "/").replace("（", "(").replace("）", ")")
+    if "／" in body:
+        hits.append("全角斜杠")
+    if "（" in body or "）" in body:
+        hits.append("全角括号")
+    body = body.replace("／", "/").replace("（", "(").replace("）", ")")
 
-        # 2026-12-07(Gemini 4 Neon): 先将 3 个及以上连续全角句号转为省略号 "…"，再清句末与句中句号
-        if re.search(r"。{3,}", body):
-            body = re.sub(r"。{3,}", "…", body)
-        if re.search(r"。[ \t]*$", body, re.M):
-            hits.append("句末句号")
-        body = re.sub(r"。([ \t]*)$", r"\1", body, flags=re.M)
-        # 2026-12-03(Gemini 4 Neon): 剩余句中全角句号统一转半角 "."，确保出站正文零全角 "。"
-        if "。" in body:
-            hits.append("全角句号")
-            body = body.replace("。", ".")
+    # 波浪号剥离置于句号剥离前，确保 ~。 与 ~。。。 均能命中
+    body, n_te = _TILDE_END_RE.subn(r"\1", body)
+    body, n_tp = _TILDE_PUNCT_RE.subn("", body)
+    if n_te or n_tp:
+        hits.append("波浪号")
 
-        if re.search(r"[~～]+[ \t]*$", body, re.M) or re.search(r"[~～]+(?=[，。、；：！？])", body):
-            hits.append("波浪号")
-        body = re.sub(r"[~～]+([ \t]*)$", r"\1", body, flags=re.M)
-        body = re.sub(r"[~～]+(?=[，。、；：！？])", "", body)
+    # 先将 3 个及以上连续全角句号转为省略号 "…"，再清句末与句中句号
+    body = _ELLIPSIS_CJK_RE.sub("…", body)
+    body, n_end = _TAIL_PERIOD_RE.subn(r"\1", body)
+    if n_end:
+        hits.append("句末句号")
+    if "。" in body:
+        hits.append("全角句号")
+        body = body.replace("。", ".")
 
-        tail_words = (
-            r"需要我进一步|需要我帮您|如果您?需要|有任何(?:其他)?(?:问题|需要)|"
-            r"随时告诉我|随时(?:联系|吩咐)我|请(?:您)?确认一下|需要(?:我|您)?确认一下|"
-            r"还有什么(?:可以|需要|能)帮"
-        )
-        tail_rx = r"(?:^|\n)[ \t]*[^\n]{0,12}(?:" + tail_words + r")[^\n]*[ \t]*$"
-        tm = re.search(tail_rx, body)
-        if tm:
-            cand = body[:tm.start()].rstrip()
-            if cand:
-                hits.append("尾巴邀请问句")
-                body = cand
+    tm = _TAIL_INVITE_RE.search(body)
+    if tm:
+        cand = body[:tm.start()].rstrip()
+        if cand:
+            hits.append("尾巴邀请问句")
+            body = cand
 
-        # 2026-12-07(Gemini 4 Neon): 保留 URL 占位符 @@U<n>U@@ 前后空格，防正文与链接粘连
-        body = re.sub(r"([\u4e00-\u9fff，。、；：？！（）「」《》【】])[ \t]+(?!@@U\d+U@@)", r"\1", body)
-        body = re.sub(r"(?<!U@@)[ \t]+([\u4e00-\u9fff，。、；：？！（）「」《》【】])", r"\1", body)
-        body = re.sub(r"(?<!U@@)[ \t]+(\([^()\n]*[\u4e00-\u9fff][^()\n]*\)|\[[^\[\]\n]*[\u4e00-\u9fff][^\[\]\n]*\])", r"\1", body)
-        body = re.sub(r"(\([^()\n]*[\u4e00-\u9fff][^()\n]*\)|\[[^\[\]\n]*[\u4e00-\u9fff][^\[\]\n]*\])[ \t]+(?!@@U\d+U@@)", r"\1", body)
-        body = re.sub(r"[ \t]{2,}", " ", body)
+    # 保留 URL 占位符 @@U<n>U@@ 前后空格，防正文与链接粘连
+    body = _SP_AFTER_CJK_RE.sub(r"\1", body)
+    body = _SP_BEFORE_CJK_RE.sub(r"\1", body)
+    body = _SP_BEFORE_BRK_RE.sub(r"\1", body)
+    body = _SP_AFTER_BRK_RE.sub(r"\1", body)
+    body = _MULTI_SP_RE.sub(" ", body)
 
-        # 仅清非保护段的散落反引号，保护段（代码块/行内码）经 _restore 原样保留
-        if "`" in body:
-            hits.append("反引号")
-            body = body.replace("`", "")
+    # 仅清非保护段的散落反引号，保护段（代码块/行内码）经 _restore 原样保留
+    if "`" in body:
+        hits.append("反引号")
+        body = body.replace("`", "")
 
-        return _restore(body, holds)
-
-    out = _with_fences_masked(text, _clean_body).strip()
+    out = _unmask_fences(_restore(body, holds), fences).strip()
     return out, hits
 
 
@@ -640,11 +686,10 @@ class OutputGuard:
                     return
             rc = str(getattr(response, "reasoning_content", None) or "")
             if not rc.strip():
-                # 2026-12-03(Gemini 4 Neon): 空正文且无思考内容时同步兜底「我在」，防静默空回
                 info("gate", rule="empty_reply", hits=0, action="empty_rc", chars=0)
                 response.completion_text = "我在"
                 return
-            ms = list(re.finditer(r"(?im)^[ \t]*(?:end|END|草稿[:：]|最终回复[:：]|回复[:：])[ \t]*$", rc))
+            ms = list(_EMPTY_MARKER_RE.finditer(rc))
             m = ms[-1] if ms else None
             if not m:
                 info("gate", rule="empty_reply", hits=0, action="no_marker", chars=len(rc))
@@ -670,36 +715,17 @@ class OutputGuard:
         """priority=0：剥泄漏的思考块/XML标签/系统块标记，严禁在此调用 normalize()。"""
         try:
             chain = getattr(getattr(response, "result_chain", None), "chain", None)
-            if chain:
-                for comp in chain:
-                    txt = getattr(comp, "text", None)
-                    if not isinstance(txt, str) or not txt:
-                        continue
-                    if _is_think_blob(txt):
-                        info("gate", rule="output", detail="剥掉泄漏思考块（dict repr）%d 字符" % len(txt))
-                        # 2026-12-02(Gemini 4 Neon): 外层已有统一 try/except，删冗余内层 try
-                        comp.text = ""
-                        event.set_extra("astr_think_blob", True)
-                        continue
-                    cleaned, thits = _strip_leaked_tags(txt)
-                    if thits:
-                        info("gate", rule="output", detail="剥掉泄漏标签（%s）%d→%d 字符" % (",".join(thits), len(txt), len(cleaned)))
-                        comp.text = cleaned.strip()
-                        if not comp.text:
-                            event.set_extra("astr_think_blob", True)
+            for comp in chain or ():
+                txt = getattr(comp, "text", None)
+                if isinstance(txt, str) and txt:
+                    new, changed = _strip_leak(event, txt, "dict repr")
+                    if changed:
+                        comp.text = new
             ct = getattr(response, "completion_text", None)
             if isinstance(ct, str) and ct:
-                if _is_think_blob(ct):
-                    info("gate", rule="output", detail="剥掉泄漏思考块（completion_text）%d 字符" % len(ct))
-                    response.completion_text = ""
-                    event.set_extra("astr_think_blob", True)
-                else:
-                    cleaned_ct, ct_hits = _strip_leaked_tags(ct)
-                    if ct_hits:
-                        info("gate", rule="output", detail="剥掉泄漏标签（completion_text:%s）" % ",".join(ct_hits))
-                        response.completion_text = cleaned_ct.strip()
-                        if not response.completion_text:
-                            event.set_extra("astr_think_blob", True)
+                new_ct, changed = _strip_leak(event, ct, "completion_text")
+                if changed:
+                    response.completion_text = new_ct
         except Exception as e:  # noqa: BLE001
             exc("OutputGuard.polish_response", e)
 
@@ -707,91 +733,64 @@ class OutputGuard:
         """on_decorating_result：唯一一次 normalize() → 跨回合重复闸 → reply_guard。"""
         try:
             result = event.get_result()
-            if result is None:
-                return
-            chain = getattr(result, "chain", None)
-            if chain is None:
-                return
-            joined = "".join([c.text for c in chain if isinstance(getattr(c, "text", None), str)]).strip()
-            if joined and _is_dup_send(event, joined):
-                info("gate", rule="output", detail="同回合去重：respond 跳过（本回合工具已发同样内容）")
-                _blank_texts(chain)
-                return
-            for comp in chain:
-                txt = getattr(comp, "text", None)
-                if not isinstance(txt, str) or not txt:
-                    continue
-                try:
-                    new, hits = normalize(txt, intimate=intimate_active(_sess_key(event)))
-                except Exception as e:  # noqa: BLE001
-                    exc("OutputGuard.normalize", e)
-                    info("gate", rule="output", detail="规范化异常，原文已拦下不发送")
-                    try:
-                        comp.text = "这条我没发出去"
-                    except Exception as e2:  # noqa: BLE001
-                        exc("OutputGuard.guard", e2)
-                    continue
-                if new != txt:
-                    comp.text = new
-                if hits:
-                    info("gate", rule="output", detail=f"规范化命中 {','.join(hits)}｜长度 {len(txt)}→{len(new)}")
-
-            vis_txt = "".join([c.text for c in chain if isinstance(getattr(c, "text", None), str)]).strip()
-            if vis_txt and _dup_of_last_sent(event, vis_txt):
-                info("gate", rule="output", detail="dup_send：30 秒内同内容已发过一次，本次拦下｜长度 %d" % len(vis_txt))
-                _blank_texts(chain)
-                return
-
-            if vis_txt:
-                # 2026-12-02(Gemini 4 Neon): 复用 _box(event) 单一真源构造 reply_guard 上下文
-                rg_ctx = self._box(event)
-                remember_user_text(rg_ctx["user_text"], rg_ctx["umo"])
-                rg_marks: list = []
-                for comp in chain:
-                    t = getattr(comp, "text", None)
-                    if not isinstance(t, str) or not t:
-                        continue
-                    try:
-                        nt, mk = reply_guard(t, rg_ctx)
-                    except Exception as e:  # noqa: BLE001
-                        exc("OutputGuard.reply_guard", e)
-                        try:
-                            comp.text = ""
-                        except Exception as e2:  # noqa: BLE001
-                            exc("OutputGuard.reply_guard.blank", e2)
-                        continue
-                    if isinstance(nt, str) and nt != t:
-                        comp.text = nt
-                        info("gate", rule="output", detail="表达闸改写 %d→%d 字" % (len(t), len(nt)))
-                    if mk:
-                        rg_marks.extend(list(mk))
-                if rg_marks:
-                    info("gate", rule="output", detail="表达闸标记：" + ",".join(str(m) for m in rg_marks[:6]))
-
-            vis2 = "".join([c.text for c in chain if isinstance(getattr(c, "text", None), str)]).strip()
-            if not vis2 and vis_txt:
-                try:
-                    from astrbot.api.message_components import Plain
-                    chain.append(Plain("我在"))
-                    vis2 = "我在"
-                    info("gate", rule="output", detail="表达闸把正文删空 ⇒ 补一句短话")
-                except Exception as e:  # noqa: BLE001
-                    info("gate", rule="output", detail=f"补短话失败：{e}")
-            _remember_sent(event, vis2 or vis_txt)
-
-            try:
-                leaked = bool(event.get_extra("astr_think_blob"))
-            except Exception as e:  # noqa: BLE001
-                exc("OutputGuard.guard", e)
-                leaked = False
-            if leaked:
-                vis = "".join([c.text for c in chain if isinstance(getattr(c, "text", None), str)]).strip()
-                if not vis:
-                    try:
-                        from astrbot.api.message_components import Plain
-                        chain.append(Plain("刚才那句我这边没接住，你再说一遍"))
-                        info("gate", rule="output", detail="泄漏思考块把正文吃空 ⇒ 补一句短话（不静默）")
-                    except Exception as e:  # noqa: BLE001
-                        info("gate", rule="output", detail=f"补短话失败：{e}")
         except Exception as e:  # noqa: BLE001
-            info("gate", rule="output", detail=f"异常：{e}")
+            exc("OutputGuard.get_result", e)
+            return
+        if result is None:
+            return
+        chain = getattr(result, "chain", None)
+        if chain is None:
+            return
+        joined = _join_texts(chain)
+        if joined and _is_dup_send(event, joined):
+            info("gate", rule="output", detail="同回合去重：respond 跳过（本回合工具已发同样内容）")
+            _blank_texts(chain)
+            return
+        for comp in chain:
+            txt = getattr(comp, "text", None)
+            if not isinstance(txt, str) or not txt:
+                continue
+            new, hits = normalize(txt, intimate=intimate_active(_sess_key(event)))
+            if new != txt:
+                comp.text = new
+            if hits:
+                info("gate", rule="output", detail=f"规范化命中 {','.join(hits)}｜长度 {len(txt)}→{len(new)}")
+
+        vis_txt = _join_texts(chain)
+        if vis_txt and _dup_of_last_sent(event, vis_txt):
+            info("gate", rule="output", detail="dup_send：30 秒内同内容已发过一次，本次拦下｜长度 %d" % len(vis_txt))
+            _blank_texts(chain)
+            return
+
+        if vis_txt:
+            rg_ctx = self._box(event)
+            remember_user_text(rg_ctx["user_text"], rg_ctx["umo"])
+            rg_marks: list = []
+            for comp in chain:
+                t = getattr(comp, "text", None)
+                if not isinstance(t, str) or not t:
+                    continue
+                nt, mk = reply_guard(t, rg_ctx)
+                if isinstance(nt, str) and nt != t:
+                    comp.text = nt
+                    info("gate", rule="output", detail="表达闸改写 %d→%d 字" % (len(t), len(nt)))
+                if mk:
+                    rg_marks.extend(list(mk))
+            if rg_marks:
+                info("gate", rule="output", detail="表达闸标记：" + ",".join(str(m) for m in rg_marks[:6]))
+
+        vis2 = _join_texts(chain)
+        if not vis2 and vis_txt:
+            chain.append(Plain("我在"))
+            vis2 = "我在"
+            info("gate", rule="output", detail="表达闸把正文删空 ⇒ 补一句短话")
+        _remember_sent(event, vis2 or vis_txt)
+
+        try:
+            leaked = bool(event.get_extra("astr_think_blob"))
+        except Exception as e:  # noqa: BLE001
+            exc("OutputGuard.get_extra", e)
+            leaked = False
+        if leaked and not _join_texts(chain):
+            chain.append(Plain("刚才那句我这边没接住，你再说一遍"))
+            info("gate", rule="output", detail="泄漏思考块把正文吃空 ⇒ 补一句短话（不静默）")

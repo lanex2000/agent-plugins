@@ -1,7 +1,7 @@
 # pulse_text_guards.py —— pulse 文本层的判据闸门件:前情出处、亲近识别与括号收尾
 # 做什么:前情核验(prior_markers_in/prior_corpus_set/prior_unsourced)、_is_warm、括号闭合与动作剥离
 # 入口:prior_markers_in/prior_corpus_set/prior_unsourced/_is_warm/_scene_only_guard/_strip_lead_action
-# 判据:python3 -m compileall -q astr-pulse && python3 astr-pulse/spec/test-pulse-vnext.py
+# 判据:python3 -m compileall -q astr-pulse 通过；前情核验与括号闭合守卫一致
 # 变更:2026-12-02(Gemini 4 Neon): 彻底移除旧语料池/跨档混排词表依赖，切换导入至 pulse_rules，保留前情核验与括号闭合守卫
 # 踩过:_tier_by_state 转发走函数内 import pulse_arbiter 防加载期成环
 import re
@@ -69,16 +69,6 @@ def _scene_only_guard(text, kind="daily", act=None):
         while s.count(_l) > s.count(_r):
             s = s.rstrip("。") + _r
     return s, (s != s0)
-
-
-def _tier_proxy(over=None, line="", deep_ok=False, stage=None):
-    """运行期转发到 pulse_arbiter._tier_by_state，避免加载期循环导入。"""
-    from .pulse_arbiter import _tier_by_state as _canon
-
-    return _canon(over, line, deep_ok=deep_ok, stage=stage)
-
-
-_tier_by_state = _tier_proxy
 
 
 def _strip_lead_action(text):

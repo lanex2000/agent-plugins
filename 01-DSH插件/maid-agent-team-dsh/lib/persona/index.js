@@ -1,7 +1,7 @@
 /**
  * 做什么:人设面——桌面单套人设、名号色层与BMPT段(2026-11-23由sister-mode-dsh并入本包)
  * 入口:resolveSister、resolvePost、assignName、formatLabel、resolveRole、PERSONA_RULES、name、inject、apply
- * (`PERSONA_RULES`是 2026-10-29 补进本行的：代码里 :497 一直有`export { PERSONA_RULES }`，头部漏写。)
+ * (`PERSONA_RULES`是 2026-10-29 补进本行的:代码里一直有`export { PERSONA_RULES }`,头部漏写)
  * 判据:node --check本文件；红＝node --check失败或注册导出缺项
  * 变更:2026-10-28 样式梳理(task-28):补五段头与「可吞:」注释；行为未改
  * 变更:2026-11-23并入maid-agent-team-dsh;人设真源迁到本包`docs/persona/sisters-persona.md`,生成件persona.js/bmpt-rules.js
@@ -26,7 +26,7 @@
  * - 文件 ~/.dsh/sister-mode.json：{ "mode": "auto" | "s" }(写`e`同样按s处理)
  *
  * 除姐妹语气外，Persona还内置:共通原则、模式协同(梁神峰谷让位)、
- * 简体中文回复要求。Code Maid代码准则由独立的code-maid-dsh插件注入，
+ * 简体中文回复要求;Code Maid 代码准则由本包 lib/core/kernel.js 按 _shared/core/inject-sections.mjs 注入,
  * 本插件不重复内嵌(避免同一规则进两份system prompt)
  */
 import { readFileSync, writeFileSync, mkdirSync, appendFileSync } from 'node:fs'
@@ -42,6 +42,7 @@ import { BMPT_RULES } from './bmpt-rules.js'
 // logLine里的 _p/_ts与 _shared/core/obs-writer.mjs的bjTimestamp逐字同口径)⇒ 改引共享件
 import { DSH_HOME } from '../../../_shared/core/dsh-paths.mjs'
 import { bjTimestamp } from '../../../_shared/core/obs-writer.mjs'
+import { resolveSessionId } from '../../../_shared/core/session-id.mjs'
 
 const STATE_FILE = join(DSH_HOME, 'sister-mode.json')
 // 诊断日志:默认关闭，设DSH_TUI_SISTER_DEBUG=1才写 ~/.dsh/sister-mode.log
@@ -68,7 +69,7 @@ function logLine(line) {
 }
 
 
-/** 工程纪律(2026-10-03 自COMMON_RULES剥出·**不注入persona**·落dev-workflow技能件)。 */
+/** 工程纪律(2026-10-03 自COMMON_RULES剥出·**不注入persona**·落dev-workflow技能件) */
 
 
 /**
@@ -83,7 +84,7 @@ function logLine(line) {
 // ——否则会被verify-sister-persona的bullets() 采进「模式协同」比对
 
 function buildPersona(modelId = '') {
-  // 2026-11-26 P1:桌面单套注入——原full/min分档与TUI职分追加已退役。
+  // 2026-11-26 P1:桌面单套注入——原full/min分档与TUI职分追加已退役
   return [
     MAID_PERSONA,
     '',
@@ -109,7 +110,7 @@ function loadOverride() {
     const data = JSON.parse(readFileSync(STATE_FILE, 'utf8'))
     return data.mode === 'e' || data.mode === 's' ? data.mode : 'auto'
   } catch (e) {
-    // 2026-10-28(复核O4)：原来静默回 'auto' ⇒ 状态文件写坏时档位被重置、日志零行。ENOENT＝首次运行(正常)
+    // 2026-10-28(复核O4):原来静默回 'auto' ⇒ 状态文件写坏时档位被重置、日志零行;ENOENT＝首次运行(正常)
     if (!e || e.code !== 'ENOENT') console.warn('[sister-mode] 档位状态读取失败，回 auto：', e && e.message);
     return 'auto'
   }
@@ -188,12 +189,10 @@ export function apply(ctx, config) {
   const DEFAULT_SESSION_KEY = '__default__'
   const sessionModels = new Map()
   function resolveSessionKey(context) {
-    const raw = context?.sessionId
-      ?? context?.agent?.sessionId
-      ?? (typeof context?.agent?.session === 'string' ? context.agent.session : context?.agent?.session?.id ?? context?.agent?.session?.sessionId)
-      ?? (typeof context?.session === 'string' ? context.session : context?.session?.id ?? context?.session?.sessionId)
-      ?? (typeof context?.scope === 'string' ? context.scope : null)
-    return (typeof raw === 'string' && raw.length > 0) ? raw : DEFAULT_SESSION_KEY
+    const scopeFallback = (typeof context?.scope === 'string' && context.scope.length > 0)
+      ? context.scope
+      : DEFAULT_SESSION_KEY
+    return resolveSessionId(context, { fallback: scopeFallback })
   }
   function rememberSessionModel(sessionKey, modelId) {
     if (sessionModels.has(sessionKey)) sessionModels.delete(sessionKey)
@@ -212,7 +211,7 @@ export function apply(ctx, config) {
   }
 
   // persona段白名单(2026-09-30 收窄；2026-10-01 补 0.1.7 宿主段名)：只清已知persona段，
-  // 避免误清他插件同名段。0.1.7 宿主把persona段**定名并集中在registry拥有**——
+  // 避免误清其他插件同名段;0.1.7 宿主把persona段**定名并集中在registry拥有**——
   // `deployment:persona-prefix`(order 0)/`deployment:persona-suffix`(order 10200)；
   // 漏清二者会被宿主waterfall恢复complete section ⇒ 本人设注入被宿主段覆盖
   // 段名在此**字符串硬编码**(插件是独立包、不宜依赖宿主导出)
@@ -321,7 +320,7 @@ export function apply(ctx, config) {
     } else {
       logLine('[Sister-Mode-DSH] patching')
       const originalAssemble = systemPrompt.assemble
-      // 2026-11-30(修):实例级失活开关。persona与fold-fallback双层包装时FIFO卸载会让
+      // 2026-11-30(修):实例级失活开关,persona与fold-fallback双层包装时FIFO卸载会让
       //   引用相等检查失败、还原不了,不置失活就是每次热重载多跑一层旧闭包
       let active = true
       const patchedAssemble = async function (...args) {

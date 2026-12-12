@@ -1,6 +1,6 @@
 {
-  "generatedAt": "2026-11-28",
-  "updatedBy": "2026-11-28(Gemini 4 Neon): 结清已闭环历史判据债,与v4规范及合并后包结构对齐",
+  "generatedAt": "2026-12-12",
+  "updatedBy": "2026-12-12: 对齐v4.3规范与仓根唯一CI(.github/workflows/checks.yml),核实判据债清零",
   "note": "判据债台账:一条=一处「判据红着但靠口头令/靠人盯」的债;结清项移入settled留痕",
   "debts": [],
   "settled": [
@@ -20,7 +20,7 @@
       "id": "JD-03",
       "what": "PY-13 三件 memory_* 的 F821 整文件豁免",
       "settledAt": "2026-11-28",
-      "how": "v4规范明确仅保留astr-memory的bind注入名豁免"
+      "how": "v4规范收紧豁免范围;后续已彻底移除astr-memory原bind()的F821豁免,判据统一收口至仓根CI"
     },
     {
       "id": "JD-04",

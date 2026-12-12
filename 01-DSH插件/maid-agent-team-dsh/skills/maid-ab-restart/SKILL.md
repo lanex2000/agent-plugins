@@ -4,7 +4,7 @@ description: AB侧(AstrBot)后端静默重启流程——含四条判据、一�
 ---
 # AB侧重启纪律
 
-> 2026-12-08(Gemini 4 Neon): 去除硬编码盘符与用户名路径，改用环境变量与占位符
+> 2026-12-12:J3/J4补`core_reply_guard`槽位注册与`astr-pulse`的`_run_db`停池核验，附`prune-logs.py`干跑入口
 
 ## 何时用
 改完AB侧插件或回灌人设表后需要加载新码;或后端失活、内存快照需要清空时
@@ -16,15 +16,15 @@ description: AB侧(AstrBot)后端静默重启流程——含四条判据、一�
 
 ## 步骤
 1. 若NapCat在线,先投「重启中」QQ通知;NapCat离线则记日志跳过
-2. 停前先用一次性探测确认凭据与路径(本机已配机器级环境变量、`.run-backend.cmd`兜底与解释器层`sitecustomize.py`);停旧进程后只做**一次**拉起,严禁为二次验证反复停启线上后端
+2. 停前先用一次性探测确认凭据与路径(机器级环境变量/`.run-backend.cmd`兜底/`sitecustomize.py`);停旧进程后只做**一次**拉起,严禁为二次验证反复停启线上后端
 3. 用短轮询等后端就绪,按J1–J4逐条核对
 4. 四条全绿后由女仆长发完成报告(只报结果、四条读数、pulse日志有无ERROR与本轮改动,正文不塞PID与端口)
 
 ## 判据
 - J1 provider加载行出现(`Loading model`与`Selected ... as default`都在)
 - J2 `AstrBot started`
-- J3 五件插件(`astr-core`/`astr-memory`/`astr-pulse`/`astr-tools`/`astr-tts`)各1条加载行
-- J4 就绪三条同时:①`http://127.0.0.1:6185/`返回200 ②后端仅1个进程 ③五件插件加载齐全
+- J3 五件插件(`astr-core`/`astr-memory`/`astr-pulse`/`astr-tools`/`astr-tts`)各1条加载行，且`core_reply_guard`槽位注册正常无冲突
+- J4 就绪三条同时:①`http://127.0.0.1:6185/`返回200 ②后端仅1个进程 ③五件加载齐全，且停启日志核`astr-pulse`的`_run_db`优雅停池无挂起/卸载后重建报错
 - 反例:`Missing credentials`/`Provider was not found`均不算起来
 
 ## 常见坑
@@ -33,4 +33,4 @@ description: AB侧(AstrBot)后端静默重启流程——含四条判据、一�
 - 验证兜底机制时拿线上后端反复重启(必须改用一次性`python -c`探测)
 
 ## 产出
-J1–J4读数、pulse日志结论、本轮改动摘要;回退四项:还原人设表/停用新装插件/切回旧配置/清临时缓存
+J1–J4读数、pulse日志结论、本轮改动摘要;日志清理先跑`python 02-AB侧/运行插件/scripts/prune-logs.py --dry-run`;回退四项:还原人设表/停用新装插件/切回旧配置/清临时缓存

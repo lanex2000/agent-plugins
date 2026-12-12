@@ -4,7 +4,7 @@ description: Use when about to run tools one call at a time — batch searches, 
 ---
 # 工具调用手艺（PTC 批处理）
 
-> 2026-12-08(Gemini 4 Neon): 示例中的 `tools.edit` 对齐为 `tools.ops_edit_file`
+> 2026-12-12: 判据对齐 `ptc-monitor.js`，补 `ops_batch`/`apply_patch` 写失效说明防重复读误报
 
 ## 何时用
 每次要动工具前先扫一眼：这一步里的搜、读、改、验，能不能塞进同一个 `run_code`
@@ -55,7 +55,7 @@ console.log(rows.join("\n"))
 ```
 
 ## 什么时候允许单步
-交互阻塞（`maid_ask` / `ask_user_question` / `exit_plan_mode`）与纯计算（0 个子调用）不算碎步；其余「搜一壳、读一壳、验一壳」都该合进同一个脚本
+交互阻塞（`maid_ask` / `ask_user_question` / `exit_plan_mode` / `session_send` / `session_read`）与纯计算（0 个子调用）不算碎步；其余「搜一壳、读一壳、验一壳」都该合进同一个脚本
 
 ## 三条硬纪律
 
@@ -72,8 +72,8 @@ console.log(rows.join("\n"))
 - 两次 `dsh_find content` 打在错目录（`astr-core` 里找 `call-gate.js`），空手而归还白跑两轮
 - 一次 `old == new` 的空编辑，工具直接报错
 
-## 判据
+## 判据（对齐 `ptc-monitor.js`）
 
 - 一个 `run_code` 里子调用数 ≥2 且闭环（搜到就读、改完就验）
-- 连续 3 轮各只剩 1 个常规子调用时，guards 会在结果尾追加一行软提醒
-- 同一轮内对同一路径读两次，`dsh-guards.log` 会记一行 `read:repeat`
+- 连续 2 次 `run_code` 各仅 1 个常规子调用时，`ptc-monitor.js` 尾注 `[ptc-hint]` 软提醒（每会话上限 8 条）
+- 同一轮内重复读记 `dsh-guards.log` 的 `read:repeat`，12 轮热窗内重复读触发 `[ptc-hint] 重复读:`；内层写工具（含 `ops_batch`/`apply_patch`）会自动失效对应路径读缓存，写后重读不误报

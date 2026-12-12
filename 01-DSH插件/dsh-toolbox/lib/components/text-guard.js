@@ -13,8 +13,9 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileS
 import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 import { fileURLToPath } from 'node:url';
-import { resolveAnyPath, shortName } from './shared.js';
+import { extractWritePaths, resolveAnyPath } from './shared.js';
 
 export const NAME = 'text-guard';
 
@@ -34,43 +35,9 @@ function normLockKey(p) {
   return String(resolveAnyPath(p) || '').replace(/\\/g, '/').toLowerCase();
 }
 
-/** 2026-12-07(Gemini 4 Neon): 提取写盘工具涉及的全部目标路径(覆盖单文件、ops_batch.operations[]与apply_patch文件头) */
+/** 2026-12-07(Gemini 4 Neon): 提取写盘工具涉及的全部目标路径(委托shared.extractWritePaths,保留resolve原大小写) */
 export function targetsOf(exec) {
-  const name = shortName(exec?.name || exec?.tool?.name || '');
-  if (!WRITE_TOOLS.has(name)) return [];
-  const args = exec?.arguments || {};
-  const base = String(args.cwd || args.workdir || exec?.cwd || '');
-  const out = [];
-  const seen = new Set();
-  const add = (raw) => {
-    if (typeof raw !== 'string' || !raw.trim()) return;
-    const resolved = resolveAnyPath(raw.trim(), base);
-    if (!resolved) return;
-    const key = normLockKey(resolved);
-    if (seen.has(key)) return;
-    seen.add(key);
-    out.push(resolved);
-  };
-  add(args.file_path || args.filePath || args.path);
-  if (name === 'ops_batch') {
-    const ops = Array.isArray(args.operations) ? args.operations
-      : (Array.isArray(args.ops) ? args.ops : (Array.isArray(args.edits) ? args.edits : []));
-    for (const op of ops) {
-      if (!op || typeof op !== 'object') continue;
-      add(op.path || op.file_path || op.filePath || op.file || op.target_file);
-    }
-  } else if (name === 'apply_patch') {
-    const raw = String(args.patch ?? args.input ?? args.diff ?? args.content ?? '');
-    for (const line of raw.replace(/\r\n/g, '\n').split('\n')) {
-      const m1 = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+?)\s*$/.exec(line);
-      if (m1) { add(m1[1]); continue; }
-      const m2 = /^\*\*\*\s+Move\s+to:\s*(.+?)\s*$/.exec(line);
-      if (m2) { add(m2[1]); continue; }
-      const m3 = /^\+\+\+\s+(?:b\/)?(.+?)(?:\t.*)?$/.exec(line);
-      if (m3 && m3[1].trim() !== '/dev/null') add(m3[1]);
-    }
-  }
-  return out;
+  return extractWritePaths(exec, { normalize: false, tools: WRITE_TOOLS });
 }
 
 /** 取写盘工具的目标路径(自动去前缀并统一resolve)
@@ -189,7 +156,7 @@ export function mount(ctx, config = {}) {
     const mode = modeOf();
     if (mode === 'warn') return true;
     if (mode !== 'warn-once') return false;
-    const sid = exec?.agent?.session?.id || 'global';
+    const sid = resolveSessionId(exec);
     const k = sid + '|' + kind + '|' + normLockKey(target);
     if (warned.has(k)) return false;
     warned.add(k);

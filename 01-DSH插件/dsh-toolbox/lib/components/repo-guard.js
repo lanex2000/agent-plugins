@@ -15,7 +15,7 @@
  * ⚠ 踩过:(暂无)
  */
 
-import { COMMAND_TOOLS, cmdText, commandSegments, stripSafeQuoted, toolName } from './shared.js';
+import { COMMAND_TOOLS, commandSegments, stripSafeQuoted } from './shared.js';
 
 // 2026-11-30(修):本闸只该管真命令——原来对maid_peer_send这类聊天工具也判,
 //   讨论/复述危险命令的消息被拦死
@@ -91,10 +91,9 @@ export function classifyShell(cmd) {
 
 /** 纯判定:返回null或 { source, detail, message } */
 export function check(exec) {
-  const tn = exec?.name ?? exec?.tool?.name ?? "";
-  const args = exec?.arguments ?? {};
-  // 2026-12-01(Gemini 4 Neon): 优先复用入口归一化字段,同时兼容独立单测直传raw exec
-  const key = exec?._tool || toolName(exec);
+  const tn = exec.name ?? exec.tool?.name ?? exec._tool;
+  const args = exec.arguments;
+  const key = exec._tool;
 
   if (key === "ops_remove") {
     // 2026-11-29:批量删走args.paths数组，原来只看单个path ⇒一次删多个就绕过去了
@@ -111,7 +110,7 @@ export function check(exec) {
 
   // 2026-11-30(修):非命令工具直接放过,只对承载命令的工具判
   if (!SHELL_TOOLS.has(key)) return null;
-  const cmd = (exec?._normalized ? exec._cmd : cmdText(args)) || String(args.script_path ?? "");
+  const cmd = exec._cmd || String(args.script_path ?? "");
   if (!cmd) return null;
   const risky = classifyShell(cmd);
   if (risky) {

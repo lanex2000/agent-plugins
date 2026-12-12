@@ -1,21 +1,19 @@
 # napcat_api.py —— NapCat/OneBot 底层通道:取 token、调接口、取消息对象、拉历史
 # 做什么:NapCat/OneBot 底层通道——复用 abshared 基址/配置/token，保留 resolve_bot_id 三层兜底
 # 入口:_token _cfg_path resolve_bot_id _call _ctx _pull
-# 判据:py_compile 过；行为判据见 astr-tools/spec/test-f-send.py
+# 判据:python3 -m compileall -q astr-tools 通过；_call 统一经 abshared._napcat_post 有界读取
 # 变更:2026-10-28 拆出；2026-11-29(deepseek) 目录扫描兜底与 resolve_bot_id
-# 变更:2026-12-02(Gemini 4 Neon): 复用abshared的napcat_base/_napcat_token/napcat_cfg_path，完整保留resolve_bot_id三层兜底链
+# 变更:2026-12-02(Gemini 4 Neon): 复用abshared的napcat_base/_napcat_token/napcat_cfg_path，完整保留resolve_bot_id三层兜底链；2026-12-12: _call 收口复用 abshared._napcat_post
 # ⚠ 踩过:abshared.bot_id()仅读环境变量，不可替换resolve_bot_id()的扫描+get_login_info+60s负缓存兜底链
-# 依赖:abshared.py、json、os、re、time、urllib.request、pluginlog
+# 依赖:abshared(_napcat_post/_napcat_token/napcat_cfg_path)、pluginlog、os/re/time
 # 被谁用:tools_napcat.py、tools_recall.py
 """NapCat（OneBot v11 HTTP）底层：127.0.0.1:3000，基址/token 复用 abshared 真源。"""
 
-import json
 import os
 import re
 import time
-import urllib.request
 
-from .abshared import _napcat_token, napcat_base, napcat_cfg_path
+from .abshared import _napcat_post, _napcat_token, napcat_cfg_path
 from .pluginlog import exc
 
 _CFG_DIR_DEFAULT = r"C:\ProgramData\NapCatQQ Desktop\components\NapCatQQ\config"
@@ -103,17 +101,7 @@ _MAX_HTTP_BYTES = 2 * 1024 * 1024  # 2MB：OneBot 响应有界上限
 
 
 def _call(ep: str, payload: dict, timeout: int = 8) -> dict:
-    req = urllib.request.Request(
-        napcat_base() + ep,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": "Bearer " + _token()},
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        # 2026-12-07(Gemini 4 Neon): 有界读取上限 2MB，防异常大包撑爆内存
-        raw = r.read(_MAX_HTTP_BYTES + 1)
-        if len(raw) > _MAX_HTTP_BYTES:
-            raise ValueError("NapCat 响应体超过上限 %d 字节" % _MAX_HTTP_BYTES)
-        return json.loads(raw.decode("utf-8", "replace"))
+    return _napcat_post(ep, payload, timeout=timeout, max_bytes=_MAX_HTTP_BYTES, token=_token())
 
 
 def _ctx(event):

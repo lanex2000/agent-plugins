@@ -1,7 +1,7 @@
 # pulse_arbiter.py —— pulse 引擎的「仲裁」件:超限命中、档位、deep 放行与动作取用
-# 做什么:看状态定动作——over_hits_table/over_level_table/tier_table/deep_ok_table/resolve_table 与三个兼容壳
-# 入口:resolve_table/over_hits_table/tier_table/deep_ok_table/_resolve_overdrive
-# 判据:py_compile；spec/sim.py 同参数读数与拆前逐字一致
+# 做什么:看状态定动作——over_hits_table/over_level_table/tier_table/deep_ok_table/resolve_table
+# 入口:resolve_table/over_hits_table/tier_table/deep_ok_table
+# 判据:python3 -m compileall -q astr-pulse；同参数仲裁读数与拆前逐字一致
 # 变更:2026-12-02(Gemini 4 Neon): 切换导入至 pulse_drives，移除 pulse_const 依赖
 # 变更:2026-10-28 T10 自 pulse_engine.py 机械拆出(逐行搬运，只搬不改)
 # 踩过:_tier_by_state 垫片原不接 stage，生档禁 clear/sex 空转(2026-10-28 audit-1 撞出)；
@@ -210,27 +210,6 @@ def resolve_table(drives, st, window, last_key="", pending=None, umo=None):
                 "key": spec.get("key", key), "lvl": lv}
     return None
 
-
-
-def _over_hits(drives, last_key="", pending=None):
-    """超限命中排序（表版；调用点保留这个名字，别再起第二个名字）。"""
-    return over_hits_table(drives, last_key, pending)
-
-
-def _tier_by_state(over=None, line="", deep_ok=False, stage=None):
-    """五档路由（表版）。
-
-    ⚠ 2026-10-28（audit-1 在 P5 草案里撞出来的真 bug）：这个垫片原来**不接 stage**，而三条定档路径
-      （_beat 两处 + 回复路径一处）全走它 ⇒ `tier_table` 里「生档禁 clear/sex」那条规则**从上线起就是空转**：
-      收到 stage=None 一律按熟档恒等返回，生档照样能进 clear／sex。现在把 stage 透传下去；
-      调用方一律传 st["stage"]（逐拍只读，日级判定在 _stage_update）。
-    """
-    return tier_table(over, line, deep_ok, stage=stage)
-
-
-def _resolve_overdrive(drives, st, window, last_key="", pending=None, umo=None):
-    """动作解析（表版）。"""
-    return resolve_table(drives, st, window, last_key, pending, umo=umo)
 
 
 # 2026-11-22(总纲 v3 第 48 行):每日保底判定已随 force_daily 删除(深夜零主动、不设保底)

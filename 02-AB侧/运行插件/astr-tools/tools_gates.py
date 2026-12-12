@@ -1,8 +1,8 @@
 # tools_gates.py —— S8/S10/S11/S12 闸与统一 safe_int 纯函数(零 self、零 IO)
 # 做什么:S8/S10/S11/S12 四道输出闸、OB_ALLOW 25项白名单与参数化 safe_int 的纯函数实现
-# 入口:OB_ALLOW STATE_NUM_RE STATE_BAR_RE STATE_BARE_RE safe_int _int_arg _gate_cfg _env_gate _texts_in
+# 入口:OB_ALLOW STATE_NUM_RE STATE_BAR_RE STATE_BARE_RE safe_int _gate_cfg _env_gate _texts_in
 #   _image_paths_in _cq_image_paths _group_target _private_hits _bad_image_path _is_private same_session session_of read_scope_param
-# 判据:py -3 -m compileall -q astr-tools && py -3 astr-tools/spec/test-f-send.py
+# 判据:python3 -m compileall -q astr-tools 通过；四道硬闸与 safe_int 纯函数零副作用
 # 变更:2026-10-27 搬出；2026-10-28 迁入 OB_ALLOW；2026-11-27 S10 递归扫图与 realpath
 # 变更:2026-12-02(Gemini 4 Neon): 新增参数化safe_int统一三份整型解析，_int_arg收口为薄封装
 # 踩过:same_session 私聊分支曾引用未定义局部变量；图片路径 abspath 挡不住 junction
@@ -89,11 +89,6 @@ def safe_int(val, default=None, *, lo=None, hi=None,
         if hi is not None:
             n = min(hi, n)
     return n
-
-
-def _int_arg(value, default, lo, hi):
-    """兼容旧签名的区间整型解析：保留 0 并夹取到 [lo, hi]。"""
-    return safe_int(value, default, lo=lo, hi=hi)
 
 
 def _env_gate(key):

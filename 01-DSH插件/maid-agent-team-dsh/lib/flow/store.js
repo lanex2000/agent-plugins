@@ -2,19 +2,21 @@
  * 做什么:任务流记录(本机版Issue＋Review状态)。一条任务一个JSON，裁决追加jsonl。
  * 存放:~/.dsh/flow/<task>.json ＋ <task>.reviews.jsonl ＋ current.json(当前任务指针)
  * 不许做:不动git、不动任务板(team_task_*)、不判代码对错。
- * 判据:store.test.mjs；状态机只允许pending→in_review→approved|changes_requested→(回in_review)；红＝node --check失败或状态机断言不符
+ * 判据:node --check；状态机只允许pending→in_review→approved|changes_requested→(回in_review)；红＝node --check失败或状态机断言不符
  * 入口:FLOW_DIR/load/save/open/review/addCommit/status(setCurrent只在本件内被open调,不外导出)。
  * 变更:2026-11-24 自审闸补writer字段(此前rec.writer从未落,判据恒不生效);单格不传writer即不拦
  * 2026-11-28(Gemini 4 Neon): 增加resubmit重提审核转换,禁覆写approved终态,changes_requested强校验非空notes(判据:node --check)
  * 2026-12-01(Gemini 4 Neon): open中inquiry改为可选(传非空路径时仍校验存在),保留writer!==reviewer防自审底线
  * 变更:2026-10-30 补「入口」「变更」「⚠ 踩过」(行为未改)；2026-11-06 删未用的getCurrent、setCurrent收为内部
  *       2026-11-07 补回内部currentTask():11-06 删getCurrent时漏改status里的调用，导致钩子ReferenceError
+ *       2026-12-12 原子落盘改复用 _shared/core/atomic-fs.mjs
  * ⚠ 踩过:状态机只允许pending→in_review→approved|changes_requested(退回须带「文件:行号」)；task id必须是task-<数字>。
  */
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { atomicWriteJson, atomicWriteText } from '../../../_shared/core/atomic-fs.mjs';
 import { assertFlowWritable } from './migration.js';
 import { withLock } from './lock.js';
 
@@ -29,7 +31,6 @@ function pathOf(task) {
 }
 function reviewsOf(task) { return join(activeFlowDir(), task + '.reviews.jsonl'); }
 function lockKey(task) { return 'flow:' + String(task); }
-function tempOf(target) { return target + '.' + process.pid + '.' + randomUUID() + '.tmp'; }
 
 /** 主状态唯一真源：损坏的json只读报错，绝不回空对象让调用方覆盖。 */
 export function load(task) {
@@ -44,16 +45,7 @@ export function load(task) {
 /** 唯一临时文件＋rename：半条json落不进正式状态文件。 */
 export function save(rec) {
   ensureDir();
-  const target = pathOf(rec.task);
-  const temporary = tempOf(target);
-  try {
-    writeFileSync(temporary, JSON.stringify(rec, null, 2) + '\n', 'utf8');
-    renameSync(temporary, target);
-  } catch (e) {
-    try { rmSync(temporary, { force: true }); } catch { /* 可吞：临时文件清不掉不影响原错误 */ }
-    throw e;
-  }
-  return rec;
+  return atomicWriteJson(pathOf(rec.task), rec, 2);
 }
 
 /** 侧车只记载taskId一致的行；串文件/乱入行不进状态。 */
@@ -78,15 +70,7 @@ function writeReviews(task, rec) {
   ensureDir();
   const body = (Array.isArray(rec.reviews) ? rec.reviews : [])
     .map((row) => JSON.stringify({ ...row, task: String(task) }) + '\n').join('');
-  const target = reviewsOf(task);
-  const temporary = tempOf(target);
-  try {
-    writeFileSync(temporary, body, 'utf8');
-    renameSync(temporary, target);
-  } catch (e) {
-    try { rmSync(temporary, { force: true }); } catch { /* 可吞：临时文件清不掉不影响原错误 */ }
-    throw e;
-  }
+  atomicWriteText(reviewsOf(task), body);
 }
 
 /** 主状态已写、侧车写入失败时的恢复口：锁内重读主状态再重建侧车；不在load里偷偷写盘。 */
@@ -123,15 +107,7 @@ function sidecarCheck(rec) {
 
 function setCurrent(task) {
   ensureDir();
-  const target = join(activeFlowDir(), 'current.json');
-  const temporary = tempOf(target);
-  try {
-    writeFileSync(temporary, JSON.stringify({ task }, null, 2) + '\n', 'utf8');
-    renameSync(temporary, target);
-  } catch (e) {
-    try { rmSync(temporary, { force: true }); } catch { /* 可吞：临时文件清不掉不影响原错误 */ }
-    throw e;
-  }
+  atomicWriteJson(join(activeFlowDir(), 'current.json'), { task }, 2);
 }
 
 /** force重开失败时把当前指针还原成调用前快照;快照读不到(如路径被占成目录)就不动,不盖主错。 */

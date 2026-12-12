@@ -6,7 +6,7 @@
  * ⚠ 踩过:测试字符串用转义拼装全角句号,避免测试件自身引入多余句号
  */
 import * as pg from '../lib/components/period-guard.js';
-import { buildChain } from '../lib/guards/index.js';
+import { buildChain, normalizeExec as nx } from '../lib/guards/index.js';
 
 const P = '\u3002';
 
@@ -19,8 +19,8 @@ function expect(label, got, want) {
   else console.log('PASS ' + label);
 }
 
-const wr = (path, content, extra = {}) => ({ name: 'write_file', arguments: { file_path: path, content, ...extra } });
-const ed = (path, oldStr, newStr, tool = 'ops_edit_file') => ({ name: tool, arguments: { file_path: path, old_string: oldStr, new_string: newStr } });
+const wr = (path, content, extra = {}) => nx({ name: 'write_file', arguments: { file_path: path, content, ...extra } });
+const ed = (path, oldStr, newStr, tool = 'ops_edit_file') => nx({ name: tool, arguments: { file_path: path, old_string: oldStr, new_string: newStr } });
 
 // 1.正文写入正例拦截与行号报告
 const h1 = pg.check(wr('docs/readme.md', '第一行干净\n第二行带句号' + P + '\n第三行'));
@@ -71,14 +71,14 @@ expect('CHAIN 已挂入guards拦截链', Boolean(entry) && entry.defaultMode ===
 
 
 // 2026-12-03(Gemini 4 Neon): 补ops_batch、apply_patch与单行三反引号后正文漏检用例
-expect('PG ops_batch写入md句号拦', Boolean(pg.decide({ name: 'ops_batch', arguments: { operations: [{ path: 'README.md', new_string: '测试一句。' }] } })), true);
-expect('PG apply_patch新增行含句号拦', Boolean(pg.decide({ name: 'apply_patch', arguments: { patch: '*** Update File: README.md\n+新增一行带句号。\n' } })), true);
-expect('PG apply_patch仅删行不拦', Boolean(pg.decide({ name: 'apply_patch', arguments: { patch: '*** Update File: README.md\n-旧行带句号。\n+新行无句号\n' } })), false);
-expect('PG 单行三反引号后的正文句号不漏拦', Boolean(pg.decide({ name: 'write', arguments: { path: 'README.md', content: '```code```\n下一行带句号。' } })), true);
+expect('PG ops_batch写入md句号拦', Boolean(pg.decide(nx({ name: 'ops_batch', arguments: { operations: [{ path: 'README.md', new_string: '测试一句。' }] } }))), true);
+expect('PG apply_patch新增行含句号拦', Boolean(pg.decide(nx({ name: 'apply_patch', arguments: { patch: '*** Update File: README.md\n+新增一行带句号。\n' } }))), true);
+expect('PG apply_patch仅删行不拦', Boolean(pg.decide(nx({ name: 'apply_patch', arguments: { patch: '*** Update File: README.md\n-旧行带句号。\n+新行无句号\n' } }))), false);
+expect('PG 单行三反引号后的正文句号不漏拦', Boolean(pg.decide(nx({ name: 'write', arguments: { path: 'README.md', content: '```code```\n下一行带句号。' } }))), true);
 
-expect('PG 4反引号内3反引号不提前闭合', pg.decide({ name: 'write', arguments: { path: 'README.md', content: '````md\n```\n内部带句号。\n````' } }), null);
-expect('PG 4反引号闭合后句号拦', Boolean(pg.decide({ name: 'write', arguments: { path: 'README.md', content: '````md\n```\n````\n外部句号。' } })), true);
-expect('PG apply_patch Delete File重置状态', Boolean(pg.decide({ name: 'apply_patch', arguments: { patch: '*** Add File: a.md\n+```js\n*** Delete File: b.md\n*** Update File: c.md\n+正文句号。\n' } })), true);
+expect('PG 4反引号内3反引号不提前闭合', pg.decide(nx({ name: 'write', arguments: { path: 'README.md', content: '````md\n```\n内部带句号。\n````' } })), null);
+expect('PG 4反引号闭合后句号拦', Boolean(pg.decide(nx({ name: 'write', arguments: { path: 'README.md', content: '````md\n```\n````\n外部句号。' } }))), true);
+expect('PG apply_patch Delete File重置状态', Boolean(pg.decide(nx({ name: 'apply_patch', arguments: { patch: '*** Add File: a.md\n+```js\n*** Delete File: b.md\n*** Update File: c.md\n+正文句号。\n' } }))), true);
 
 const hMulti = pg.check(wr('docs/multi.md', '第一行。\n第二行\n第三行。'));
 expect('PG 多行命中一次报齐行号', Boolean(hMulti && hMulti.message.includes('第1、3行')), true);

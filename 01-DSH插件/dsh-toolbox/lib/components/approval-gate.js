@@ -9,8 +9,8 @@
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { bjTimestamp, dayStamp } from '../obs/obs-writer.js';
-import { COMMAND_TOOLS, cmdText, splitKeepingDelims, stripSafeQuoted, toolName } from './shared.js';
+import { bjTimestamp, dayStamp } from '../../../_shared/core/obs-writer.mjs';
+import { COMMAND_TOOLS, splitKeepingDelims, stripSafeQuoted } from './shared.js';
 import { inTemp } from './delete-guard.js';
 
 export const NAME = 'approval-gate';
@@ -103,11 +103,11 @@ function classifySeg(seg, baseDir) {
 
 /** 纯判定:返null或{cls,tool,matched};db比rm更具体,同时命中时取db */
 export function decide(exec) {
-  const tn = exec?._tool || toolName(exec);
+  const tn = exec._tool;
   if (!SHELL_TOOLS.has(tn)) return null;
-  const cmd = exec?._normalized ? exec._cmd : cmdText(exec?.arguments);
+  const cmd = exec._cmd;
   if (!cmd) return null;
-  const baseDir = String(exec?.arguments?.cwd ?? exec?.arguments?.workdir ?? '').trim();
+  const baseDir = String(exec.arguments.cwd ?? exec.arguments.workdir ?? '').trim();
   const scan = stripSafeQuoted(cmd);
   let rmHit = null;
   let dbHit = null;

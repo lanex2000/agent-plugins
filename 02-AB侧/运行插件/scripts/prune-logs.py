@@ -1,9 +1,8 @@
 # prune-logs.py —— AB 日志留存执行件(G-117：口径在参数总表，一直没有实现)
 # 做什么：按「活区 7 天、归档再留 14 天」列(默认只列不删)过期日志；--apply 才真删
 # 入口：py -X utf8 scripts/prune-logs.py [--root 日志根] [--keep-days 7] [--archive-days 14] [--apply] [--selftest]
-# 判据：默认 dry-run 一个都不删(前后文件数相同)；--selftest 造三份假 mtime 文件，
-#       必须只选中该删的那份且不删，末行 PRUNE_LOGS: OK 退出 0；改坏选件逻辑会红
-# 变更：2026-11-01 建(复裁 G-117)：参数总表 §四 的留存口径此前只有文字
+# 判据：默认 dry-run 一个都不删(前后文件数相同)；--selftest 含归档嵌套子目录用例，末行 PRUNE_LOGS: OK 退出 0
+# 变更：2026-11-01 建(复裁 G-117)；2026-12-12 改为检查相对路径所有目录段命中归档名，补嵌套子目录自测
 # 踩过：删除一律先列清单再删；--apply 交给大人点，脚本自己不做默认删除
 import argparse
 import os
@@ -13,14 +12,17 @@ import tempfile
 import time
 
 DAYS = 86400.0
+_ARCH_NAMES = frozenset({"archive", "arch", "归档"})
 
 
 def pick(root, keep_days, archive_days, now=None):
-    """返回 (待删, 保留)：活区按 keep_days、arch 子目录按 archive_days"""
+    """返回 (待删, 保留)：活区按 keep_days、相对路径任一目录段命中归档名按 archive_days。"""
     now = time.time() if now is None else now
     dead, alive = [], []
     for dirpath, _dirs, files in os.walk(root):
-        arch = os.path.basename(dirpath).lower() in ("archive", "arch", "归档")
+        rel = os.path.relpath(dirpath, root)
+        parts = () if rel in (".", "") else rel.split(os.sep)
+        arch = any(seg.lower() in _ARCH_NAMES for seg in parts)
         limit = archive_days if arch else keep_days
         for name in files:
             if not name.lower().endswith((".log", ".log.1", ".txt")):
@@ -36,14 +38,17 @@ def pick(root, keep_days, archive_days, now=None):
 
 def selftest():
     root = tempfile.mkdtemp(prefix="prunelogs-")
-    # 2026-12-07(Gemini 4 Neon): try/finally 清理临时目录，避免自检残留
     try:
-        os.makedirs(os.path.join(root, "archive"))
+        os.makedirs(os.path.join(root, "archive", "2026-12"))
         now = time.time()
         fresh = os.path.join(root, "fresh.log")
         old = os.path.join(root, "old.log")
         arch_old = os.path.join(root, "archive", "day-9.log")
-        for p, age_days in ((fresh, 1), (old, 20), (arch_old, 9)):
+        nested_keep = os.path.join(root, "archive", "2026-12", "nested-9.log")
+        nested_dead = os.path.join(root, "archive", "2026-12", "nested-20.log")
+        for p, age_days in (
+            (fresh, 1), (old, 20), (arch_old, 9), (nested_keep, 9), (nested_dead, 20),
+        ):
             with open(p, "w", encoding="utf-8") as fh:
                 fh.write("x")
             os.utime(p, (now - age_days * DAYS, now - age_days * DAYS))
@@ -51,12 +56,16 @@ def selftest():
         fails = []
         if old not in dead:
             fails.append("20 天的活区日志没被选中")
+        if nested_dead not in dead:
+            fails.append("20 天的归档嵌套子目录日志没被选中")
         if arch_old in dead:
             fails.append("9 天的归档件被误选（归档留 14 天）")
+        if nested_keep in dead:
+            fails.append("9 天的归档嵌套子目录件被误选（应走 14 天阈值）")
         if fresh in dead:
             fails.append("1 天的日志被误选")
-        if len(alive) != 2:
-            fails.append("保留数应为 2，实际 %d" % len(alive))
+        if len(alive) != 3 or len(dead) != 2:
+            fails.append("预期待删 2 保留 3，实际待删 %d 保留 %d" % (len(dead), len(alive)))
         before = len(os.listdir(root))
         print("SELFTEST 待删 %d｜保留 %d｜根目录件数 %d" % (len(dead), len(alive), before))
         print("\n".join(fails) if fails else "无问题")
@@ -68,7 +77,6 @@ def selftest():
 
 def main():
     ap = argparse.ArgumentParser()
-    # 2026-12-07(Gemini 4 Neon): 默认 --root 改为基于用户主目录动态拼接
     ap.add_argument("--root", default=os.path.join(os.path.expanduser("~"), ".astrbot", "data", "logs"))
     ap.add_argument("--keep-days", type=float, default=7)
     ap.add_argument("--archive-days", type=float, default=14)

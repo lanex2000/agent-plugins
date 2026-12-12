@@ -2,12 +2,15 @@
 # 做什么：把正在被后端占用的库走 sqlite3 backup API 复制到暂存目录，躲开「文件被锁」
 # 入口：py -3 scripts/ab-snapshot-db.py <暂存目录>
 # 判据：退出码 0＝每个库都出了副本且能 select 一行；1＝有库备份失败
-# 变更：2026-11-01(02-034)新建；裸拷 data_v4.db 与 pulse.db 会被运行中的后端锁住，7z 直接 rc=1
+# 变更：2026-11-01(02-034)新建；2026-12-12 去除硬编码路径改 ~/环境变量，补 SQLite URI 转义与 finally 关库
 import os
+from pathlib import Path
 import sqlite3
 import sys
 
-DATA = r"C:/Users/LANE/.astrbot/data"
+DATA = (os.environ.get("AB_DATA_DIR") or os.environ.get("ASTRBOT_DATA_DIR") or "").strip() or os.path.join(
+    os.path.expanduser("~"), ".astrbot", "data"
+)
 PLUG = os.path.join(DATA, "plugins")
 
 
@@ -34,18 +37,23 @@ def main():
         rel = os.path.relpath(src, DATA)
         dst = os.path.join(stage, rel)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
+        s = d = None
         try:
-            s = sqlite3.connect("file:%s?mode=ro" % src.replace("\\", "/"), uri=True)
+            uri = Path(os.path.abspath(src)).as_uri() + "?mode=ro"
+            s = sqlite3.connect(uri, uri=True)
             d = sqlite3.connect(dst)
             with d:
                 s.backup(d)
             n = d.execute("select count(*) from sqlite_master").fetchone()[0]
-            d.close()
-            s.close()
             print("DB %s objects=%d" % (rel, n))
         except Exception as e:
             bad += 1
             print("DB-FAIL %s %s" % (rel, e))
+        finally:
+            if d is not None:
+                d.close()
+            if s is not None:
+                s.close()
     return 1 if bad else 0
 
 

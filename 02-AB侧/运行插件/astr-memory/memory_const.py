@@ -3,10 +3,10 @@
 # 做什么:集中记忆层全部常量、正则与零状态纯函数，作为 5 层单向无环 DAG 的底层真源
 # 入口:SECTIONS MAX_ENTRIES CAP_SELF CAP_ADULT JINKUANG_TTL DAILY_CAP MAX_NEW_PER_RUN MIN_BLOB
 #   MAX_INJECT MAX_CHARS MAX_CHARS_HARD MEM_MARK PUB_MARK EXTRACT_EVERY KNOW_PROMPT WRITE_OFF
-#   has_neg squeeze_punct pub_stripped mid count_key topic_key similar umo_hash entry_weight days_since bigrams
+#   _DATE_STAMP_RE extract_terms has_neg squeeze_punct pub_stripped mid count_key topic_key
+#   similar umo_hash entry_weight days_since bigrams
 # 判据:python3 -m compileall -q astr-memory
-# 变更:2026-12-02(Gemini 4 Neon): 重构为 Layer 0 单一真源，下沉抽取侧 4 条正则与全部纯函数；
-#   has_neg 含 23 个伪否定词；mid 不剥 [[公]] 保老盘兼容；topic_key 先剥 [[公]] 再去日期戳
+# 变更:2026-12-12[Neon小姐]: 下沉公共 _DATE_STAMP_RE 与 extract_terms 滑窗词抽取；扩展 _SENSITIVE_RE 捕获敏感词后跟随值
 # 踩过:2026-10-26 场景正则过宽误伤正常句；mid 若内部剥 [[公]] 会导致老盘 stale.json/assertions.jsonl 键失配
 # 依赖:标准库 + .abshared(bigrams)；不 import 本插件任何其他业务模块
 
@@ -68,9 +68,12 @@ _DURABLE_RE = re.compile(
     r"打算|计划|安排|期限|截止|名字|称呼|住|租|买|修|学|考|身体|过敏|忌口"
 )
 _SCENE_RE = re.compile(r"舔|插入|高潮|夹紧|小穴|乳头|射精|做爱|脱光|床上做|插进")
+# 捕获敏感词后跟随值（置前优先匹配），防止 _scrub_upstream 只遮蔽标签而漏掉值本身
 _SENSITIVE_RE = re.compile(
-    r"1[3-9]\d{9}|\d{17}[\dXx]|身份证|银行卡|密码|口令|password|api[_-]?key|"
-    r"sk-[A-Za-z0-9_-]{8,}|\d{1,3}号楼|门牌|单元\d|支付宝|微信(号|支付)",
+    r"1[3-9]\d{9}|\d{17}[\dXx]|sk-[A-Za-z0-9_-]{8,}|"
+    r"(?:密码|口令|password|api[_-]?key|微信号|银行卡号?|身份证号?)\s*(?:[:：=]|是)?\s*[^\s，。、；！？,\"'（）()【】]{4,32}|"
+    r"身份证|银行卡|密码|口令|password|api[_-]?key|"
+    r"\d{1,3}号楼|门牌|单元\d|支付宝|微信(?:号|支付)",
     re.IGNORECASE,
 )
 
@@ -130,7 +133,20 @@ STALE_DAYS = 30
 STALE_WEIGHT = 0.3
 
 _PUNCT_RE = re.compile(r"[\s，。、；：！？,.;:!?“”\"'（）()【】\[\]…—\-]+")
-_DATE_STAMP_RE = re.compile(r"^〔\d{2}-\d{2}〕")
+_DATE_STAMP_RE = re.compile(r"^〔(\d{2})-(\d{2})〕")
+
+
+def extract_terms(text: str, *, en_min: int = 3, max_n: int = 3, by_run: bool = False, stop=None) -> set:
+    """抽取中英文滑窗词项：英文/数字按 >=en_min 整词提取，中文按 2..max_n 字滑窗。"""
+    s = str(text or "").lower()
+    en_pat = r"[a-z0-9_]+" if en_min <= 1 else (r"[a-z0-9_]{%d,}" % en_min)
+    terms = set(re.findall(en_pat, s))
+    runs = re.findall(r"[\u4e00-\u9fff]+", s) if by_run else ["".join(re.findall(r"[\u4e00-\u9fff]", s))]
+    for run in runs:
+        for n in range(2, max_n + 1):
+            for i in range(len(run) - n + 1):
+                terms.add(run[i:i + n])
+    return {t for t in terms if t not in stop} if stop else terms
 
 
 def has_neg(text: str) -> bool:

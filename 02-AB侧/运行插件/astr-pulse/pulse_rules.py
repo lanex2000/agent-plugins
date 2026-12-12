@@ -1,7 +1,7 @@
 # pulse_rules.py —— pulse 的时序、闸门、运行期常量与交互正则(vNext 唯一真源)
 # 做什么:pulse 的时序/配额/超时常量、5 档心情短语表、6 个交互正则与重审闭环词表(唯一真源)
 # 入口:TZ DATA_DIR DB_PATH TICK_* MODEL_TIMEOUT_S BEAT_TIMEOUT_S DAILY_SEND_CAP MOOD_STYLES EXCEPTION_WORDS PRIOR_* DAYPART_HINT
-# 判据:python3 -m compileall -q astr-pulse && python3 astr-pulse/spec/test-pulse-vnext.py
+# 判据:python3 -m compileall -q astr-pulse 通过；时序/配额常量与交互正则加载零副作用
 # 变更:2026-12-02(Gemini 4 Neon): 迁入原 pulse_const 6 个运行期常量、MOOD_STYLES、6 个交互正则与重审闭环常量，废除 pulse_const/pools
 # 踩过:TICK_BASE_SECONDS 必须是 TICK_SECONDS 的整数倍；MOOD_STYLES 迁出时须清掉旧家务/查岗脏词
 import os

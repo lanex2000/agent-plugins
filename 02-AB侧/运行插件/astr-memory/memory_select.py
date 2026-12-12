@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 # memory_select.py —— 按关键词挑记忆并组注入块（Layer 2）
 # 做什么:按关键词命中挑记忆，去重并按预算拼成不超过 200 字的注入块挂当轮消息末尾；亲密/余韵期停注
-# 入口:MemoCache _keys _memo_sig pick_memo_block _pick_memo_block _memo_block seed_block apply_inject _memo_cache
+# 入口:sha12 purge_injected_turns MemoCache _keys _memo_sig pick_memo_block _pick_memo_block _memo_block seed_block apply_inject _memo_cache
 # 判据:python3 -m compileall -q astr-memory
-# 变更:2026-12-02(Gemini 4 Neon):拼块头加「心里有数即可」防生硬照念提示，移除无命中时强塞 [画像] 的兜底逻辑
+# 变更:2026-12-12[Neon小姐]: _LAST_KEYS 改用 MemoCache(64) 恢复真 LRU；删除冗余 _without_superseded；_keys 复用 extract_terms；sha12/purge_injected_turns 从 abshared 下沉本模块
 # 踩过:_gseen 若在 MAX_CHARS 预算前递增会导致超长被跳条目误占同组 2 条配额
 # 依赖:标准库 + astrbot.api.logger + .pluginlog + .abshared + .memory_const + .memory_store
 
+import hashlib
 import re
 import time
 
@@ -14,16 +15,15 @@ from astrbot.api import logger
 
 from .pluginlog import exc
 from .abshared import (
+    cut_injected_suffix,
     intimate_phase,
-    purge_injected_turns as _purge_turns,
     purge_marks,
     push_turn as _push_turn,
-    sha12 as _sha12,
 )
 from .memory_const import (
-    INJECT_PRIORITY, KEEP_GROUPS, MATCH_RULE, MAX_CHARS, MAX_CHARS_HARD, MAX_INJECT,
+    INJECT_PRIORITY, KEEP_GROUPS, MAX_CHARS, MAX_CHARS_HARD, MAX_INJECT,
     MEM_MARK, PUB_MARK, _KEYS_STOP_EXTRA, _MEMO_WIN,
-    count_key, entry_weight, mid, pub_stripped,
+    count_key, entry_weight, extract_terms, mid, pub_stripped,
 )
 from .memory_store import (
     _bump_count, _entries, _entry_stale, _load, _load_counts, _load_sections,
@@ -40,14 +40,13 @@ _MEM_BLOCK_HDR = f"{MEM_MARK}（心里有数即可，与眼前话题真搭上才
 
 
 class MemoCache:
-    """按 LRU 上限缓存会话记忆块，版本戳绑定 (mem_mtime, assertions_mtime)。"""
+    """按 LRU 上限缓存会话记忆块或近期词项，版本戳绑定 (mem_mtime, assertions_mtime)。"""
 
     def __init__(self, max_size: int = 64):
         self.max_size = max(1, int(max_size or 64))
         self._data = {}
 
     def get(self, key, default=None):
-        # 2026-12-04:命中即挪到队尾,淘汰才按最近最少使用;原先只 get 不刷新,热键会被 set 挤掉
         if key not in self._data:
             return default
         val = self._data.pop(key)
@@ -59,6 +58,9 @@ class MemoCache:
         self._data[key] = value
         while len(self._data) > self.max_size:
             self._data.pop(next(iter(self._data)), None)
+
+    def pop(self, key, default=None):
+        return self._data.pop(key, default)
 
     def clear(self) -> None:
         self._data.clear()
@@ -73,8 +75,8 @@ class MemoCache:
 _memo_cache = MemoCache(64)
 _READ_ERR_LOGGED = {"done": False}
 _HEALTH_DONE = {"done": False}
-# 2026-12-07(Gemini 4 Neon): _LAST_KEYS 存 (ts, keys)，超 600s 过期不借词
-_LAST_KEYS = {}  # umo -> (ts, set[str])
+# _LAST_KEYS 复用 MemoCache(64) 实现真 LRU；值存 (ts, set[str])，超 600s 过期不借词
+_LAST_KEYS = MemoCache(64)
 _LAST_KEYS_TTL = 600.0
 _KEYS_STOP_BASE = {
     "什么", "怎么", "这个", "那个", "我们", "你们", "他们", "可以", "现在",
@@ -84,15 +86,61 @@ _KEYS_STOP_BASE = {
 _KEYS_STOP = _KEYS_STOP_BASE | _KEYS_STOP_EXTRA
 
 
+def sha12(s):
+    """前 12 位 sha1（None 与 "" 同值，0/False 各得独立键）。"""
+    return hashlib.sha1(str(s if s is not None else "").encode("utf-8", "replace")).hexdigest()[:12]
+
+
+_sha12 = sha12
+
+
+def _strip_injected_text(text: str, umo: str):
+    cur = text
+    removed = 0
+    while True:
+        cut = cut_injected_suffix(cur, umo)
+        if cut == cur:
+            break
+        cur = cut
+        removed += 1
+        if cut == " ":
+            break
+    return cur, removed
+
+
+def purge_injected_turns(contexts, umo=""):
+    """从历史 user 消息里只删四要素证明成立的尾部块；返回处理的块数。"""
+    if not isinstance(contexts, list) or not umo:
+        return 0
+    removed = 0
+    for msg in contexts:
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            cur, n = _strip_injected_text(content, umo)
+            if cur != content:
+                msg["content"] = cur
+            removed += n
+        elif isinstance(content, list):
+            for blk in content:
+                if not isinstance(blk, dict) or blk.get("type") != "text":
+                    continue
+                t = blk.get("text")
+                if not isinstance(t, str):
+                    continue
+                cur, n = _strip_injected_text(t, umo)
+                if cur != t:
+                    blk["text"] = cur
+                removed += n
+    return removed
+
+
+_purge_turns = purge_injected_turns
+
+
 def _memo_sig(keys) -> str:
     return _sha12("\x00".join(sorted(keys)))
-
-
-def _without_superseded(bodies):
-    """去掉已被取代的旧条。"""
-    items = list(bodies or [])
-    dead = superseded_ids()
-    return [b for b in items if str(mid(b)) not in dead]
 
 
 def pick_memo_block(keys, private, allow_meta=False, is_task=False):
@@ -102,7 +150,7 @@ def pick_memo_block(keys, private, allow_meta=False, is_task=False):
         return "", 0
     _dead = superseded_ids()
     items = [x for x in items if str(mid(x[1])) not in _dead]
-    # 2026-12-07(Gemini 4 Neon): 统计 2 字词在全库文档频次(DF)，非虚词且 DF<=3 的高区分度实体计 2 分
+    # 统计 2 字词在全库文档频次(DF)，非虚词且 DF<=3 的高区分度实体计 2 分
     _keys_2 = [k for k in keys if len(k) == 2 and k not in _KEYS_STOP]
     _low_all = [b.lower() for _, b in items]
     _df_2 = {k: sum(1 for lb in _low_all if k in lb) for k in _keys_2}
@@ -113,7 +161,6 @@ def pick_memo_block(keys, private, allow_meta=False, is_task=False):
         if not allow_meta and any(_w in body for _w in _MECH_WORDS):
             continue
         low = body.lower()
-        # 2026-12-03(Gemini 4 Neon): 分层计分(>=3字词/英文词2分,2字词1分),门槛>=2分压低单2字滑窗误召回
         hit_keys = [k for k in keys if k in low]
         score = sum(
             2 if (len(k) >= 3 or (len(k) == 2 and k not in _KEYS_STOP and 0 < _df_2.get(k, 0) <= 3)) else 1
@@ -180,13 +227,16 @@ def seed_block() -> str:
     except Exception as e:  # noqa: BLE001
         exc("seed_block", e)
         return ""
-    # 2026-12-03(Gemini 4 Neon): 优先取未过期「近况」最新 2 条 + 「大人」「偏好」补足至 3 条，让主动聊天贴近近况
     now_ts = time.time()
+    dead = superseded_ids()
     picked = []
     seen = set()
+
     def _take(g, limit, fresh_only=False):
         got = 0
-        for body in reversed(_without_superseded(secs_now.get(g) or [])):
+        for body in reversed(secs_now.get(g) or ()):
+            if str(mid(body)) in dead:
+                continue
             if fresh_only and _entry_stale(body, g, now_ts):
                 continue
             b = pub_stripped(str(body or "").strip())
@@ -202,6 +252,7 @@ def seed_block() -> str:
             got += 1
             if got >= limit or len(picked) >= 3:
                 break
+
     _take("近况", 2, fresh_only=True)
     if len(picked) < 3:
         _take("大人", 1)
@@ -236,14 +287,7 @@ def _memo_block(keys, private, umo, now, allow_meta=False, is_task=False):
 
 def _keys(msg):
     """从消息里取关键词：中文 2 字＋3 字滑窗，英文数字按词。"""
-    s = str(msg or "")
-    keys = set(re.findall(r"[A-Za-z0-9_]{3,}", s.lower()))
-    zh = re.findall(r"[\u4e00-\u9fff]", s)
-    for i in range(len(zh) - 1):
-        keys.add(zh[i] + zh[i + 1])
-    for i in range(len(zh) - 2):
-        keys.add(zh[i] + zh[i + 1] + zh[i + 2])
-    return {k for k in keys if k not in _KEYS_STOP}
+    return extract_terms(msg, en_min=3, max_n=3, by_run=False, stop=_KEYS_STOP)
 
 
 def _health_once():
@@ -283,7 +327,7 @@ async def apply_inject(event, req) -> None:
         raw_keys = _keys(msg)
         keys = set(raw_keys)
         now_ts = time.time()
-        # 2026-12-07(Gemini 4 Neon): 短追问借词加 600s TTL 防跨时段串台；长句(>=10字)借完仍用新词刷新
+        # 短追问借词加 600s TTL 防跨时段串台；长句(>=10字)借完仍用新词刷新
         is_followup = len(text) < 8 or any(w in text for w in ("那个", "上次", "后来", "然后呢", "结果呢", "怎么了"))
         if is_followup and umo:
             prev = _LAST_KEYS.get(umo)
@@ -294,9 +338,7 @@ async def apply_inject(event, req) -> None:
                 else:
                     _LAST_KEYS.pop(umo, None)
         if umo and raw_keys and ((not is_followup and len(text) >= 4) or len(text) >= 10):
-            _LAST_KEYS[umo] = (now_ts, set(raw_keys))
-            while len(_LAST_KEYS) > 64:
-                _LAST_KEYS.pop(next(iter(_LAST_KEYS)))
+            _LAST_KEYS.set(umo, (now_ts, set(raw_keys)))
         if len(text) < 4 and not keys:
             return
         if not keys:

@@ -1,8 +1,8 @@
 /**
- * 做什么:按窗格序定职分/抽名号/配色层。**不是纯函数层**:读env(DSH_HOME/WEZTERM_*)
+ * 做什么:按窗格序定职分/抽名号/配色层;**不是纯函数层**:读env(DSH_HOME/WEZTERM_*)
  * 并写游标文件`name-set-cursor.json`(rotateSetIndex)；纯函数部分＝resolvePost/assignName/formatLabel/resolveRole
  * 入口:resolvePost | assignName | formatLabel | resolveRole | ROLE_VOICE_CARDS | voiceCardFor | TEAM_SLUGS | rosterForWindow | rosterLine
- * 判据:node --check；行为判据见 _shared/core/fixed-checks.json的sister:persona与sister:chain；红＝fixed-checks sister:persona/chain红
+ * 判据:node --check；行为判据见 scripts/verify-sister-persona.mjs 与 scripts/check-chain-pointer.mjs；红＝任一脚本非零退出
  * 变更:2026-10-28 第二次全面更新:自index.js拆出(纯搬移，逻辑未改)
  * 2026-11-28(Gemini 4 Neon): 为6个职分内置1行25字极简语态卡供智能体团队角色注入(判据:node --check)
  * 2026-12-01(Gemini 4 Neon): 游标文件改原子写并裁剪map上限100条；修复voiceCardFor('headSolo')大小写失配回退maid1的缺陷
@@ -11,9 +11,10 @@
  * 2026-12-08(Gemini 4 Neon): 调整 head/headSolo/assistant 语态卡为克制语态,不诱导越权也不诱导过度刹车(判据:node --check)
  * ⚠ 踩过：2026-10-28 拆出时**漏搬`node:fs`导入**——`rotateSetIndex`里三个fs符号未定义，
  * 运行期ReferenceError被catch吞掉，表现为「名号恒第 0 套、游标文件永不更新」，`node --check`抓不到
- * 复核(B组)揪出后已补。教训:**拆件时按「整件用到的模块」重列import，别只搬看起来相关的**
+ * 复核(B组)揪出后已补,教训:**拆件时按「整件用到的模块」重列import,别只搬看起来相关的**
  */
-import { readFileSync, writeFileSync, mkdirSync, renameSync, unlinkSync } from 'node:fs'   // 2026-12-01(Gemini 4 Neon):补 renameSync/unlinkSync 供游标原子写与失败清理
+import { readFileSync, mkdirSync } from 'node:fs'
+import { atomicWriteJson } from '../../../_shared/core/atomic-fs.mjs'
 import { join } from 'node:path'
 // 2026-10-29(task-31 收口重复):原来这里与index.js:39 各写一份同一推导(注释自己都写了「同一推导」)
 // ⇒ 改引 _shared/core/dsh-paths.mjs，两处不可能再走岔(走岔＝游标文件写到别处、名号恒第 0 套)
@@ -87,7 +88,7 @@ function nameSeed(ids) {
 /** 抽套下标(成套抽·名号与色**同源同套**)
  * 种子优先取窗口标识(WEZTERM_UNIX_SOCKET里的GUI PID)——
  * 同一窗口六格算出一套、换窗口就换套；无该变量时回退窗格集合、再回退当日 */
-/** 轮转游标(2026-10-24):窗口 → 套号，落盘保证「新窗口就换下一套」。
+/** 轮转游标(2026-10-24):窗口 → 套号,落盘保证「新窗口就换下一套」
  * 为什么不再用哈希取模:当时只有 4 套,两个窗口 25% 概率撞同一套(实测 106088/106228 都撞到「妃色」;现为十六套,概率降到 1/16) */
 function rotateSetIndex(key) {
   const N = MAID_NAME_SETS.length
@@ -111,16 +112,10 @@ function rotateSetIndex(key) {
         drop -= 1
       }
     }
-    let tmp = ''
     try {
       mkdirSync(DSH_HOME, { recursive: true })
-      tmp = file + '.tmp.' + process.pid + '.' + Math.random().toString(36).slice(2, 8)
-      writeFileSync(tmp, JSON.stringify(st, null, 1), 'utf8')
-      renameSync(tmp, file)
-    } catch {
-      // 2026-12-01(Gemini 4 Neon): rename失败时清理临时件防Windows并发遗留.tmp孤儿文件
-      if (tmp) { try { unlinkSync(tmp) } catch {} }
-    }
+      atomicWriteJson(file, st, 1)
+    } catch { /* 可吞:游标落盘失败不影响当次抽名 */ }
   }
   return st.map[key]
 }
@@ -140,7 +135,7 @@ function drawSetIndex(ids) {
 }
 
 
-/** C4-① 纯函数·职分面:按「启动时窗格数」定职分(**input驱动·不读env**·可自测)。 */
+/** C4-① 纯函数·职分面:按「启动时窗格数」定职分(**input驱动·不读env**·可自测) */
 export function resolvePost(input) {
   const src = input || {}
   const ids = Array.isArray(src.paneIds)
@@ -163,7 +158,7 @@ export function resolvePost(input) {
   return { role: role, paneId: mine, paneIds: ids, count: count, override: legal || null, index: idx }
 }
 
-/** C4-② 纯函数·名号色层面(**input驱动·不读env**；可传任意paneId/paneIds)。 */
+/** C4-② 纯函数·名号色层面(**input驱动·不读env**;可传任意paneId/paneIds) */
 export function assignName(input) {
   const src = input || {}
   const ids = Array.isArray(src.paneIds)
@@ -181,7 +176,7 @@ export function assignName(input) {
   return { given: given, color: givenColor, set: nameSet, setIndex: setIdx }
 }
 
-/** C4-③ 纯函数·拼装label(职分 × 名号 × 色层)。 */
+/** C4-③ 纯函数·拼装label(职分 × 名号 × 色层) */
 export function formatLabel(post, name) {
   const suffix = name.color ? ('·' + name.color) : ''
   if (post.role === 'head') return ROLE_HEAD + ' ' + name.given + suffix
@@ -192,7 +187,7 @@ export function formatLabel(post, name) {
   return num > 4 ? ('支援' + String(num - 4)) : (ROLE_MAID + String(num) + ' ' + name.given + suffix)
 }
 
-/** 兼容壳：三面组合(旧名`resolveRole`外部引用保持可用·返回旧形状·不读env)。 */
+/** 兼容壳:三面组合(旧名`resolveRole`外部引用保持可用·返回旧形状·不读env) */
 export function resolveRole(input) {
   const post = resolvePost(input)
   const nm = assignName(input)

@@ -1,8 +1,9 @@
 /**
- * 做什么:test/read-cache.cases.mjs —— read-cache 顶层重复读短路与 pendingHints 跨引用回归用例
+ * 做什么:test/read-cache.cases.mjs —— read-cache 顶层重复读短路、PTC 内层读写失效与 STOP-RETRY 回归用例
  * 入口:node dsh-toolbox/test/read-cache.cases.mjs
  * 判据:末行打印CASES PASS且退出码0;红=任一断言失败
  * 变更:2026-12-07(Gemini 4 Neon): 新建(覆盖同revision短路、写后失效、超热窗放行、连续二次逃生、REPEAT_OK=1、PTC内层跳过、stat兜底与pendingHints跨引用交付)
+ * 2026-12-12(Gemini 4 Neon): 补充 repeat_ok=1/'1'、PTC 内层重复读与 ops_batch/apply_patch 写失效、链放行清零 guardBlockStreaks 用例
  */
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -19,6 +20,7 @@ async function test(name, fn) {
 
 function makeFakeHost() {
   const hooks = new Map();
+  const cleanups = [];
   const ctx = {
     on(event, fn) {
       if (!hooks.has(event)) hooks.set(event, []);
@@ -29,7 +31,10 @@ function makeFakeHost() {
         if (i >= 0) list.splice(i, 1);
       };
     },
-    effect() {},
+    effect(fn) {
+      const dispose = fn();
+      if (typeof dispose === 'function') cleanups.push(dispose);
+    },
   };
   async function runExecute(exec, fn) {
     const list = hooks.get('tools/execute') || [];
@@ -51,7 +56,10 @@ function makeFakeHost() {
     };
     return step();
   }
-  return { ctx, runExecute, runPostExecute };
+  function disposeAll() {
+    while (cleanups.length) cleanups.pop()();
+  }
+  return { ctx, runExecute, runPostExecute, disposeAll };
 }
 
 await test('同revision热窗内重复读触发短路,返回清晰提示且不刷lastTurn', async () => {
@@ -68,11 +76,9 @@ await test('同revision热窗内重复读触发短路,返回清晰提示且不�
   const fullContent = [{ type: 'text', text: 'FULL_BODY_LINE_1\nFULL_BODY_LINE_2' }];
   const res1 = { isError: false, value: { data: { revision: 'rev-100' } }, content: fullContent };
 
-  // 第1次读:放行全文
   const p1 = await runPostExecute(exec1, res1);
   assert.equal(p1.content, undefined);
 
-  // 第2次同参同revision读:命中短路
   const exec2 = { ...exec1, callId: 'c2' };
   const p2 = await runPostExecute(exec2, res1);
   assert.ok(Array.isArray(p2.content));
@@ -81,7 +87,7 @@ await test('同revision热窗内重复读触发短路,返回清晰提示且不�
   assert.match(p2.content[0].text, /再读一次将放行全文/);
 });
 
-await test('连续第2次命中短路触发逃生放行全文并重置计数,REPEAT_OK=1立即放行', async () => {
+await test('连续第2次命中短路触发逃生放行全文并重置计数,REPEAT_OK/repeat_ok兼容1与"1"', async () => {
   readCache.reset();
   const { ctx, runPostExecute } = makeFakeHost();
   apply(ctx, { readCache: { enabled: true } });
@@ -93,29 +99,38 @@ await test('连续第2次命中短路触发逃生放行全文并重置计数,REP
   };
   const res = { isError: false, value: { revision: 'rev-200' }, content: [{ type: 'text', text: 'FULL_B' }] };
 
-  // 1: 首次放行
   const p1 = await runPostExecute({ ...baseExec, callId: 'e1' }, res);
   assert.equal(p1.content, undefined);
 
-  // 2: 第1次重复 -> 短路
   const p2 = await runPostExecute({ ...baseExec, callId: 'e2' }, res);
   assert.match(p2.content[0].text, /\[read-cache 重复读短路\]/);
 
-  // 3: 连续第2次重复 -> 逃生放行全文并重置计数
   const p3 = await runPostExecute({ ...baseExec, callId: 'e3' }, res);
   assert.equal(p3.content, undefined);
 
-  // 4: 重置后再读 -> 再次短路
   const p4 = await runPostExecute({ ...baseExec, callId: 'e4' }, res);
   assert.match(p4.content[0].text, /\[read-cache 重复读短路\]/);
 
-  // 5: 传 REPEAT_OK=1 -> 直接放行
   const p5 = await runPostExecute({
     ...baseExec,
     callId: 'e5',
     arguments: { ...baseExec.arguments, REPEAT_OK: 1 },
   }, res);
   assert.equal(p5.content, undefined);
+
+  const p6 = await runPostExecute({
+    ...baseExec,
+    callId: 'e6',
+    arguments: { ...baseExec.arguments, repeat_ok: 1 },
+  }, res);
+  assert.equal(p6.content, undefined);
+
+  const p7 = await runPostExecute({
+    ...baseExec,
+    callId: 'e7',
+    arguments: { ...baseExec.arguments, repeat_ok: '1' },
+  }, res);
+  assert.equal(p7.content, undefined);
 });
 
 await test('改写后立即失效(单文件write/ops_batch/apply_patch)', async () => {
@@ -130,10 +145,8 @@ await test('改写后立即失效(单文件write/ops_batch/apply_patch)', async 
   };
   const readRes = { isError: false, value: { data: { revision: 'rev-300' } }, content: [{ type: 'text', text: 'C_CONTENT' }] };
 
-  // 首次读进缓存
   await runPostExecute({ ...readExec, callId: 'w1' }, readRes);
 
-  // 单文件写入失效
   await runExecute({
     name: 'ops_edit_file',
     callId: 'w2',
@@ -141,11 +154,9 @@ await test('改写后立即失效(单文件write/ops_batch/apply_patch)', async 
     arguments: { path: '/repo/c.js' },
   }, async () => ({ isError: false, value: { ok: true }, content: [] }));
 
-  // 写后即使用同revision也不会短路(缓存已清)
   const afterWrite = await runPostExecute({ ...readExec, callId: 'w3' }, readRes);
   assert.equal(afterWrite.content, undefined);
 
-  // ops_batch 失效
   await runExecute({
     name: 'ops_batch',
     callId: 'w4',
@@ -155,7 +166,6 @@ await test('改写后立即失效(单文件write/ops_batch/apply_patch)', async 
   const afterBatch = await runPostExecute({ ...readExec, callId: 'w5' }, readRes);
   assert.equal(afterBatch.content, undefined);
 
-  // apply_patch 失效
   await runExecute({
     name: 'apply_patch',
     callId: 'w6',
@@ -178,11 +188,9 @@ await test('超过热区窗口(18次顶层调用)后自动放行全文防与dedu
   };
   const readRes = { isError: false, value: { data: { revision: 'rev-400' } }, content: [{ type: 'text', text: 'D_CONTENT' }] };
 
-  // 第1次读(turn=1)
   const p1 = await runPostExecute({ ...readExec, callId: 'h0' }, readRes);
   assert.equal(p1.content, undefined);
 
-  // 中间穿插 18 次其它顶层工具调用(turn 走到 19)
   for (let i = 1; i <= 18; i += 1) {
     await runPostExecute(
       { name: 'dsh_find', callId: 'other-' + i, sessionId: 'sess-hot', arguments: { query: 'x' + i } },
@@ -190,7 +198,6 @@ await test('超过热区窗口(18次顶层调用)后自动放行全文防与dedu
     );
   }
 
-  // 第20次调用再读(age = 20 - 1 = 19 > 18) -> 必须放行全文
   const pAfter = await runPostExecute({ ...readExec, callId: 'h-after' }, readRes);
   assert.equal(pAfter.content, undefined);
 });
@@ -214,12 +221,105 @@ await test('PTC内层调用(!isInnerCall=false)绝不短路,保留结构化返�
     content: [{ type: 'text', text: '{"items":["line1"]}' }],
   };
 
-  // 先顶层读一次写入缓存
   await runPostExecute({ ...innerExec1, parent: undefined, callId: 'top1' }, res);
 
-  // 内层再读同文件同revision:必须原样透传(不得短路)
   const innerRes = await runPostExecute({ ...innerExec1, callId: 'in2' }, res);
   assert.equal(innerRes.content, undefined);
+});
+
+await test('PTC内层跨轮重复读正确记录并出ptc-hint,内层ops_batch/apply_patch写后立即失效', async () => {
+  readCache.reset();
+  const { ctx, runPostExecute, disposeAll } = makeFakeHost();
+  apply(ctx, { readCache: { enabled: false }, outputGuard: { enabled: false } });
+
+  const innerRes = { isError: false, value: { ok: true }, content: [{ type: 'text', text: 'ok' }] };
+  const topRes = { isError: false, value: { ok: true }, content: [{ type: 'text', text: 'run-ok' }] };
+
+  // 轮1: 内层读 /repo/ptc1.js 与 /repo/ptc2.js
+  await runPostExecute({
+    name: 'ops_read_files',
+    callId: 'i1',
+    rootCallId: 'r1',
+    parent: { callId: 'r1' },
+    sessionId: 'sess-ptc-track',
+    arguments: { files: [{ path: '/repo/ptc1.js' }, { path: '/repo/ptc2.js' }] },
+  }, innerRes);
+  await runPostExecute({ name: 'run_code', callId: 'r1', rootCallId: 'r1', sessionId: 'sess-ptc-track', arguments: {} }, topRes);
+
+  // 轮2: 内层 ops_batch 改 /repo/ptc2.js，再读 /repo/ptc1.js 和 /repo/ptc2.js
+  await runPostExecute({
+    name: 'ops_batch',
+    callId: 'i2w',
+    rootCallId: 'r2',
+    parent: { callId: 'r2' },
+    sessionId: 'sess-ptc-track',
+    arguments: { operations: [{ path: '/repo/ptc2.js', old_string: 'a', new_string: 'b' }] },
+  }, innerRes);
+  await runPostExecute({
+    name: 'ops_read_files',
+    callId: 'i2r',
+    rootCallId: 'r2',
+    parent: { callId: 'r2' },
+    sessionId: 'sess-ptc-track',
+    arguments: { files: [{ path: '/repo/ptc1.js' }, { path: '/repo/ptc2.js' }] },
+  }, innerRes);
+  const top2 = await runPostExecute({ name: 'run_code', callId: 'r2', rootCallId: 'r2', sessionId: 'sess-ptc-track', arguments: {} }, topRes);
+  const joined2 = (top2.content || []).map((b) => b.text).join('\n');
+  assert.match(joined2, /\[ptc-hint\].*重复读:\/repo\/ptc1\.js/);
+  assert.doesNotMatch(joined2, /\/repo\/ptc2\.js/);
+
+  // 轮3: 内层 apply_patch 改 /repo/ptc2.js 后再读不应触发重复读提示
+  await runPostExecute({
+    name: 'apply_patch',
+    callId: 'i3w',
+    rootCallId: 'r3',
+    parent: { callId: 'r3' },
+    sessionId: 'sess-ptc-track',
+    arguments: { patch: '*** Begin Patch\n*** Update File: /repo/ptc2.js\n@@\n-b\n+c\n*** End Patch' },
+  }, innerRes);
+  await runPostExecute({
+    name: 'read',
+    callId: 'i3r',
+    rootCallId: 'r3',
+    parent: { callId: 'r3' },
+    sessionId: 'sess-ptc-track',
+    arguments: { path: '/repo/ptc2.js' },
+  }, innerRes);
+  const top3 = await runPostExecute({ name: 'run_code', callId: 'r3', rootCallId: 'r3', sessionId: 'sess-ptc-track', arguments: {} }, topRes);
+  assert.equal(top3.content, undefined);
+
+  disposeAll();
+});
+
+await test('链放行清零guardBlockStreaks:90s内非连续撞同闸不误触[STOP-RETRY],连续撞仍触发', async () => {
+  readCache.reset();
+  const { ctx, runExecute } = makeFakeHost();
+  apply(ctx, { readCache: { enabled: false }, outputGuard: { enabled: false }, textGuard: { enabled: false } });
+
+  const sid = 'sess-streak';
+  const t0 = 1_700_000_000_000;
+
+  // 第1次撞 search-guard
+  await assert.rejects(
+    () => runExecute({ name: 'bash', sessionId: sid, _ts: t0, arguments: { command: 'rg foo .' } }, async () => 'ok'),
+    (e) => !String(e.message).includes('[STOP-RETRY]'),
+  );
+
+  // 中间正常放行一次 -> 清零 guardBlockStreaks
+  const passRes = await runExecute({ name: 'dsh_find', sessionId: sid, _ts: t0 + 1000, arguments: { query: 'foo' } }, async () => 'ok');
+  assert.equal(passRes, 'ok');
+
+  // 90s 内再次撞 search-guard(非连续) -> 不应误触 [STOP-RETRY]
+  await assert.rejects(
+    () => runExecute({ name: 'bash', sessionId: sid, _ts: t0 + 2000, arguments: { command: 'rg bar .' } }, async () => 'ok'),
+    (e) => !String(e.message).includes('[STOP-RETRY]'),
+  );
+
+  // 紧接着连续第2次撞 search-guard -> 必须触发 [STOP-RETRY]
+  await assert.rejects(
+    () => runExecute({ name: 'bash', sessionId: sid, _ts: t0 + 3000, arguments: { command: 'rg baz .' } }, async () => 'ok'),
+    (e) => String(e.message).includes('[STOP-RETRY]'),
+  );
 });
 
 await test('无显式revision时用statSync(mtimeMs:size)兜底且文件改写后自动失效', async () => {
@@ -234,15 +334,12 @@ await test('无显式revision时用statSync(mtimeMs:size)兜底且文件改写�
     const exec = { name: 'read', sessionId: 'sess-stat', arguments: { path: fp, offset: 1, limit: 20 } };
     const res = { isError: false, value: {}, content: [{ type: 'text', text: 'hello world\n' }] };
 
-    // 第1次放行
     const p1 = await runPostExecute({ ...exec, callId: 's1' }, res);
     assert.equal(p1.content, undefined);
 
-    // 第2次同文件未改 -> 短路
     const p2 = await runPostExecute({ ...exec, callId: 's2' }, res);
     assert.match(p2.content[0].text, /\[read-cache 重复读短路\]/);
 
-    // 外部改写文件(字节数变化) -> statSync兜底revision变了 -> 放行全文
     writeFileSync(fp, 'hello world updated content!\n', 'utf8');
     const p3 = await runPostExecute({ ...exec, callId: 's3' }, res);
     assert.equal(p3.content, undefined);
@@ -265,7 +362,6 @@ await test('pendingHints按callId存取:execute与post-execute传不同exec对�
   const envelope = { isError: false, value: { ok: true }, content: [{ type: 'text', text: 'cmd-out' }] };
   await runExecute(execIn, async () => envelope);
 
-  // 宿主在 post-execute 传一个全新克隆对象(不同引用, 同 callId)
   const execPost = { ...execIn };
   assert.notEqual(execPost, execIn);
   const postRes = await runPostExecute(execPost, envelope);

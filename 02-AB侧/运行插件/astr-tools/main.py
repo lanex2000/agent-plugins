@@ -1,7 +1,7 @@
 # main.py —— astr-tools 单类插件壳:注册 7 个生产工具 + 1 个 S12 钩子
 # 做什么:单类插件壳，收口为唯一 AstrToolsPlugin(star.Star)，方法体一律委托给职责模块
 # 入口:AstrToolsPlugin(唯一 star.Star 子类，位于文件末尾)
-# 判据:compile 通过 + spec/test-f-send.py 全绿 + scripts/check-recall-id-parse.py 全绿
+# 判据:python3 -m compileall -q astr-tools 通过；重启后 Loading plugin astr-tools 无 ERROR
 # 变更:2026-10-27 拆模块留壳；2026-11-28/29 补 terminate 与异步线程池
 # 变更:2026-12-02(Gemini 4 Neon): 移除5个冗余Star混入基类收口为单类AstrToolsPlugin，补self.config=config与_gate优先读self.config，移出scene_probe与废弃count参数
 # 踩过:多 Star 混入会在 import 期多次触发 Star.__init_subclass__；Star.__init__ 默认不保存 self.config

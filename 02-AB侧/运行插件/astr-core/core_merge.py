@@ -1,8 +1,8 @@
 # core_merge.py —— 同会话连发防抖合并(窗口内只放行最后一条，前几条正文并入 prompt 前缀)
 # 做什么:同会话连发防抖，窗口内只放行最后一条，前面几条正文并进 prompt 前缀并支持孤儿池接回
-# 入口:class MsgMerge(on_msg / inject / _flush_into / _sync_merged_text)
-# 判据:compileall 与 spec/test-core-vnext.py 通过；群昵称前缀下不重复拼接 abmerge_pre
-# 变更:2026-12-02(Gemini 4 Neon):vNext 重构——inject 判重在 abmerge_synced 已置位或 pre in cur_prompt 时跳过，防群昵称前缀导致重复拼接
+# 入口:class MsgMerge(on_msg / inject / close / _flush_into / _sync_merged_text)
+# 判据:python3 -m compileall -q astr-core 通过；群昵称前缀下不重复拼接 abmerge_pre；取消时桶主文本转孤儿池
+# 变更:2026-12-02(Gemini 4 Neon):vNext 重构；2026-12-12:显式捕获 asyncio.CancelledError 桶主转孤儿并 _kill+pop+raise，抽 _append_pre 消除 3 处重复，新增 close()
 # 踩过:满桶与 GC 散桶必须转孤儿池由放行事件接回；abmerge_synced 标记防止重复叠加
 # 依赖:core_const(DEFAULTS/STALE)、pluginlog、标准库 asyncio/time
 # 被谁用:main
@@ -119,10 +119,15 @@ class MsgMerge:
     def _kill(st: dict) -> None:
         st["ver"] = int(st.get("ver") or 0) + 1
         st["dead"] = True
-        # 2026-12-06(Neon V8): 杀掉时也唤醒等待者, 别让它们靠超时兜底才退
         _ev = st.get("ev")
         if _ev is not None and not _ev.is_set():
             _ev.set()
+
+    async def close(self) -> None:
+        """卸载/停机时唤醒并清空全部在途防抖桶。"""
+        for st in list(self._st.values()):
+            self._kill(st)
+        self._st.clear()
 
     _ORPHAN_PER_KEY = 20
     _ORPHAN_TOTAL = 256
@@ -142,6 +147,21 @@ class MsgMerge:
             total -= gone
             logger.warning("[astr-msg-merge] orphan_drop key=%s n=%d 总量超限" % (k0[-24:], gone))
 
+    def _append_pre(self, event: AstrMessageEvent, key: str, heads, where: str) -> int:
+        """将非空 heads 拼入 abmerge_pre；写失败回塞孤儿池。返回写入条数。"""
+        clean = [t for t in (heads or []) if t]
+        if not clean:
+            return 0
+        merged = "\n".join(clean)
+        try:
+            prev = self._safe(lambda: event.get_extra("abmerge_pre"), "") or ""
+            event.set_extra("abmerge_pre", (prev + "\n" + merged).strip() if prev else merged)
+            return len(clean)
+        except Exception as e:  # noqa: BLE001
+            self._add_orphan(key, clean)
+            exc(where, e)
+            return 0
+
     def _flush_into(self, event: AstrMessageEvent, drop_last: bool = False) -> int:
         try:
             key = self._key(event)
@@ -152,19 +172,10 @@ class MsgMerge:
             texts = list(st.get("texts") or [])
             if drop_last:
                 texts = texts[:-1]
-            heads = [t for t in texts if t]
-            if not heads:
-                return 0
-            merged = "\n".join(heads)
-            try:
-                prev = self._safe(lambda: event.get_extra("abmerge_pre"), "") or ""
-                event.set_extra("abmerge_pre", (prev + "\n" + merged).strip() if prev else merged)
-            except Exception as e:  # noqa: BLE001
-                self._add_orphan(key, heads)
-                exc("MsgMerge._flush_into.deliver", e)
-                return 0
-            logger.info("[astr-msg-merge] flush %d 条并入前缀（非文本/命令/异常放行）" % len(heads))
-            return len(heads)
+            n = self._append_pre(event, key, texts, "MsgMerge._flush_into.deliver")
+            if n:
+                logger.info("[astr-msg-merge] flush %d 条并入前缀（非文本/命令/异常放行）" % n)
+            return n
         except Exception as e:  # noqa: BLE001
             exc("MsgMerge._flush_into", e)
             return 0
@@ -182,6 +193,9 @@ class MsgMerge:
 
     async def on_msg(self, event: AstrMessageEvent):
         mine_buffered = False
+        key = None
+        st = None
+        my = 0
         try:
             if not self._cfg["enabled"]:
                 return
@@ -230,8 +244,6 @@ class MsgMerge:
                       "last": time.monotonic(), "texts": [], "ev": None}
                 self._st[key] = st
             st["ver"] += 1
-            # 2026-12-06(Neon V8): 先 set 旧事件唤醒在等的协程, 再换新实例——
-            # 复用同一个 Event 会在本协程自己进入等待时被立刻返回并 clear, 抢走别人的信号
             _ev = st.get("ev")
             if _ev is not None and not _ev.is_set():
                 _ev.set()
@@ -250,7 +262,6 @@ class MsgMerge:
                     return
                 now = time.monotonic()
                 elapsed = now - st["first"]
-                # 2026-12-06(Neon V8): 超时不用 tick 空醒, 直接睡到「下一个可能成立的时刻」
                 _ev = st.get("ev")
                 if _ev is None or _ev.is_set():
                     _ev = asyncio.Event()
@@ -263,8 +274,6 @@ class MsgMerge:
                     await asyncio.wait_for(_ev.wait(), timeout=wait_s)
                 except asyncio.TimeoutError:
                     pass
-                # 2026-12-06(Neon V9): 醒来先复核 dead/ver 并刷新 now——
-                # 用睡前的 now 判 break 会永远不成立, 白绕一圈; 被顶掉时也要及时 stop_event
                 if st.get("dead") or st.get("ver") != my:
                     event.stop_event()
                     return
@@ -277,19 +286,21 @@ class MsgMerge:
                 event.stop_event()
                 return
             self._adopt_orphans(event, key)
-            heads = st["texts"][:-1]
-            if heads:
-                try:
-                    prev = self._safe(lambda: event.get_extra("abmerge_pre"), "") or ""
-                    merged = "\n".join(heads)
-                    event.set_extra("abmerge_pre", (prev + "\n" + merged).strip() if prev else merged)
-                    logger.info("[astr-msg-merge] 合并 %d 条消息" % (len(heads) + 1))
-                except Exception as e:  # noqa: BLE001
-                    self._add_orphan(key, heads)
-                    exc("MsgMerge.on_msg.deliver", e)
+            n = self._append_pre(event, key, st["texts"][:-1], "MsgMerge.on_msg.deliver")
+            if n:
+                logger.info("[astr-msg-merge] 合并 %d 条消息" % (n + 1))
             self._sync_merged_text(event)
             self._kill(st)
             self._st.pop(key, None)
+        except asyncio.CancelledError:
+            if mine_buffered and key is not None and st is not None:
+                if self._st.get(key) is st and not st.get("dead") and st.get("ver") == my:
+                    texts = [t for t in (st.get("texts") or []) if t]
+                    if texts:
+                        self._add_orphan(key, texts)
+                    self._kill(st)
+                    self._st.pop(key, None)
+            raise
         except Exception as e:  # noqa: BLE001
             try:
                 logger.error("[astr-msg-merge] 出错（已放行本条）：%s" % e)
@@ -301,16 +312,9 @@ class MsgMerge:
         heads = self._orphans.pop(key, None)
         if not heads:
             return
-        merged = "\n".join([t for t in heads if t])
-        if not merged:
-            return
-        try:
-            prev = self._safe(lambda: event.get_extra("abmerge_pre"), "") or ""
-            event.set_extra("abmerge_pre", (prev + "\n" + merged).strip() if prev else merged)
-            logger.info("[astr-msg-merge] 接回散桶正文 %d 条" % len(heads))
-        except Exception as e:  # noqa: BLE001
-            self._add_orphan(key, heads)
-            exc("MsgMerge._adopt_orphans", e)
+        n = self._append_pre(event, key, heads, "MsgMerge._adopt_orphans")
+        if n:
+            logger.info("[astr-msg-merge] 接回散桶正文 %d 条" % n)
 
     def _sync_merged_text(self, event: AstrMessageEvent) -> None:
         """将合并前缀同步透传到 event.message_str，并置 abmerge_synced 防下游重复拼接。"""

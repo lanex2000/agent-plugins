@@ -1,61 +1,37 @@
-# core —— 共用一套，各侧适配
+# core —— 跨插件共享原语与规则真源
 
-> 2026-10-19立并落地。技能与纪律段已收口；预设待收敛。
+> 更新:2026-12-12
+> 定位:DSH 侧跨插件唯一单一真源层,承载 6 段纪律真源与 5 个 `.mjs` 基础原语
 
-## 已落地
+## 一、现役模块一览
 
-| 层 | 真源 | 消费者 | 状态 |
-|---|---|---|---|
-| **技能** | `core-skills-dsh/skills`(11件) | 6个profile | ✅ 迁移完成 |
-| **纪律段** | `_shared/core/rules/*.md`(6段) | `core-skills-dsh`(2026-10-28 lane-rules-dsh并入；段名/order/文本未改) | ✅ 注入文本sha16逐段MATCH |
-| **人设** | `sister-mode-dsh/docs/sisters-persona.md` | sister-mode(三档)、AB侧场-A/B | 沿用单源模型，未动 |
-| **预设** | 待定 | lane-tui用`liangshen`；desktop用内置`ptc` | ⏳ 未收敛 |
+| 文件/目录 | 职责 | 主要消费者 |
+| --- | --- | --- |
+| `rules/*.md`(6件) | 六段工程与代码纪律真源 | `maid-agent-team-dsh/lib/core/kernel.js` |
+| `inject-sections.mjs` | 六段纪律的段名/文件/order 偏移单一真源 | `maid-agent-team-dsh/lib/core/kernel.js`、`scripts/check-section-owners.mjs` |
+| `dsh-paths.mjs` | `DSH_HOME` 与 `DSH_SCRATCH` 路径推导单一真源 | `dsh-toolbox/lib/components/{output-guard,ask-lifecycle}.js`、`maid-agent-team-dsh/lib/persona/{index,naming}.js` |
+| `obs-writer.mjs` | JSONL 观测写入器(`bjTimestamp`/`dayStamp`/`makeJsonlWriter`) | `dsh-toolbox/lib/{obs/components/obs-log,stream/components/dedupe,guards/index,components/ask-lifecycle}.js`、`maid-agent-team-dsh/lib/{modules/budget,persona/index}.js` |
+| `session-id.mjs` | 跨插件统一会话 ID 解析(`resolveSessionId`,2026-12-12 自 `maid-agent-team-dsh/lib/core/session-id.js` 上浮) | `dsh-toolbox/lib/{guards/index,components/team-gate,components/ptc-monitor}.js`、`maid-agent-team-dsh/lib/{index,core/call-gate,modules/session-bridge}.js` |
+| `atomic-fs.mjs` | 跨插件统一原子写盘原语(`atomicWriteText`/`atomicWriteJson`,带 Windows 句柄短重试与 `.tmp` 清理,2026-12-12 上浮) | `maid-agent-team-dsh/lib/{modules/division,modules/ask,flow/store}.js`、`dsh-toolbox/lib/inbox/inbox-store.js` |
+| `params/` | 历史参数总表留档(`参数总表-20261031.md`) | 只读参考 |
 
-## 工具位(2026-10-28加)
+## 二、已清理的旧文件(2026-12-12)
+
+原 `core/` 下 6 个已退役死文件已删除:`check.mjs`、`eslint.config.mjs`、`desktop-abs-baseline.txt`、`gen-doc-index.mjs`、`post-restart-check.mjs`、`scan-exclude.json`;更早退役的 `check-rules.mjs` 与 `fixed-checks.*` 已迁至 GitHub Actions(`checks.yml`)与各包自检脚本
+
+## 三、工具位与配置
 
 | 工具 | 位置 | 谁用 | 重装 |
 | --- | --- | --- | --- |
-| eslint ＋ globals | `_shared/node_modules`(仓内devDependency，已在 .gitignore) | `(已移除)`的`dsh:namecheck`、六仓pre-commit第4步 | `cd _shared && npm i` |
-| 配置 | **仓根** `eslint.config.mjs` | 同上 | 改规则只改这一件 |
-| flake8(机器级) | pip用户环境 | `ab:namecheck`、AB侧pre-commit第4步 | `py -3 -m pip install flake8` |
-| 配置 | `C:/Users/LANE/.astrbot/data/plugins/.flake8` | 同上 | 例外写这里(memory_* 的bind注入名) |
+| `eslint` + `globals` | `_shared/node_modules`(devDependency,已入 `.gitignore`) | 仓根 ESLint 语法与命名检查 | `cd _shared && npm i` |
+| ESLint 配置 | **仓根** `eslint.config.mjs` | 同上 | 改规则只改这一件 |
 
-> **为什么配置在仓根**：ESLint 9+ 以配置文件所在目录为basePath，放`_shared/core`会让`../sister-mode-dsh`落在basePath外被拒不扫(实测rc=2)。
+> **为什么配置在仓根**:ESLint 9+ 以配置文件所在目录为 basePath,放 `_shared/core` 会让兄弟插件目录落在 basePath 外被拒不扫
 
-## 跨包依赖口径(2026-10-28定)
+## 四、跨包依赖口径
 
-**本机插件一律「整仓加载」(profile里`link:`直连源码目录)，不发npm包。**
+**本机插件一律「整仓加载」(profile 里 `link:` 直连源码目录),不发 npm 包**
 
-⇒ 插件代码import仓外路径(`_shared/core/*.mjs`、`core-skills-dsh/lib/*`)**是正常且允许的**，
-不必把这些件塞进各插件自己的`package.json files`(npm的`files`本来也装不进包外文件)。
-
-现盘5处仓外import(2026-10-28实测)：
-
-| 从 | 到 | 用途 |
-| --- | --- | --- |
-| `dsh-obs/lib/components/compaction-tune.js:37` | `_shared/core/*` | 观测适配 |
-| `dsh-obs/lib/components/obs-log.js:30` | `_shared/core/*` | 日志写入 |
-| `dsh-stream/lib/components/dedupe.js:38` | `_shared/core/*` | 去重 |
-| `dsh-stream/lib/components/text-clean.js:40` | `_shared/core/*` | 文本归一 |
-| `maid-agent-team-dsh/lib/modules/budget.js:23` | `_shared/core/obs-writer.mjs` | 记账jsonl写入 |
-
-**反例提醒**：哪天真要发npm包，这5处会**装上去就import失败**(同maid的`files`漏9件那类假绿)。
-届时的做法只有两条：①把共用件下沉成独立包并声明依赖；②把这5处内联回各插件。
-**不许**只往`files`里加路径——包外文件加不进去。
-
-## 规矩
-
-- 改共用技能：只改`core-skills-dsh/skills`。
-- 改纪律段：只改`rules/*.md`；`core-skills-dsh`启动时读文件(段名表在`inject-sections.mjs`)。
-- 自检：`node E:\Dev\DSH-Plugins\_shared\core\check-rules.mjs`(六段live vs file的sha16对照)。
-- 回退＝git：`E:\Dev\DSH-Plugins`已是仓库(基线`c997aef`)；改前commit/开分支，回退`git restore`。旧回退锚夹已清理，历史只在git。
-
-## 2026-10-29加件(task-31整理，只加不删)
-
-| 新件 | 干什么 | 谁用 |
-|---|---|---|
-| `inject-sections.mjs` | 6段纪律的**段名/文件/order偏移**单一真源(原来core-skills与check-rules各写一份) | `core-skills-dsh/lib/index.js`、`check-rules.mjs` |
-| `dsh-paths.mjs` | `DSH_HOME`推导单一真源(原来sister-mode的index.js与naming.js各写一份) | `sister-mode-dsh/lib/{index,naming}.js` |
-
-同批收口：`sister-mode-dsh`的`logLine`时间戳改用本目录`obs-writer.mjs`的`bjTimestamp`(格式逐字相同)；
-`check-rules.mjs`加退出码(原恒rc=0，接门禁也永远绿)与`UNLISTED`检查(rules/ 下多出未接线的 .md会报)。
+- 各插件直接相对路径 `import` `_shared/core/*.mjs` 属正常且受 `maid-agent-team-dsh/lib/core/readiness.js` 启动前校验保护
+- **只加不删铁律**:共享原语导出名与 `inject-sections.mjs` 段表只许增量扩展,不许破坏既有消费者调用签名
+- 改纪律段只改 `rules/*.md`,改后跑 `node maid-agent-team-dsh/scripts/check-section-owners.mjs` 与全仓 `node --check` 验证

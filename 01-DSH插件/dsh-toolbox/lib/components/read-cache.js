@@ -3,38 +3,27 @@
  * 入口:NAME、READ_CACHE_TOOLS、WRITE_INVALIDATE_TOOLS、DEFAULT_HOT_WINDOW、noteTopCall、invalidateWrite、invalidateSession、maybeShortCircuit、reset、extractWritePaths
  * 判据:node --check本文件;node test/read-cache.cases.mjs末行CASES PASS;红=同revision未短路/写后未失效/超热窗误短路/二次逃生失效/误伤PTC内层
  * 变更:2026-12-07(Gemini 4 Neon): 新建顶层重复读短路组件(热窗18<dedupe 24、写盘失效、连续第2次/REPEAT_OK=1逃生放行)
+ * 2026-12-12(Gemini 4 Neon): 复用shared.js的READ_TOOLS/WRITE_INVALIDATE_TOOLS/extractWritePaths与hasOkFlag(兼容repeat_ok=1/'1')
  * ⚠ 踩过:只作用于tools/post-execute顶层直调(!isInnerCall),绝不碰PTC内层结构化返回;短路时不刷新lastTurn,保证原文出热窗后必放行重读
  */
 import { statSync } from 'node:fs';
-import { resolveAnyPath, toolName, trimMap } from './shared.js';
+import {
+  READ_TOOLS,
+  WRITE_INVALIDATE_TOOLS,
+  extractWritePaths,
+  hasOkFlag,
+  resolveAnyPath,
+  toolName,
+  trimMap,
+} from './shared.js';
+
+export { READ_TOOLS as READ_CACHE_TOOLS, WRITE_INVALIDATE_TOOLS, extractWritePaths };
 
 export const NAME = 'read-cache';
 export const DEFAULT_HOT_WINDOW = 18;
 const MAX_HOT_WINDOW = 23;
 const MAX_SESSIONS = 64;
 const MAX_ENTRIES_PER_SESSION = 128;
-
-export const READ_CACHE_TOOLS = new Set([
-  'ops_inspect_local_file',
-  'ops_read_files',
-  'read',
-  'read_file',
-  'ops_read_file',
-]);
-
-export const WRITE_INVALIDATE_TOOLS = new Set([
-  'write',
-  'write_file',
-  'ops_write_file',
-  'edit',
-  'edit_file',
-  'ops_edit_file',
-  'ops_replace',
-  'create_file',
-  'save_file',
-  'ops_batch',
-  'apply_patch',
-]);
 
 const SESSIONS = new Map();
 
@@ -59,14 +48,6 @@ function normPathKey(rawPath, base = '') {
     resolved,
     norm: resolved.replace(/\\/g, '/').toLowerCase(),
   };
-}
-
-function hasRepeatOk(args) {
-  if (process.env.REPEAT_OK === '1') return true;
-  if (!args || typeof args !== 'object') return false;
-  if (args.REPEAT_OK === 1 || args.REPEAT_OK === '1' || args.REPEAT_OK === true || args.repeat_ok === true) return true;
-  const note = String(args.note ?? args.reason ?? args.hint ?? '');
-  return /REPEAT_OK\s*=\s*1/.test(note);
 }
 
 function normalizeSpecItem(rawItem, base) {
@@ -156,40 +137,6 @@ function extractRevision(spec, idx, totalSpecs, result, blocks) {
   return statFallbackRevision(spec.resolvedPath);
 }
 
-/** 2026-12-07(Gemini 4 Neon): 提取写盘工具涉及的全部归一路径,供写失效清理缓存 */
-export function extractWritePaths(exec) {
-  const name = exec?._tool || toolName(exec);
-  if (!WRITE_INVALIDATE_TOOLS.has(name)) return [];
-  const args = exec?.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
-  const base = String(args.cwd || args.workdir || exec?.cwd || '');
-  const out = new Set();
-  const add = (raw) => {
-    if (typeof raw !== 'string' || !raw.trim()) return;
-    const { norm } = normPathKey(raw.trim(), base);
-    if (norm) out.add(norm);
-  };
-  add(args.file_path ?? args.filePath ?? args.path ?? args.target_file ?? '');
-  if (name === 'ops_batch') {
-    const ops = Array.isArray(args.operations) ? args.operations
-      : (Array.isArray(args.ops) ? args.ops : (Array.isArray(args.edits) ? args.edits : []));
-    for (const op of ops) {
-      if (!op || typeof op !== 'object') continue;
-      add(op.path ?? op.file_path ?? op.filePath ?? op.file ?? op.target_file ?? '');
-    }
-  } else if (name === 'apply_patch') {
-    const raw = String(args.patch ?? args.input ?? args.diff ?? args.content ?? '');
-    for (const line of raw.replace(/\r\n/g, '\n').split('\n')) {
-      const m1 = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+?)\s*$/.exec(line);
-      if (m1) { add(m1[1]); continue; }
-      const m2 = /^\*\*\*\s+Move\s+to:\s*(.+?)\s*$/.exec(line);
-      if (m2) { add(m2[1]); continue; }
-      const m3 = /^\+\+\+\s+(?:b\/)?(.+?)(?:\t.*)?$/.exec(line);
-      if (m3 && m3[1].trim() !== '/dev/null') add(m3[1]);
-    }
-  }
-  return [...out];
-}
-
 /** 每次顶层工具调用出口递增会话热窗计数 */
 export function noteTopCall(sessionId) {
   const st = getSession(sessionId);
@@ -231,7 +178,7 @@ export function invalidateSession(sessionId) {
  */
 export function maybeShortCircuit({ sessionId, tool, exec, result, blocks, config = {} } = {}) {
   const tn = String(tool || exec?._tool || toolName(exec) || '').toLowerCase();
-  if (!READ_CACHE_TOOLS.has(tn)) return { shortCircuited: false };
+  if (!READ_TOOLS.has(tn)) return { shortCircuited: false };
   if (result && typeof result === 'object' && result.isError === true) return { shortCircuited: false };
 
   const specs = extractReadSpecs(tn, exec);
@@ -242,7 +189,7 @@ export function maybeShortCircuit({ sessionId, tool, exec, result, blocks, confi
   const hotWindow = Number.isFinite(rawWin) && rawWin >= 1
     ? Math.min(MAX_HOT_WINDOW, Math.trunc(rawWin))
     : DEFAULT_HOT_WINDOW;
-  const escapeOk = hasRepeatOk(exec?.arguments);
+  const escapeOk = hasOkFlag('REPEAT_OK', exec?.arguments);
 
   const resolvedSpecs = [];
   for (let i = 0; i < specs.length; i += 1) {
@@ -255,10 +202,10 @@ export function maybeShortCircuit({ sessionId, tool, exec, result, blocks, confi
   if (allHit) {
     for (const sp of resolvedSpecs) {
       const entry = st.entries.get(sp.key);
-      if (!entry) { allHit = false; break; }
-      if (entry.revision !== sp.revision) { allHit = false; break; }
-      if ((st.turn - entry.lastTurn) > hotWindow) { allHit = false; break; }
-      if (entry.consecutiveHits >= 1) { allHit = false; break; }
+      if (!entry || entry.revision !== sp.revision || (st.turn - entry.lastTurn) > hotWindow || entry.consecutiveHits >= 1) {
+        allHit = false;
+        break;
+      }
     }
   }
 

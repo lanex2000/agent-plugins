@@ -1,8 +1,9 @@
 # pulse_beat.py —— pulse 的节拍件:每拍编排(BeatMixin:_beat/心跳/动作选取/发送收尾)
-# 做什么:BeatMixin 的每拍编排；演化在 pulse_tick、仲裁在 pulse_arbiter、生成与发送在 pulse_compose
+# 做什么:BeatMixin 的每拍编排；演化在 pulse_tick、仲裁在 pulse_arbiter、生成在 pulse_compose、外发在 pulse_send
 # 入口:class BeatMixin(_beat 与拍内各闸门方法)
-# 判据:python3 -m compileall -q astr-pulse && python3 astr-pulse/spec/test-pulse-vnext.py
+# 判据:python3 -m compileall -q astr-pulse && 离线冒烟测试 _run_db 串行与提醒取消防重发
 # 变更:2026-12-02(Gemini 4 Neon): 透传本拍 _over 给 _compose 与 _scene_only_guard，早闸统一引用 QUIET_HOURS
+# 变更:2026-12-12[Neon小姐]: 异步热路径 DB 读写收口至单线程 _run_db 闭包，外发常量/门禁切至 pulse_send
 # 踩过:连发补句须透传启动前快照的 tier/reason_src，断网跳拍不累加 veto_streak
 import asyncio
 from datetime import timedelta
@@ -12,22 +13,15 @@ import random
 
 from astrbot.api import logger
 
-from .abshared import intimate_phase, swallow
+from .abshared import swallow
 from .pluginlog import exc, info, warn
 from .pulse_arbiter import (
-    _over_hits,
-    _resolve_overdrive,
-    _tier_by_state,
+    over_hits_table,
     resolve_table,
+    tier_table,
 )
 from .pulse_breaker import beat_gate, breaker_active, probe_transport
-from .pulse_compose import (
-    SEND_FAIL,
-    SEND_OK,
-    SEND_SUPPRESS,
-    SEND_UNKNOWN,
-    SYSTEM_PROMPT,
-)
+from .pulse_compose import SYSTEM_PROMPT
 from .pulse_drives import (
     AFTERMATH,
     BACKLOG_BYPASS,
@@ -60,14 +54,12 @@ from .pulse_rules import (
     BASE_DT_HOURS,
     BEAT_TIMEOUT_S,
     DAILY_SEND_CAP,
-    DECIDE_GAP_S,
     FLOOR_MIN_GAP_SEC,
     FLOOR_TOPIC_GAP_SEC,
     IGNORE_HOURS,
     LONG_ABSENT_HOURS,
     MIN_QUIET_HOURS,
     PRESENCE_MINUTES,
-    QUIET_HOURS,
     SHAPE_SILENT_S,
     SLOT_HOURS,
     SOLILOQUY_GAP_MIN,
@@ -75,15 +67,20 @@ from .pulse_rules import (
     WINDOW_QUOTA,
     slot_allow,
 )
+from .pulse_send import (
+    SEND_FAIL,
+    SEND_OK,
+    SEND_SUPPRESS,
+    SEND_UNKNOWN,
+    check_send_gates,
+)
 from .pulse_text import (
-    MIN_INTERVAL_S,
     _debt_step,
     _now,
     _parse,
     _scene_only_guard,
     _window,
     boost_after,
-    min_interval_ok,
     taste_peak_counts,
 )
 from .pulse_tick import balance_table, daily_bias, eff_need, limit_step
@@ -111,22 +108,45 @@ class BeatMixin:
                 raise
 
     def _context_ok(self):
-        ctx = getattr(self, "context", None)
+        ctx = self.context
         return ctx is not None and callable(getattr(ctx, "send_message", None))
+
+    def _step_drives(self, st, drives, *, min_dt_s=0.0, update_stage=False):
+        """统一驱动演化步进（供 _beat_impl 与 _evolve_offline 共用）。"""
+        last_msg = _parse(st.get("last_user_msg") or "")
+        quiet_hours = ((_now() - last_msg).total_seconds() / 3600) if last_msg else 99.0
+        if update_stage:
+            self._stage_update(st)
+        dt_hours = self._beat_dt_hours(st)
+        if min_dt_s > 0.0 and dt_hours * 3600.0 < min_dt_s:
+            return None
+        _boost = self._boost_decay(st, dt_hours)
+        _bias = daily_bias(_now().strftime("%Y-%m-%d"))
+        drives = balance_table(self._apply_aftermath(
+            self._tick_drives(drives, min(quiet_hours, 24), dt_hours, quiet_hours,
+                              boost=_boost, bias=_bias),
+            st, dt_hours), dt_hours)
+        return drives, quiet_hours, dt_hours
 
     async def _beat_impl(self, force=False):
         self._last_reason_src = ""
         self._last_thr_all = []
         self._last_tier = "daily"
         self._last_line = ""
-        st = self._load()
+
+        def _load_and_prep():
+            _s = self._load()
+            if not _s:
+                return None
+            _s = self._reset_decline(_s)
+            return self._probe_positive(_s)
+
+        st = await self._run_db(_load_and_prep)
         if not st:
             return
-        st = self._reset_decline(st)
-        st = self._probe_positive(st)
         _probe_ok = await asyncio.to_thread(probe_transport)
         _ctx_ok = bool(self._context_ok())
-        _gate, _why = beat_gate(st, _now(), _probe_ok, context_ok=_ctx_ok)
+        _gate, _why = beat_gate(dict(st), _now(), _probe_ok, context_ok=_ctx_ok)
         if _why == "context_only":
             info("probe", action="context_fallback", napcat="down", context="ok")
         if _gate == "skip" and not (force and (_probe_ok or _ctx_ok)):
@@ -136,28 +156,23 @@ class BeatMixin:
             if _last is None or _last[0] != _why_gate or (_ts - _last[1]).total_seconds() >= 600:
                 self._td_log = (_why_gate, _ts)
                 info("skip", reason="transport_down", gate=_why_gate, force=bool(force))
-            self._evolve_offline(st)
+            await self._run_db(self._evolve_offline, st)
             return
         if _why == "breaker_recovered":
             info("breaker", action="recovered", why="probe_ok")
-            self.save_fields(st, send_fail_n=0, send_pause_until="")
+            await self._run_db(self.save_fields, st, send_fail_n=0, send_pause_until="")
         drives = json.loads(st["drives"])
         _prev_drives = dict(drives)
-        last_msg = _parse(st.get("last_user_msg") or "")
-        # 2026-12-07(Gemini 4 Neon): 到点提醒优先于 _boot_notice，避免开机报平安慢调用阻塞/挤占超时预算
         if await self._beat_preempt(st, drives):
             return
         await self._boot_notice(st, drives)
-        quiet_hours = ((_now() - last_msg).total_seconds() / 3600) if last_msg else 99.0
-        self._stage_update(st)
-        dt_hours = self._beat_dt_hours(st)
-        _boost = self._boost_decay(st, dt_hours)
-        _bias = daily_bias(_now().strftime("%Y-%m-%d"))
-        drives = balance_table(self._apply_aftermath(
-            self._tick_drives(drives, min(quiet_hours, 24), dt_hours, quiet_hours, boost=_boost,
-                              bias=_bias),
-            st, dt_hours), dt_hours)
-        drives = self._beat_penalize_ignored(st, drives, _prev_drives, dt_hours)
+
+        def _step_and_penalize():
+            _d1, _qh, _dth = self._step_drives(st, drives, update_stage=True)
+            _d2 = self._beat_penalize_ignored(st, _d1, _prev_drives, _dth)
+            return _d2, _qh, _dth
+
+        drives, quiet_hours, dt_hours = await self._run_db(_step_and_penalize)
         win = _window()
         if await self._beat_night_gate(st, drives, win, force, quiet_hours):
             return
@@ -165,13 +180,13 @@ class BeatMixin:
         _lk = (self._last_over or {}).get("key", "")
         _pend = self._over_pending
         _quiet_ok = quiet_hours >= MIN_QUIET_HOURS
-        _over = _resolve_overdrive(drives, st, win, last_key=_lk, pending=_pend, umo=self._umo) \
+        _over = resolve_table(drives, st, win, last_key=_lk, pending=_pend, umo=self._umo) \
             if _quiet_ok else None
         _ask_need = MIN_QUIET_HOURS
         if 19 <= _now().hour < 24:
             _ask_need = min(_ask_need, ASK_QUIET_IN_WINDOW)
         if _over is None and quiet_hours >= _ask_need:
-            _cand = _resolve_overdrive(drives, st, win, last_key=_lk, pending=_pend, umo=self._umo)
+            _cand = resolve_table(drives, st, win, last_key=_lk, pending=_pend, umo=self._umo)
             if _cand and _cand.get("key") == "over_taste" and quiet_hours >= _ask_need:
                 _over = _cand
                 logger.debug("[astr-pulse] ask 走放宽门槛（静默 %.2fh）" % quiet_hours)
@@ -190,17 +205,10 @@ class BeatMixin:
         """断网期本地演化：只推 tick 与 last_tick，不发消息、不调模型。"""
         try:
             drives = json.loads(st["drives"])
-            last_msg = _parse(st.get("last_user_msg") or "")
-            quiet_hours = ((_now() - last_msg).total_seconds() / 3600) if last_msg else 99.0
-            dt_hours = self._beat_dt_hours(st)
-            if dt_hours * 3600.0 < 60.0:
+            stepped = self._step_drives(st, drives, min_dt_s=60.0, update_stage=False)
+            if stepped is None:
                 return
-            _boost = self._boost_decay(st, dt_hours)
-            _bias = daily_bias(_now().strftime("%Y-%m-%d"))
-            drives = balance_table(self._apply_aftermath(
-                self._tick_drives(drives, min(quiet_hours, 24), dt_hours, quiet_hours,
-                                  boost=_boost, bias=_bias),
-                st, dt_hours), dt_hours)
+            drives, _, _ = stepped
             self.save_fields(st, drives=json.dumps(drives),
                              last_tick=_now().isoformat(timespec="seconds"))
         except Exception as e:  # noqa: BLE001
@@ -261,21 +269,27 @@ class BeatMixin:
         return drives
 
     async def _beat_preempt(self, st, drives):
-        """到点提醒优先于一切：四态分别结算。"""
-        for _rid, _txt, _umo, _tok in self._due_reminders():
+        """到点提醒优先于一切：四态分别结算；取消时先标 uncertain 防 600s stale 重发。"""
+        due_rows = await self._run_db(self._due_reminders)
+        for _rid, _txt, _umo, _tok in due_rows:
             self._last_reason_src = "reminder"
-            _res = await self._send(_txt, "reminder", drives, respect_quota=False, umo=_umo)
+            try:
+                _res = await self._send(_txt, "reminder", drives, respect_quota=False, umo=_umo)
+            except asyncio.CancelledError:
+                await self._run_db(self._mark_reminder_unknown, _rid, _tok)
+                logger.warning("[astr-pulse] 到点提醒发送被取消，已挂账待对账（不重发）：%s" % str(_txt)[:24])
+                raise
             if _res is SEND_OK:
-                self._done_reminder(_rid, _tok)
+                await self._run_db(self._done_reminder, _rid, _tok)
                 logger.info("[astr-pulse] 到点提醒已发：%s" % str(_txt)[:24])
             elif _res is SEND_SUPPRESS:
-                self._suppress_reminder(_rid, _tok)
+                await self._run_db(self._suppress_reminder, _rid, _tok)
                 logger.warning("[astr-pulse] 到点提醒被出口闸判为不发，置终态不再重试：%s" % str(_txt)[:24])
             elif _res is SEND_FAIL:
-                self._release_reminder(_rid, _tok)
+                await self._run_db(self._release_reminder, _rid, _tok)
                 logger.info("[astr-pulse] 到点提醒未发成，已退回待重试：%s" % str(_txt)[:24])
             else:
-                self._mark_reminder_unknown(_rid, _tok)
+                await self._run_db(self._mark_reminder_unknown, _rid, _tok)
                 logger.warning("[astr-pulse] 到点提醒结果不明，已挂账待对账（不重发）：%s" % str(_txt)[:24])
             return True
         return False
@@ -298,18 +312,25 @@ class BeatMixin:
                 return True
         return False
 
-    def _beat_tier_now(self, st, drives, _over):
+    def _beat_tier_now(self, st, drives, _over, *, preserve_line=False):
         try:
-            _clo_t = float(drives.get("closeness", 0) or 0)
+            _clo = float(drives.get("closeness", 0) or 0)
             _is_ask = bool(_over and _over.get("key") == "over_taste" and _over.get("act") == "ask_for_it")
-            _line_t = ("ask" if _is_ask else
-                       ("clear" if _clo_t >= CLOSE_CLEAR else ("light" if _clo_t >= CLOSE_LIGHT else "")))
-            self._last_line = _line_t
-            self._last_tier = _tier_by_state(_over, _line_t, stage=st.get("stage"))
-            if _over is None and not _line_t:
+            if _is_ask:
+                _line = "ask"
+            elif preserve_line and self._last_line in ("light", "clear", "cooldown", "quotagap", "window"):
+                _line = self._last_line
+            else:
+                _line = "clear" if _clo >= CLOSE_CLEAR else ("light" if _clo >= CLOSE_LIGHT else "")
+            self._last_line = _line
+            self._last_tier = tier_table(_over, _line, stage=st.get("stage"))
+            if not preserve_line and _over is None and not _line:
                 self._last_tier = "daily"
         except Exception:  # noqa: BLE001
-            self._last_tier = "daily"
+            if not preserve_line:
+                self._last_tier = "daily"
+            else:
+                swallow("pulse_engine._beat")
 
     def _beat_taste_gate(self, st, drives, win, _over, _quiet_ok, _pend, _lk):
         _taste_no_debt = False
@@ -317,14 +338,14 @@ class BeatMixin:
             _line, _over = self._taste_action(drives, st, win)
             _taste_no_debt = _line != "ask"
             self._last_line = _line
-            self._last_tier = _tier_by_state(_over, _line, stage=st.get("stage"))
+            self._last_tier = tier_table(_over, _line, stage=st.get("stage"))
             if _line in ("light", "clear"):
                 logger.debug("[astr-pulse] 欲望线被频率压住（%s），降级为 %s" % (_line, _over["act"]))
             elif _line != "ask":
                 logger.debug("[astr-pulse] 欲望线冷却中（%s），本拍不提" % _line)
         if _quiet_ok:
             self._over_pending = _debt_step(
-                _pend, [x[1] for x in _over_hits(drives, _lk, _pend)],
+                _pend, [x[1] for x in over_hits_table(drives, _lk, _pend)],
                 str(((_over or {}).get("key") or "")),
                 str(((_over or {}).get("key0") or "")),
                 "over_taste" if _taste_no_debt else "")
@@ -333,8 +354,10 @@ class BeatMixin:
     async def _beat_overdrive(self, st, drives, _over, force, quiet_hours):
         _day = _now().strftime("%Y-%m-%d")
         if st.get("over_day") != _day:
-            self.save_fields(st, over_day=_day, over_n=0)
-            st["over_n"] = 0
+            def _reset_over_day():
+                self.save_fields(st, over_day=_day, over_n=0)
+                st["over_n"] = 0
+            await self._run_db(_reset_over_day)
         _until = _parse(st.get("over_until") or "")
         if _until and _now() < _until and not force:
             logger.debug("[astr-pulse] 超限后的静默窗口内，不说话")
@@ -363,19 +386,21 @@ class BeatMixin:
 
             if _over["act"] == "silent":
                 logger.info("[astr-pulse] 超限沉默：%s（不发送，只记独白）" % _over["key"])
-                _mark_over()
+                await self._run_db(_mark_over)
                 await self._night_soliloquy(st, drives, force=True)
                 return True, "", None
         else:
             self._last_over = None
-            reason = self._pick_reason(drives, quiet_hours)
+            reason = await self._run_db(self._pick_reason, drives, quiet_hours)
         if not reason:
             return True, "", None
         return False, reason, _mark_over
 
     async def _beat_allowed_gate(self, st, drives, reason, _over, force, quiet_hours):
-        ok, why = self._allowed(st, quiet_hours,
-                                relax_presence=bool(_over and _over.get("key") == "over_taste"))
+        ok, why = await self._run_db(
+            self._allowed, st, quiet_hours,
+            relax_presence=bool(_over and _over.get("key") == "over_taste"),
+        )
         if not ok and not force:
             _now2 = _now()
             _key = str(why)
@@ -388,7 +413,7 @@ class BeatMixin:
                 info("skip", reason="allowed_denied", gate="allowed", why=_key,
                      reason_src=str(reason), gap_h=round(float(quiet_hours), 2), umo=self._umo)
                 try:
-                    self._log("skip", drives, "", {"gate": "allowed", "why": _key, "reason": str(reason)})
+                    await self._run_db(self._log, "skip", drives, "", {"gate": "allowed", "why": _key, "reason": str(reason)})
                 except Exception:  # noqa: BLE001
                     swallow("pulse_engine._beat.skip")
             if why == "还没有可用会话":
@@ -397,80 +422,48 @@ class BeatMixin:
         return True
 
     def _beat_early_send_gate(self, st, force=False, relax_presence=False):
-        """防空烧早闸：群聊/亲密余韵/凌晨静默/DECIDE_GAP_S/最小间隔/在场/日上限。"""
-        _st = self._load() or st or {}
+        """防空烧早闸：复用 check_send_gates 纯函数。"""
+        _st = st if isinstance(st, dict) and st else (self._load() or {})
         _umo = str(self._umo or "")
-        if _umo and self._umo_kind(_umo) == "group":
-            info("skip", reason="group_blocked", gate="private_only_early", umo=_umo)
-            return "group_blocked"
-        if _umo and intimate_phase(_umo) != "off":
-            info("skip", reason="intimate_active", gate="intimate_early", umo=_umo)
-            return "intimate_active"
-        # 2026-12-02(Gemini 4 Neon): force=True(/pulse now) 仅保留 group_blocked/intimate_active 硬红线，其余节流与日上限统一豁免
-        if force:
-            return ""
-        _h_quiet = _now().hour
-        if QUIET_HOURS[0] <= _h_quiet < QUIET_HOURS[1]:
-            info("skip", reason="quiet_hours", gate="time_gate_early", hour=_h_quiet)
-            return "quiet_hours"
-        _try_dt = _parse(str(_st.get("last_try") or ""))
-        if _try_dt is not None and (_now() - _try_dt).total_seconds() < DECIDE_GAP_S:
-            return "decide_gap"
-        _ok_i, _gap_i = min_interval_ok(_st.get("last_send"))
-        if not _ok_i:
-            info("skip", reason="min_interval", gate="send_interval_early",
-                 gap=round(float(_gap_i), 1), need=MIN_INTERVAL_S)
-            return "min_interval"
-        _lm = _parse(_st.get("last_user_msg") or "")
-        _pres_s = (PRESENCE_MINUTES * 30) if relax_presence else (PRESENCE_MINUTES * 60)
-        if _lm and (_now() - _lm).total_seconds() < _pres_s:
-            info("skip", reason="user_recent", gate="time_gate_early",
-                 gap_min=round((_now() - _lm).total_seconds() / 60))
-            return "user_recent"
-        _today = _now().strftime("%Y-%m-%d")
-        _sent_today = int(_st.get("sent_count") or 0) if str(_st.get("sent_day") or "")[:10] == _today else 0
-        if _sent_today >= DAILY_SEND_CAP:
-            info("skip", reason="daily_cap", gate="daily_cap_early", sent=_sent_today, cap=DAILY_SEND_CAP)
-            return "daily_cap"
-        return ""
+        _blocked, _meta, _, _ = check_send_gates(
+            _st,
+            now=_now(),
+            umo=_umo,
+            umo_kind=self._umo_kind(_umo) if _umo else "",
+            force=force,
+            relax_presence=relax_presence,
+            early=True,
+        )
+        if _blocked and _blocked != "decide_gap":
+            info("skip", reason=_blocked, **_meta)
+        return _blocked
 
     async def _beat_deliver(self, st, drives, reason, _over, force, quiet_hours, _mark_over):
         """第二关 + LLM 直生 + 轻量守卫 + 发送 + 连发。"""
         veto = int(st.get("veto_streak") or 0)
         _, top = self._dominant(drives)
         floor = bool(self._quota_floor)
-        _st_c = self._load() or {}
         if floor and reason:
-            _prev_reason = str(_st_c.get("last_reason") or "")
-            _prev_at = _parse(_st_c.get("last_send") or "")
+            _prev_reason = str(st.get("last_reason") or "")
+            _prev_at = _parse(st.get("last_send") or "")
             if (reason == _prev_reason and _prev_at
                     and (_now() - _prev_at).total_seconds() < FLOOR_TOPIC_GAP_SEC):
                 logger.debug("[astr-pulse] 保底同话题去重：%s 刚说过，跳过本拍" % reason)
                 return
-        if self._beat_early_send_gate(_st_c, force=force, relax_presence=bool(_over and _over.get("key") == "over_taste")):
+        if await self._run_db(
+            self._beat_early_send_gate, st, force=force,
+            relax_presence=bool(_over and _over.get("key") == "over_taste"),
+        ):
             return
-        self.save_fields(st, last_try=_now().isoformat(timespec="seconds"))
-        # 2026-12-02(Gemini 4 Neon): 直接复用本拍已完成冷却/日上限裁剪的 _over，不再重复调用 _overdrive 覆盖
+        await self._run_db(self.save_fields, st, last_try=_now().isoformat(timespec="seconds"))
         if not force and not floor and not _over and top < URGENCY_BYPASS and veto < BACKLOG_BYPASS:
             if not await self._worth_saying(reason, drives, quiet_hours, st):
-                if not getattr(self, "_last_worth_net_skip", False):
-                    self.save_fields(st, veto_streak=veto + 1)
+                if not self._last_worth_net_skip:
+                    await self._run_db(self.save_fields, st, veto_streak=veto + 1)
                 return
-        self.save_fields(st, veto_streak=0)
+        await self._run_db(self.save_fields, st, veto_streak=0)
 
-        try:
-            _clo_f = float(drives.get("closeness", 0) or 0)
-            _is_ask = bool(_over and _over.get("key") == "over_taste" and _over.get("act") == "ask_for_it")
-            if _is_ask:
-                _line_f = "ask"
-            elif self._last_line in ("light", "clear", "cooldown", "quotagap", "window"):
-                _line_f = self._last_line
-            else:
-                _line_f = ("clear" if _clo_f >= CLOSE_CLEAR else ("light" if _clo_f >= CLOSE_LIGHT else ""))
-            self._last_line = _line_f
-            self._last_tier = _tier_by_state(_over, _line_f, stage=st.get("stage"))
-        except Exception:  # noqa: BLE001
-            swallow("pulse_engine._beat")
+        self._beat_tier_now(st, drives, _over, preserve_line=True)
         text = await self._compose(reason, drives, quiet_hours, over=_over)
         if not text:
             return
@@ -480,17 +473,20 @@ class BeatMixin:
         if _gch:
             logger.info("[astr-pulse] 括号守卫整理过一次（tier=%s）" % self._last_tier)
         _send_res = await self._send(text, reason, drives, force=force)
-        _logged_text = getattr(self, "_last_sent_text", "") or text
+        _logged_text = self._last_sent_text or text
         if _send_res is SEND_UNKNOWN:
             logger.warning(f"[astr-pulse] 主动发送结果不明（{reason}|tier={self._last_tier}），不重发、待对账 len={len(_logged_text)}")
         elif _send_res is SEND_SUPPRESS:
             logger.info(f"[astr-pulse] 主动消息被出口闸拦截（{reason}|tier={self._last_tier}）")
         elif _send_res is SEND_OK:
             logger.info(f"[astr-pulse] 主动发出（{reason}|tier={self._last_tier}）len={len(_logged_text)}")
-            if _mark_over:
-                _mark_over()
-            if reason == "over_taste":
-                self._mark_ask(st)
+            if _mark_over or reason == "over_taste":
+                def _after_ok():
+                    if _mark_over:
+                        _mark_over()
+                    if reason == "over_taste":
+                        self._mark_ask(st)
+                await self._run_db(_after_ok)
             _ov = self._last_over
             _burst = int((_ov or {}).get("burst") or 1)
             _burst_task = self._burst_task
@@ -507,7 +503,7 @@ class BeatMixin:
         try:
             for _i in range(min(2, max(0, int(count)))):
                 await asyncio.sleep(random.uniform(20, 90) + random.uniform(0.0, 5.0))
-                _wake_st = self._load() or {}
+                _wake_st = await self._run_db(self._load) or {}
                 if self._terminated:
                     break
                 if int(_wake_st.get("last_proactive_replied") or 0) == 1:
@@ -649,7 +645,7 @@ class BeatMixin:
                 extra.append(key)
                 extra_w[key] = 1.0 + min(2.0, (cur - val) / 10.0)
         band = band + extra
-        last = (self._load() or {}).get("last_reason") or ""
+        last = _st.get("last_reason") or ""
         pool = [k for k in band if k != last] or band
         weights = []
         for k in pool:
@@ -909,6 +905,6 @@ class BeatMixin:
     def _overdrive(self, drives, st=None, window=None, last_key=""):
         _st = st if isinstance(st, dict) else {}
         _win = window if window is not None else _window()
-        _lk = last_key or ((getattr(self, "_last_over", None) or {}).get("key") or "")
+        _lk = last_key or ((self._last_over or {}).get("key") or "")
         _res = resolve_table(drives, _st, _win, last_key=_lk)
         return (_res or {}).get("key", "")

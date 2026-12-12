@@ -1,9 +1,9 @@
 # tools_napcat.py —— NapCat/OneBot 业务通道:拉历史、撤回、透传动作与 S4/S8/S10/S11/S12 闸
 # 做什么:NapCat 通道的业务面——撤回、透传动作、S12 截断 future_task，判据与调用分开
 # 入口:gate_future_task recall_messages onebot_action _read_guard _refresh_one
-# 判据:py -3 astr-tools/spec/test-f-send.py && py -3 -m compileall -q astr-tools
+# 判据:python3 -m compileall -q astr-tools 通过；发送闸与撤回复检全量生效
 # 变更:2026-10-27/11-27 搬出方法体、读接口绑UMO、撤回三锚重读与原子认领、异步to_thread
-# 变更:2026-12-02(Gemini 4 Neon): _guard_payload_text跳过空文本段防OneBot分段误拒；OB_ALLOW切直导tools_gates，删死分支与冗余扫描
+# 变更:2026-12-02(Gemini 4 Neon): _guard_payload_text跳过空文本段防OneBot分段误拒；OB_ALLOW切直导tools_gates，删死分支与冗余扫描；2026-12-12: onebot_action(delete_msg) 复检收口复用 _refresh_one
 # ⚠ 踩过:黑名单永远补不全 ⇒ 坚持 OB_ALLOW 25项白名单默认拒；无会话只读动作不触 _ctx
 # 依赖:abshared.py、tools_const.py、tools_gates.py、napcat_api.py、tools_recall.py、pluginlog
 # 被谁用:main.py(AstrToolsPlugin 的 gate_future_task/recall_messages/onebot_action 委托到这里)
@@ -23,7 +23,7 @@ from .pluginlog import exc, info, warn
 from .tools_const import (
     ARTWORKS_ROOT, BATCH, DEL_BUDGET, DEL_TIMEOUT, HIST_COUNT, ID_MAX,
     ONEBOT_CALL_TIMEOUT, RECALL_CAND_MAX, SEND_RETRY_MAX, SEND_RETRY_SLEEP,
-    TOOL_OUT_MSG_MAX, WINDOW_SEC,
+    TOOL_OUT_MSG_MAX,
 )
 from .tools_gates import (
     OB_ALLOW, _bad_image_path, _group_target, _image_paths_in, _is_private,
@@ -524,35 +524,15 @@ async def onebot_action(self, event: AstrMessageEvent,
             warn("tool", where="delete_msg", etype="bad_message_id")
             return "参数不合法：delete_msg 需要整数 message_id"
         try:
-            got = await asyncio.to_thread(_call, "/get_msg", {"message_id": mid_i}, timeout=DEL_TIMEOUT)
-        except Exception as e:
-            exc("onebot_action.get_msg", e)
-            return ("已拒绝（S11' 读不到原消息）：%s。撤之前要能读到这条；"
-                    "读不到常见原因是 NapCat 重启后内存缓存丢了。" % e)
-        m = got.get("data") or {}
-        if not _is_mine(m):
-            warn("gate", rule="S11'", hits=mid_i, action="reject_not_mine", umo=umo)
-            return "已拒绝（S11' 只撤自己发的）：这条不是你发的。"
-        try:
-            age = int(time.time()) - int(m.get("time") or 0)
-        except (TypeError, ValueError):
-            warn("gate", rule="S11'", hits=mid_i, action="bad_time", umo=umo)
-            return "已拒绝（S11' 读不出时间戳）：这条缺 time 字段或不是整数，判不了 2 分钟窗口。"
-        _win = self._recall_window(umo)
-        if age > _win:
-            warn("gate", rule="S11'", hits=mid_i, action="reject_expired", umo=umo)
-            return "已拒绝（S11' 超窗）：这条已发出 %ds，当前窗口限 %ds 内。" % (age, _win)
-        try:
             cur_kind, cur_target = _ctx(event)
         except ValueError as e:
             warn("gate", rule="S11'", hits=mid_i, action="bad_ctx", umo=umo)
             return "已拒绝（S11' 只撤本会话）：无法识别当前会话（%s）。" % e
-        # 2026-12-02(Gemini 4 Neon): 复用 _msg_in_session 替代重复会话比对
-        if not _msg_in_session(m, cur_kind, cur_target):
-            mt = str(m.get("message_type") or "")
-            peer = str(m.get("group_id") or m.get("target_id") or "")
-            warn("gate", rule="S11'", hits=mid_i, action="reject_scope", umo=umo)
-            return "已拒绝（S11' 只撤本会话）：这条属于 %s %s，当前是 %s %s。" % (mt, peer, cur_kind, cur_target)
+        _win = self._recall_window(umo)
+        ok_rec, why = await asyncio.to_thread(_refresh_one, mid_i, _win, cur_kind, cur_target)
+        if ok_rec is None:
+            warn("gate", rule="S11'", hits=mid_i, action="reject", umo=umo, err=why[:60])
+            return "已拒绝（S11' 撤回复检）：%s。" % why
 
     if act in _SEND_ACTS:
         if not same_session(umo, act, payload):

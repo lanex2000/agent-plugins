@@ -1,11 +1,10 @@
-# scripts/sync-persona-db.py —— 将 人格/烟青.md 与 烟青-群聊.md 安全回灌 data_v4.db 的 personas 表
-# 做什么:更新烟青与烟青-群聊两条 system_prompt 与 updated_at；支持 --dry-run
-# 变更:2026-12-04 去掉 .bak 副本(违房规) —— 回退靠 ab-snapshot 的 7z 快照或 git diff,不再就地搓备份
-# 判据:--dry-run 只打印 old_len->new_len 末行 DRY_RUN_OK 不落盘;缺库或缺 md 返 2;
-#      真跑末行 SYNC_OK,回退走 ab-snapshot 的 7z 快照
+# scripts/sync-persona-db.py —— 将 人格/*.md 安全回灌 data_v4.db 的 personas 表
+# 做什么:支持 --personas 或自动扫 *.md 更新 system_prompt 与 updated_at；支持 --dry-run；公开镜像缺 人格/ 时优雅退出 0
+# 变更:2026-12-04 去掉 .bak 副本；2026-12-12 支持 --personas/自动扫 *.md 与缺目录优雅退出 0
+# 判据:--dry-run 只打印 old_len->new_len 末行 DRY_RUN_OK 不落盘；缺 人格/ 打印提示返 0；缺库/缺指定 md 返 2
 # 依赖:仅标准库
 import argparse
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta, timezone
 import os
 import sqlite3
 import sys
@@ -27,22 +26,39 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default="")
     ap.add_argument("--persona-dir", default=DEFAULT_PDIR)
+    ap.add_argument("--personas", default="", help="逗号分隔的人格名（不含 .md）；留空自动扫目录下 *.md")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
 
-    db_path = a.db.strip() or _resolve_db()
-    if not os.path.isfile(db_path):
-        print("DB_NOT_FOUND:", db_path)
-        return 2
+    if not os.path.isdir(a.persona_dir):
+        print("PERSONA_DIR_NOT_FOUND (公开镜像未包含私有 人格/ 目录，已跳过):", a.persona_dir)
+        return 0
+
+    raw_pids = [x.strip() for x in a.personas.split(",") if x.strip()]
+    if raw_pids:
+        pids = raw_pids
+    else:
+        pids = [
+            fn[:-3] for fn in sorted(os.listdir(a.persona_dir))
+            if fn.endswith(".md") and os.path.isfile(os.path.join(a.persona_dir, fn))
+        ]
+        if not pids:
+            print("NO_PERSONA_MD (目录无 *.md，已跳过):", a.persona_dir)
+            return 0
 
     targets = {}
-    for pid in ("烟青", "烟青-群聊"):
+    for pid in pids:
         mp = os.path.join(a.persona_dir, pid + ".md")
         if not os.path.isfile(mp):
             print("MD_NOT_FOUND:", mp)
             return 2
         with open(mp, "r", encoding="utf-8") as f:
             targets[pid] = f.read()
+
+    db_path = a.db.strip() or _resolve_db()
+    if not os.path.isfile(db_path):
+        print("DB_NOT_FOUND:", db_path)
+        return 2
 
     now_s = datetime.now(BJ_TZ).strftime("%Y-%m-%d %H:%M:%S")
     con = sqlite3.connect(db_path, timeout=5.0)

@@ -1,12 +1,11 @@
 # pulse_weekly.py —— 一周整理:只读 core 的归档库，把最近七天你说过的话拣出来
 # 做什么:build_weekly 查 AB存档的 messages 表(只读)，weekly_tick 每周跑一次并落 weekly_state.json
 # 入口:ARCHIVE_DB / WEEKLY_STATE_PATH / build_weekly / weekly_tick
-# 判据:python -X utf8 -c "import sys,importlib;sys.path.insert(0,r'E:/Dev/工作/AB插件/运行插件')
-#   ；m=importlib.import_module('astr-pulse.pulse_weekly')；print(len(m.build_weekly()))"
+# 判据:python3 -m compileall -q astr-pulse；只读归档库建周报且不写归档库
 # 变更:2026-12-02(Gemini 4 Neon): 改用 abshared.now_bj() 与动态 abshared.archive_db_path()
 # 变更:2026-11-22 建(总纲 v3 第 73 行:每周一次主动给，平时要了随时给)
 # 踩过:归档库归 core，只开只读连接(uri mode=ro)；默认读写连接会跟 core 抢锁
-# 依赖:pulse_const(DATA_DIR)/pulse_exports(emit)；标准库 sqlite3/os/datetime
+# 依赖:abshared(archive_db_path/now_bj)/pulse_rules(DATA_DIR)/pulse_exports(emit)；标准库 sqlite3/os/datetime
 # 被谁用:main(每拍调 weekly_tick)；结果落 weekly_state.json,当前无下游消费者,主动发由上游做；P6 前须确认上游读它,否则只保留 /pulse week
 #   手动入口
 # 不许做:不写归档库、不改 core、不发消息(发由上游做)

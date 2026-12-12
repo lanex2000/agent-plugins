@@ -3,9 +3,9 @@
 # 入口:_es_path _run _filetime_to_dt _fmt_size find_files
 # 判据:py -3 -m compileall -q astr-tools + 私聊可检索白名单目录
 # 变更:2026-10-28 新建；2026-11-28(Gemini 4 Neon) realpath白名单与CLI选项注入拦截
-# 变更:2026-12-02(Gemini 4 Neon): 接入统一safe_int，保留私聊门禁、白名单根、敏感段全段拦截与线程内过滤
+# 变更:2026-12-02(Gemini 4 Neon): 接入统一safe_int，保留私聊门禁、白名单根、敏感段全段拦截与线程内过滤；2026-12-12: find_files 白名单根目录判定复用 _under
 # 踩过:先按条数截断再过滤黑名单会把正常结果挤掉，需放大取回条数后再过滤截断
-# 依赖:tools_gates.py(safe_int)、pluginlog、asyncio/os/shutil/subprocess/json/datetime
+# 依赖:abshared(BJ_TZ)、tools_gates(safe_int)、pluginlog、asyncio/os/shutil/subprocess/json/datetime
 # 被谁用:main.py(AstrToolsPlugin.find_files 委托到这里)
 # 不许做:不删文件、不打开文件、不起 GUI、不改索引、不写库；只读查询
 r"""本机文件检索：把 Everything 的 es.exe 包成一个只读工具。"""
@@ -189,16 +189,7 @@ async def find_files(self, event: AstrMessageEvent, query: str, path: str = "",
     else:
         _roots = [r"E:\Dev", os.path.expanduser("~")]
     _real_p = os.path.realpath(p)
-    _in_root = False
-    for _r in _roots:
-        _real_r = os.path.realpath(_r)
-        try:
-            if os.path.commonpath([os.path.normcase(_real_p), os.path.normcase(_real_r)]) == os.path.normcase(_real_r):
-                _in_root = True
-                break
-        except ValueError:
-            continue
-    if not _in_root:
+    if not any(_under(_real_p, os.path.realpath(_r)) for _r in _roots):
         return "检索路径不在允许的根目录白名单内（可通过 AB_FIND_FILES_ROOTS 配置）。"
     if _hits_deny(_real_p):
         return "检索路径命中敏感目录，已拒绝。"

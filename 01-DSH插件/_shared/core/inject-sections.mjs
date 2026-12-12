@@ -1,10 +1,9 @@
 /**
  * 做什么：inject-sections.mjs —— 「6 段纪律」段名/顺序/文件表的单一真源(2026-10-29 task-31 抽件)
  * 入口：RULE_SECTIONS、RULE_GUARD_NAMES、ruleFilePath(relFile)、RULES_DIR
- * 判据：node --check 本文件；行为判据＝core-skills-dsh 注入的 6 段文本/段名/order 与抽件前逐段相同，
- *       `_shared/core/check-rules.mjs` 仍 ALL MATCH。
- * 变更：2026-10-29 新建(task-31 整理)：原来同一张表写了两份——core-skills-dsh/lib/index.js 的
- *       RULE_GUARD_NAMES(只有段名)与 check-rules.mjs 的 map(段名→文件)；偏一处就两边不一致。
+ * 判据：node --check 本文件；行为判据＝maid-agent-team-dsh/lib/core/kernel.js 注入的 6 段文本/段名/order 与 rules/*.md 一致，
+ *       `maid-agent-team-dsh/scripts/check-section-owners.mjs` 通过
+ * 变更：2026-10-29 新建(task-31 整理)：统一 6 段纪律表(原分散于已并入的 core-skills-dsh 与已退役的 check-rules.mjs)；现由 maid-agent-team-dsh/lib/core/kernel.js 与 scripts/check-section-owners.mjs 消费
  * ⚠ 踩过：本表**只许加不许删**(共享件铁律)；order 是相对 base 的偏移量，不是绝对 order——
  *   applyRulesOnly 里 base 由 config.order 给(默认 0)，写成绝对值会让 config.order 失效。
  */

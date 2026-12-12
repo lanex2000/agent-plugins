@@ -2,13 +2,13 @@
 # 做什么:表驱动演化——_WHEN/_SCALE/DRIVE_TABLE、噪声流、_src_delta、tick_table、balance_table、eff_need/
 #   stage_need_eff/stage_when_k
 # 入口:tick_table/balance_table/eff_need/stage_when_k/stage_need_eff
-# 判据:py_compile；spec/sim.py --seeds 7,11 --days 2 读数与拆前逐字一致
+# 判据:python3 -m compileall -q astr-pulse；16 维表驱动演化与软拉回读数一致
 # 变更:2026-10-28 T10 自 pulse_engine.py 机械拆出(逐行搬运，只搬不改)
 # 变更:2026-11-22 情绪 v2 第一/二批:惯性(回归速率打折)、到顶溢出、无人封顶、一天底色；五档按最强维判
 # 变更:2026-12-02(Gemini 4 Neon): 切换导入至 pulse_drives/pulse_rules，移除 pulse_const 依赖
 # 变更:2026-11-30(deepseek 批四): per_hour 源全开 dt_cap(长停不再按 2h 补满)；balance_table 按 dt_hours 软拉回
 # ⚠ 踩过:「按拍计」的量在 5 秒拍下没折算回 300 秒基准 ⇒ 全部维度被钉在基线(2026-10-27 实测 attachment 57.3→45.2)
-# 依赖:pulse_const(阈值)＋ pulse_tables(ACTION_TABLE/STAGE_OF)；标准库 random/time/os
+# 依赖:pulse_drives(常量与阈值)＋ pulse_rules(时序常量)＋ pulse_tables(STAGES/STAGE_OF)＋ pulse_text(boost_factor)＋ pluginlog；标准库 random/time/os
 # 被谁用:pulse_arbiter(eff_need/stage_when_k)、pulse_engine(EngineMixin 每拍)
 # 不许做:不拼文案、不发消息、不读写库；不做超限仲裁(在 pulse_arbiter)
 import hashlib
@@ -185,7 +185,7 @@ def _src(kind, raw, when, scale=None, dt_cap=False, of=None, off=None, unit=None
             "dt_cap": dt_cap, "of": of, "off": off, "unit": unit}
 
 
-# 16 维:sources(base/decay 在 pulse_const.DEFAULTS 派生；饱和阻尼是表级默认，见 SAT_DAMP，别逐维写)
+# 16 维:sources(base/decay 在 pulse_drives.DEFAULTS 派生；饱和阻尼是表级默认，见 SAT_DAMP，别逐维写)
 # 变更:2026-11-22 16 维(总纲 v3 附录 C-3):_WHEN 与 DRIVE_TABLE 删七条下线维，sulk/fatigue 各去掉依赖它们的源
 # 单位口径见 spec/sim.py 文件头与本行下方的 _src(...) 注释(A 衰减、B 每基准格、C 每小时、D 每小时带 dt 封顶、E 按拍)；
 #   人读版在 spec/README.md。⚠ 2026-10-28(task-99 丙-03):这里原来指向 spec/DRIVE_SPECS.py —— 该文件不存在，
@@ -256,7 +256,7 @@ DRIVE_TABLE = {
                               _src("base300", 0.8, "glow_ge40", unit="per_base300")]},
 }
 
-# 2026-10-28(P2a ③):base/decay **只留 DEFAULTS 一处**(pulse_const)，本表只描述 sources
+# 2026-10-28(P2a ③):base/decay **只留 DEFAULTS 一处**(pulse_drives)，本表只描述 sources
 #   原来每个维度两处各写一份，当场就漂了一个维度(当时的 sleepiness；该维 2026-11-22 已下线)
 #   ⇒ 停机后它一路积到 100，谁也说不清哪个算数。现在按维度名从 DEFAULTS 填，缺维度 import 期就炸
 for _k, _row in DRIVE_TABLE.items():
@@ -535,7 +535,7 @@ def tick_table(drives, quiet_hours, dt_hours=BASE_DT_HOURS,
                 _base40 = float(row["base"]) + 40.0
                 if total > 0 and snap[dim] > _base40:
                     total *= min(1.0, max(0.0, (100.0 - snap[dim]) / (100.0 - _base40)))
-                # 2026-10-28(P2c M6):饱和阻尼(表级默认，常量在 pulse_const.SAT_DAMP)
+                # 2026-10-28(P2c M6):饱和阻尼(表级默认，常量在 pulse_drives.SAT_DAMP)
                 #   只压上行(total>0):下行也压会把回落拖慢，值域反而更黏在顶上
                 if total > 0 and snap[dim] > SAT_DAMP["gt"]:
                     total *= SAT_DAMP["mul"]

@@ -1,8 +1,8 @@
 # core_archive.py —— 出站入站另存一份(SQLite 归档，永不裁剪)，图片按内容哈希落 media/
 # 做什么:入站与出站各另存一份到 SQLite(永不裁剪)，图片按内容哈希落动态 media/，供回溯与排障
-# 入口:class ChatArchive、_arch_connect/_arch_write/_arch_media_save/_arch_out_msg_id/_arch_out_receipt/note_receipt
-# 判据:compileall 与 spec/test-core-vnext.py 通过；11 列 DDL 与 9 列老库降级均正常落库
-# 变更:2026-12-02(Gemini 4 Neon):vNext 重构——顶部补显式 import urllib.request 修复隐藏依赖，移除死常量注释
+# 入口:class ChatArchive(archive_in / archive_out / close)、_arch_connect/_arch_write/_arch_media_save/_arch_out_msg_id/_arch_out_receipt/note_receipt
+# 判据:python3 -m compileall -q astr-core 通过；11 列 DDL 与 9 列老库降级均正常落库
+# 变更:2026-12-02(Gemini 4 Neon):vNext 重构；2026-12-12:新增 close() 统一回收 _media_tasks，合并重复抽图逻辑为 _extract_images
 # 踩过:首次 URL 过 SSRF 不代表跳转安全，必须逐跳复校；按库绝对路径分槽记录 schema 防切库污染
 # 依赖:core_const(ARCHIVE_DIR/_ARCH_DDL)、abshared(_archive_state/archive_db_path)、pluginlog、标准库
 # 被谁用:main / core_guard
@@ -181,7 +181,6 @@ def _arch_out_msg_id(event, text: str) -> str:
     base = str(getattr(getattr(event, "message_obj", None), "message_id", "") or "").strip()
     if not base:
         return ""
-    # 2026-12-02(Gemini 4 Neon): 纯内存 sha1 不会抛异常，删多余内层 try
     fp = hashlib.sha1(str(text or "").encode("utf-8", "replace")).hexdigest()[:8]
     return "a:%s:%s" % (base, fp)
 
@@ -265,7 +264,7 @@ class ChatArchive:
         self._media_tasks: set[asyncio.Task] = set()
 
     def _spawn_media_save(self, url: str, fname: str) -> None:
-        """2026-12-07(Gemini 4 Neon): 后台异步落盘图片，挂载任务集合并在完成回调自动移除，不阻塞收发主链。"""
+        """后台异步落盘图片，挂载任务集合并在完成回调自动移除，不阻塞收发主链。"""
         if not url.startswith("http"):
             return
         try:
@@ -274,6 +273,27 @@ class ChatArchive:
             task.add_done_callback(self._media_tasks.discard)
         except Exception as e:  # noqa: BLE001
             exc("ChatArchive._spawn_media_save", e)
+
+    def _extract_images(self, comps) -> list:
+        """从消息组件序列抽取图片条目并异步落盘。"""
+        media: list = []
+        for c in comps or ():
+            if "image" in type(c).__name__.lower():
+                url = str(getattr(c, "url", "") or getattr(c, "file", "") or "")
+                fname = str(getattr(c, "file", "") or "")
+                self._spawn_media_save(url, fname)
+                media.append({"type": "image", "url": url, "file": fname, "local": ""})
+        return media
+
+    async def close(self) -> None:
+        """取消并回收全部后台图片落盘任务。"""
+        tasks = list(self._media_tasks)
+        self._media_tasks.clear()
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def archive_in(self, event: AstrMessageEvent) -> None:
         """入站归档：文本 + 图片异步落盘。"""
@@ -284,13 +304,7 @@ class ChatArchive:
             media: list = []
             try:
                 comps = getattr(getattr(event, "message_obj", None), "message", None) or []
-                for c in comps:
-                    if "image" in type(c).__name__.lower():
-                        url = str(getattr(c, "url", "") or getattr(c, "file", "") or "")
-                        fname = str(getattr(c, "file", "") or "")
-                        # 2026-12-07(Gemini 4 Neon): 图片下载改为后台任务，不阻塞聊天收发主链
-                        self._spawn_media_save(url, fname)
-                        media.append({"type": "image", "url": url, "file": fname, "local": ""})
+                media = self._extract_images(comps)
             except Exception as e:  # noqa: BLE001
                 exc("ChatArchive.archive_in", e)
             if txt or media:
@@ -313,15 +327,8 @@ class ChatArchive:
             chain = getattr(result, "chain", None) if result is not None else None
             if not chain:
                 return
-            txt = "".join([c.text for c in chain if isinstance(getattr(c, "text", None), str)]).strip()
-            media: list = []
-            for c in chain:
-                if "image" in type(c).__name__.lower():
-                    url = str(getattr(c, "url", "") or getattr(c, "file", "") or "")
-                    fname = str(getattr(c, "file", "") or "")
-                    # 2026-12-07(Gemini 4 Neon): 图片下载改为后台任务，不阻塞聊天收发主链
-                    self._spawn_media_save(url, fname)
-                    media.append({"type": "image", "url": url, "file": fname, "local": ""})
+            txt = "".join(c.text for c in chain if isinstance(getattr(c, "text", None), str)).strip()
+            media = self._extract_images(chain)
             umo = str(getattr(event, "unified_msg_origin", "") or "")
             if txt or media:
                 await asyncio.to_thread(

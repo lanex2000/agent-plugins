@@ -5,8 +5,6 @@
  * 变更:2026-12-03(Gemini 4 Neon): 新建DSH句号硬闸,支持edit净新增比对、围栏/行内代码/引用行/URL剥离与PERIOD_OK=1逃生(判据:period-guard.cases.mjs)
  * ⚠ 踩过:编辑老文档时上下文可能带历史句号,只判new_string相对old_string净新增才不会把正常修改卡死
  */
-import { toolName } from './shared.js';
-
 export const NAME = 'period-guard';
 export const defaultMode = 'block';
 
@@ -111,23 +109,17 @@ function firstPeriodInLines(cleanedLines, rawLines, oldCleanedLines = null) {
   return first ? { ...first, lines: hitLines } : null;
 }
 
+function readEditPair(obj, fallbackNew = false) {
+  return {
+    oldText: String(obj?.old_string ?? obj?.oldString ?? obj?.old_text ?? obj?.search ?? ''),
+    newText: String(obj?.new_string ?? obj?.newString ?? obj?.new_text ?? obj?.replace ?? (fallbackNew ? (obj?.content ?? obj?.text ?? '') : '')),
+  };
+}
+
 function editPairs(args) {
-  if (Array.isArray(args.edits) && args.edits.length) {
-    return args.edits.map((e) => ({
-      oldText: String(e?.old_string ?? e?.oldString ?? e?.old_text ?? e?.search ?? ''),
-      newText: String(e?.new_string ?? e?.newString ?? e?.new_text ?? e?.replace ?? ''),
-    }));
-  }
-  if (Array.isArray(args.replacements) && args.replacements.length) {
-    return args.replacements.map((e) => ({
-      oldText: String(e?.old_string ?? e?.oldString ?? e?.old_text ?? e?.search ?? ''),
-      newText: String(e?.new_string ?? e?.newString ?? e?.new_text ?? e?.replace ?? ''),
-    }));
-  }
-  return [{
-    oldText: String(args.old_string ?? args.oldString ?? args.old_text ?? args.search ?? ''),
-    newText: String(args.new_string ?? args.newString ?? args.new_text ?? args.replace ?? ''),
-  }];
+  const list = Array.isArray(args.edits) && args.edits.length ? args.edits
+    : (Array.isArray(args.replacements) && args.replacements.length ? args.replacements : [args]);
+  return list.map((e) => readEditPair(e));
 }
 
 /** 纯判定:返回null或{file,line,snippet,netAdded} */
@@ -138,8 +130,7 @@ function checkBatchOps(args) {
     if (!op || typeof op !== 'object') continue;
     const fp = op.path ?? op.file_path ?? op.filePath ?? op.file ?? args.path ?? args.file_path ?? '';
     if (isExemptPath(fp)) continue;
-    const oldText = String(op.old_string ?? op.oldString ?? op.old_text ?? op.search ?? '');
-    const newText = String(op.new_string ?? op.newString ?? op.new_text ?? op.replace ?? op.content ?? op.text ?? '');
+    const { oldText, newText } = readEditPair(op, true);
     if (!newText) continue;
     const newClean = stripExemptLines(newText);
     const oldClean = oldText ? stripExemptLines(oldText) : null;
@@ -189,14 +180,14 @@ function checkApplyPatch(args) {
 }
 
 export function decide(exec) {
-  const tn = exec?._tool || toolName(exec);
+  const tn = exec._tool;
   const isWrite = WRITE_TOOLS.has(tn);
   const isEdit = EDIT_TOOLS.has(tn);
   const isBatch = BATCH_TOOLS.has(tn);
   const isPatch = PATCH_TOOLS.has(tn);
   if (!isWrite && !isEdit && !isBatch && !isPatch) return null;
 
-  const args = exec?.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
+  const args = exec.arguments;
   if (process.env.PERIOD_OK === '1' || String(args.PERIOD_OK ?? args.period_ok ?? args.periodOk ?? '') === '1') {
     return null;
   }

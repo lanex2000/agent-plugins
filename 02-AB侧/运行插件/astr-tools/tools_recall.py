@@ -3,10 +3,10 @@
 # 入口:_parse_recall_ids _cmd_text _cmd_mid classify_recall_scope collect_recall_candidates
 #   _fallback_after_model parse_judge_ids _why_no_target _txt_sim _rule_dup_block judge_recall
 #   execute_recheck model_recall_judge ledger_claim ledger_record
-# 判据:py -3 scripts/check-recall-id-parse.py && py -3 -m compileall -q astr-tools
+# 判据:python3 -m compileall -q astr-tools 通过；ID 严格解析与两段式撤回判读链一致
 # 变更:2026-10-28 拆出；2026-10-29 三级判读；2026-11-27 原子认领(120s锁)
-# 变更:2026-12-02(Gemini 4 Neon): 补导tools_gates.safe_int使委托生效，recall_ledger.db开启WAL并异常close连接
-# ⚠ 踩过:check-recall-id-parse 单独按 AST 编译 _id_int，独立兜底段不可依赖模块常量
+# 变更:2026-12-02(Gemini 4 Neon): 补导tools_gates.safe_int使委托生效，recall_ledger.db开启WAL并异常close连接；2026-12-12: collect_recall_candidates 整型解析统一复用 safe_int
+# ⚠ 踩过:离线校验可能单独按 AST 编译 _id_int，独立兜底段不可依赖模块常量
 # 依赖:tools_const.py、tools_gates.py(safe_int)、pluginlog、asyncio/json/os/re/sqlite3/time
 # 被谁用:tools_napcat.py(recall_messages 调本件判读链与记账)
 """撤回：判读（规则＋模型）与执行（复核）分离；禁止末尾数 N 条。"""
@@ -111,7 +111,7 @@ def ledger_record(cmd_mid, msg_id, ok, text="", at_iso="", umo=""):
         con.close()
 
 
-# 此处必须字面量:check-recall-id-parse 单独编译本函数，运行期委托 safe_int(strict_digits=True)，脱离模块时走内置兜底
+# 此处必须字面量:离线校验可能单独编译本函数，运行期委托 safe_int(strict_digits=True)，脱离模块时走内置兜底
 def _id_int(value, default=0, lo=0, hi=10 ** 18):
     """message_id 解析：运行期委托 tools_gates.safe_int(strict_digits=True)，拒 '123.5'。"""
     fn = globals().get("safe_int")
@@ -215,28 +215,22 @@ def collect_recall_candidates(msgs, cmd_mid, now, win, bot_id, cap=None):
     if idx is None:
         skip["no_cmd"] = 1
         return [], skip
-    try:
-        bot_uid = int(bot_id) if bot_id else 0
-    except (TypeError, ValueError):
-        bot_uid = 0
+    bot_uid = safe_int(bot_id, 0, lo=0, strict_digits=True)
     cands = []
     for j in range(idx - 1, -1, -1):
         m = msgs[j]
-        try:
-            _sid = int((m.get("sender") or {}).get("user_id"))
-        except (TypeError, ValueError):
-            continue
-        if bot_uid <= 0 or _sid != bot_uid:
+        _sid = safe_int((m.get("sender") or {}).get("user_id"), None, strict_digits=True)
+        if _sid is None or bot_uid <= 0 or _sid != bot_uid:
             continue
         raw = m.get("raw_message")
         if raw in (None, "", {}):
             skip["no_raw"] += 1
             continue
-        try:
-            age = now - int(m.get("time", 0))
-        except (TypeError, ValueError):
+        _ts = safe_int(m.get("time", 0), None, strict_digits=True)
+        if _ts is None:
             skip["no_raw"] += 1
             continue
+        age = now - _ts
         if age > win:
             skip["expired"] += 1
             break
@@ -257,10 +251,7 @@ def collect_recall_candidates(msgs, cmd_mid, now, win, bot_id, cap=None):
             continue
         if j + 1 < idx:
             _nxt = msgs[j + 1]
-            try:
-                _nxt_uid = int((_nxt.get("sender") or {}).get("user_id"))
-            except (TypeError, ValueError):
-                _nxt_uid = 0
+            _nxt_uid = safe_int((_nxt.get("sender") or {}).get("user_id"), 0, strict_digits=True)
             _nxt_is_mine = bot_uid > 0 and _nxt_uid == bot_uid
             _nxt_txt = str(_nxt.get("raw_message") or "")
             if not _nxt_is_mine and "撤" not in _nxt_txt:

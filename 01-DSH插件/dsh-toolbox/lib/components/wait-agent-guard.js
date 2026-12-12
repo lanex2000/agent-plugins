@@ -7,7 +7,7 @@
  * 2026-12-03(Gemini 4 Neon): 减法去重——删除与blocking-guard重复的shell阻塞检测(sleep/timeout/Get-Content -Wait/tail/wait),仅保留wait_agent与阻塞job_output
  * ⚠ 踩过:run_code内部调用不经tools/execute,这里只能拦模型直接发起的调用
  */
-import { JOB_TOOLS, toolName } from './shared.js';
+import { JOB_TOOLS } from './shared.js';
 
 export const NAME = 'wait-agent-guard';
 const TOOL = 'wait_agent';
@@ -18,9 +18,8 @@ export function presetOf(exec) {
 }
 
 export function check(exec, _config = {}) {
-  // 2026-12-01(Gemini 4 Neon):优先复用入口归一化字段,同时兼容独立单测直传raw exec
-  const short = exec?._tool || toolName(exec);
-  const args = exec?.arguments ?? {};
+  const short = exec._tool;
+  const args = exec.arguments;
 
   if (short === TOOL) {
     return {

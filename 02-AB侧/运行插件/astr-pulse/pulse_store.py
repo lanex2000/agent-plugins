@@ -1,18 +1,22 @@
-# pulse_store.py —— pulse 的存储层:SQLite建表迁移、状态读写、日志/快照/提醒/记忆写盘
-# 做什么:存储——6 张表老库兼容迁移(含 proactive_batch)、CAS 状态读写、提醒时间纯函数解析与配额预留
-# 入口:class StoreMixin、parse_reminder_time、parse_unknown_target、_parse_proactive_batch
-# 判据:python3 -m compileall -q astr-pulse && python3 astr-pulse/spec/test-pulse-vnext.py
-# 变更:2026-12-02(Gemini 4 Neon): _TS_COLS补5时间列、当日got同步sent_count+1、parse_reminder_time修明天晚上12点/明晚X点并支持24点
-# 踩过:老库可能带 19 个历史废弃列且无 proactive_batch，绝不 DROP/重建表，只幂等 ADD COLUMN 并忽略旧列
-from datetime import datetime, timedelta
+# pulse_store.py —— pulse 的存储层:SQLite建表迁移、单线程串行异步执行器、状态读写、日志/快照/配额/挂账
+# 做什么:存储——启动一次建齐 6 张表与迁移、单轨 CAS save_fields、线程内连接复用、惰性单线程 DB 执行器 _run_db
+# 入口:class StoreMixin、_close_conn、parse_unknown_target、_parse_proactive_batch
+# 判据:python3 -m compileall -q astr-pulse && 离线冒烟测试 _run_db 单线程串行无死锁与优雅关闭
+# 变更:2026-12-12[Neon小姐]: 拆出提醒逻辑至 pulse_remind.py；新增 _run_db 单线程异步执行器；收口 _recent_sent 与 _mark_proactive_replied_log
+# 踩过:老库可能带 19 个历史废弃列且无 proactive_batch，绝不 DROP/重建表，只幂等 ADD COLUMN 并忽略旧列；严禁在 _run_db 闭包内嵌套调用 _run_db
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+import asyncio
+import contextlib
+import functools
 import hashlib
 import io
-import contextlib
 import json
 import os
 import re
 import sqlite3
 import tempfile
+import threading
 import time
 import urllib.parse
 import uuid
@@ -28,155 +32,17 @@ from .pulse_text import _mood_sticky, _now, _parse
 PROACTIVE_BATCH_MAX = 3
 PROACTIVE_BATCH_HOURS = 8.0
 
-_REMIND_INTENT_RE = re.compile(
-    r"提醒|叫我|喊我|别忘|不要忘|定个?闹钟|设个?闹钟|帮我记|记一下|记得(?:叫|提醒|喊|告诉|帮|把)"
-)
-_HM_RE = re.compile(r"(?<!\d)(\d{1,2})\s*[:：]\s*(\d{2})(?!\d)")
-_PT_RE = re.compile(
-    r"(\d{1,2}|二十[一二三四]?|十[一二三四五六七八九]?|[零一两二三四五六七八九])\s*点"
-    r"(?:\s*(半|一刻|三刻)"
-    r"|\s*零(\d|[一二三四五六七八九])\s*分?"
-    r"|\s*(\d{1,2})\s*分?"
-    r"|\s*([一二三四五]十[一二三四五六七八九]?|十[一二三四五六七八九]?)\s*分?"
-    r"|\s*([零一二三四五六七八九])\s*分)?"
-)
-_CN_DIGIT = {
-    "零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
-    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
-}
-# 2026-12-07(Gemini 4 Neon): 提醒前缀标点切分与相对时间正则（「半小时后」「N分钟后」「N小时后」）
-_REMIND_PUNCT_RE = re.compile(r"[，。！？；：、,.!?;:\n\r]")
-_REL_HR_RE = re.compile(
-    r"(\d{1,2}(?:\.5)?|[一二两三四五六七八九]?十[一二三四五六七八九]?|[一两二三四五六七八九])"
-    r"\s*(?:个)?(半)?\s*小时(?:(半))?(?:以|之)?后"
-)
-_REL_HALF_HR_RE = re.compile(r"半(?:个)?小时(?:以|之)?后")
-_REL_MIN_RE = re.compile(
-    r"(\d{1,3}|[一二两三四五六七八九]?十[一二三四五六七八九]?|[一两二三四五六七八九])\s*分钟(?:以|之)?后"
-)
+_TLS = threading.local()
 
 
-def _parse_cn_num(tok):
-    """解析 0..59 的数字或中文数词；无法解析返回 None。"""
-    if tok is None or tok == "":
-        return None
-    s = str(tok).strip()
-    if s.isdigit():
-        return int(s)
-    if s in _CN_DIGIT:
-        return _CN_DIGIT[s]
-    if "十" in s:
-        a, b = s.split("十", 1)
-        tens = _CN_DIGIT.get(a, 1) if a else 1
-        ones = _CN_DIGIT.get(b, 0) if b else 0
-        if a and a not in _CN_DIGIT:
-            return None
-        if b and b not in _CN_DIGIT:
-            return None
-        return tens * 10 + ones
-    return None
-
-
-def parse_reminder_time(text: str, now: datetime):
-    """零副作用纯函数：从自然语言提取提醒时刻；不满足意图或无显式时间返回 None。"""
-    s = str(text or "")
-    if not s or not _REMIND_INTENT_RE.search(s):
-        return None
-    m_hm = _HM_RE.search(s)
-    m_pt = _PT_RE.search(s)
-    if m_hm and (not m_pt or m_hm.start() <= m_pt.start()):
-        hour = int(m_hm.group(1))
-        minute = int(m_hm.group(2))
-        t_pos = m_hm.start()
-    elif m_pt:
-        hour = _parse_cn_num(m_pt.group(1))
-        if hour is None:
-            return None
-        if m_pt.group(2) == "半":
-            minute = 30
-        elif m_pt.group(2) == "一刻":
-            minute = 15
-        elif m_pt.group(2) == "三刻":
-            minute = 45
-        elif m_pt.group(3) is not None:
-            minute = _parse_cn_num(m_pt.group(3))
-        elif m_pt.group(4) is not None:
-            minute = int(m_pt.group(4))
-        elif m_pt.group(5) is not None:
-            minute = _parse_cn_num(m_pt.group(5))
-        elif m_pt.group(6) is not None:
-            minute = _parse_cn_num(m_pt.group(6))
-        else:
-            minute = 0
-        if minute is None:
-            return None
-        t_pos = m_pt.start()
-    else:
-        # 2026-12-07(Gemini 4 Neon): 补支持相对时间（「半小时后」「N分钟后」「N小时后」）
-        m_rh = _REL_HR_RE.search(s)
-        if m_rh:
-            tok = m_rh.group(1)
-            if "." in tok:
-                hrs = float(tok)
-            else:
-                v = _parse_cn_num(tok)
-                if v is None:
-                    return None
-                hrs = float(v)
-            if m_rh.group(2) or m_rh.group(3):
-                hrs += 0.5
-            mins = int(round(hrs * 60))
-            if 0 < mins <= 7 * 24 * 60:
-                return (now + timedelta(minutes=mins)).replace(microsecond=0)
-            return None
-        if _REL_HALF_HR_RE.search(s):
-            return (now + timedelta(minutes=30)).replace(microsecond=0)
-        m_rm = _REL_MIN_RE.search(s)
-        if m_rm:
-            mins = _parse_cn_num(m_rm.group(1))
-            if mins is not None and 0 < mins <= 7 * 24 * 60:
-                return (now + timedelta(minutes=mins)).replace(microsecond=0)
-        return None
-    _is_24 = (hour == 24 and minute == 0)
-    if not (_is_24 or (0 <= hour <= 23 and 0 <= minute <= 59)):
-        return None
-    _day_off = 0
-    if "大后天" in s:
-        _day_off = 3
-    elif "后天" in s:
-        _day_off = 2
-    elif "明早" in s or "明天" in s or "明晚" in s:
-        _day_off = 1
-    base = now + timedelta(days=_day_off)
-    if _is_24:
-        hour = 0
-        base = base + timedelta(days=1)
-    # 2026-12-07(Gemini 4 Neon): prefix 回看窗口扩大到「上一个中英文标点（最多回看 12 字）到 t_pos」
-    _win_pre = s[max(0, t_pos - 12):t_pos]
-    _p_hits = list(_REMIND_PUNCT_RE.finditer(_win_pre))
-    prefix = _win_pre[_p_hits[-1].end():] if _p_hits else _win_pre
-    if "凌晨" in prefix:
-        # 凌晨独立分支：6..11 点不加 12；12 点仅在 _day_off == 0 时跨天
-        if hour == 12:
-            hour = 0
-            if _day_off == 0:
-                base = base + timedelta(days=1)
-    elif re.search(r"半夜|夜里", prefix):
-        if 6 <= hour < 12:
-            hour = min(23, hour + 12)
-        elif hour == 12:
-            hour = 0
-            base = base + timedelta(days=1)
-    elif re.search(r"今晚|明晚|晚上|傍晚|下午|午后", prefix):
-        if 1 <= hour < 12:
-            hour = min(23, hour + 12)
-        elif hour == 12 and re.search(r"今晚|明晚|晚上", prefix):
-            hour = 0
-            base = base + timedelta(days=1)
-    due = base.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if due <= now:
-        due = due + timedelta(days=1)
-    return due
+def _close_conn():
+    """关闭当前线程缓存的 SQLite 连接。"""
+    con = getattr(_TLS, "conn", None)
+    _TLS.conn = None
+    _TLS.path = None
+    if con is not None:
+        with contextlib.suppress(Exception):
+            con.close()
 
 
 def _parse_proactive_batch(raw, now=None, hours=PROACTIVE_BATCH_HOURS, max_items=PROACTIVE_BATCH_MAX):
@@ -209,17 +75,20 @@ def _is_dup_column(err) -> bool:
     return "duplicate column" in str(err).lower()
 
 
-def _state_columns():
-    """pulse_state 的合法列名白名单（本文件建表清单＋补列清单）。"""
-    try:
-        src = io.open(os.path.abspath(__file__), encoding="utf-8").read()
-        cols = set(re.findall(r"^\s*([a-z_][a-z0-9_]*)\s+(?:INTEGER|TEXT|REAL|BLOB)", src, re.M | re.I))
-        for name in re.findall(r'\(\s*"([a-z_][a-z0-9_]*)"\s*,\s*"(?:INTEGER|TEXT|REAL|BLOB)', src, re.I):
-            cols.add(name)
-        return frozenset(cols)
-    except Exception as e:  # noqa: BLE001
-        note("store.state_columns", "schema_parse_failed", err=str(e)[:80])
-        return frozenset()
+def _ensure_cols(c, table, cols, dump_path=None):
+    """按 PRAGMA table_info 幂等补齐缺失列，仅在有缺列时执行 ALTER。"""
+    existing = {r[1] for r in c.execute("PRAGMA table_info(%s)" % table)}
+    missing = [(col, typ) for col, typ in cols if col not in existing]
+    if missing and dump_path:
+        _dump_schema_before_migrate(dump_path)
+    for col, typ in missing:
+        try:
+            c.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, col, typ))
+        except Exception as e:  # noqa: BLE001
+            if _is_dup_column(e):
+                swallow("pulse_store._ensure_cols")
+            else:
+                warn("store.alter_failed", table=table, col=col, err=type(e).__name__)
 
 
 def _dump_schema_before_migrate(db_path):
@@ -227,7 +96,6 @@ def _dump_schema_before_migrate(db_path):
     if not os.path.exists(db_path):
         return ""
     try:
-        # 2026-12-07(Gemini 4 Neon): 只读 SQLite file: URI 路径转义
         uri = "file:%s?mode=ro" % urllib.parse.quote(str(db_path).replace("\\", "/"), safe="/:")
         con = sqlite3.connect(uri, uri=True, timeout=1.0)
         try:
@@ -253,6 +121,36 @@ _WRITE_MIN_GAP_S = 60.0
 SENDS_DAY_MAX = 60
 LOG_ROWS_MAX = 20000
 HIST_ROWS_MAX = 5000
+
+_STATE_EXTRA_COLS = (
+    ("last_reason", "TEXT"), ("quota", "TEXT"), ("noreply", "INTEGER DEFAULT 0"),
+    ("next_allowed", "TEXT"), ("over_key", "TEXT"), ("over_lvl", "TEXT"),
+    ("over_until", "TEXT"), ("over_day", "TEXT"), ("over_n", "INTEGER DEFAULT 0"),
+    ("awaiting_aq", "INTEGER DEFAULT 0"), ("low_effort", "INTEGER DEFAULT 0"),
+    ("after_key", "TEXT"), ("after_until", "TEXT"), ("last_ask_at", "TEXT"),
+    ("last_ask_rejected_at", "TEXT"), ("ask_decline_until", "TEXT"), ("ask_hist", "TEXT"),
+    ("joy_pen_day", "TEXT"), ("joy_pen_used", "REAL DEFAULT 0"), ("boost", "REAL DEFAULT 0"),
+    ("boost_at", "TEXT"), ("stage", "TEXT"), ("stage_day", "TEXT"),
+    ("mood_tier", "TEXT"), ("mood_hint", "TEXT"), ("mood_until", "TEXT"),
+    ("send_fail_n", "INTEGER DEFAULT 0"), ("send_pause_until", "TEXT"),
+    ("boot_attempt_n", "INTEGER DEFAULT 0"), ("boot_attempt_run", "TEXT"),
+    ("boot_attempt_at", "TEXT"), ("weekly_key", "TEXT"), ("umo_group", "TEXT"),
+    ("slot_stat", "TEXT"), ("mono_hist", "TEXT"), ("decline_n", "INTEGER DEFAULT 0"),
+    ("decline_silent_until", "TEXT"), ("last_boot_notice_at", "TEXT"),
+    ("boot_run_id", "TEXT"), ("last_msg_id", "TEXT"), ("last_msg_at", "TEXT"),
+    ("last_msg_umo", "TEXT"), ("last_try", "TEXT"), ("rev", "INTEGER DEFAULT 0"),
+    ("last_proactive_text", "TEXT"), ("last_proactive_at", "TEXT"),
+    ("last_proactive_replied", "INTEGER DEFAULT 0"), ("last_soliloquy_at", "TEXT"),
+    ("first_seen", "TEXT"), ("veto_streak", "INTEGER DEFAULT 0"),
+    ("last_clock_at", "TEXT"), ("proactive_batch", "TEXT"),
+)
+_UNKNOWN_EXTRA_COLS = (("quota_day", "TEXT"), ("quota_win", "TEXT"))
+_REMINDER_EXTRA_COLS = (
+    ("umo", "TEXT"), ("sending", "INTEGER DEFAULT 0"), ("claimed_at", "TEXT"),
+    ("uncertain", "INTEGER DEFAULT 0"), ("uncertain_at", "TEXT"),
+    ("suppressed", "INTEGER DEFAULT 0"), ("suppressed_at", "TEXT"),
+    ("claim_token", "TEXT"),
+)
 
 
 def _dirty_fields(cur, fields, now_ts=None, last_write_ts=None, min_gap_s=_WRITE_MIN_GAP_S):
@@ -296,19 +194,48 @@ def parse_unknown_target(raw):
 
 
 class StoreMixin:
+    def _get_db_executor(self):
+        """惰性创建单线程 SQLite 执行器；卸载后不再新建，防在途回调泄漏线程与句柄。"""
+        if self._db_executor is not None:
+            return self._db_executor
+        if self._terminated:
+            return None
+        ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pulse-db")
+        self._db_executor = ex
+        return ex
+
+    async def _run_db(self, fn, *args, **kwargs):
+        """将单个同步 DB 业务闭包提交至单线程执行器；严禁在闭包内嵌套调用 _run_db。"""
+        loop = asyncio.get_running_loop()
+        ex = self._get_db_executor()
+        if ex is None:
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                _close_conn()
+        if kwargs:
+            return await loop.run_in_executor(ex, functools.partial(fn, *args, **kwargs))
+        return await loop.run_in_executor(ex, fn, *args)
+
     @contextlib.contextmanager
     def _conn(self):
-        c = sqlite3.connect(DB_PATH, timeout=1.0)
-        c.row_factory = sqlite3.Row
-        try:
+        c = getattr(_TLS, "conn", None)
+        if c is None or getattr(_TLS, "path", None) != DB_PATH:
+            _close_conn()
+            c = sqlite3.connect(DB_PATH, timeout=1.0)
+            c.row_factory = sqlite3.Row
             try:
                 c.execute("PRAGMA synchronous=NORMAL")
             except Exception:  # noqa: BLE001
                 swallow("pulse_store._conn")
+            _TLS.conn = c
+            _TLS.path = DB_PATH
+        try:
             with c:
                 yield c
-        finally:
-            c.close()
+        except sqlite3.DatabaseError:
+            _close_conn()
+            raise
 
     def _init_db(self):
         """建表/补列入口；库损坏或被锁时不把插件带崩。"""
@@ -319,6 +246,7 @@ class StoreMixin:
         return
 
     def _init_db_raw(self):
+        _close_conn()
         with self._conn() as c:
             try:
                 c.execute("PRAGMA journal_mode=WAL")
@@ -335,84 +263,39 @@ class StoreMixin:
                 sent_count INTEGER DEFAULT 0,
                 umo TEXT
             )""")
-            # 活跃列幂等补列（老库 19 个废弃列只忽略不删，新库不建也不写）
-            _extra_cols = (
-                ("last_reason", "TEXT"),
-                ("quota", "TEXT"),
-                ("noreply", "INTEGER DEFAULT 0"),
-                ("next_allowed", "TEXT"),
-                ("over_key", "TEXT"),
-                ("over_lvl", "TEXT"),
-                ("over_until", "TEXT"),
-                ("over_day", "TEXT"),
-                ("over_n", "INTEGER DEFAULT 0"),
-                ("awaiting_aq", "INTEGER DEFAULT 0"),
-                ("low_effort", "INTEGER DEFAULT 0"),
-                ("after_key", "TEXT"),
-                ("after_until", "TEXT"),
-                ("last_ask_at", "TEXT"),
-                ("last_ask_rejected_at", "TEXT"),
-                ("ask_decline_until", "TEXT"),
-                ("ask_hist", "TEXT"),
-                ("joy_pen_day", "TEXT"),
-                ("joy_pen_used", "REAL DEFAULT 0"),
-                ("boost", "REAL DEFAULT 0"),
-                ("boost_at", "TEXT"),
-                ("stage", "TEXT"),
-                ("stage_day", "TEXT"),
-                ("mood_tier", "TEXT"),
-                ("mood_hint", "TEXT"),
-                ("mood_until", "TEXT"),
-                ("send_fail_n", "INTEGER DEFAULT 0"),
-                ("send_pause_until", "TEXT"),
-                ("boot_attempt_n", "INTEGER DEFAULT 0"),
-                ("boot_attempt_run", "TEXT"),
-                ("boot_attempt_at", "TEXT"),
-                ("weekly_key", "TEXT"),
-                ("umo_group", "TEXT"),
-                ("slot_stat", "TEXT"),
-                ("mono_hist", "TEXT"),
-                ("decline_n", "INTEGER DEFAULT 0"),
-                ("decline_silent_until", "TEXT"),
-                ("last_boot_notice_at", "TEXT"),
-                ("boot_run_id", "TEXT"),
-                ("last_msg_id", "TEXT"),
-                ("last_msg_at", "TEXT"),
-                ("last_msg_umo", "TEXT"),
-                ("last_try", "TEXT"),
-                ("rev", "INTEGER DEFAULT 0"),
-                ("last_proactive_text", "TEXT"),
-                ("last_proactive_at", "TEXT"),
-                ("last_proactive_replied", "INTEGER DEFAULT 0"),
-                ("last_soliloquy_at", "TEXT"),
-                ("first_seen", "TEXT"),
-                ("veto_streak", "INTEGER DEFAULT 0"),
-                ("last_clock_at", "TEXT"),
-                ("proactive_batch", "TEXT"),
-            )
-            _existing = {r[1] for r in c.execute("PRAGMA table_info(pulse_state)")}
-            _missing = [(col, typ) for col, typ in _extra_cols if col not in _existing]
-            if _missing:
-                _dump_schema_before_migrate(DB_PATH)
-            for col, typ in _missing:
-                try:
-                    c.execute("ALTER TABLE pulse_state ADD COLUMN %s %s" % (col, typ))
-                except Exception as e:  # noqa: BLE001
-                    if _is_dup_column(e):
-                        swallow("pulse_store._init_db_raw")
-                    else:
-                        warn("store.alter_failed", col=col, err=type(e).__name__)
+            _ensure_cols(c, "pulse_state", _STATE_EXTRA_COLS, dump_path=DB_PATH)
             c.execute("""CREATE TABLE IF NOT EXISTS pulse_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts TEXT, kind TEXT, drives TEXT, text TEXT
+                ts TEXT, kind TEXT, drives TEXT, text TEXT, meta TEXT
             )""")
+            _ensure_cols(c, "pulse_log", (("meta", "TEXT"),))
+            c.execute("""CREATE TABLE IF NOT EXISTS pulse_unknown (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                request_id TEXT, umo TEXT, reason TEXT, text_hash TEXT, channel TEXT,
+                created_at TEXT, resolution TEXT DEFAULT '', resolved_at TEXT,
+                quota_day TEXT, quota_win TEXT
+            )""")
+            _ensure_cols(c, "pulse_unknown", _UNKNOWN_EXTRA_COLS)
             try:
-                c.execute("ALTER TABLE pulse_log ADD COLUMN meta TEXT")
-            except Exception as e:  # noqa: BLE001
-                if _is_dup_column(e):
-                    swallow("pulse_store._init_db_raw")
-                else:
-                    warn("store.alter_failed", col="meta", err=type(e).__name__)
+                c.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_pulse_unknown_req "
+                          "ON pulse_unknown(request_id) WHERE request_id IS NOT NULL")
+            except sqlite3.DatabaseError:
+                swallow("pulse_store._init_db_raw.uq_unknown")
+            c.execute("""CREATE TABLE IF NOT EXISTS pulse_reminders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                due TEXT, text TEXT, done INTEGER DEFAULT 0,
+                umo TEXT, sending INTEGER DEFAULT 0, claimed_at TEXT,
+                uncertain INTEGER DEFAULT 0, uncertain_at TEXT,
+                suppressed INTEGER DEFAULT 0, suppressed_at TEXT,
+                claim_token TEXT
+            )""")
+            _ensure_cols(c, "pulse_reminders", _REMINDER_EXTRA_COLS)
+            c.execute("""CREATE TABLE IF NOT EXISTS pulse_quota_days (
+                day TEXT, win TEXT, n INTEGER DEFAULT 0, PRIMARY KEY(day, win)
+            )""")
+            c.execute("""CREATE TABLE IF NOT EXISTS pulse_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, drives TEXT, mood TEXT
+            )""")
             row = c.execute("SELECT id FROM pulse_state WHERE id=1").fetchone()
             if not row:
                 c.execute(
@@ -491,7 +374,7 @@ class StoreMixin:
             return own
 
     def save_fields(self, st, **kv):
-        """按字段写状态：内存键存实例、脏值节流、CAS 冲突按最新行合并重试。"""
+        """单轨状态写盘：内存键存实例、脏值节流、CAS 冲突按最新行合并重试。"""
         if not kv or not isinstance(st, dict):
             return False
         scratch = getattr(self, "_scratch_mem", None)
@@ -515,17 +398,29 @@ class StoreMixin:
         kv = _dirty_fields(st, kv, _ts_now, getattr(self, "_last_write_at", None))
         if not kv:
             return True
+        if "sent_count" in kv:
+            _n = int(kv.get("sent_count") or 0)
+            if _n < 0 or _n > SENDS_DAY_MAX:
+                warn("store", where="save_fields", etype="sends_out_of_bounds",
+                     sent_day=kv.get("sent_day"), sent_count=_n, cap=SENDS_DAY_MAX)
         _own = dict(kv)
         _rev = st.get("rev")
+
+        def _write_direct(fs):
+            cols = ", ".join("%s=?" % k for k in fs)
+            with self._conn() as c:
+                c.execute("UPDATE pulse_state SET %s WHERE id=1" % cols, tuple(fs.values()))
+            st.update(fs)
+            self._last_write_at = _ts_now
+            return True
+
         for _ in range(3):
+            if _rev is None:
+                return _write_direct(kv)
             try:
-                if _rev is None:
-                    self._save(**kv)
-                    st.update(kv)
-                    return True
                 cols = ", ".join("%s=?" % k for k in kv)
                 with self._conn() as c:
-                    cur = c.execute("update pulse_state set %s, rev=rev+1 where id=1 and rev=?" % cols,
+                    cur = c.execute("UPDATE pulse_state SET %s, rev=rev+1 WHERE id=1 AND rev=?" % cols,
                                     tuple(kv.values()) + (int(_rev),))
                 if cur.rowcount == 1:
                     st.update(kv)
@@ -534,16 +429,12 @@ class StoreMixin:
                     return True
             except sqlite3.OperationalError as e:
                 if "no such column: rev" in str(e):
-                    self._save(**kv)
-                    st.update(kv)
-                    return True
+                    return _write_direct(kv)
                 raise
             _fresh = self._load() or {}
             _rev = _fresh.get("rev")
             if _rev is None:
-                self._save(**kv)
-                st.update(kv)
-                return True
+                return _write_direct(kv)
             for fk, fv in _fresh.items():
                 if fk not in kv:
                     st[fk] = fv
@@ -564,80 +455,6 @@ class StoreMixin:
             st["rev"] = _rev
         note("store.save_fields", "cas_retry_exhausted", keys=len(kv))
         return False
-
-    def _save(self, **fields):
-        if not fields:
-            return
-        _scratch = getattr(self, "_scratch_mem", None)
-        if not isinstance(_scratch, dict):
-            _scratch = {}
-            self._scratch_mem = _scratch
-        for _k in list(fields):
-            if _k in self._SCRATCH_KEYS:
-                _scratch[_k] = fields.pop(_k)
-        if not fields:
-            return
-        if "drives" in fields:
-            _raw = fields["drives"]
-            _d = json.loads(_raw) if isinstance(_raw, str) else (_raw or {})
-            fields["drives"] = json.dumps(self._norm_drives(_d), ensure_ascii=False)
-        if "sent_count" in fields:
-            _n = int(fields.get("sent_count") or 0)
-            if _n < 0 or _n > SENDS_DAY_MAX:
-                warn("store", where="_save", etype="sends_out_of_bounds",
-                     sent_day=fields.get("sent_day"), sent_count=_n, cap=SENDS_DAY_MAX)
-            _ok, _probs = self.audit_sends()
-            for _p in _probs:
-                warn("store", where="_save", etype="sends_audit_mismatch", detail=_p)
-        _ts_now = time.monotonic()
-        fields = _dirty_fields(self._state_row(fields), fields, _ts_now, getattr(self, "_last_write_at", None))
-        if not fields:
-            return
-
-        def _write(fs):
-            cols = ", ".join(f"{k}=?" for k in fs)
-            with self._conn() as c:
-                c.execute(f"UPDATE pulse_state SET {cols} WHERE id=1", tuple(fs.values()))
-
-        try:
-            _write(fields)
-            self._last_write_at = _ts_now
-        except sqlite3.OperationalError as e:
-            msg = str(e)
-            if "no such column" not in msg:
-                raise
-            miss = msg.rsplit(":", 1)[-1].strip()
-            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", miss or ""):
-                raise
-            if miss not in _state_columns():
-                warn("store", where="_save", etype="unknown_column", col=miss)
-                fields.pop(miss, None)
-                if not fields:
-                    return
-                _write(fields)
-                self._last_write_at = _ts_now
-                return
-            exc("_save", e, msg="库缺列，补列后重试", missing=miss)
-            with self._conn() as c2:
-                try:
-                    c2.execute("ALTER TABLE pulse_state ADD COLUMN %s TEXT" % miss)
-                except Exception:  # noqa: BLE001
-                    swallow("pulse_store._save")
-            _write(fields)
-            self._last_write_at = _ts_now
-
-    def _state_row(self, keys):
-        cols = [k for k in keys if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k or "")]
-        if not cols:
-            return None
-        try:
-            with self._conn() as c:
-                r = c.execute("SELECT " + ", ".join(cols) + " FROM pulse_state WHERE id=1").fetchone()
-        except sqlite3.OperationalError as e:
-            if "no such column" in str(e):
-                return None
-            raise
-        return dict(r) if r else None
 
     def audit_sends(self, cap=SENDS_DAY_MAX, tol=1):
         st = self._load() or {}
@@ -660,7 +477,7 @@ class StoreMixin:
                     risen[_k] = {
                         "key": key, "dim": dim, "need": need, "value": cur,
                         "reached": True,
-                        "debt": int((getattr(self, "_over_pending", None) or {}).get(key) or 0),
+                        "debt": int(self._over_pending.get(key) or 0),
                     }
             if not risen:
                 return
@@ -672,7 +489,6 @@ class StoreMixin:
                    "overdrive": risen}
             with io.open(spot, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            # 2026-12-07(Gemini 4 Neon): 跨日写 peaks-*.jsonl 时顺手清理 30 天前旧文件
             if getattr(self, "_last_peaks_day", "") != day_compact:
                 self._last_peaks_day = day_compact
                 _cutoff_day = (_now() - timedelta(days=30)).strftime("%Y%m%d")
@@ -688,24 +504,6 @@ class StoreMixin:
         except Exception as e:  # noqa: BLE001
             exc("_log_peaks", e)
 
-    def _unknown_schema(self, c):
-        """主动/boot unknown 记录表（11 列 + uq_pulse_unknown_req）。"""
-        c.execute("CREATE TABLE IF NOT EXISTS pulse_unknown ("
-                  "id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT, umo TEXT, reason TEXT,"
-                  "text_hash TEXT, channel TEXT, created_at TEXT, resolution TEXT DEFAULT '',"
-                  "resolved_at TEXT, quota_day TEXT, quota_win TEXT)")
-        for col in ("quota_day", "quota_win"):
-            try:
-                c.execute("ALTER TABLE pulse_unknown ADD COLUMN %s TEXT" % col)
-            except Exception as e:  # noqa: BLE001
-                if not _is_dup_column(e):
-                    warn("store.alter_failed", table="pulse_unknown", col=col, err=type(e).__name__)
-        try:
-            c.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_pulse_unknown_req "
-                      "ON pulse_unknown(request_id) WHERE request_id IS NOT NULL")
-        except sqlite3.DatabaseError:
-            swallow("pulse_store._unknown_schema")
-
     def _add_unknown(self, reason, umo, text, channel, created_at="", reserved=None):
         req_id = uuid.uuid4().hex
         digest = hashlib.sha256(str(text or "").encode("utf-8", "replace")).hexdigest()
@@ -717,7 +515,6 @@ class StoreMixin:
                 q_day = q_win = None
         try:
             with self._conn() as c:
-                self._unknown_schema(c)
                 c.execute("INSERT INTO pulse_unknown"
                           "(request_id,umo,reason,text_hash,channel,created_at,resolution,resolved_at,"
                           "quota_day,quota_win)"
@@ -729,11 +526,9 @@ class StoreMixin:
             exc("_add_unknown", e)
             return ""
 
-    # 2026-12-07(Gemini 4 Neon): 新增 only_pending=False 参数，供 /pulse unknown 过滤已结案记录同时保持默认兼容
     def _list_unknown(self, limit=0, only_pending=False):
         try:
             with self._conn() as c:
-                self._unknown_schema(c)
                 sql = ("SELECT id,request_id,umo,reason,text_hash,channel,created_at,resolution,"
                        "quota_day,quota_win FROM pulse_unknown")
                 if only_pending:
@@ -756,7 +551,6 @@ class StoreMixin:
         created_at = ""
         try:
             with self._conn() as c:
-                self._unknown_schema(c)
                 row = c.execute("SELECT quota_day,quota_win,created_at FROM pulse_unknown "
                                 "WHERE id=? AND (resolution IS NULL OR resolution='')",
                                 (int(uid),)).fetchone()
@@ -805,7 +599,6 @@ class StoreMixin:
     def _ack_unknowns(self):
         try:
             with self._conn() as c:
-                self._unknown_schema(c)
                 cur = c.execute("UPDATE pulse_unknown SET resolution='ignored', resolved_at=? "
                                 "WHERE resolution IS NULL OR resolution=''",
                                 (_now().isoformat(timespec="seconds"),))
@@ -814,61 +607,6 @@ class StoreMixin:
             exc("_ack_unknowns", e)
             return 0
 
-    def _reminder_schema(self, c):
-        """提醒表的幂等结构（12 列含 claim_token）。"""
-        c.execute("CREATE TABLE IF NOT EXISTS pulse_reminders ("
-                  "id INTEGER PRIMARY KEY AUTOINCREMENT, due TEXT, text TEXT, done INTEGER DEFAULT 0)")
-        for col, typ in (
-            ("umo", "TEXT"), ("sending", "INTEGER DEFAULT 0"), ("claimed_at", "TEXT"),
-            ("uncertain", "INTEGER DEFAULT 0"), ("uncertain_at", "TEXT"),
-            ("suppressed", "INTEGER DEFAULT 0"), ("suppressed_at", "TEXT"),
-            ("claim_token", "TEXT"),
-        ):
-            try:
-                c.execute("ALTER TABLE pulse_reminders ADD COLUMN %s %s" % (col, typ))
-            except Exception as e:  # noqa: BLE001
-                if not _is_dup_column(e):
-                    warn("store.alter_failed", col=col, err=type(e).__name__)
-
-    def _add_reminder(self, due, text, umo=""):
-        try:
-            with self._conn() as c:
-                self._reminder_schema(c)
-                source = str(umo or getattr(self, "_umo_private", "") or "")
-                c.execute("INSERT INTO pulse_reminders (due, text, umo) VALUES (?,?,?)",
-                          (due.isoformat(timespec="seconds"), str(text)[:200], source))
-        except Exception as e:  # noqa: BLE001
-            exc("_add_reminder", e)
-
-    def _due_reminders(self):
-        try:
-            with self._conn() as c:
-                self._reminder_schema(c)
-                now = _now()
-                stale = (now - timedelta(seconds=600)).isoformat(timespec="seconds")
-                c.execute("UPDATE pulse_reminders SET sending=0, claimed_at='', claim_token='' "
-                          "WHERE done=0 AND sending=1 AND uncertain=0 AND suppressed=0 "
-                          "AND (claimed_at IS NULL OR claimed_at='' OR claimed_at<?)",
-                          (stale,))
-                rows = c.execute("SELECT id, due, text, umo FROM pulse_reminders "
-                                 "WHERE done=0 AND sending=0 AND uncertain=0 AND suppressed=0 "
-                                 "ORDER BY due").fetchall()
-                out = []
-                for rid, due, text, umo in rows:
-                    dt = _parse(due)
-                    if dt and dt <= now + timedelta(seconds=30):
-                        token = uuid.uuid4().hex
-                        cur = c.execute("UPDATE pulse_reminders SET sending=1, claimed_at=?, claim_token=? "
-                                        "WHERE id=? AND done=0 AND sending=0 AND suppressed=0",
-                                        (now.isoformat(timespec="seconds"), token, rid))
-                        if cur.rowcount:
-                            out.append((rid, text, str(umo or ""), token))
-                            break
-                return out
-        except Exception:  # noqa: BLE001
-            swallow("pulse_store._due_reminders")
-            return []
-
     def _reserve_quota(self, window, cap):
         """按日期与时段原子预留；cap<=0 直接返回 None。"""
         if int(cap or 0) <= 0:
@@ -876,8 +614,6 @@ class StoreMixin:
         day = _now().strftime("%Y-%m-%d")
         try:
             with self._conn() as c:
-                c.execute("CREATE TABLE IF NOT EXISTS pulse_quota_days ("
-                          "day TEXT, win TEXT, n INTEGER DEFAULT 0, PRIMARY KEY(day, win))")
                 cur = c.execute(
                     "INSERT INTO pulse_quota_days (day, win, n) VALUES (?, ?, 1) "
                     "ON CONFLICT(day, win) DO UPDATE SET n = n + 1 WHERE n < ?",
@@ -898,91 +634,36 @@ class StoreMixin:
         except Exception as e:  # noqa: BLE001
             exc("_release_quota", e)
 
-    @staticmethod
-    def _claim_ok(token) -> bool:
-        return isinstance(token, str) and bool(token.strip())
-
-    def _release_reminder(self, rid, token):
-        if not self._claim_ok(token):
-            warn("store.claim_token", op="release", why="missing")
-            return False
+    def _recent_sent(self, n=5):
+        """取最近 n 条已发送主动消息正文（去除前导方括号标记）。"""
         try:
             with self._conn() as c:
-                cur = c.execute("UPDATE pulse_reminders SET sending=0, claimed_at='', claim_token='' "
-                                "WHERE id=? AND done=0 AND claim_token=?", (rid, token))
-                return cur.rowcount == 1
-        except Exception as e:  # noqa: BLE001
-            exc("_release_reminder", e)
-            return False
-
-    def _done_reminder(self, rid, token):
-        if not self._claim_ok(token):
-            warn("store.claim_token", op="done", why="missing")
-            return False
-        try:
-            with self._conn() as c:
-                cur = c.execute("UPDATE pulse_reminders SET done=1, sending=0, claimed_at='', claim_token='' "
-                                "WHERE id=? AND done=0 AND claim_token=?", (int(rid), token))
-                return cur.rowcount == 1
-        except Exception as e:  # noqa: BLE001
-            exc("_done_reminder", e)
-            return False
-
-    def _suppress_reminder(self, rid, token):
-        if not self._claim_ok(token):
-            warn("store.claim_token", op="suppress", why="missing")
-            return False
-        try:
-            with self._conn() as c:
-                cur = c.execute("UPDATE pulse_reminders SET suppressed=1, suppressed_at=?, "
-                                "sending=0, claimed_at='', claim_token='' "
-                                "WHERE id=? AND done=0 AND suppressed=0 AND claim_token=?",
-                                (_now().isoformat(timespec="seconds"), int(rid), token))
-                return cur.rowcount == 1
-        except Exception as e:  # noqa: BLE001
-            exc("_suppress_reminder", e)
-            return False
-
-    def _mark_reminder_unknown(self, rid, token):
-        if not self._claim_ok(token):
-            warn("store.claim_token", op="unknown", why="missing")
-            return False
-        try:
-            with self._conn() as c:
-                cur = c.execute("UPDATE pulse_reminders SET uncertain=1, uncertain_at=?, "
-                                "sending=0, claimed_at='', claim_token='' "
-                                "WHERE id=? AND done=0 AND uncertain=0 AND claim_token=?",
-                                (_now().isoformat(timespec="seconds"), int(rid), token))
-                return cur.rowcount == 1
-        except Exception as e:  # noqa: BLE001
-            exc("_mark_reminder_unknown", e)
-            return False
-
-    def _list_reminder_unknown(self, limit=20):
-        try:
-            with self._conn() as c:
-                self._reminder_schema(c)
-                rows = c.execute("SELECT id, due, text, uncertain_at FROM pulse_reminders "
-                                 "WHERE done=0 AND uncertain=1 ORDER BY id LIMIT ?",
-                                 (int(limit),)).fetchall()
-                return [(int(r[0]), str(r[1] or ""), str(r[2] or ""), str(r[3] or "")) for r in rows]
-        except Exception as e:  # noqa: BLE001
-            exc("_list_reminder_unknown", e)
+                rows = c.execute(
+                    "SELECT text FROM pulse_log WHERE kind LIKE 'sent%' ORDER BY id DESC LIMIT ?",
+                    (int(n),),
+                ).fetchall()
+            return [re.sub(r"^\[[^\]]*\]\s*", "", r[0]) for r in rows if r[0]]
+        except Exception:  # noqa: BLE001
+            swallow("pulse_store._recent_sent")
             return []
 
-    def _resolve_reminder(self, rid, arrived):
-        try:
-            with self._conn() as c:
-                if arrived:
-                    cur = c.execute("UPDATE pulse_reminders SET done=1, sending=0, claimed_at='', "
-                                    "uncertain=0 WHERE id=? AND done=0 AND uncertain=1", (int(rid),))
-                else:
-                    cur = c.execute("UPDATE pulse_reminders SET uncertain=0, sending=0, claimed_at='' "
-                                    "WHERE id=? AND done=0 AND uncertain=1", (int(rid),))
-                return cur.rowcount == 1
-        except Exception as e:  # noqa: BLE001
-            exc("_resolve_reminder", e)
-            return False
+    def _mark_proactive_replied_log(self, last_proactive_at, reply_min):
+        """把最近一条 sent* 日志的 meta 补写 replied=1 与 reply_min。"""
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT id, meta FROM pulse_log WHERE kind LIKE 'sent%' "
+                "AND ts <= ? ORDER BY id DESC LIMIT 1",
+                (last_proactive_at,),
+            ).fetchone()
+            if row:
+                meta = json.loads(row[1] or "{}")
+                meta.update({"replied": 1, "reply_min": reply_min})
+                c.execute(
+                    "UPDATE pulse_log SET meta=? WHERE id=?",
+                    (json.dumps(meta, ensure_ascii=False), row[0]),
+                )
+                return True
+        return False
 
     def _record(self, drives, mood=""):
         try:
@@ -991,8 +672,6 @@ class StoreMixin:
                 return
             self._last_snap_at = _now()
             with self._conn() as c:
-                c.execute("CREATE TABLE IF NOT EXISTS pulse_history ("
-                          "id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, drives TEXT, mood TEXT)")
                 c.execute("INSERT INTO pulse_history (ts, drives, mood) VALUES (?,?,?)",
                           (_now().isoformat(timespec="seconds"), json.dumps(drives, ensure_ascii=False), mood))
                 cut = (_now() - timedelta(days=60)).isoformat(timespec="seconds")
@@ -1043,8 +722,6 @@ class StoreMixin:
         try:
             cut = (_now() - timedelta(days=int(days))).isoformat(timespec="seconds")
             with self._conn() as c:
-                c.execute("CREATE TABLE IF NOT EXISTS pulse_history ("
-                          "id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, drives TEXT, mood TEXT)")
                 rows = c.execute("SELECT drives FROM pulse_history WHERE ts >= ?", (cut,)).fetchall()
         except Exception as e:  # noqa: BLE001
             exc("hist_avgs", e)
@@ -1121,36 +798,27 @@ class StoreMixin:
             info("memory_pack", op="write_skip", group=str(group),
                  missing=0 if pulse_memory.available() else 1)
 
-    async def _scan_reminder(self, text, umo=""):
-        """从入站私聊解析提醒，调用纯函数 parse_reminder_time 并落库。"""
-        try:
-            s = str(text or "")
-            due = parse_reminder_time(s, _now())
-            if due is None:
-                return
-            self._add_reminder(due, s[:120], umo=umo)
-            info("mem", op="write", group="reminder", n=1, why=s[:20])
-        except Exception as e:  # noqa: BLE001
-            exc("_scan_reminder", e)
+    def _remember_sync(self, text, st=None):
+        st = st if isinstance(st, dict) else (self._load() or {})
+        now_dt = _now()
+        now_iso = now_dt.isoformat(timespec="seconds")
+        body = str(text or "").strip()[:300]
+        batch = _parse_proactive_batch(st.get("proactive_batch"), now=now_dt)
+        if body:
+            batch.append([now_iso, body])
+            batch = batch[-PROACTIVE_BATCH_MAX:]
+        self.save_fields(
+            st,
+            last_proactive_text=body,
+            last_proactive_at=now_iso,
+            last_proactive_replied=0,
+            awaiting_aq=1 if ("？" in body or "?" in body) else 0,
+            proactive_batch=json.dumps(batch, ensure_ascii=False),
+        )
 
-    async def _remember(self, text):
+    async def _remember(self, text, st=None):
         """记下刚说出去的主动消息，并追加至 3 条 / 8 小时窗口的 proactive_batch。"""
         try:
-            st = self._load() or {}
-            now_dt = _now()
-            now_iso = now_dt.isoformat(timespec="seconds")
-            body = str(text or "").strip()[:300]
-            batch = _parse_proactive_batch(st.get("proactive_batch"), now=now_dt)
-            if body:
-                batch.append([now_iso, body])
-                batch = batch[-PROACTIVE_BATCH_MAX:]
-            self.save_fields(
-                st,
-                last_proactive_text=body,
-                last_proactive_at=now_iso,
-                last_proactive_replied=0,
-                awaiting_aq=1 if ("？" in body or "?" in body) else 0,
-                proactive_batch=json.dumps(batch, ensure_ascii=False),
-            )
+            await self._run_db(self._remember_sync, text, st)
         except Exception as e:  # noqa: BLE001
             exc("_remember", e)

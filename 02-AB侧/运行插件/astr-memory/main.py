@@ -3,8 +3,7 @@
 # 做什么:薄壳装配与宿主钩子注册（inject/after_response/mem_cmd/terminate），无 bind() 注入
 # 入口:AstrMemory(on_llm_request / on_llm_response / /mem / terminate)
 # 判据:python3 -m compileall -q astr-memory
-# 变更:2026-12-02(Gemini 4 Neon): 彻底移除 bind()；__init__ 显式赋 self.config 与 self._extract_tasks；
-#   run_extract 显式传入 chat_fn=self._chat；terminate 拆分 _flush_counts 与 _stale_flush 独立 try 块
+# 变更:2026-12-12[Neon小姐]: 去除与 memory_store 重复的 WRITE_OFF 留痕样板，统一复用 _write_off_skip
 # 踩过:Star.__init_subclass__ 要求唯一 Star 子类位于文件末尾，terminate 必须为类体直接方法
 # 依赖:标准库 + astrbot.api + .pluginlog + .abshared + .memory_const/.memory_store/.memory_select/.memory_extract/.memory_pack
 
@@ -19,27 +18,17 @@ from .pluginlog import exc, info as _info, warn
 from .memory_const import EXTRACT_EVERY, MEM_MARK, WRITE_OFF, _PAIR_TEXT_MAX, umo_hash
 from .abshared import (
     intimate_phase,
-    purge_injected_turns as _purge_turns,
     purge_marks,
     unload_memory_pack,
 )
 from .memory_store import (
-    MemoryReadError, _ensure, _flush_counts, _load_sections, _stale_flush, mem_cmd_text,
+    MemoryReadError, _ensure, _flush_counts, _load_sections, _stale_flush, _write_off_skip, mem_cmd_text,
 )
-from .memory_select import apply_inject
+from .memory_select import apply_inject, purge_injected_turns as _purge_turns
 from .memory_extract import run_extract
 from .memory_pack import register as _register_pack
 
 _NO_PROVIDER_WARNED = False
-_OFF_HOOK_LOGGED = {"done": False}
-
-
-def _hook_off(where: str) -> None:
-    """停写期间钩子跳过的留痕：只喊一次，免得每轮刷屏。"""
-    if _OFF_HOOK_LOGGED["done"]:
-        return
-    _OFF_HOOK_LOGGED["done"] = True
-    _info("skip", gate="write_off", where=where)
 
 
 def _purge_only(req, umo: str = "") -> None:
@@ -75,7 +64,7 @@ class AstrMemory(star.Star):
         self._turns = {}
         self._pairs = {}
         if WRITE_OFF:
-            _hook_off("register_pack")
+            _write_off_skip("register_pack")
         else:
             try:
                 _ok = _register_pack()
@@ -114,7 +103,7 @@ class AstrMemory(star.Star):
     async def after_response(self, event: AstrMessageEvent, resp) -> None:
         """每 EXTRACT_EVERY(9) 轮后台抽一次事实写进 memory.md。"""
         if WRITE_OFF:
-            _hook_off("after_response")
+            _write_off_skip("after_response")
             return
         try:
             try:
@@ -173,7 +162,7 @@ class AstrMemory(star.Star):
     async def inject(self, event: AstrMessageEvent, req) -> None:
         """每轮注入记忆块（方法体在 memory_select.apply_inject）。"""
         if WRITE_OFF:
-            _hook_off("inject")
+            _write_off_skip("inject")
             _purge_only(req, umo=str(getattr(event, "unified_msg_origin", "") or ""))
             return
         await apply_inject(event, req)

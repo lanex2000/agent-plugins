@@ -1,17 +1,17 @@
 # core_inject.py —— 注入通道:运营口径(RULES_CORE/COND) + 固定基础场景(BASE_SCENE) + 亲密/余韵段
 # 做什么:往 req.system_prompt 注入运营口径、私聊基础场景、条件段与亲密/余韵段，并清理历史 system 副本
-# 入口:class Inject(inject_rules_tail / inject_detail / inject_cond)
-# 判据:compileall 与 spec/test-core-vnext.py 通过；群聊绝不注入私域 BASE_SCENE 与亲密段
-# 变更:2026-12-02(Gemini 4 Neon):纯图/表情包保留 BASE_SCENE、办事态牢骚轻过滤、亲密 dom 角色锁注入、静音断联一次性软着陆衔接
+# 入口:push_system / class Inject(inject_rules_tail / inject_detail / inject_cond)
+# 判据:python3 -m compileall -q astr-core 通过；群聊绝不注入私域 BASE_SCENE 与亲密段
+# 变更:2026-12-02(Gemini 4 Neon):纯图/表情包保留 BASE_SCENE、办事态牢骚轻过滤、亲密 dom 角色锁注入、静音断联一次性软着陆衔接；2026-12-12:复用 core_const.RULES_GROUP 与 is_private_safe；push_system 从 abshared 下沉本模块
 # 踩过:群/私聊判定异常一律 fail-closed(_priv=False)，防止私域设定漏进群聊；purge_marks 必传 never=_NEVER_PURGE
-# 依赖:core_const、core_group、core_intimate、abshared(push_system/purge_marks)、pluginlog
+# 依赖:core_const、core_intimate、abshared(purge_marks)、pluginlog
 # 被谁用:main
 # 不许做:不改 req.contexts 以外的历史、不写库、不发消息、不碰归档
 
 from astrbot.api import star
 from astrbot.api.event import AstrMessageEvent
 
-from .abshared import purge_marks as _purge_ctx, push_system as _push_system
+from .abshared import purge_marks as _purge_ctx
 from .core_const import (
     BASE_SCENE,
     COND_TRIGGERS,
@@ -20,6 +20,7 @@ from .core_const import (
     RULES_CORE,
     RULES_CORE_亲密,
     RULES_CORE_余韵,
+    RULES_GROUP,
     _NEVER_PURGE,
     _SCENE_CAP,
     _SYS_CAP_INTIMATE,
@@ -28,9 +29,8 @@ from .core_const import (
     _SYS_MARK_INTIMATE,
     _SYS_MARK_RULES,
     _SYS_MARK_SCENE,
-    _SYS_MARK_SCENE_OLD,
+    is_private_safe,
 )
-from .core_group import RULES_GROUP
 from .core_intimate import (
     consume_abandoned,
     phase as intimate_phase,
@@ -54,13 +54,21 @@ _ABANDON_BRIDGE_LINE = (
 )
 
 
-def _is_private_safe(event: AstrMessageEvent, where: str) -> bool:
-    """群/私聊判定失败一律按群聊处理(fail-closed)，防止私域口径漏进群聊。"""
-    try:
-        return bool(event.is_private_chat())
-    except Exception as e:  # noqa: BLE001
-        exc(where, e)
-        return False
+def push_system(req, block, cap=0):
+    """把 block 追加到 req.system_prompt 末尾；已在则跳过（幂等）；cap>0 截断。返回追加字符数。"""
+    if not block:
+        return 0
+    if cap and len(block) > cap:
+        block = block[:cap] + "\n…（超出本轮注入预算，余下截断）"
+    cur = getattr(req, "system_prompt", None)
+    cur = cur if isinstance(cur, str) else ""
+    if block in cur:
+        return 0
+    req.system_prompt = (cur.rstrip() + "\n\n" + block).strip() if cur.strip() else block
+    return len(block)
+
+
+_push_system = push_system
 
 
 class Inject:
@@ -70,7 +78,7 @@ class Inject:
     async def inject_rules_tail(self, event: AstrMessageEvent, req) -> None:
         """注入私聊/群聊运营口径到 req.system_prompt，并清理历史中的同名 system 副本。"""
         try:
-            priv = _is_private_safe(event, "Inject.inject_rules_tail")
+            priv = is_private_safe(event, "Inject.inject_rules_tail", exc)
             rules = RULES_CORE if priv else RULES_GROUP
             _push_system(req, _SYS_MARK_RULES + "\n" + rules, _SYS_CAP_RULES)
             _purge_ctx(getattr(req, "contexts", None), (_SYS_MARK_RULES,), never=_NEVER_PURGE)
@@ -80,14 +88,10 @@ class Inject:
     async def inject_detail(self, event: AstrMessageEvent, req) -> None:
         """仅私聊注入固定基础设定 BASE_SCENE（含纯表情包/图片消息），群聊直接跳过。"""
         try:
-            if not BASE_SCENE or not _is_private_safe(event, "Inject.inject_detail"):
+            if not BASE_SCENE or not is_private_safe(event, "Inject.inject_detail", exc):
                 return
             _push_system(req, _SYS_MARK_SCENE + "\n" + BASE_SCENE, _SCENE_CAP)
-            _purge_ctx(
-                getattr(req, "contexts", None),
-                (_SYS_MARK_SCENE, _SYS_MARK_SCENE_OLD),
-                never=_NEVER_PURGE,
-            )
+            _purge_ctx(getattr(req, "contexts", None), (_SYS_MARK_SCENE,), never=_NEVER_PURGE)
         except Exception as e:  # noqa: BLE001
             exc("Inject.inject_detail", e)
 
@@ -97,7 +101,7 @@ class Inject:
             ctxs = getattr(req, "contexts", None)
             _purge_ctx(ctxs, (_SYS_MARK_COND,), never=_NEVER_PURGE)
             _purge_ctx(ctxs, (_SYS_MARK_INTIMATE, _ABANDON_BRIDGE_MARK), never=_NEVER_PURGE)
-            priv = _is_private_safe(event, "Inject.inject_cond")
+            priv = is_private_safe(event, "Inject.inject_cond", exc)
             key = sess_key_of(event) if priv else ""
             int_phase = intimate_phase(key) if priv else "off"
             txt = str(getattr(event, "message_str", "") or "")

@@ -1,5 +1,5 @@
 /**
- * 做什么:persona.js——女仆注入文本(**生成件，勿手改**)。
+ * 做什么:persona.js——女仆注入文本(**生成件,勿手改**)
  * 入口:MAID_PERSONA/PERSONA_RULES/MODE_SYNERGY/CHAIN_RULES/VOICE_LAYER/NAME_COLOR_RULES/SCENE_ENGINEERING/LANGUAGE_LINE
  * 判据:node --check本文件；node scripts/gen-persona.mjs --check；node scripts/verify-sister-persona.mjs(任一FAIL或rc≠0即红)
  * 变更:2026-11-02 T8改为生成件；T76补齐入口/判据/变更；2026-11-04 头块补「⚠ 踩过」

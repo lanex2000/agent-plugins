@@ -6,13 +6,12 @@
  * 2026-11-28(Gemini 4 Neon): 校验工具名避免误伤maid_peer_send,相对script_path结合cwd解析
  * 2026-12-01(Gemini 4 Neon): 第二阶段收口——移除run_code内普通fs.rmSync/unlink/os.remove/shutil.rmtree一刀切拦截(不再误伤单测teardown与临时清理),保留SQL删库、删.db/.sqlite与清盘格式化硬拦
  * 2026-12-02(Gemini 4 Neon): 补拦PowerShell Format-Volume/Clear-Disk与Python Path(...).unlink()删库变体(DSH-P1-6)
+ * 2026-12-12(Gemini 4 Neon): 复用shared.js的SHELL_TOOLS与hasOkFlag,先stripComments再判IRREVERSIBLE_OK根治注释绕过
  * ⚠ 踩过:不校工具名会把maid_peer_send讨论SQL的普通消息当命令拦下
  */
 import { openSync, readSync, closeSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
-import { COMMAND_TOOLS, cmdText, stripComments, stripDocHeredoc, stripSafeQuoted, toolName } from './shared.js';
-
-const SHELL_TOOLS = new Set([...COMMAND_TOOLS, 'ops_run_background', 'run_code', 'code']);
+import { SHELL_TOOLS, hasOkFlag, stripComments, stripDocHeredoc, stripSafeQuoted } from './shared.js';
 
 /** 不可逆模式:命中即拦(仅守真事故:SQL删库、删库文件、清盘格式化) */
 const HARD = [
@@ -38,11 +37,10 @@ export const NAME = 'irreversible-guard';
 
 /** 纯判定:返null或{reason} */
 export function decide(exec) {
-  // 2026-12-01(Gemini 4 Neon): 优先复用入口归一化字段,同时兼容独立单测直传raw exec
-  const tn = exec?._tool || toolName(exec);
+  const tn = exec._tool;
   if (!SHELL_TOOLS.has(tn)) return null;
-  const args = exec?.arguments ?? {};
-  const text = exec?._normalized ? exec._cmd : cmdText(args);
+  const args = exec.arguments;
+  const text = exec._cmd;
   const sp = String(args.script_path ?? '').trim();
   let body = text;
   if (sp) {
@@ -61,10 +59,10 @@ export function decide(exec) {
     }
   }
   if (!body) return null;
-  // 2026-11-30(修):豁免口令必须带理由(=后面有字),写个词就放行的洞已堵
-  if (/IRREVERSIBLE_OK\s*=\s*\S+/.test(body) || process.env.IRREVERSIBLE_OK === '1') return null;
-  // 2026-12-02(Gemini 4 Neon):先经stripComments与stripSafeQuoted剥离注释及安全引号,放行注释行
-  const scan = stripSafeQuoted(stripComments(stripDocHeredoc(body)));
+  // 2026-12-12(Gemini 4 Neon): 先剥注释再判IRREVERSIBLE_OK=<理由>,根治# IRREVERSIBLE_OK=1注释绕过
+  const uncommented = stripComments(stripDocHeredoc(body));
+  if (hasOkFlag('IRREVERSIBLE_OK', exec, { text: uncommented, requireReason: true })) return null;
+  const scan = stripSafeQuoted(uncommented);
   for (const [re, why] of HARD) {
     if (re.test(scan)) return { reason: why, sample: scan.replace(/\s+/g, ' ').slice(0, 90) };
   }

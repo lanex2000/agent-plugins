@@ -1,7 +1,7 @@
 # pulse_tables.py —— 纯数据表(2026-10-28 第二次全面更新:自 pulse_engine.py 拆出)
 # 做什么:执行顺序 STAGES/段归属 STAGE_OF/深档门 DEEP_GATE/超限动作表 ACTION_TABLE
 # 入口:STAGES | STAGE_OF | DEEP_GATE | ACTION_TABLE
-# 判据:py_compile；行为判据＝spec/sim.py 跑通(既有夹具，不另写判据)
+# 判据:python3 -m compileall -q astr-pulse；静态数据表加载零副作用
 # 变更:2026-10-28 自 pulse_engine.py 纯搬移(内容零改动)
 # 变更:2026-12-02(Gemini 4 Neon): 移除已退役的 DESC_GATE 常量
 # 变更:2026-11-22 16 维:STAGES/STAGE_OF 删七条下线段；irritable 段改名 stress

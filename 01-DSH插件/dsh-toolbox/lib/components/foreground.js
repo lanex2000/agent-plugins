@@ -16,7 +16,7 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { COMMAND_TOOLS, cmdText, commandSegments, stripComments, stripSafeQuoted, shortName } from "./shared.js";
+import { COMMAND_TOOLS, commandSegments, stripComments, stripSafeQuoted, shortName } from "./shared.js";
 
 // 2026-12-02(Gemini 4 Neon):复用shared.js的COMMAND_TOOLS(已含terminal_send)
 const FG_SHELL = new Set(COMMAND_TOOLS);
@@ -95,29 +95,19 @@ function logLine(verdict, tn, cmd, why) {
   }
 }
 
-/** 兼容旧调用点:拦截记一行 */
-function logBlock(tn, args, why) {
-  logLine("BLOCK", tn, cmdText(args), why);
-}
-
-/** 兼容旧调用点:放行记一行 */
-function logPass(tn, args) {
-  logLine("ALLOW", tn, cmdText(args), "ok");
-}
-
 /** 纯判定:返回null或 { source, detail, message } */
 export function check(exec) {
-  const tn = exec?.name ?? exec?.tool?.name ?? "";
-  const args = exec?.arguments ?? {};
-  const hit = isForegroundShell(exec?._tool || tn, args);
+  const tn = exec.name ?? exec.tool?.name ?? exec._tool;
+  const args = exec.arguments;
+  const hit = isForegroundShell(exec._tool, args);
   if (!hit) return null;
-  const rawCmd = exec?._normalized ? exec._cmd : cmdText(args);
+  const rawCmd = exec._cmd;
   const d = decideForegroundCommand(rawCmd);
   if (d.ok) {
-    logPass(tn, args);
+    logLine("ALLOW", tn, rawCmd, "ok");
     return null;
   }
-  logBlock(tn, args, d.why);
+  logLine("BLOCK", tn, rawCmd, d.why);
   return {
     source: "foreground",
     detail: "BLOCK " + tn + " " + JSON.stringify(args).slice(0, 200) + " why=" + d.why,

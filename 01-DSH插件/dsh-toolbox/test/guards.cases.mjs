@@ -31,8 +31,9 @@ function expect(label, got, want) {
   else console.log('PASS ' + label);
 }
 
-const cmd = (s) => ({ name: 'pwsh', arguments: { command: s } });
-const code = (s) => ({ name: 'run_code', arguments: { code: s } });
+const nx = normalizeExec;
+const cmd = (s) => nx({ name: 'pwsh', arguments: { command: s } });
+const code = (s) => nx({ name: 'run_code', arguments: { code: s } });
 
 // 不可逆
 expect('IRR DELETE FROM', irr.decide(cmd('sqlite3 a.db "DELETE FROM sessions"')), true);
@@ -47,7 +48,7 @@ expect('IRR 普通删目录放行', irr.decide(cmd('rm -rf build')), false);
 expect('IRR 显式放行', irr.decide(cmd('DELETE FROM t -- IRREVERSIBLE_OK=清测试库')), false);
 
 // 重复(2026-12-01 Gemini 4 Neon: 阈值调整为5)
-const call = { name: 'dsh_find', arguments: { query: 'x', path: 'E:/Dev', max: 20 } };
+const call = nx({ name: 'dsh_find', arguments: { query: 'x', path: 'E:/Dev', max: 20 } });
 rep.reset();
 expect('REP 第1次放行', rep.decide(call), false);
 expect('REP 第2次放行', rep.decide(call), false);
@@ -56,10 +57,10 @@ expect('REP 第4次放行', rep.decide(call), false);
 expect('REP 第5次拦', rep.decide(call), true);
 rep.reset();
 rep.decide(call);
-rep.decide({ name: 'read', arguments: { file_path: 'a' } });
+rep.decide(nx({ name: 'read', arguments: { file_path: 'a' } }));
 expect('REP 中间插别的调用则不计', rep.decide(call), false);
 rep.reset();
-const maid = { name: 'maid_ask', arguments: { text: 'ping' } };
+const maid = nx({ name: 'maid_ask', arguments: { text: 'ping' } });
 rep.decide(maid); rep.decide(maid); rep.decide(maid); rep.decide(maid);
 expect('REP maid_ask豁免', rep.decide(maid), false);
 
@@ -68,8 +69,8 @@ expect('BLK 睡110秒拦', blk.decide(cmd('sleep 110')), true);
 expect('BLK setTimeout200秒拦', blk.decide(code('await new Promise(r=>setTimeout(r,200000))')), true);
 expect('BLK setInterval5分钟拦', blk.decide(code('setInterval(()=>{},300000)')), true);
 expect('BLK 睡29秒放行', blk.decide(cmd('sleep 29')), false);
-expect('BLK 800毫秒放行', blk.decide({ name: 'pwsh', arguments: { command: 'Start-Sleep -Milliseconds 800' } }), false);
-expect('BLK 90000毫秒拦', blk.decide({ name: 'pwsh', arguments: { command: 'Start-Sleep -Milliseconds 90000' } }), true);
+expect('BLK 800毫秒放行', blk.decide(cmd('Start-Sleep -Milliseconds 800')), false);
+expect('BLK 90000毫秒拦', blk.decide(cmd('Start-Sleep -Milliseconds 90000')), true);
 expect('BLK setTimeout5秒放行', blk.decide(code('setTimeout(r,5000)')), false);
 expect('BLK 块注释里的样例放行', blk.decide(code('/* await new Promise(r=>setTimeout(r,999999)) */ console.log(1)')), false);
 expect('BLK commit文案含sleep 60放行', blk.decide(cmd('git commit -m "fix sleep 60"')), false);
@@ -88,9 +89,9 @@ expect('BLK sleep 60拦', blk.decide(cmd('sleep 60')), true);
 expect('BLK 注释BLOCKING_OK=1不绕过', blk.decide(cmd('# BLOCKING_OK=1\nsleep 120')), true);
 
 // 等待闸去重后仅专注wait_agent与阻塞job_output,不再重复判shell命令
-expect('WAG wait_agent拦', wag.check({ name: 'wait_agent', arguments: {} }), true);
-expect('WAG 阻塞job_output拦', wag.check({ name: 'job_output', arguments: { job_id: 'j1', wait: true } }), true);
-expect('WAG 立即返回job_output放行', wag.check({ name: 'job_output', arguments: { job_id: 'j1', wait: false } }), false);
+expect('WAG wait_agent拦', wag.check(nx({ name: 'wait_agent', arguments: {} })), true);
+expect('WAG 阻塞job_output拦', wag.check(nx({ name: 'job_output', arguments: { job_id: 'j1', wait: true } })), true);
+expect('WAG 立即返回job_output放行', wag.check(nx({ name: 'job_output', arguments: { job_id: 'j1', wait: false } })), false);
 expect('WAG 不再重复拦shell sleep', wag.check(cmd('sleep 120')), false);
 
 // 仓库守卫(保留6条危险git与禁删.git,兼容git.exe与Windows路径尾反斜杠)
@@ -108,7 +109,7 @@ expect('RG checkout .拦', rg.check(cmd('git checkout .')), true);
 expect('RG rd /q /s .git拦', rg.check(cmd('rd /q /s .git')), true);
 expect('RG Remove-Item .git -Recurse拦', rg.check(cmd('Remove-Item .git -Recurse')), true);
 expect('RG ri -r -fo .git拦', rg.check(cmd('ri -r -fo .git')), true);
-expect('RG ops_remove .git拦', rg.check({ name: 'ops_remove', arguments: { path: '/repo/.git' } }), true);
+expect('RG ops_remove .git拦', rg.check(nx({ name: 'ops_remove', arguments: { path: '/repo/.git' } })), true);
 expect('RG 普通commit无需判据放行', rg.check(cmd('git commit -m "fix bug"')), false);
 
 // 删除闸(引号尾反斜杠/cmd开关/-Path:前缀/命令位防误杀)
@@ -153,9 +154,9 @@ expect('FG npx vite dev拦', fg.decideForegroundCommand('npx vite dev --port 517
 expect('FG pnpm exec vite preview拦', fg.decideForegroundCommand('pnpm exec vite preview').ok, false);
 
 // 搜索闸白名单化(覆盖SEARCH_PROGRAMS全部注册项)
-expect('SG ops_glob拦', sg.decide({ name: 'ops_glob', arguments: { pattern: '*.js' } }), true);
-expect('SG ops_grep拦', sg.decide({ name: 'ops_grep', arguments: { pattern: 'foo' } }), true);
-expect('SG dsh_find放行', sg.decide({ name: 'dsh_find', arguments: { query: 'foo' } }), false);
+expect('SG ops_glob拦', sg.decide(nx({ name: 'ops_glob', arguments: { pattern: '*.js' } })), true);
+expect('SG ops_grep拦', sg.decide(nx({ name: 'ops_grep', arguments: { pattern: 'foo' } })), true);
+expect('SG dsh_find放行', sg.decide(nx({ name: 'dsh_find', arguments: { query: 'foo' } })), false);
 expect('SG 单文件grep也拦', sg.decide(cmd('grep -c foo lib/a.js')), true);
 expect('SG egrep与fgrep拦', sg.decide(cmd('egrep foo a.txt')) && sg.decide(cmd('fgrep foo a.txt')), true);
 expect('SG ag与ack拦', sg.decide(cmd('ag foo .')) && sg.decide(cmd('ack foo .')), true);
@@ -244,9 +245,9 @@ const norm = normalizeExec({ tool: { name: 'dsh/ops_bash' }, arguments: { comman
 expect('IDX normalizeExec归一化工具名与命令', norm._tool === 'ops_bash' && norm._cmd === 'node -v', true);
 
 // 搜索闸4层防绕过与误杀消除(2026-12-03 Gemini 4 Neon)
-expect('SG ops_bash内Python os.walk拦', sg.decide({ name: 'ops_bash', arguments: { command: 'python -c "import os; list(os.walk(\".\"))"' } }), true);
-expect('SG ops_bash内Python Path.rglob拦', sg.decide({ name: 'ops_bash', arguments: { command: 'python3 -c "from pathlib import Path; list(Path().rglob(\"*.js\"))"' } }), true);
-expect('SG ops_bash内Python glob拦', sg.decide({ name: 'ops_bash', arguments: { command: 'python -c "import glob; print(glob.glob(\"*.py\"))"' } }), true);
+expect('SG ops_bash内Python os.walk拦', sg.decide(nx({ name: 'ops_bash', arguments: { command: 'python -c "import os; list(os.walk(\".\"))"' } })), true);
+expect('SG ops_bash内Python Path.rglob拦', sg.decide(nx({ name: 'ops_bash', arguments: { command: 'python3 -c "from pathlib import Path; list(Path().rglob(\"*.js\"))"' } })), true);
+expect('SG ops_bash内Python glob拦', sg.decide(nx({ name: 'ops_bash', arguments: { command: 'python -c "import glob; print(glob.glob(\"*.py\"))"' } })), true);
 expect('SG cmd for /r拦', sg.decide(cmd('for /r %i in (*.js) do @echo %i')), true);
 expect('SG forfiles拦', sg.decide(cmd('forfiles /s /m *.js')), true);
 expect('SG PowerShell IO.Directory EnumerateFiles拦', sg.decide(cmd('[IO.Directory]::EnumerateFiles(".", "*.js")')), true);
@@ -273,57 +274,57 @@ try {
 
 // 重复闸B轨:跨模型轮次碎步压缩与空轮询硬闸
 rep.reset('tb_find');
-expect('REP-B dsh_find第1次放行', rep.decide({ name: 'dsh_find', _sessionId: 'tb_find', _turnId: 't1', arguments: { path: 'E:/Dev', query: 'alpha' } }), false);
-const findWarn = rep.decide({ name: 'dsh_find', _sessionId: 'tb_find', _turnId: 't2', arguments: { path: 'E:/Dev', query: 'beta' } });
+expect('REP-B dsh_find第1次放行', rep.decide(nx({ name: 'dsh_find', _sessionId: 'tb_find', _turnId: 't1', arguments: { path: 'E:/Dev', query: 'alpha' } })), false);
+const findWarn = rep.decide(nx({ name: 'dsh_find', _sessionId: 'tb_find', _turnId: 't2', arguments: { path: 'E:/Dev', query: 'beta' } }));
 expect('REP-B dsh_find第2次换词降级warn', findWarn?.action === 'warn' && findWarn?.suggestion === 'query: "alpha|beta"', true);
 expect('REP-B dsh_find第2次warn提示含合并示例', String(findWarn?.message || '').includes('query: "alpha|beta"'), true);
 // 2026-12-08(Gemini 4 Neon): Track B 非 shell 碎步(find-fragment/read-narrow/edit-fragment)降级为 warn
-const findHit = rep.decide({ name: 'dsh_find', _sessionId: 'tb_find', _turnId: 't3', arguments: { path: 'E:/Dev', query: 'gamma' } });
+const findHit = rep.decide(nx({ name: 'dsh_find', _sessionId: 'tb_find', _turnId: 't3', arguments: { path: 'E:/Dev', query: 'gamma' } }));
 expect('REP-B dsh_find第3次换词降级warn并拼|合并', findHit?.action === 'warn' && findHit?.suggestion === 'query: "alpha|beta|gamma"', true);
-expect('REP-B dsh_find按建议用|合并查询放行', rep.decide({ name: 'dsh_find', _sessionId: 'tb_find', _turnId: 't4', arguments: { path: 'E:/Dev', query: 'alpha|beta|gamma' } }), false);
+expect('REP-B dsh_find按建议用|合并查询放行', rep.decide(nx({ name: 'dsh_find', _sessionId: 'tb_find', _turnId: 't4', arguments: { path: 'E:/Dev', query: 'alpha|beta|gamma' } })), false);
 rep.reset('tb_find_same');
-expect('REP-B dsh_find同轮第1次放行', rep.decide({ name: 'dsh_find', _sessionId: 'tb_find_same', _turnId: 't1', arguments: { path: 'E:/Dev', query: 'w1' } }), false);
-expect('REP-B dsh_find同轮换词第2次warn', rep.decide({ name: 'dsh_find', _sessionId: 'tb_find_same', _turnId: 't1', arguments: { path: 'E:/Dev', query: 'w2' } })?.action === 'warn', true);
-expect('REP-B dsh_find同轮换词第3次仍warn', rep.decide({ name: 'dsh_find', _sessionId: 'tb_find_same', _turnId: 't1', arguments: { path: 'E:/Dev', query: 'w3' } })?.action === 'warn', true);
+expect('REP-B dsh_find同轮第1次放行', rep.decide(nx({ name: 'dsh_find', _sessionId: 'tb_find_same', _turnId: 't1', arguments: { path: 'E:/Dev', query: 'w1' } })), false);
+expect('REP-B dsh_find同轮换词第2次warn', rep.decide(nx({ name: 'dsh_find', _sessionId: 'tb_find_same', _turnId: 't1', arguments: { path: 'E:/Dev', query: 'w2' } }))?.action === 'warn', true);
+expect('REP-B dsh_find同轮换词第3次仍warn', rep.decide(nx({ name: 'dsh_find', _sessionId: 'tb_find_same', _turnId: 't1', arguments: { path: 'E:/Dev', query: 'w3' } }))?.action === 'warn', true);
 
 rep.reset('tb_find_c');
-rep.decide({ name: 'dsh_find', _sessionId: 'tb_find_c', _turnId: 't1', arguments: { path: 'E:/Dev', content: 'foo' } });
-expect('REP-B dsh_find内容模式第2次warn', rep.decide({ name: 'dsh_find', _sessionId: 'tb_find_c', _turnId: 't2', arguments: { path: 'E:/Dev', content: 'bar' } })?.action === 'warn', true);
-const findCHit = rep.decide({ name: 'dsh_find', _sessionId: 'tb_find_c', _turnId: 't3', arguments: { path: 'E:/Dev', content: 'baz' } });
+rep.decide(nx({ name: 'dsh_find', _sessionId: 'tb_find_c', _turnId: 't1', arguments: { path: 'E:/Dev', content: 'foo' } }));
+expect('REP-B dsh_find内容模式第2次warn', rep.decide(nx({ name: 'dsh_find', _sessionId: 'tb_find_c', _turnId: 't2', arguments: { path: 'E:/Dev', content: 'bar' } }))?.action === 'warn', true);
+const findCHit = rep.decide(nx({ name: 'dsh_find', _sessionId: 'tb_find_c', _turnId: 't3', arguments: { path: 'E:/Dev', content: 'baz' } }));
 expect('REP-B dsh_find内容模式第3次降级warn并拼literal:false', findCHit?.action === 'warn' && findCHit?.suggestion === 'content: "foo|bar|baz", literal: false', true);
-expect('REP-B dsh_find内容模式|合并查询放行', rep.decide({ name: 'dsh_find', _sessionId: 'tb_find_c', _turnId: 't4', arguments: { path: 'E:/Dev', content: 'foo|bar|baz', literal: false } }), false);
+expect('REP-B dsh_find内容模式|合并查询放行', rep.decide(nx({ name: 'dsh_find', _sessionId: 'tb_find_c', _turnId: 't4', arguments: { path: 'E:/Dev', content: 'foo|bar|baz', literal: false } })), false);
 expect('RG 裸引号git.exe force push拦', Boolean(rg.classifyShell('"git.exe" push --force')), true);
 
 rep.reset('tb_find_page');
-rep.decide({ name: 'dsh_find', _sessionId: 'tb_find_page', _turnId: 't1', arguments: { path: 'E:/Dev', query: 'foo', offset: 0 } });
-rep.decide({ name: 'dsh_find', _sessionId: 'tb_find_page', _turnId: 't2', arguments: { path: 'E:/Dev', query: 'foo', offset: 20 } });
-expect('REP-B dsh_find翻页不拦', rep.decide({ name: 'dsh_find', _sessionId: 'tb_find_page', _turnId: 't3', arguments: { path: 'E:/Dev', query: 'foo', offset: 40 } }), false);
+rep.decide(nx({ name: 'dsh_find', _sessionId: 'tb_find_page', _turnId: 't1', arguments: { path: 'E:/Dev', query: 'foo', offset: 0 } }));
+rep.decide(nx({ name: 'dsh_find', _sessionId: 'tb_find_page', _turnId: 't2', arguments: { path: 'E:/Dev', query: 'foo', offset: 20 } }));
+expect('REP-B dsh_find翻页不拦', rep.decide(nx({ name: 'dsh_find', _sessionId: 'tb_find_page', _turnId: 't3', arguments: { path: 'E:/Dev', query: 'foo', offset: 40 } })), false);
 
 rep.reset('tb_cmd');
-rep.decide({ name: 'bash', _sessionId: 'tb_cmd', _turnId: 't1', arguments: { command: 'git status' } });
-rep.decide({ name: 'bash', _sessionId: 'tb_cmd', _turnId: 't2', arguments: { command: 'git branch' } });
-const cmdHit = rep.decide({ name: 'bash', _sessionId: 'tb_cmd', _turnId: 't3', arguments: { command: 'pwd' } });
+rep.decide(nx({ name: 'bash', _sessionId: 'tb_cmd', _turnId: 't1', arguments: { command: 'git status' } }));
+rep.decide(nx({ name: 'bash', _sessionId: 'tb_cmd', _turnId: 't2', arguments: { command: 'git branch' } }));
+const cmdHit = rep.decide(nx({ name: 'bash', _sessionId: 'tb_cmd', _turnId: 't3', arguments: { command: 'pwd' } }));
 expect('REP-B 短只读命令第3轮block并拼&&', cmdHit?.action === 'block' && cmdHit?.suggestion === 'git status && git branch && pwd', true);
 
 rep.reset('tb_read');
-rep.decide({ name: 'read', _sessionId: 'tb_read', _turnId: 't1', arguments: { file_path: 'a.js', limit: 10 } });
-rep.decide({ name: 'read', _sessionId: 'tb_read', _turnId: 't2', arguments: { file_path: 'a.js', limit: 15 } });
-const readWarn = rep.decide({ name: 'read', _sessionId: 'tb_read', _turnId: 't3', arguments: { file_path: 'a.js', limit: 20 } });
-const readNarrow = rep.decide({ name: 'read', _sessionId: 'tb_read', _turnId: 't4', arguments: { file_path: 'a.js', limit: 10 } });
+rep.decide(nx({ name: 'read', _sessionId: 'tb_read', _turnId: 't1', arguments: { file_path: 'a.js', limit: 10 } }));
+rep.decide(nx({ name: 'read', _sessionId: 'tb_read', _turnId: 't2', arguments: { file_path: 'a.js', limit: 15 } }));
+const readWarn = rep.decide(nx({ name: 'read', _sessionId: 'tb_read', _turnId: 't3', arguments: { file_path: 'a.js', limit: 20 } }));
+const readNarrow = rep.decide(nx({ name: 'read', _sessionId: 'tb_read', _turnId: 't4', arguments: { file_path: 'a.js', limit: 10 } }));
 expect('REP-B read窄切片第3轮warn第4轮仍warn', readWarn?.action === 'warn' && readNarrow?.action === 'warn', true);
 
 rep.reset('tb_edit');
-rep.decide({ name: 'edit', _sessionId: 'tb_edit', _turnId: 't1', arguments: { file_path: 'a.js', old: '1' } });
-rep.decide({ name: 'edit', _sessionId: 'tb_edit', _turnId: 't2', arguments: { file_path: 'a.js', old: '2' } });
-const editWarn = rep.decide({ name: 'edit', _sessionId: 'tb_edit', _turnId: 't3', arguments: { file_path: 'a.js', old: '3' } });
-rep.decide({ name: 'edit', _sessionId: 'tb_edit', _turnId: 't4', arguments: { file_path: 'a.js', old: '4' } });
-const editWarn5 = rep.decide({ name: 'edit', _sessionId: 'tb_edit', _turnId: 't5', arguments: { file_path: 'a.js', old: '5' } });
+rep.decide(nx({ name: 'edit', _sessionId: 'tb_edit', _turnId: 't1', arguments: { file_path: 'a.js', old: '1' } }));
+rep.decide(nx({ name: 'edit', _sessionId: 'tb_edit', _turnId: 't2', arguments: { file_path: 'a.js', old: '2' } }));
+const editWarn = rep.decide(nx({ name: 'edit', _sessionId: 'tb_edit', _turnId: 't3', arguments: { file_path: 'a.js', old: '3' } }));
+rep.decide(nx({ name: 'edit', _sessionId: 'tb_edit', _turnId: 't4', arguments: { file_path: 'a.js', old: '4' } }));
+const editWarn5 = rep.decide(nx({ name: 'edit', _sessionId: 'tb_edit', _turnId: 't5', arguments: { file_path: 'a.js', old: '5' } }));
 expect('REP-B edit多步改同文件第3轮与第5轮均warn且不提ops_batch/apply_patch',
   editWarn?.action === 'warn' && editWarn5?.action === 'warn' && !/ops_batch|apply_patch/.test(editWarn5.message), true);
 
 rep.reset('tb_fail');
-const f1 = { name: 'dsh_find', _sessionId: 'tb_fail', _turnId: 't1', arguments: { path: 'E:/Dev', query: 'a' } };
-const f2 = { name: 'dsh_find', _sessionId: 'tb_fail', _turnId: 't2', arguments: { path: 'E:/Dev', query: 'b' } };
+const f1 = nx({ name: 'dsh_find', _sessionId: 'tb_fail', _turnId: 't1', arguments: { path: 'E:/Dev', query: 'a' } });
+const f2 = nx({ name: 'dsh_find', _sessionId: 'tb_fail', _turnId: 't2', arguments: { path: 'E:/Dev', query: 'b' } });
 rep.decide(f1);
 rep.noteOutcome(f1, { ok: false, note: 'err' });
 expect('REP-B 失败重试回滚不计碎步', rep.decide(f2), false);
@@ -352,9 +353,9 @@ globalThis.__guardCasesSource = (await import('node:fs')).readFileSync(new URL(i
 const SRC = String(globalThis.__guardCasesSource || '').toLowerCase();
 for (const name of SEARCH_PROGRAMS.keys()) expect('COV ' + name, SRC.includes(name), true);
 
-expect('SG 管道尾纯过滤7z|grep放行', Boolean(sg.check({ name: 'ops_bash', arguments: { command: '7z l a.zip | grep foo' } })), false);
-expect('SG 管道cat|grep内容检索后门仍拦', Boolean(sg.check({ name: 'ops_bash', arguments: { command: 'cat a.txt | grep foo' } })), true);
-expect('SG 管道尾带-r递归仍拦', Boolean(sg.check({ name: 'ops_bash', arguments: { command: '7z l a.zip | grep -r foo' } })), true);
+expect('SG 管道尾纯过滤7z|grep放行', Boolean(sg.check(nx({ name: 'ops_bash', arguments: { command: '7z l a.zip | grep foo' } }))), false);
+expect('SG 管道cat|grep内容检索后门仍拦', Boolean(sg.check(nx({ name: 'ops_bash', arguments: { command: 'cat a.txt | grep foo' } }))), true);
+expect('SG 管道尾带-r递归仍拦', Boolean(sg.check(nx({ name: 'ops_bash', arguments: { command: '7z l a.zip | grep -r foo' } }))), true);
 // 2026-12-08(Gemini 4 Neon): 回归测试——team-gate(confirm=true/standby)、ask_user_question签发gate票、read-truncated温和文案、standby只读锁
 {
   let teamNoConfirmBlocked = false;
@@ -444,11 +445,11 @@ expect('SG 管道尾带-r递归仍拦', Boolean(sg.check({ name: 'ops_bash', arg
 
 // 2026-12-09(Gemini 4 Neon): P1 新增 ops_load_sdk 加载 glob/grep 拦截测试
 {
-  const h1 = sg.check({ name: 'ops_load_sdk', arguments: { tools: ['read_files', 'glob'] } });
+  const h1 = sg.check(nx({ name: 'ops_load_sdk', arguments: { tools: ['read_files', 'glob'] } }));
   expect('SG ops_load_sdk加载glob拦', Boolean(h1 && h1.source === 'search-guard'), true);
-  const h2 = sg.check({ name: 'ops_load_sdk', arguments: { name: 'grep' } });
+  const h2 = sg.check(nx({ name: 'ops_load_sdk', arguments: { name: 'grep' } }));
   expect('SG ops_load_sdk加载grep拦', Boolean(h2 && h2.source === 'search-guard'), true);
-  const h3 = sg.check({ name: 'ops_load_sdk', arguments: { tools: ['read_files', 'edit_file'] } });
+  const h3 = sg.check(nx({ name: 'ops_load_sdk', arguments: { tools: ['read_files', 'edit_file'] } }));
   expect('SG ops_load_sdk加载非搜索工具放行', Boolean(h3), false);
 }
 

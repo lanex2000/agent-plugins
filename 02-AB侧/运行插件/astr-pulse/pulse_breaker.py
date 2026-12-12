@@ -1,18 +1,22 @@
 # pulse_breaker.py —— 传送门熔断与探活:NapCat 不可达时别再决策、别再调模型
-# 做什么:一次只读登录探活、连续失败熔断、拍首闸(gate)、开机通知的一次性额度
-# 入口:FAIL_LIMIT/PAUSE_HOURS/BOOT_MAX_ATTEMPTS/probe_transport/breaker_active/note_fail/note_ok/
+# 做什么:一次只读登录探活(napcat_login_ok)、连续失败熔断、拍首闸(gate)、开机通知的一次性额度
+# 入口:FAIL_LIMIT/PAUSE_HOURS/BOOT_MAX_ATTEMPTS/napcat_login_ok/probe_transport/breaker_active/note_fail/note_ok/
 #   beat_gate/boot_should_send/boot_note_attempt
 # 判据:连续 note_fail 三次后 beat_gate 返回 skip；probe 传 False 且 context 不可用时 beat_gate 也返回 skip
 # 变更:2026-11-22 建(空转诊断 §四:熔断＋探活＋开机通知去重)
 # 变更:2026-12-02(Gemini 4 Neon): breaker_active 对 naive 时间补 now.tzinfo 并捕获 (ValueError, TypeError)
+# 变更:2026-12-12[Neon小姐]: 承接 abshared.napcat_login_ok 下沉实现，仅依赖 abshared._napcat_post
 # 踩过:原来用 TCP 连端口——端口开着不代表登录有效；现在只读 get_login_info，要求 status/retcode/user_id
-# 依赖:abshared.napcat_login_ok；标准库 time/datetime
-# 被谁用:pulse_beat(拍首闸)、pulse_compose(发送成败记数)、pulse_engine(开机通知)
+# 依赖:abshared._napcat_post；标准库 logging/time/datetime
+# 被谁用:pulse_beat(拍首闸)、pulse_send(发送成败记数)、pulse_engine(开机通知)
 # 不许做:不发消息、不写库、不碰文案与配额；状态一律由调用方存进 st
+import logging
 import time
 from datetime import datetime, timedelta
 
-from .abshared import napcat_login_ok
+from .abshared import _napcat_post
+
+_log = logging.getLogger(__name__)
 
 FAIL_LIMIT = 3          # 连续失败三次就熔断(空转诊断 §四-1)
 PAUSE_HOURS = 6         # 熔断六小时
@@ -27,20 +31,45 @@ PROBE_CACHE_S = 30.0    # 2026-11-24:拍长 5 秒，探活结果缓存 30 秒，
 _probe_cache = {"at": None, "ok": False}
 
 
-def probe_transport(host=None, port=None, timeout=PROBE_TIMEOUT_S):
-    """只读探活 NapCat：`get_login_info` 有效才 True。host/port 仅为兼容旧签名，不再使用。
+def napcat_login_ok(timeout=2) -> bool:
+    """只读探活：调 get_login_info，status=ok 且 retcode=0 且 data.user_id>0 才 True。"""
+    try:
+        payload = _napcat_post("/get_login_info", None, timeout=timeout)
+    except Exception as e:  # noqa: BLE001
+        _log.warning("napcat_login_ok 请求失败 %s", type(e).__name__)
+        return False
+    if not isinstance(payload, dict):
+        _log.warning("napcat_login_ok 响应不是对象")
+        return False
+    try:
+        retcode = int(payload.get("retcode"))
+    except (TypeError, ValueError):
+        retcode = -1
+    if str(payload.get("status") or "").lower() != "ok" or retcode != 0:
+        _log.warning("napcat_login_ok 状态失败 status=%s retcode=%s",
+                     payload.get("status"), retcode)
+        return False
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        _log.warning("napcat_login_ok 响应缺 data")
+        return False
+    try:
+        ok = int(data.get("user_id")) > 0
+    except (TypeError, ValueError):
+        ok = False
+    if not ok:
+        _log.warning("napcat_login_ok data.user_id 无效")
+    return bool(ok)
 
-    2026-11-27(E组):TCP 能连不等于登录有效；改用 A 交付的 napcat_login_ok。
-    """
-    use_cache = host is None and port is None
-    if use_cache:
-        _now = time.monotonic()
-        if _probe_cache["at"] is not None and _now - _probe_cache["at"] < PROBE_CACHE_S:
-            return _probe_cache["ok"]
-    ok = bool(napcat_login_ok(timeout=float(timeout)))
-    if use_cache:
-        _probe_cache["ok"] = ok
-        _probe_cache["at"] = time.monotonic()
+
+def probe_transport(timeout=PROBE_TIMEOUT_S):
+    """只读探活 NapCat：`get_login_info` 有效才 True（带 30 秒缓存）。"""
+    _now = time.monotonic()
+    if _probe_cache["at"] is not None and _now - _probe_cache["at"] < PROBE_CACHE_S:
+        return _probe_cache["ok"]
+    ok = napcat_login_ok(timeout=float(timeout))
+    _probe_cache["ok"] = ok
+    _probe_cache["at"] = time.monotonic()
     return ok
 
 
@@ -92,7 +121,7 @@ def beat_gate(st, now, probe, context_ok=False):
         return "skip", "transport_down"
     if not probe and context_ok:
         return "go", "context_only"
-    if str(st.get("send_pause_until") or ""):
+    if st.get("send_pause_until"):
         note_ok(st)
         return "go", "breaker_recovered"
     return "go", ""

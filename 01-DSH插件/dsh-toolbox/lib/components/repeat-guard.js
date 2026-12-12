@@ -9,10 +9,20 @@
  * 2026-12-03(Gemini 4 Neon): 新增B轨跨模型轮次碎步压缩(dsh_find合并|/短只读命令合并&&/read窄切片/edit连改)与job_output空轮询硬闸,并增noteOutcome回传结果
  * 2026-12-07(Gemini 4 Neon): analyzeJobOutcome先解包宿主信封res.value;decide防Track B warn吞Track A block;READ_TOOLS/EDIT_TOOLS补齐ops族
  * 2026-12-08(Gemini 4 Neon): Track B 的 find-fragment/read-narrow/edit-fragment 改为 warn 不再硬拦多步重构;hasRepeatOk 兼容 args.REPEAT_OK/repeat_ok
+ * 2026-12-12(Gemini 4 Neon): 复用shared.js的READ_TOOLS/WRITE_INVALIDATE_TOOLS/hasOkFlag并合并重复warn分支
  * ⚠ 踩过:计累计会把正常反复读文件误伤,故A轨只计连续同参,B轨严格区分模型轮次与阶段穿插重置
  */
 import { createHash } from 'node:crypto';
-import { COMMAND_TOOLS, JOB_TOOLS, cmdText, commandSegments, toolName, trimMap } from './shared.js';
+import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
+import {
+  COMMAND_TOOLS,
+  JOB_TOOLS,
+  READ_TOOLS,
+  WRITE_INVALIDATE_TOOLS,
+  commandSegments,
+  hasOkFlag,
+  trimMap,
+} from './shared.js';
 
 export const NAME = 'repeat-guard';
 // 2026-12-01(Gemini 4 Neon): A轨阈值5,正常调试连跑3-4次不打扰,第5次刹住真死循环
@@ -23,9 +33,6 @@ const SHORT_CMD_MAX = 120;
 // 2026-12-03(Gemini 4 Neon): job_output/ops_job_output移出永久EXEMPT,交由B轨空轮询硬闸治理
 const EXEMPT = new Set(['maid_ask', 'inbox_read']);
 const CMD_SET = new Set(COMMAND_TOOLS);
-// 2026-12-07(Gemini 4 Neon): READ_TOOLS补入ops_read_files/ops_inspect_local_file;EDIT_TOOLS补入ops_replace/ops_batch/apply_patch
-const READ_TOOLS = new Set(['read', 'read_file', 'ops_read_file', 'ops_read_files', 'ops_inspect_local_file', 'view_file']);
-const EDIT_TOOLS = new Set(['edit', 'edit_file', 'ops_edit_file', 'ops_replace', 'ops_batch', 'apply_patch', 'write', 'write_file', 'ops_write_file']);
 const READONLY_BIN = new Set([
   'cat', 'head', 'tail', 'wc', 'stat', 'file', 'pwd', 'which', 'type',
   'echo', 'env', 'printenv', 'ps', 'df', 'free', 'uname', 'whoami', 'id', 'hostname', 'date', 'test', '[',
@@ -34,7 +41,7 @@ const GIT_READONLY_SUB = new Set(['status', 'diff', 'log', 'show', 'branch', 're
 const STATES = new Map();
 
 function sessionOf(exec) {
-  return String(exec?._sessionId || exec?.agent?.session?.id || exec?.sessionId || 'global');
+  return resolveSessionId(exec);
 }
 
 function turnOf(exec) {
@@ -44,18 +51,6 @@ function turnOf(exec) {
 
 function tsOf(exec) {
   return typeof exec?._ts === 'number' && Number.isFinite(exec._ts) ? exec._ts : Date.now();
-}
-
-function hasRepeatOk(exec) {
-  if (process.env.REPEAT_OK === '1') return true;
-  // 2026-12-08(Gemini 4 Neon): 兼容非 shell 工具通过 args.REPEAT_OK / args.repeat_ok 显式放行
-  const args = exec?.arguments;
-  if (args && typeof args === 'object') {
-    const flag = args.REPEAT_OK ?? args.repeat_ok;
-    if (flag === true || flag === 1 || String(flag || '').trim() === '1') return true;
-  }
-  const _cmd = exec?._normalized ? exec._cmd : cmdText(args);
-  return /REPEAT_OK\s*=\s*1/.test(_cmd);
 }
 
 /** 键序归一的JSON:同一份参数换个键序不该算不同,循环引用直接抛给调用方兜底 */
@@ -133,10 +128,7 @@ function isShortReadOnlyCmd(rawCmd) {
   if (!toks.length) return false;
   const bin = toks[0].replace(/^["']|["']$/g, '').split(/[\\/]/).pop().replace(/\.exe$/i, '').toLowerCase();
   if (READONLY_BIN.has(bin)) return true;
-  if (bin === 'git') {
-    const sub = (toks[1] || '').toLowerCase();
-    return GIT_READONLY_SUB.has(sub);
-  }
+  if (bin === 'git') return GIT_READONLY_SUB.has((toks[1] || '').toLowerCase());
   if (bin === 'node' && toks.some((t) => t === '-v' || t === '--version' || t === '--check')) return true;
   if ((bin === 'python' || bin === 'python3' || bin === 'npm') && toks.some((t) => t === '-v' || t === '-V' || t === '--version')) return true;
   return false;
@@ -182,6 +174,10 @@ function resetNonJobBuckets(st, keep) {
   if (keep !== 'edit') st.edit = null;
 }
 
+function trackBHit(action, kind, name, count, detail, message, extra = null) {
+  return { track: 'B', action, kind, name, count, ...(extra || {}), detail, message };
+}
+
 function checkTrackB(st, exec, name, turnId, now) {
   const args = exec?.arguments ?? {};
   st.lastUndo = null;
@@ -191,101 +187,63 @@ function checkTrackB(st, exec, name, turnId, now) {
     const jid = jobIdOf(args);
     if (!jid) return null;
     const rec = st.jobs.get(jid);
-    if (!rec || (now - rec.lastTs) > DECAY_MS) return null;
+    if (!rec || (now - rec.lastTs) > DECAY_MS || rec.emptyPolls < 1) return null;
     const attempt = rec.emptyPolls + 1;
-    if (rec.emptyPolls >= 2) {
-      return {
-        track: 'B',
-        action: 'block',
-        kind: 'job-empty-poll',
-        name,
-        count: attempt,
-        detail: 'BLOCK job-empty-poll ' + jid + ' x' + attempt,
-        message: '[重复闸]作业' + jid + '已达第' + attempt + '次空轮询且仍在运行;请停止轮询,改为等待执行结束后回报结果;确需强查请加REPEAT_OK=1',
-      };
-    }
-    if (rec.emptyPolls >= 1) {
-      return {
-        track: 'B',
-        action: 'warn',
-        kind: 'job-empty-poll',
-        name,
-        count: attempt,
-        detail: 'WARN job-empty-poll ' + jid + ' x' + attempt,
-        message: '[重复闸]作业' + jid + '第' + attempt + '次空轮询(无新增输出且仍在运行);建议先等执行结束后再回报结果,第3次将拦截',
-      };
-    }
-    return null;
+    const isBlock = rec.emptyPolls >= 2;
+    return trackBHit(
+      isBlock ? 'block' : 'warn',
+      'job-empty-poll',
+      name,
+      attempt,
+      (isBlock ? 'BLOCK' : 'WARN') + ' job-empty-poll ' + jid + ' x' + attempt,
+      isBlock
+        ? '[重复闸]作业' + jid + '已达第' + attempt + '次空轮询且仍在运行;请停止轮询,改为等待执行结束后回报结果;确需强查请加REPEAT_OK=1'
+        : '[重复闸]作业' + jid + '第' + attempt + '次空轮询(无新增输出且仍在运行);建议先等执行结束后再回报结果,第3次将拦截',
+    );
   }
 
-  // 2. dsh_find:同path同模式非翻页,非单词分别单独查询第2次直接block(不分同轮/跨轮);含|的合并查询立即放行并重置
+  // 2. dsh_find:同path同模式非翻页,连续换词第2次起warn;含|的合并查询立即放行并重置
   if (name === 'dsh_find') {
     resetNonJobBuckets(st, 'find');
     st.phase = 'find';
     const { pathKey, mode, hasContent } = findScopeKey(args);
-    // 2026-12-06: 未传 path/paths 的全局检索不参与碎步判定——否则不同目录会挤进同一个空桶,
-    // 被误判成「同目录拆碎查」;这类查询交给 A 轨(同参连发第 5 次)兜底
     if (!pathKey) return null;
     const term = findTermOf(args, hasContent);
     const offset = Number(args.offset || 0);
     const scope = pathKey + '|' + mode;
     const prev = st.find;
-    // 翻页(同一检索词且offset>0)不计入碎步
     if (prev && prev.scope === scope && offset > 0 && term && prev.lastTerm === term) {
       prev.lastTs = now;
       prev.lastTurnId = turnId;
       return null;
     }
-    // 已按建议用|合并多词查询时直接放行并重置计数,避免死循环误拦(Gemini 4 Neon)
+    const prevSnap = prev ? { ...prev, terms: prev.terms.slice() } : null;
     if (term && term.includes('|')) {
-      const prevSnap = prev ? { ...prev, terms: prev.terms.slice() } : null;
       st.find = { scope, count: 1, terms: [term], lastTerm: term, lastTurnId: turnId, lastTs: now };
       st.lastUndo = () => { st.find = prevSnap; };
       return null;
     }
-    const prevSnap = prev ? { ...prev, terms: prev.terms.slice() } : null;
     if (!prev || prev.scope !== scope || (now - prev.lastTs) > DECAY_MS) {
       st.find = { scope, count: 1, terms: term ? [term] : [], lastTerm: term, lastTurnId: turnId, lastTs: now };
       st.lastUndo = () => { st.find = prevSnap; };
       return null;
     }
-    // 同目录同模式换新单词(不论同轮或跨轮):第3次才block,前两次放行(Gemini 4 Neon 2026-12-03回调)
     if (term && term !== prev.lastTerm) {
       const mergedTerms = prev.terms.includes(term) ? prev.terms : [...prev.terms, term];
       const merged = mergedTerms.filter(Boolean).join('|') || term;
-      const suggestion = hasContent
-        ? 'content: "' + merged + '", literal: false'
-        : 'query: "' + merged + '"';
+      const suggestion = hasContent ? 'content: "' + merged + '", literal: false' : 'query: "' + merged + '"';
       prev.count += 1;
       prev.terms = mergedTerms;
       prev.lastTerm = term;
       prev.lastTurnId = turnId;
       prev.lastTs = now;
       st.lastUndo = () => { st.find = prevSnap; };
-      if (prev.count === 2) {
-        return {
-          track: 'B',
-          action: 'warn',
-          kind: 'find-fragment',
-          name,
-          count: prev.count,
-          suggestion,
-          detail: 'WARN find-fragment x2 ' + suggestion,
-          message: '[重复闸]同目录第2次拆查;下次建议一次带上全部并列词:' + suggestion,
-        };
+      if (prev.count >= 2) {
+        const msg = prev.count === 2
+          ? '[重复闸]同目录第2次拆查;下次建议一次带上全部并列词:' + suggestion
+          : '[重复闸]同目录连续拆查dsh_find(第' + prev.count + '次);建议列齐同义词并用|合并为一次调用:' + suggestion;
+        return trackBHit('warn', 'find-fragment', name, prev.count, 'WARN find-fragment x' + prev.count + ' ' + suggestion, msg, { suggestion });
       }
-      if (prev.count < 3) return null;
-      // 2026-12-08(Gemini 4 Neon): find-fragment 降为 warn 不再硬拦递进排障,真死循环由 Track A 同参连发第 5 次兜底
-      return {
-        track: 'B',
-        action: 'warn',
-        kind: 'find-fragment',
-        name,
-        count: prev.count,
-        suggestion,
-        detail: 'WARN find-fragment x' + prev.count + ' ' + suggestion,
-        message: '[重复闸]同目录连续拆查dsh_find(第' + prev.count + '次);建议列齐同义词并用|合并为一次调用:' + suggestion,
-      };
     }
     prev.lastTs = now;
     prev.lastTurnId = turnId;
@@ -294,8 +252,7 @@ function checkTrackB(st, exec, name, turnId, now) {
 
   // 3. 短只读命令(单段<=120字):跨轮第3次block并拼cmd1 && cmd2 && cmd3
   if (CMD_SET.has(name)) {
-    const rawCmd = (exec?._normalized ? exec._cmd : cmdText(args)).trim();
-    // 任意命令执行都会重置edit/find/read阶段(例如写后验证命令清零edit连改)
+    const rawCmd = exec._cmd.trim();
     resetNonJobBuckets(st, 'cmd');
     st.phase = 'cmd';
     if (!isShortReadOnlyCmd(rawCmd)) {
@@ -320,21 +277,17 @@ function checkTrackB(st, exec, name, turnId, now) {
     st.lastUndo = () => { st.cmd = prevSnap; };
     if (prev.count >= 3) {
       const merged = prev.cmds.slice(-3).join(' && ');
-      return {
-        track: 'B',
-        action: 'block',
-        kind: 'cmd-fragment',
-        name,
-        count: prev.count,
-        suggestion: merged,
-        detail: 'BLOCK cmd-fragment x' + prev.count,
-        message: '[重复闸]跨轮第' + prev.count + '次单发短只读命令;请合并为一条:' + merged + ';确需单发加REPEAT_OK=1',
-      };
+      return trackBHit(
+        'block', 'cmd-fragment', name, prev.count,
+        'BLOCK cmd-fragment x' + prev.count,
+        '[重复闸]跨轮第' + prev.count + '次单发短只读命令;请合并为一条:' + merged + ';确需单发加REPEAT_OK=1',
+        { suggestion: merged },
+      );
     }
     return null;
   }
 
-  // 4. read/read_file/ops_read_file/view_file:极窄切片(<=20行)第4次block,常规小步(<=120行)第3次warn
+  // 4. 读工具:极窄切片(<=20行)第4次/常规小步(<=120行)第3次warn
   if (READ_TOOLS.has(name)) {
     resetNonJobBuckets(st, 'read');
     st.phase = 'read';
@@ -361,34 +314,20 @@ function checkTrackB(st, exec, name, turnId, now) {
     prev.lastTurnId = turnId;
     prev.lastTs = now;
     st.lastUndo = () => { st.read = prevSnap; };
-    // 2026-12-08(Gemini 4 Neon): read-narrow 降为 warn 不再硬拦递进排障,真死循环由 Track A 同参连发第 5 次兜底
-    if (prev.narrowCount >= 4) {
-      return {
-        track: 'B',
-        action: 'warn',
-        kind: 'read-narrow',
-        name,
-        count: prev.narrowCount,
-        detail: 'WARN read-narrow ' + target + ' x' + prev.narrowCount,
-        message: '[重复闸]跨轮第' + prev.narrowCount + '次对同一文件做<=20行极窄切片读取(' + target + ');建议加大单次读取行数减少往返',
-      };
-    }
-    if (prev.smallCount >= 3) {
-      return {
-        track: 'B',
-        action: 'warn',
-        kind: 'read-small',
-        name,
-        count: prev.smallCount,
-        detail: 'WARN read-small ' + target + ' x' + prev.smallCount,
-        message: '[重复闸]跨轮第' + prev.smallCount + '次小步分段读同一文件(' + target + ');建议扩大单次读取窗口减少往返',
-      };
+    if (prev.narrowCount >= 4 || prev.smallCount >= 3) {
+      const narrow = prev.narrowCount >= 4;
+      const kind = narrow ? 'read-narrow' : 'read-small';
+      const count = narrow ? prev.narrowCount : prev.smallCount;
+      const msg = narrow
+        ? '[重复闸]跨轮第' + count + '次对同一文件做<=20行极窄切片读取(' + target + ');建议加大单次读取行数减少往返'
+        : '[重复闸]跨轮第' + count + '次小步分段读同一文件(' + target + ');建议扩大单次读取窗口减少往返';
+      return trackBHit('warn', kind, name, count, 'WARN ' + kind + ' ' + target + ' x' + count, msg);
     }
     return null;
   }
 
-  // 5. edit/write:跨轮同文件无校验穿插第3次warn、第5次block(严禁提及ops_batch/apply_patch)
-  if (EDIT_TOOLS.has(name)) {
+  // 5. edit/write:跨轮同文件无校验穿插第3次起warn(严禁提及ops_batch/apply_patch)
+  if (WRITE_INVALIDATE_TOOLS.has(name)) {
     resetNonJobBuckets(st, 'edit');
     st.phase = 'edit';
     const target = fileTargetOf(args);
@@ -408,28 +347,13 @@ function checkTrackB(st, exec, name, turnId, now) {
     prev.lastTurnId = turnId;
     prev.lastTs = now;
     st.lastUndo = () => { st.edit = prevSnap; };
-    // 2026-12-08(Gemini 4 Neon): edit-fragment 降为 warn 不再硬拦正常多步重构,真死循环由 Track A 同参连发第 5 次兜底
-    if (prev.count >= 5) {
-      return {
-        track: 'B',
-        action: 'warn',
-        kind: 'edit-fragment',
-        name,
-        count: prev.count,
-        detail: 'WARN edit-fragment ' + target + ' x' + prev.count,
-        message: '[重复闸]跨轮连续第' + prev.count + '次改同一文件(' + target + ')且未穿插校验;建议整批梳理完再改或先跑一次校验',
-      };
-    }
     if (prev.count >= 3) {
-      return {
-        track: 'B',
-        action: 'warn',
-        kind: 'edit-fragment',
-        name,
-        count: prev.count,
-        detail: 'WARN edit-fragment ' + target + ' x' + prev.count,
-        message: '[重复闸]跨轮连续第' + prev.count + '次改同一文件(' + target + ')且未穿插校验;建议合并改动或先跑一次校验',
-      };
+      const advice = prev.count >= 5 ? '建议整批梳理完再改或先跑一次校验' : '建议合并改动或先跑一次校验';
+      return trackBHit(
+        'warn', 'edit-fragment', name, prev.count,
+        'WARN edit-fragment ' + target + ' x' + prev.count,
+        '[重复闸]跨轮连续第' + prev.count + '次改同一文件(' + target + ')且未穿插校验;' + advice,
+      );
     }
     return null;
   }
@@ -441,34 +365,28 @@ function checkTrackB(st, exec, name, turnId, now) {
 }
 
 export function decide(exec) {
-  // 2026-12-01(Gemini 4 Neon):优先复用入口归一化字段,同时兼容独立单测直传raw exec
-  const name = exec?._tool || toolName(exec);
+  const name = exec._tool;
   if (EXEMPT.has(name)) return null;
   const sid = sessionOf(exec);
   const st = STATES.get(sid) || freshState();
   const key = keyOf(exec, name);
   if (st.last === key) st.count += 1;
   else { st.last = key; st.count = 1; }
-  // 2026-11-30(Gemini 4 Neon):刷新活跃顺序并限容256,防多会话长跑内存泄漏
   STATES.delete(sid);
   STATES.set(sid, st);
   trimMap(STATES, 256);
 
-  if (hasRepeatOk(exec)) return null;
+  if (hasOkFlag('REPEAT_OK', exec)) return null;
 
-  // B轨先判(如job_output空轮询、dsh_find跨轮碎步等)
   const turnId = turnOf(exec);
   const now = tsOf(exec);
   const hitB = checkTrackB(st, exec, name, turnId, now);
-  // 2026-12-07(Gemini 4 Neon): Track B仅返回warn时若Track A已达LIMIT,优先返回Track A block防止死循环被warn吞掉
   if (hitB && (hitB.action !== 'warn' || st.count < LIMIT)) return hitB;
 
-  // A轨同参连续LIMIT=5保持不变
   if (st.count >= LIMIT) {
     return { track: 'A', action: 'block', kind: 'same-args', name, count: st.count };
   }
-  if (hitB) return hitB;
-  return null;
+  return hitB || null;
 }
 
 function isFailedResult(res) {
@@ -484,7 +402,6 @@ function isFailedResult(res) {
 
 function analyzeJobOutcome(res) {
   if (res == null) return { running: true, hasOutput: false, status: 'running' };
-  // 2026-12-07(Gemini 4 Neon): 先解包宿主信封res.value,避免把信封自带res.content误判为有新输出导致空轮询闸失效
   if (typeof res === 'object' && !Array.isArray(res)) {
     if ('isError' in res && 'value' in res && res.value !== undefined) {
       return analyzeJobOutcome(res.value);
@@ -520,7 +437,7 @@ function analyzeJobOutcome(res) {
 
 /** 2026-12-03(Gemini 4 Neon):执行结果回传——失败重试回滚碎步计数,job_output回传是否空轮询/状态变更 */
 export function noteOutcome(exec, res) {
-  const name = exec?._tool || toolName(exec);
+  const name = exec._tool;
   if (EXEMPT.has(name)) return;
   const sid = sessionOf(exec);
   const st = STATES.get(sid);
@@ -535,7 +452,6 @@ export function noteOutcome(exec, res) {
     const statusChanged = Boolean(prev.lastStatus) && prev.lastStatus !== out.status;
     if (!out.running || out.hasOutput || statusChanged) {
       prev.emptyPolls = 0;
-      // 作业有新输出或状态变更时也清零A轨计数,防活跃流式作业误触LIMIT=5
       st.count = 0;
     } else {
       prev.emptyPolls += 1;
@@ -548,7 +464,6 @@ export function noteOutcome(exec, res) {
     return;
   }
 
-  // 失败重试不计碎步
   if (isFailedResult(res) && typeof st.lastUndo === 'function') {
     st.lastUndo();
     st.lastUndo = null;

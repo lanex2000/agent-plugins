@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-08T20:36:40.251+08:00",
+  "generatedAt": "2026-12-12T13:42:00+08:00",
   "caliber": {
     "root": "E:\\Dev\\DSH-Plugins",
     "profiles": "C:\\Users\\LANE\\.dsh\\profiles",
@@ -56,7 +56,7 @@
     {
       "name": "@local/dsh-bmpt-preset",
       "version": "1.1.0",
-      "purpose": "BMPT预设：Bash · Minimal · PTC · Ops-Tool",
+      "purpose": "BMPT预设:Bash · Minimal · PTC · Ops-Tool",
       "path": "E:\\Dev\\DSH-Plugins\\bmpt-preset",
       "bundlePatch": "./cordis.patch.yml",
       "loadedIn": [
@@ -65,7 +65,7 @@
       "depsIn": [
         "desktop"
       ],
-      "assembly": "已装配（desktop）",
+      "assembly": "已装配(desktop)",
       "injected": [],
       "tools": [],
       "calls": {},
@@ -75,7 +75,7 @@
     {
       "name": "dsh-toolbox",
       "version": "1.1.0",
-      "purpose": "五件合一工具箱: obs / guards / stream / everything / inbox, 一个包五条子路径",
+      "purpose": "五件合一工具箱: obs / guards(纯编排器) / stream / everything / inbox, 一个包五条子路径",
       "path": "E:\\Dev\\DSH-Plugins\\dsh-toolbox",
       "bundlePatch": "./cordis.patch.yml",
       "loadedIn": [
@@ -84,14 +84,40 @@
       "depsIn": [
         "desktop"
       ],
-      "assembly": "已装配（desktop）",
+      "assembly": "已装配(desktop)",
       "injected": [],
       "tools": [
         "dsh_find"
       ],
+      "components": [
+        "approval-gate",
+        "ask-lifecycle",
+        "blocking-guard",
+        "delete-guard",
+        "foreground",
+        "gate-guard",
+        "guard-state",
+        "irreversible-guard",
+        "output-guard",
+        "period-guard",
+        "ptc-monitor",
+        "read-cache",
+        "repeat-guard",
+        "repo-guard",
+        "resident-process-guard",
+        "search-guard",
+        "search-registry",
+        "shared",
+        "team-gate",
+        "text-guard",
+        "wait-agent-guard"
+      ],
+      "removedDeadFiles": [
+        "lib/obs/obs-writer.js"
+      ],
       "calls": {},
       "skills": [],
-      "tests": 0
+      "tests": 9
     },
     {
       "name": "@local/dsh-google-proxy",
@@ -105,7 +131,7 @@
       "depsIn": [
         "desktop"
       ],
-      "assembly": "已装配（desktop）",
+      "assembly": "已装配(desktop)",
       "injected": [],
       "tools": [],
       "calls": {},
@@ -124,21 +150,26 @@
       "depsIn": [
         "desktop"
       ],
-      "assembly": "已装配（desktop）",
+      "assembly": "已装配(desktop)",
       "injected": [
         "maid-agent-team:solo@1",
         "maid-division@2",
         "sister-persona@—"
       ],
       "tools": [
-        "maid_flow",
-        "maid_mode",
-        "maid_split",
-        "maid_review",
+        "maid_ask",
+        "maid_board",
         "maid_change_scope",
+        "maid_flow",
+        "maid_git",
+        "maid_mode",
+        "maid_review",
+        "maid_split",
         "session_list",
+        "session_read",
         "session_send",
-        "session_read"
+        "skill",
+        "skill_load"
       ],
       "calls": {},
       "skills": [
@@ -149,7 +180,7 @@
           "chars": 740,
           "source": "maid-agent-team-dsh",
           "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\audit\\SKILL.md",
-          "registered": "静态：lib 里有 register 调用（**运行时是否成功无记录**）"
+          "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         },
         {
           "name": "bug",
@@ -158,25 +189,25 @@
           "chars": 768,
           "source": "maid-agent-team-dsh",
           "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\bug\\SKILL.md",
-          "registered": "静态：lib 里有 register 调用（**运行时是否成功无记录**）"
+          "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         },
         {
           "name": "code-quality",
-          "description": "本仓「高质量代码」与AI写码护栏判据集：防幻觉路径、防假绿、防静默跳过、十组AI劣质写法→本仓写法对照、写码前五问与收口五检.质量定义的真源＝注入段`_shared/core/rules/code-maid.quality.md`，本件不复述只给判法与护栏",
+          "description": "本仓「高质量代码」与AI写码护栏判据集:防幻觉路径、防假绿、防静默跳过、十组AI劣质写法→本仓写法对照、写码前五问与收口五检.质量定义的真源=注入段`_shared/core/rules/code-maid.quality.md`,本件不复述只给判法与护栏",
           "bodyLines": 46,
           "chars": 2419,
           "source": "maid-agent-team-dsh",
           "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\code-quality\\SKILL.md",
-          "registered": "静态：lib 里有 register 调用（**运行时是否成功无记录**）"
+          "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         },
         {
           "name": "dev-workflow",
-          "description": "本机开发流程SOP(**唯一真源**)——首屏＝轻重分流(T0/直通车/完整流程)/四条铁律/三态授权/路由；细则按册读(references三册：01写码与交付、02现役坐标与坑、lessons坑表；旧TUI史录已归档至docs/归档/dev-workflow-tui-archive/)，任何动代码/动文件的活开工前先读本首屏",
+          "description": "本机开发流程SOP(**唯一真源**)——首屏=轻重分流(T0/直通车/完整流程)/四条铁律/三态授权/路由;细则按册读(references三册:01写码与交付、02现役坐标与坑、lessons坑表;旧TUI史录已归档至docs/归档/dev-workflow-tui-archive/),任何动代码/动文件的活开工前先读本首屏",
           "bodyLines": 42,
           "chars": 2238,
           "source": "maid-agent-team-dsh",
           "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\dev-workflow\\SKILL.md",
-          "registered": "静态：lib 里有 register 调用（**运行时是否成功无记录**）"
+          "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         },
         {
           "name": "maid-ab-restart",
@@ -185,7 +216,7 @@
           "chars": 1091,
           "source": "maid-agent-team-dsh",
           "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\maid-ab-restart\\SKILL.md",
-          "registered": "静态：lib 里有 register 调用（**运行时是否成功无记录**）"
+          "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         },
         {
           "name": "maid-ask",
@@ -194,34 +225,34 @@
           "chars": 950,
           "source": "maid-agent-team-dsh",
           "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\maid-ask\\SKILL.md",
-          "registered": "静态：lib 里有 register 调用（**运行时是否成功无记录**）"
+          "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         },
         {
           "name": "maid-brief",
-          "description": "多格开团或跨模块大任务开工前，把指令补全成一份可执行的八栏任务书(目标/范围/约束/验收/拆分/依赖/风险/回退)；单人一句短指令与直通车小改直接动手，不走本件",
+          "description": "多格开团或跨模块大任务开工前,把指令补全成一份可执行的八栏任务书(目标/范围/约束/验收/拆分/依赖/风险/回退);单人一句短指令与直通车小改直接动手,不走本件",
           "bodyLines": 31,
           "chars": 858,
           "source": "maid-agent-team-dsh",
           "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\maid-brief\\SKILL.md",
-          "registered": "静态：lib 里有 register 调用（**运行时是否成功无记录**）"
+          "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         },
         {
           "name": "maid-inventory",
-          "description": "女仆团清点纪律——摸清盘上有什么、读到里面、给定处置，以及改动前后怎么验，用于「清点/梳理/检查/整盘盘点」类活，或任何要动跨目录文件之前",
+          "description": "女仆团清点纪律——摸清盘上有什么、读到里面、给定处置,以及改动前后怎么验,用于「清点/梳理/检查/整盘盘点」类活,或任何要动跨目录文件之前",
           "bodyLines": 32,
           "chars": 601,
           "source": "maid-agent-team-dsh",
           "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\maid-inventory\\SKILL.md",
-          "registered": "静态：lib 里有 register 调用（**运行时是否成功无记录**）"
+          "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         },
         {
           "name": "maid-ledger",
-          "description": "女仆团落痕纪律——台账一行怎么写、追加不回改、报账硬证＝台账行、状态四态与锚口径",
+          "description": "女仆团落痕纪律——台账一行怎么写、追加不回改、报账硬证=台账行、状态四态与锚口径",
           "bodyLines": 32,
           "chars": 787,
           "source": "maid-agent-team-dsh",
           "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\maid-ledger\\SKILL.md",
-          "registered": "静态：lib 里有 register 调用（**运行时是否成功无记录**）"
+          "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         },
         {
           "name": "maid-review",
@@ -230,7 +261,7 @@
           "chars": 1087,
           "source": "maid-agent-team-dsh",
           "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\maid-review\\SKILL.md",
-          "registered": "静态：lib 里有 register 调用（**运行时是否成功无记录**）"
+          "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         },
         {
           "name": "tool-craft",
@@ -239,15 +270,15 @@
           "chars": 2572,
           "source": "maid-agent-team-dsh",
           "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\tool-craft\\SKILL.md",
-          "registered": "静态：lib 里有 register 调用（**运行时是否成功无记录**）"
+          "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         }
       ],
-      "tests": 0
+      "tests": 6
     },
     {
       "name": "dsh-plugins-shared-tools",
       "version": "",
-      "purpose": "DSH-Plugins仓内共用检查工具的依赖位(不随插件发布):eslint+globals,供_shared/core/eslint.config.mjs使用",
+      "purpose": "DSH-Plugins仓内共享原语(_shared/core/{atomic-fs,dsh-paths,inject-sections,obs-writer,session-id}.mjs)与共用检查工具依赖位(不随插件发布:eslint+globals,供仓根eslint.config.mjs使用)",
       "path": "E:\\Dev\\DSH-Plugins\\_shared",
       "bundlePatch": null,
       "loadedIn": [],
@@ -255,6 +286,21 @@
       "assembly": "未装",
       "injected": [],
       "tools": [],
+      "sharedCore": [
+        "atomic-fs.mjs",
+        "dsh-paths.mjs",
+        "inject-sections.mjs",
+        "obs-writer.mjs",
+        "session-id.mjs"
+      ],
+      "removedDeadFiles": [
+        "core/check.mjs",
+        "core/desktop-abs-baseline.txt",
+        "core/eslint.config.mjs",
+        "core/gen-doc-index.mjs",
+        "core/post-restart-check.mjs",
+        "core/scan-exclude.json"
+      ],
       "calls": {},
       "skills": [],
       "tests": 0

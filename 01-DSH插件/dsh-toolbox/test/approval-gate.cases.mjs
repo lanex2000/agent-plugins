@@ -17,6 +17,7 @@ const MODES_FILE = join(LOG_DIR, 'gate-modes.json');
 process.env.APPROVAL_GATE_LOG_DIR = LOG_DIR;
 writeFileSync(MODES_FILE, JSON.stringify({ 'dsh-guards': {} }), 'utf8');
 process.env.DSH_GATE_MODES = MODES_FILE;
+const idx = await import('../lib/guards/index.js');
 
 // 拼串而不是写字面量:探针自己会被入口闸扫到(见踩过)
 const D = 'DR' + 'OP';
@@ -35,7 +36,7 @@ function expect(label, got, want) {
   else console.log('PASS ' + label);
 }
 
-const cmd = (s) => ({ name: 'pwsh', arguments: { command: s } });
+const cmd = (s) => idx.normalizeExec({ name: 'pwsh', arguments: { command: s } });
 const cls = (s) => { const h = gate.decide(cmd(s)); return h ? h.cls : 'none'; };
 
 try {
@@ -65,7 +66,6 @@ try {
 
   // 默认档:组件自带defaultMode=warn,挂载即带上
   expect('MODE defaultMode是warn', gate.defaultMode, 'warn');
-  const idx = await import('../lib/guards/index.js');
   const chain = idx.buildChain({});
   const entry = chain.find((c) => c.name === gate.NAME);
   expect('MODE 链上挂到approval-gate', Boolean(entry), true);

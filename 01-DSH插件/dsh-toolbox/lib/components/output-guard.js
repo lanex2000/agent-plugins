@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readdirSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DSH_SCRATCH } from "../../../_shared/core/dsh-paths.mjs";
-import { bjTimestamp } from "../obs/obs-writer.js";
+import { bjTimestamp } from "../../../_shared/core/obs-writer.mjs";
 import { toolName } from "./shared.js";
 
 export const NAME = "output-guard";

@@ -1,7 +1,7 @@
 /**
  * 做什么:maid-flow-dsh的插件入口与工具面——把open/review/resubmit/card/status五件事注册成maid_flow工具
  * 入口:apply(ctx) 由cordis loader调；导出name/inject/apply
- * 判据:node --check lib/index.js；node lib/index.test.mjs(桩ctx数注册名＋逐动作实跑)；红＝注册名缺失或任一动作实跑失败
+ * 判据:node --check lib/flow/index.js；node scripts/check-surface.mjs(核对 maid_flow 注册与导出)；红＝注册名缺失或语法失败
  * 变更:2026-11-01(12-416)新建:此前只有CLI(bin: maid-flow)，宿主侧无工具面，模型调不到
  * 变更:2026-11-25 open增inquiry必填(改功能类需求先出问询件)
  * 2026-11-28(Gemini 4 Neon): 接入resubmit重提审核动作并兼容approved枚举(判据:node --check)

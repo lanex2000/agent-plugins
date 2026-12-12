@@ -1,0 +1,206 @@
+/**
+ * 做什么:components/ptc-monitor.js —— PTC 批量调用监控、读截断/删移提醒、search-guard 绕闸观察窗与 post-execute 编排
+ * 入口:noteInnerReadRepeat、noteSearchEvasion、collectPostExecHints、trackInnerPostExecute、finishRunCodePostExecute、runPostExecute
+ * 判据:node --check;test/guards.cases.mjs 与 test/output-guard.cases.mjs 全绿
+ * 变更:2026-12-12[Neon小姐] 自 lib/guards/index.js 拆出
+ * ⚠ 踩过:内层写失效必须覆盖 ops_batch/apply_patch,避免 PTC 重复读误报
+ */
+import { resolveSessionId } from "../../../_shared/core/session-id.mjs";
+import { addBoundedSet } from "./guard-state.js";
+import * as outputGuard from "./output-guard.js";
+import * as readCache from "./read-cache.js";
+import * as searchGuard from "./search-guard.js";
+import {
+  READ_TOOLS,
+  WRITE_INVALIDATE_TOOLS,
+  extractReadPaths,
+  extractWritePaths,
+  normPath,
+  toolName,
+  trimMap,
+} from "./shared.js";
+
+const MAX_PTC_HINTS_PER_SESSION = 8;
+const PTC_READ_HOT_TURNS = 12;
+const EVASION_WINDOW_MS = 90_000;
+const SINGLE_SHOT_EXEMPT = new Set(["maid_ask", "ask_user_question", "exit_plan_mode", "session_send", "session_read"]);
+const SEARCH_LEGIT_TOOLS = new Set(["dsh_find", "read_image", ...READ_TOOLS]);
+const REMOVE_TOOLS = new Set(["remove", "ops_remove", "delete_file", "ops_delete_file"]);
+
+/** 顶层 run_code 的内层读操作按 rootCallId 归组计次 */
+export function noteInnerReadRepeat(exec, normExec, state) {
+  if (!(exec && exec.parent && READ_TOOLS.has(normExec._tool))) return;
+  const rk0 = String(exec.rootCallId || exec.callId || "");
+  const paths0 = rk0 ? extractReadPaths(exec.arguments) : [];
+  if (!paths0.length) return;
+  const m0 = state.readRepeat.ensure(rk0, () => new Map());
+  for (const p0 of paths0) {
+    m0.set(p0, (m0.get(p0) || 0) + 1);
+    trimMap(m0, 64);
+  }
+}
+
+/** search-guard拦截后1-2步绕闸观察窗(仅WARN留痕) */
+export function noteSearchEvasion(normExec, sid, state, emit) {
+  const sb = state.lastSearchBlock.get(sid);
+  if (!sb) return;
+  if (SEARCH_LEGIT_TOOLS.has(normExec._tool) || (normExec._ts - sb.ts) > EVASION_WINDOW_MS) {
+    state.lastSearchBlock.delete(sid);
+    return;
+  }
+  sb.steps += 1;
+  if (searchGuard.EXEC_TOOLS.has(normExec._tool) && sb.steps <= 2) {
+    emit({
+      source: "search-guard:evasion",
+      detail: "WARN SEARCH_GUARD_EVASION_SUSPECT step=" + sb.steps + " tool=" + normExec._tool + " cmd=" + normExec._cmd.replace(/\s+/g, " ").slice(0, 80),
+    });
+  }
+  if (sb.steps >= 2) state.lastSearchBlock.delete(sid);
+}
+
+/** 执行后收集读截断与删/移文件提醒 */
+export function collectPostExecHints(normExec, res, emit) {
+  const hints = [];
+  try {
+    const flat = typeof res === "string" ? res : JSON.stringify(res ?? "");
+    if (/complete=false/i.test(flat) || /"truncated":true/i.test(flat) || /TruncatedBy:\s*(?!none)/i.test(flat)) {
+      emit({ source: "read-truncated", detail: "READ_TRUNCATED tool=" + normExec._tool });
+      hints.push("[read-truncated] 当前读取已截断(仅返回部分行),请勿对未读内容下结论");
+    }
+  } catch { /* 可吞:提示失败不影响返回 */ }
+
+  const rmText = normExec._cmd;
+  if (REMOVE_TOOLS.has(normExec._tool) || /SendToRecycleBin|Remove-Item|DeleteFile|\brm\s+-[rf]|\bgit\s+rm\b/.test(rmText)) {
+    const a = normExec.arguments;
+    const argPath = a.path ?? a.file_path ?? (Array.isArray(a.paths) ? a.paths[0] : null);
+    const target = String(argPath ?? rmText).slice(0, 120);
+    emit({ source: "file-removal", detail: "FILE_REMOVAL tool=" + normExec._tool + " target=" + target });
+    hints.push("[file-removal] 本步在删或移文件：" + target + "；若属正式件，越权即停、先复原再报");
+  }
+
+  return hints;
+}
+
+/** post-execute 内层调用统计:记录写失效、跨轮重复读、子调用数与提示暂存 */
+export function trackInnerPostExecute(exec, rootKey, ownHints, state) {
+  const innerSid = resolveSessionId(exec);
+  const innerTool = toolName(exec);
+  if (WRITE_INVALIDATE_TOOLS.has(innerTool)) {
+    const sReads = state.ptcRecentReads.get(innerSid);
+    if (sReads) {
+      for (const wt of extractWritePaths({ _tool: innerTool, arguments: exec?.arguments || {} })) sReads.delete(wt);
+    }
+  } else if (READ_TOOLS.has(innerTool)) {
+    const sReads = state.ptcRecentReads.ensure(innerSid, () => new Map());
+    const topTurn = state.ptcHintCounts.get(innerSid + "|turn") || 0;
+    for (const rawP of extractReadPaths(exec?.arguments || {})) {
+      const normP = normPath(rawP);
+      if (!normP) continue;
+      const prevTurn = sReads.get(normP);
+      if (prevTurn !== undefined && (topTurn - prevTurn) <= PTC_READ_HOT_TURNS && rootKey) {
+        addBoundedSet(state.rootPtcReadRepeats.ensure(rootKey, () => new Set()), rawP, 32);
+      }
+      sReads.set(normP, topTurn);
+      trimMap(sReads, 128);
+    }
+  }
+  if (rootKey) {
+    state.rootSubCalls.set(rootKey, (state.rootSubCalls.get(rootKey) || 0) + 1);
+    if (SINGLE_SHOT_EXEMPT.has(innerTool)) state.rootInteractive.set(rootKey, 1);
+  }
+  if (ownHints.length && rootKey) {
+    const cur = state.rootHintStash.get(rootKey) || [];
+    state.rootHintStash.set(rootKey, [...cur, ...ownHints].slice(-8));
+  }
+}
+
+/** post-execute 顶层 run_code 收口:产出 batch:n、read:repeat 与 [ptc-hint] */
+export function finishRunCodePostExecute(exec, rootKey, postSid, state, emit) {
+  const subCalls = rootKey ? (state.rootSubCalls.get(rootKey) || 0) : 0;
+  if (rootKey) state.rootSubCalls.delete(rootKey);
+  if (String(exec?.name || "") !== "run_code") return null;
+
+  emit({ source: "batch:n", detail: "run_code subCalls=" + subCalls });
+  const rmap = rootKey ? state.readRepeat.get(rootKey) : null;
+  if (rmap) {
+    state.readRepeat.delete(rootKey);
+    for (const [rp, rn] of [...rmap.entries()].filter(([, n]) => n >= 2).slice(0, 3)) {
+      emit({ source: "read:repeat", detail: "同一轮内重复读 " + rn + " 次: " + rp });
+    }
+  }
+  const sawInteractive = state.rootInteractive.get(rootKey) === 1;
+  if (rootKey) state.rootInteractive.delete(rootKey);
+  const curTurn = (state.ptcHintCounts.get(postSid + "|turn") || 0) + 1;
+  state.ptcHintCounts.set(postSid + "|turn", curTurn);
+  const ptcHints = [];
+  const usedHints = state.ptcHintCounts.get(postSid) || 0;
+  const repSet = rootKey ? state.rootPtcReadRepeats.get(rootKey) : null;
+  if (rootKey) state.rootPtcReadRepeats.delete(rootKey);
+  if (repSet && repSet.size > 0 && usedHints < MAX_PTC_HINTS_PER_SESSION) {
+    const hintedSet = state.ptcHintedPaths.ensure(postSid, () => new Set());
+    const fresh = [...repSet].filter((p) => !hintedSet.has(p)).slice(0, 2);
+    if (fresh.length) {
+      for (const p of fresh) addBoundedSet(hintedSet, p, 64);
+      ptcHints.push("重复读:" + fresh.join(", "));
+    }
+  }
+  if (sawInteractive || subCalls !== 1) state.shellStreaks.set(postSid, 0);
+  else {
+    const n = (state.shellStreaks.get(postSid) || 0) + 1;
+    state.shellStreaks.set(postSid, n);
+    if (n >= 2) {
+      state.shellStreaks.set(postSid, 0);
+      if (usedHints < MAX_PTC_HINTS_PER_SESSION) ptcHints.push("连续2次run_code仅1个子调用,关联只读请合并");
+    }
+  }
+  if (ptcHints.length && usedHints < MAX_PTC_HINTS_PER_SESSION) {
+    state.ptcHintCounts.set(postSid, usedHints + 1);
+    return "[ptc-hint] " + ptcHints.join("｜");
+  }
+  return null;
+}
+
+/** post-execute 顶层主处理:串联 output-guard、read-cache 与 PTC/提示回填 */
+export function runPostExecute(exec, result, downstream, { state, outCfg, rcCfg, getModes, emit }) {
+  if (downstream && typeof downstream === "object" && (downstream.kind === "block" || Object.hasOwn(downstream, "value"))) return downstream;
+  const rootKey = String(exec?.rootCallId || exec?.callId || "");
+  const ownHints = state.takePendingHints(exec);
+  if (exec?.parent !== undefined && exec?.parent !== null) {
+    trackInnerPostExecute(exec, rootKey, ownHints, state);
+    return downstream;
+  }
+
+  const base = (downstream && Array.isArray(downstream.content) ? downstream.content : null)
+    || (result && Array.isArray(result.content) ? result.content : null);
+  if (!base) return downstream;
+  const pm = getModes();
+  const postMode = pm[outputGuard.NAME] || outCfg.mode || "block";
+  const tn = toolName(exec) || String(exec?.toolName || "").toLowerCase();
+  const guarded = (outCfg.enabled !== false && postMode !== "off")
+    ? outputGuard.guardResult({ _tool: tn, arguments: exec?.arguments ?? {} }, base, { ...outCfg, mode: postMode, emit })
+    : base;
+  let blocks = Array.isArray(guarded) ? guarded : base;
+
+  const postSid = resolveSessionId(exec);
+  readCache.noteTopCall(postSid);
+  const rcMode = pm[readCache.NAME] || rcCfg.mode || "block";
+  if (rcCfg.enabled !== false && process.env.READ_CACHE_OFF !== "1" && rcMode !== "off" && READ_TOOLS.has(tn)) {
+    const rcHit = readCache.maybeShortCircuit({ sessionId: postSid, tool: tn, exec, result, blocks, config: rcCfg });
+    if (rcHit?.shortCircuited && Array.isArray(rcHit.blocks)) {
+      blocks = rcHit.blocks;
+      emit({ source: readCache.NAME, detail: rcHit.detail || ("SHORT_CIRCUIT " + tn) });
+    }
+  }
+
+  const trailingTexts = [];
+  const hints = [...(state.rootHintStash.get(rootKey) || []), ...ownHints];
+  if (rootKey) state.rootHintStash.delete(rootKey);
+  if (hints.length) trailingTexts.push(hints.join("\n"));
+  const ptcLine = finishRunCodePostExecute(exec, rootKey, postSid, state, emit);
+  if (ptcLine) trailingTexts.push(ptcLine);
+  if (trailingTexts.length) blocks = [...blocks, ...trailingTexts.map((text) => ({ type: "text", text }))];
+
+  const changed = blocks !== base && blocks.length !== base.length ? true : blocks.some((b, i) => b !== base[i]);
+  if (!changed) return downstream;
+  return { kind: "accept", content: blocks, ...(downstream && downstream.additionalContexts ? { additionalContexts: downstream.additionalContexts } : {}) };
+}

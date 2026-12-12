@@ -1,7 +1,9 @@
 {
-  "updatedAt": "2026-12-03",
+  "updatedAt": "2026-12-12",
   "why": "全机闸门唯一开关;dsh-guards与maid-agent-team都读这里,profile配置可覆盖;值:block/warn/warn-once/off",
   "dsh-guards": {
+    "team-gate": "block",
+    "resident-process": "block",
     "foreground": "warn-once",
     "repo-guard": "block",
     "delete-guard": "warn",
@@ -12,6 +14,7 @@
     "repeat-guard": "block",
     "blocking-guard": "block",
     "output-guard": "block",
+    "read-cache": "block",
     "gate-guard": "block",
     "period-guard": "block",
     "approval-gate": "warn"

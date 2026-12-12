@@ -5,10 +5,12 @@
  * 变更:2026-10-30 补「入口」「变更」「⚠ 踩过」(行为未改)
  * 2026-11-28(Gemini 4 Neon): 修正DATA_DIR跳3层指向仓根_logs/dsh-inbox,并将makeReplyBuffer改为按会话独立缓存(判据:node check.mjs)
  * 2026-11-29(deepseek):裁剪改按字节预算从尾部留完整行，且临时件+rename原子替换
+ * 2026-12-12:原子落盘改复用 _shared/core/atomic-fs.mjs
  * ⚠ 踩过:盘是唯一跨重启事实;原版全局共享50条回复环会导致高频会话挤掉低频会话回执
  */
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { atomicWriteText } from '../../../_shared/core/atomic-fs.mjs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -47,10 +49,7 @@ export function appendJsonl(file, row) {
   try {
     if (existsSync(file) && statSync(file).size > MAX_BYTES) {
       const keep = tailWithinBudget(readFileSync(file, 'utf8'), KEEP_BYTES);
-      // 2026-11-29:临时件带pid再原子替换——原来直接覆盖，写一半崩了整份丢
-      const tmp = file + '.tmp.' + process.pid;
-      writeFileSync(tmp, keep.join('\n') + '\n', 'utf8');
-      renameSync(tmp, file);
+      atomicWriteText(file, keep.join('\n') + '\n');
     }
   } catch {
     // 可吞:裁剪失败不该挡住写入

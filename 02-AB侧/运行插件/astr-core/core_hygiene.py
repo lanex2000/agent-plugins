@@ -1,8 +1,8 @@
 # core_hygiene.py —— 洗历史(前缀/时间戳/思考块/旧拒答/旧工具输出/注入副本)+ 后台扫库 + 人设锚
 # 做什么:入站洗历史(四要素剥除/前缀/时间戳/思考块/旧拒答/旧工具输出/注入副本)，另带后台 CAS 扫库、人设锚与预算观测
 # 入口:class Hygiene、_strip_block/_strip_think/_sweep_db/_block_len/_budget_check/_strip_inject_tails
-# 判据:compileall 与 spec/test-core-vnext.py 通过；_block_len 不重复计数且四要素剥除不误伤用户原话
-# 变更:2026-12-02(Gemini 4 Neon):vNext 重构——清理 _log 薄壳直调 pluginlog，修正 _block_len 结束标记补齐四个 _SYS_MARK_*
+# 判据:python3 -m compileall -q astr-core 通过；_block_len 不重复计数且四要素剥除不误伤用户原话
+# 变更:2026-12-02(Gemini 4 Neon):vNext 重构；2026-12-12:合并多遍 contexts 扫描为单遍分派，_sweep_db 复用遍历原语，复用 is_private_safe 并统一 close()
 # 踩过:按行首标记截正文会误伤用户手打的「【此刻】…」；四要素全对才剥尾部块；think-only 整条不动防 tool 消息成孤儿
 # 依赖:core_const(常量与无状态判定)、abshared(cut_injected_suffix/purge_marks)、pluginlog、标准库
 # 被谁用:main
@@ -41,6 +41,7 @@ from .core_const import (
     _core_marks,
     _is_refusal,
     _is_think_blob,
+    is_private_safe,
 )
 from .pluginlog import exc, info, warn
 
@@ -77,6 +78,29 @@ def _strip_think(content) -> tuple[list, int]:
     return kept, saved
 
 
+def _map_msg_texts(msg: dict, fn, text_types=("text",)) -> bool:
+    """对单条消息的 str content 或 list 中文本块应用 fn(text) -> (new_text, changed)，返回是否有改动。"""
+    content = msg.get("content")
+    if isinstance(content, str):
+        nt, chg = fn(content)
+        if chg:
+            msg["content"] = nt
+            return True
+        return False
+    if isinstance(content, list):
+        changed = False
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if str(part.get("type", "")).lower() in text_types and isinstance(part.get("text"), str):
+                nt, chg = fn(part["text"])
+                if chg:
+                    part["text"] = nt
+                    changed = True
+        return changed
+    return False
+
+
 def _sweep_db(live_head: str = "") -> tuple[int, int]:
     """清会话库里的推理残渣，按原 content CAS 写回；返回 (剥掉段数, 回收字符数)。"""
     if not os.path.exists(_DB_PATH):
@@ -89,6 +113,11 @@ def _sweep_db(live_head: str = "") -> tuple[int, int]:
     except Exception as e:
         exc("_sweep_db", e)
         return 0, 0
+
+    def _clean_prefix(t: str) -> tuple[str, bool]:
+        nt, sv = _strip_block(t, live_head)
+        return nt, sv > 0
+
     try:
         rows = list(conn.execute("SELECT conversation_id, content FROM conversations"))
         updates = []
@@ -106,32 +135,18 @@ def _sweep_db(live_head: str = "") -> tuple[int, int]:
             for msg in hist:
                 if not isinstance(msg, dict):
                     continue
-                role = msg.get("role")
                 content = msg.get("content")
-                if isinstance(content, str):
-                    nt, sv = _strip_block(content, live_head)
-                    if sv:
-                        msg["content"] = nt
+                if isinstance(content, list) and msg.get("role") == "assistant":
+                    has_think = any(isinstance(b, dict) and b.get("type") == "think" for b in content)
+                    kept, _sv = _strip_think(content)
+                    if kept is not content:
+                        d_stripped += len(content) - len(kept)
                         changed = True
-                elif isinstance(content, list):
-                    if role == "assistant":
-                        has_think = any(isinstance(b, dict) and b.get("type") == "think" for b in content)
-                        kept, _sv = _strip_think(content)
-                        if kept is not content:
-                            d_stripped += len(content) - len(kept)
-                            changed = True
-                            content = kept
-                            msg["content"] = kept
-                        elif has_think:
-                            skipped_think += 1
-                    for part in content:
-                        if not isinstance(part, dict):
-                            continue
-                        if str(part.get("type", "")).lower() in ("text", "plain") and isinstance(part.get("text"), str):
-                            nt, sv = _strip_block(part["text"], live_head)
-                            if sv:
-                                part["text"] = nt
-                                changed = True
+                        msg["content"] = kept
+                    elif has_think:
+                        skipped_think += 1
+                if _map_msg_texts(msg, _clean_prefix, text_types=("text", "plain")):
+                    changed = True
                 if msg.get("reasoning_content"):
                     msg.pop("reasoning_content", None)
                     d_stripped += 1
@@ -196,7 +211,6 @@ def _budget_check(req):
     for t in (sp, pr):
         for m in ("【此刻】", "【此刻状态】", "【本轮节奏避让】"):
             pulse += _block_len(t, m)
-    # 2026-12-07(Gemini 4 Neon): 补计 _SYS_MARK_COND / _SYS_MARK_INTIMATE / 【衔接】，避免预算统计漏算
     persona = sum(
         _block_len(sp, m)
         for m in (_SYS_MARK_RULES, _SYS_MARK_SCENE, _SYS_MARK_COND, _SYS_MARK_INTIMATE, "【衔接】")
@@ -216,193 +230,149 @@ def _budget_check(req):
     return over, detail
 
 
-def _strip_inject_tails(contexts, keep=0, umo=""):
-    """剥历史 user 消息尾部四要素证明成立的注入块。返回 (省下字符, 涉及块数, 未清的提醒块数)。"""
+def _clean_msg_inject_tails(msg: dict, umo: str = "") -> tuple[int, int, int]:
+    """剥单条 user 消息尾部四要素证明成立的注入块。返回 (省下字符, 涉及块数, 未清的提醒块数)。"""
     saved = 0
     touched = 0
     uncleared = 0
 
-    def _cut(text):
-        nonlocal saved, touched
+    def _cut(text: str) -> tuple[str, bool]:
+        nonlocal saved, touched, uncleared
         cur = text
         while True:
             cut = cut_injected_suffix(cur, umo)
             if cut == cur:
-                return cur
+                break
             saved += len(cur) - len(cut)
             touched += 1
             cur = cut
             if cut == " ":
-                return cur
+                break
+        if _SR_OPEN in cur:
+            uncleared += cur.count(_SR_OPEN)
+        uncleared += sum(cur.count(m) for m in _INJ_MARKS)
+        return cur, cur != text
 
-    for i in range(max(0, len(contexts) - keep)):
-        msg = contexts[i]
-        if not isinstance(msg, dict) or msg.get("role") != "user":
-            continue
-        c = msg.get("content")
-        if isinstance(c, str):
-            cut = _cut(c)
-            if _SR_OPEN in cut:
-                uncleared += cut.count(_SR_OPEN)
-            uncleared += sum(cut.count(m) for m in _INJ_MARKS)
-            if cut != c:
-                msg["content"] = cut
-        elif isinstance(c, list):
-            for blk in c:
-                if not isinstance(blk, dict) or blk.get("type") != "text":
-                    continue
-                t = blk.get("text")
-                if not isinstance(t, str):
-                    continue
-                cut = _cut(t)
-                if _SR_OPEN in cut:
-                    uncleared += cut.count(_SR_OPEN)
-                uncleared += sum(cut.count(m) for m in _INJ_MARKS)
-                if cut != t:
-                    blk["text"] = cut
+    _map_msg_texts(msg, _cut)
     return saved, touched, uncleared
 
 
-def _drop_history_images(contexts, keep=_KEEP_LIVE, private=True):
-    """历史里的图片块换成占位文本（最后 keep 条不动）；群聊/非主人私聊仅用中性占位。返回 (省下字符, 张数)。"""
-    saved = 0
-    touched = 0
+def _strip_inject_tails(contexts, keep=0, umo=""):
+    """剥历史 user 消息尾部四要素证明成立的注入块。返回 (省下字符, 涉及块数, 未清的提醒块数)。"""
+    saved = touched = uncleared = 0
     for i in range(max(0, len(contexts) - keep)):
         msg = contexts[i]
-        if not isinstance(msg, dict):
-            continue
-        c = msg.get("content")
-        if not isinstance(c, list):
-            continue
-        new = []
-        hit = 0
-        near = (len(contexts) - i) <= 6
-        # 2026-12-07(Gemini 4 Neon): 去掉本机硬编码路径 E:/Dev/AI/作品，并统一清全角句号
-        if private:
-            ph = (
-                "[图：刚才那张原图已从上下文移出，需要看就让大人重发]"
-                if near else
-                "[图：早先的一张图，原图已从上下文移出，需要看时让大人重发]"
-            )
-        else:
-            ph = "[图：早先的一张图，原图已从上下文移出，需要看请对方重发]"
-        for blk in c:
-            if isinstance(blk, dict) and str(blk.get("type") or "").lower() in ("image_url", "image"):
-                u = blk.get("image_url")
-                s = u if isinstance(u, str) else json.dumps(u, ensure_ascii=False)
-                saved += len(s)
-                hit += 1
-                new.append({"type": "text", "text": ph})
-                continue
-            new.append(blk)
-        if hit:
-            msg["content"] = new
-            touched += hit
-    return saved, touched
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            s, t, u = _clean_msg_inject_tails(msg, umo)
+            saved += s
+            touched += t
+            uncleared += u
+    return saved, touched, uncleared
 
 
-def _strip_user_blocks(contexts, live_head):
-    """user 消息里剥重复前缀与宿主独立时间戳块；返回 (剥掉字符数, 涉及块数)。"""
-    saved = 0
-    touched = 0
-    for msg in contexts:
-        if not isinstance(msg, dict) or msg.get("role") != "user":
+def _clean_msg_images(msg: dict, near: bool, private: bool = True) -> tuple[int, int]:
+    """将单条消息中的图片块替换为占位文本，返回 (省下字符, 张数)。"""
+    c = msg.get("content")
+    if not isinstance(c, list):
+        return 0, 0
+    if private:
+        ph = (
+            "[图：刚才那张原图已从上下文移出，需要看就让大人重发]"
+            if near else
+            "[图：早先的一张图，原图已从上下文移出，需要看时让大人重发]"
+        )
+    else:
+        ph = "[图：早先的一张图，原图已从上下文移出，需要看请对方重发]"
+    new = []
+    saved = hit = 0
+    for blk in c:
+        if isinstance(blk, dict) and str(blk.get("type") or "").lower() in ("image_url", "image"):
+            u = blk.get("image_url")
+            s = u if isinstance(u, str) else json.dumps(u, ensure_ascii=False)
+            saved += len(s)
+            hit += 1
+            new.append({"type": "text", "text": ph})
             continue
-        content = msg.get("content")
-        if isinstance(content, str):
-            new_txt, n = _strip_block(content, live_head)
-            if n > 0:
-                msg["content"] = new_txt
-                saved += n
-                touched += 1
-        elif isinstance(content, list):
-            kept_blks = []
-            dropped_sr = False
-            has_other_blk = any(
-                not (
-                    isinstance(b, dict)
-                    and b.get("type") == "text"
-                    and isinstance(b.get("text"), str)
-                    and _HOST_DATETIME_SR_RE.match(b["text"].strip())
-                )
-                for b in content
-            )
+        new.append(blk)
+    if hit:
+        msg["content"] = new
+    return saved, hit
+
+
+def _clean_user_msg(msg: dict, live_head: str) -> tuple[int, int]:
+    """单条 user 消息里剥重复前缀与宿主独立时间戳块；返回 (剥掉字符数, 涉及块数)。"""
+    saved = touched = 0
+    content = msg.get("content")
+    if isinstance(content, list):
+        is_dt = lambda b: (  # noqa: E731
+            isinstance(b, dict)
+            and b.get("type") == "text"
+            and isinstance(b.get("text"), str)
+            and bool(_HOST_DATETIME_SR_RE.match(b["text"].strip()))
+        )
+        if any(not is_dt(b) for b in content):
+            kept = []
+            dropped = False
             for blk in content:
-                if (
-                    has_other_blk
-                    and isinstance(blk, dict)
-                    and blk.get("type") == "text"
-                    and isinstance(blk.get("text"), str)
-                    and _HOST_DATETIME_SR_RE.match(blk["text"].strip())
-                ):
+                if is_dt(blk):
                     saved += len(blk["text"])
                     touched += 1
-                    dropped_sr = True
+                    dropped = True
                     continue
-                if isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str):
-                    new_txt, n = _strip_block(blk["text"], live_head)
-                    if n > 0:
-                        blk["text"] = new_txt
-                        saved += n
-                        touched += 1
-                kept_blks.append(blk)
-            if dropped_sr and kept_blks:
-                msg["content"] = kept_blks
-    return saved, touched
+                kept.append(blk)
+            if dropped and kept:
+                msg["content"] = kept
 
-
-def _strip_assistant_think(contexts):
-    """assistant 消息里剥思考块/泄漏思考串/旧拒答；整条剥空则保留原文。"""
-    saved = 0
-    touched = 0
-    for msg in contexts:
-        if not isinstance(msg, dict) or msg.get("role") != "assistant":
-            continue
-        content = msg.get("content")
-        if not isinstance(content, list):
-            continue
-        kept, n = _strip_think(content)
-        kept_ok = []
-        for blk in kept:
-            if isinstance(blk, dict) and blk.get("type") == "text" and _is_think_blob(blk.get("text")):
-                n += len(blk.get("text") or "")
-                continue
-            if isinstance(blk, dict) and blk.get("type") == "text" and _is_refusal(blk.get("text")):
-                n += len(blk.get("text") or "")
-                continue
-            kept_ok.append(blk)
-        if n > 0 and kept_ok:
-            msg["content"] = kept_ok
+    def _strip_one(t: str) -> tuple[str, bool]:
+        nonlocal saved, touched
+        nt, n = _strip_block(t, live_head)
+        if n > 0:
             saved += n
             touched += 1
+            return nt, True
+        return t, False
+
+    _map_msg_texts(msg, _strip_one)
     return saved, touched
 
 
-def _strip_old_tool_outputs(contexts):
-    """更老的 tool 输出收成占位，保留最近 _KEEP_TAIL_MSGS 条原文。"""
-    saved = 0
-    touched = 0
-    keep_from = max(0, len(contexts) - _KEEP_TAIL_MSGS)
-    for i, msg in enumerate(contexts):
-        if i >= keep_from or not isinstance(msg, dict):
-            continue
-        if msg.get("role") != "tool":
-            continue
-        content = msg.get("content")
-        if isinstance(content, str) and len(content) > 80:
-            msg["content"] = "[旧工具输出已收（%d 字符）]" % len(content)
-            saved += len(content)
-            touched += 1
-        elif isinstance(content, list):
-            for blk in content:
-                if not isinstance(blk, dict) or blk.get("type") not in ("tool_result", "tool"):
-                    continue
-                key = "content" if isinstance(blk.get("content"), str) else "text"
-                t = blk.get(key) or ""
-                if isinstance(t, str) and len(t) > 80:
-                    blk[key] = "[旧工具输出已收（%d 字符）]" % len(t)
-                    saved += len(t)
-                    touched += 1
+def _clean_assistant_msg(msg: dict) -> tuple[int, int]:
+    """单条 assistant 消息里剥思考块/泄漏思考串/旧拒答；整条剥空则保留原文。"""
+    content = msg.get("content")
+    if not isinstance(content, list):
+        return 0, 0
+    kept, n = _strip_think(content)
+    kept_ok = []
+    for blk in kept:
+        if isinstance(blk, dict) and blk.get("type") == "text":
+            txt = blk.get("text")
+            if _is_think_blob(txt) or _is_refusal(txt):
+                n += len(txt or "")
+                continue
+        kept_ok.append(blk)
+    if n > 0 and kept_ok:
+        msg["content"] = kept_ok
+        return n, 1
+    return 0, 0
+
+
+def _clean_tool_msg(msg: dict) -> tuple[int, int]:
+    """单条老 tool 消息输出收成占位，返回 (省下字符, 涉及条数)。"""
+    saved = touched = 0
+    content = msg.get("content")
+    if isinstance(content, str) and len(content) > 80:
+        msg["content"] = "[旧工具输出已收（%d 字符）]" % len(content)
+        return len(content), 1
+    if isinstance(content, list):
+        for blk in content:
+            if not isinstance(blk, dict) or blk.get("type") not in ("tool_result", "tool"):
+                continue
+            key = "content" if isinstance(blk.get("content"), str) else "text"
+            t = blk.get(key) or ""
+            if isinstance(t, str) and len(t) > 80:
+                blk[key] = "[旧工具输出已收（%d 字符）]" % len(t)
+                saved += len(t)
+                touched += 1
     return saved, touched
 
 
@@ -415,17 +385,14 @@ class Hygiene:
         self._saved_think = 0
         self._pinned: set[str] = set()
         self._warned = False
+        self._budget_warn_ts = 0.0
         self._reason_lock = threading.Lock()
         base = os.path.dirname(os.path.abspath(__file__))
         self._reason_path = os.path.join(base, "data", "reasoning.jsonl")
 
     async def hygiene(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
         try:
-            try:
-                priv = bool(event.is_private_chat())
-            except Exception as e_priv:  # noqa: BLE001
-                exc("Hygiene.hygiene.is_private_chat", e_priv)
-                priv = False
+            priv = is_private_safe(event, "Hygiene.hygiene.is_private_chat", exc)
             self._strip_history(req, umo=str(getattr(event, "unified_msg_origin", "") or ""), private=priv)
         except Exception as e:  # noqa: BLE001
             info("purge", detail=f"strip 异常：{e}")
@@ -441,7 +408,7 @@ class Hygiene:
             if not over:
                 return
             now = time.time()
-            if now - getattr(self, "_budget_warn_ts", 0.0) < _INJ_WARN_GAP_S:
+            if now - self._budget_warn_ts < _INJ_WARN_GAP_S:
                 return
             self._budget_warn_ts = now
             warn("gate", rule="inject_budget", detail=detail)
@@ -466,12 +433,15 @@ class Hygiene:
         info("purge", detail="扫库任务已起（每 1200 秒一拍）")
 
     async def _stop_sweeper(self, *args, **kwargs) -> None:
-        task = getattr(self, "_task", None)
+        task = self._task
         self._task = None
         if task and not task.done():
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+
+    async def close(self) -> None:
+        await self._stop_sweeper()
 
     def _live_head(self) -> str:
         """当轮 prompt_prefix 里 {{prompt}} 之前那段。"""
@@ -487,24 +457,51 @@ class Hygiene:
         contexts = getattr(req, "contexts", None)
         if not isinstance(contexts, list) or not contexts:
             return
+        dropped = _purge_ctx(contexts, _core_marks(), never=_NEVER_PURGE)
+        if dropped:
+            info("purge", detail=f"清掉历史 system 注入 {dropped} 条（记忆块不归这里清）")
+
         live_head = self._live_head()
-        saved, touched = _strip_user_blocks(contexts, live_head)
-        think_saved, think_touched = _strip_assistant_think(contexts)
-        inj_saved, inj_touched, inj_uncleared = _strip_inject_tails(contexts, umo=umo)
+        n = len(contexts)
+        img_cut = max(0, n - _KEEP_LIVE)
+        tool_cut = max(0, n - _KEEP_TAIL_MSGS)
+
+        saved = touched = 0
+        think_saved = think_touched = 0
+        inj_saved = inj_touched = inj_uncleared = 0
+        img_saved = img_touched = 0
+        tool_saved = tool_touched = 0
+
+        for i, msg in enumerate(contexts):
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            if role == "user":
+                s, t = _clean_user_msg(msg, live_head)
+                saved += s
+                touched += t
+                s, t, u = _clean_msg_inject_tails(msg, umo)
+                inj_saved += s
+                inj_touched += t
+                inj_uncleared += u
+            elif role == "assistant":
+                s, t = _clean_assistant_msg(msg)
+                think_saved += s
+                think_touched += t
+            elif role == "tool" and i < tool_cut:
+                s, t = _clean_tool_msg(msg)
+                tool_saved += s
+                tool_touched += t
+            if i < img_cut:
+                s, t = _clean_msg_images(msg, near=(n - i) <= 6, private=private)
+                img_saved += s
+                img_touched += t
+
         if inj_uncleared:
             info("purge", detail="未证明注入块/提醒块留在历史里 %d 处(用户原话优先,不按标记删)" % inj_uncleared)
-        img_saved, img_touched = _drop_history_images(contexts, private=private)
         if inj_saved or img_saved:
             info("purge", detail="瘦身：注入块 %d 字符（%d 块）｜图片 %d 字符（%d 张）"
                  % (inj_saved, inj_touched, img_saved, img_touched))
-        try:
-            dropped = _purge_ctx(contexts, _core_marks(), never=_NEVER_PURGE)
-        except Exception as e:  # noqa: BLE001
-            exc("Hygiene._strip_history", e)
-            dropped = 0
-        if dropped:
-            info("purge", detail=f"清掉历史 system 注入 {dropped} 条（记忆块不归这里清）")
-        tool_saved, tool_touched = _strip_old_tool_outputs(contexts)
         if tool_saved:
             info("purge", detail="旧工具输出收口：%d 字符（%d 条）· 最近 %d 条消息内保留原文"
                  % (tool_saved, tool_touched, _KEEP_TAIL_MSGS))
@@ -568,11 +565,7 @@ class Hygiene:
 
     def _reason_append(self, rec) -> None:
         """加锁串行化裁尾与追加，防并发写冲突。"""
-        lock = getattr(self, "_reason_lock", None)
-        if lock is None:
-            lock = threading.Lock()
-            self._reason_lock = lock
-        with lock:
+        with self._reason_lock:
             os.makedirs(os.path.dirname(self._reason_path), exist_ok=True)
             self._reason_trim()
             with open(self._reason_path, "a", encoding="utf-8") as f:

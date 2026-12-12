@@ -8,7 +8,7 @@ AB侧对外工具与输出闸:网页搜索与抓取(`web_search`/`web_fetch`)、
 
 - 装法:把本件目录整体放进宿主`data/plugins/`,点桌面AB图标重启,日志出现`[AstrTools]`载入行且0 ERROR即生效。副本内不装、不跑,只作改动区。
 - 开关:整件关＝把目录移出plugins后重启。单闸关:`_conf_schema.json`五键(`group_text`/`image_dir`/`recall_scope`/`future_task`/`recall_window_min`)显式写false或改数值;缺省回落`tools_const.GATE_DEFAULTS`。
-- 发送闸:发送分支在调NapCat之前统一过`abshared.reply_guard`(在S4跨会话判后),分段消息逐段过闸;九条规则中①意象/③动作括号/⑨道具开头仅观测不改写,保留禁词/粗话/群内主仆词等硬闸。
+- 发送闸:发送分支在调NapCat之前统一过`abshared.outgoing_text`(经`astr-core/core_reply_guard.py`注册的`reply_guard`槽位,在S4跨会话判后),分段消息逐段过闸;九条规则中①意象/③动作括号/⑨道具开头仅观测不改写,保留禁词/粗话/群内主仆词等硬闸。
 - 检索上限与日志:`find_files`默认20条(`tools_const.NUM_DEFAULT`)、上限100(`tools_files.NUM_MAX`),`web_search`上限50(`tools_const.NUM_MAX`);日志统一`k=v`不落整段响应。
 
 ## 入口
@@ -19,22 +19,20 @@ AB侧对外工具与输出闸:网页搜索与抓取(`web_search`/`web_fetch`)、
 | 件 | 管什么 |
 | --- | --- |
 | `main.py` | 单一`AstrToolsPlugin`定义、7件工具与钩子注册;方法体委托`tools_*.py` |
-| `tools_napcat.py` | `recall_messages`/`onebot_action`/`gate_future_task`入口与发送闸 |
-| `tools_recall.py` | 撤回判读链(收候选→规则/模型判读→复核执行),只撤本会话且在窗内 |
-| `napcat_api.py` | 底层通道:取token、调NapCat接口、取消息对象、拉历史 |
-| `tools_gates.py` | 输出侧硬闸判据纯函数(含`OB_ALLOW`白名单) |
+| `tools_napcat.py` | `recall_messages`/`onebot_action`(含`delete_msg`复用`_refresh_one`复检)/`gate_future_task`入口与发送闸 |
+| `tools_recall.py` | 撤回判读链(收候选→规则/模型判读→复核执行,整型解析统一复用`safe_int`),只撤本会话且在窗内 |
+| `napcat_api.py` | 底层通道:取token、`_call`统一经`abshared._napcat_post`有界调用NapCat、取消息对象、拉历史与`resolve_bot_id`三层兜底 |
+| `tools_gates.py` | 输出侧硬闸判据纯函数(含`OB_ALLOW`白名单与统一`safe_int`) |
 | `tools_search.py` | DeepSeek `/v1/tools/search`与fetch直连 |
-| `tools_files.py` | Everything索引检索本地文件(`es.exe`) |
+| `tools_files.py` | Everything索引检索本地文件(`es.exe`,白名单根目录判定复用`_under`) |
 | `tools_probe.py` | 会话回顾与事件统计(只读) |
-| `tools_const.py` | 常量表(阈值/超时/长度/词表;纯数据零import) |
+| `tools_const.py` | 常量表(阈值/超时/长度/词表/环境只读路径;纯数据零包内import) |
 | `abshared.py`/`pluginlog.py` | 四件共用件,四份逐字节相同,由`scripts/shared-sync.py`同步 |
-| `spec/` | 离线发送出口判据(`test-f-send.py`) |
 
 ## 判据
 
-- 静态:`python -X utf8 -m compileall -q astr-tools`全过;`python -X utf8 -m flake8 --config ../../.flake8 astr-tools`无输出
-- 门禁件已退役(2026-12-09):原`_gates/run-gates.py`三档门禁与`spec/`判据件一并删除,现存判据只作人工核
-- 专项单测:`spec/test-f-send.py`与`scripts/check-recall-id-parse.py`(9用例全过)
+- 静态:`python3 -m compileall -q 运行插件/astr-tools`全过;`python3 运行插件/scripts/shared-sync.py --check`输出`SHARED_SYNC: 2/2 同源`
+- 仓级CI:仓库根目录`.github/workflows/checks.yml`(手动触发,跑全仓`compileall`+`shared-sync --check`+`prune-logs --selftest`);原仓内`_gates/`、`scripts/check-*.py`与`spec/`已于2026-12-09退役
 - 撤回台账:成功与失败均落`data/recall_ledger.db`,记录`cmd_mid`/`msg_id`/`ok`/`ts`及原文(`text`,≤200字)/时间(`at_iso`)/会话(`umo`)三锚,老库启动自动补列
 
 ## 踩过

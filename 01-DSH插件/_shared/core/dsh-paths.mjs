@@ -1,7 +1,7 @@
 /**
  * 做什么:dsh-paths.mjs —— DSH家目录与临时落盘根的单一真源(2026-10-29 task-31抽件)
  * 入口:DSH_HOME、DSH_SCRATCH
- * 判据:node --check本文件;行为判据=DSH_HOME/DSH_SCRATCH落点稳定且过check-no-desktop-abs.mjs
+ * 判据:node --check本文件;行为判据=DSH_HOME/DSH_SCRATCH落点稳定,无硬编码桌面路径
  * 变更:2026-10-29新建(task-31);2026-12-02(Gemini 4 Neon)vNext第4剪新增DSH_SCRATCH供output-guard落盘复用
  * ⚠ 踩过:DSH_HOME与DSH_SCRATCH均为模块加载时求值一次,勿改为函数
  */

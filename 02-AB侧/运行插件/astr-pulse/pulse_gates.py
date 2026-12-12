@@ -1,7 +1,7 @@
 # pulse_gates.py —— pulse 的判据闸:超限档位判定与欠账步进(纯函数，不读写库)
 # 做什么:只判不改——_over_level 把强度折成 over/peak，_debt_step 维护「连续命中却没出手」的欠账
 # 入口:_over_level(v, need)/_debt_step(pend, hit_keys, picked, picked0, blocked)
-# 判据:py_compile；spec/sim.py 同参数读数与拆前逐字一致
+# 判据:python3 -m compileall -q astr-pulse；同参数档位与欠账读数与拆前一致
 # 变更:2026-11-01 执行-3 06-224 首刀——两件纯函数从 pulse_text_guards 外移，逐行搬运只搬不改
 # ⚠ 踩过:先拆带外部常量依赖的 _over_hits 会牵出 OVER_NEED/_expr_rank，首刀只取零依赖的两件
 # 依赖:无(纯函数，便于假输入判据)

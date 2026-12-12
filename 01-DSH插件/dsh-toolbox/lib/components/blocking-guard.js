@@ -10,7 +10,7 @@
  * 2026-12-03(Gemini 4 Neon): 迁入原wait-agent-guard的tail -f/-F与裸wait规则,shell阻塞等待统一收口本闸
  * ⚠ 踩过:wait-agent-guard曾对sleep>1s一刀切导致与本闸互锁,现两闸统一>=60s口径
  */
-import { COMMAND_TOOLS, cmdText, stripComments, stripSafeQuoted, toolName } from './shared.js';
+import { COMMAND_TOOLS, stripComments, stripSafeQuoted } from './shared.js';
 
 export const NAME = 'blocking-guard';
 
@@ -95,10 +95,9 @@ function timedHit(t, isShell = true) {
 }
 
 export function decide(exec) {
-  // 2026-12-01(Gemini 4 Neon): 优先复用入口归一化字段,同时兼容独立单测直传raw exec
-  const name = exec?._tool || toolName(exec);
+  const name = exec._tool;
   if (!SHELL_TOOLS.has(name)) return null;
-  const text = exec?._normalized ? exec._cmd : cmdText(exec?.arguments);
+  const text = exec._cmd;
   if (!text) return null;
   // 2026-12-02(Gemini 4 Neon): 先剥注释与安全引号再判豁免口令与阻塞模式,防注释绕过与文案误拦
   const clean = stripSafeQuoted(stripComments(text));

@@ -1,7 +1,7 @@
 # pulse_text.py —— pulse 文本层:时钟/时段/增益/五档心情粘滞/五轴情境渲染
 # 做什么:纯工具函数——boost_*、taste_peak_*、_window/_daypart/_now/_parse、_scene(五轴)、五档心情(_mood_of/_mood_sticky)
 # 入口:boost_*、taste_peak_*、_window/_daypart/_now/_parse、_scene/_mood_of/_mood_sticky、_open_keys
-# 判据:python3 -m compileall -q astr-pulse && python3 astr-pulse/spec/test-pulse-vnext.py
+# 判据:python3 -m compileall -q astr-pulse 通过；五档心情与五轴情境渲染一致
 # 变更:2026-12-02(Gemini 4 Neon): 彻底移除旧语料池装配函数与 _scene 对 LEFTOVER_POOL/desc_pick/DESC_GATE 的依赖，切换导入至 pulse_drives/pulse_rules
 # 踩过:往返 pulse_arbiter 转发走 __getattr__ 防循环导入；_parse 必须统一补 TZ 防 naive/aware 相减炸裂
 from datetime import datetime, timedelta
@@ -263,14 +263,3 @@ def _mood_sticky(drives, st):
         return tier, hint, str((st or {}).get("mood_until") or ""), False
     tier, hint = _mood_of(drives)
     return tier, hint, (now + timedelta(minutes=MOOD_TIER_MINUTES)).isoformat(timespec="seconds"), True
-
-
-_ARBITER_NAMES = frozenset({"_over_hits", "_resolve_overdrive", "_tier_by_state"})
-
-
-def __getattr__(name):
-    if name in _ARBITER_NAMES:
-        from . import pulse_arbiter
-
-        return getattr(pulse_arbiter, name)
-    raise AttributeError("module %r has no attribute %r" % (__name__, name))

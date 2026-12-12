@@ -8,19 +8,21 @@
  *      事件流_events.jsonl、答案CAS独占写、dedupeKey复用同一卡
  *      2026-12-03(Gemini 4 Neon):approval默认补Y/N/D快捷选项并支持Y/N/D及中英文快捷确认映射(判据:scripts/ask-selftest.mjs)
  *      2026-12-07(Gemini 4 Neon):dedupeKey加锁防竞态,EEXIST重读磁盘胜出态,严校入参,prune仅删项重写索引并清孤立侧车
+ *      2026-12-12 改用 _shared/core/atomic-fs.mjs 的 atomicWriteJson/atomicWriteText；prune 同步按 7 天/500 行截断 _events.jsonl
  * ⚠ 踩过:宿主ask_user_question的答案只活在一次调用的返回值里,调用被掐就全丢;本件一律落盘
  *      事件流只追加不回改,seq进程内自增,启动时从文件尾恢复,读端只认更大seq
  */
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes, createHash } from 'node:crypto';
 import { DATA_ROOT } from '../core/paths.js';
 import { withLock } from '../flow/lock.js';
+import { atomicWriteJson, atomicWriteText } from '../../../_shared/core/atomic-fs.mjs';
 
 export const TOOL_NAME = 'maid_ask';
 const KEEP_MS = 7 * 24 * 3600 * 1000;
+const MAX_EVENTS = 500;
 const KINDS = new Set(['approval', 'single', 'multi', 'fill', 'choice_extra']);
-// 2026-12-03(Gemini 4 Neon):approval默认快捷选项与Y/N/D快捷确认映射
 const DEFAULT_APPROVAL_OPTIONS = [
   { value: 'approve', label: 'Y/同意', desc: '批准执行' },
   { value: 'deny', label: 'N/拒绝', desc: '取消操作' },
@@ -44,19 +46,6 @@ function fileOf(id) {
   return join(DIR(), safe + '.json');
 }
 
-/** 原子写:先写临时件再改名,进程在写中途被杀也不会留半截文件 */
-function atomicWrite(path, text) {
-  // 2026-11-27:临时件按进程与随机后缀唯一——原来固定 .tmp，两个面板同时写会互截断
-  const tmp = path + '.' + process.pid + '.' + Math.random().toString(36).slice(2, 8) + '.tmp';
-  try {
-    writeFileSync(tmp, text, 'utf8');
-    renameSync(tmp, path);
-  } catch (e) {
-    try { unlinkSync(tmp); } catch { /* 可吞:临时件清不掉不影响原错 */ }
-    throw e;
-  }
-}
-
 function read(id) {
   return JSON.parse(readFileSync(fileOf(id), 'utf8'));
 }
@@ -64,19 +53,17 @@ function read(id) {
 /** 调用方必须已持panel锁;索引单独加锁并在锁内重读,两个面板并发开也不会各拿旧索引覆盖。 */
 function writeLocked(state) {
   mkdirSync(DIR(), { recursive: true });
-  atomicWrite(fileOf(state.id), JSON.stringify(state, null, 1));
+  atomicWriteJson(fileOf(state.id), state, 1);
   withLock(IDX_KEY, () => {
     const idx = readIndex();
     const hit = idx.find((e) => e.id === state.id);
     if (!hit) idx.push({ id: state.id, createdAt: state.createdAt, dedupeKey: state.dedupeKey || '' });
     else if (state.dedupeKey) hit.dedupeKey = state.dedupeKey;
-    atomicWrite(IDX(), JSON.stringify(idx, null, 1));
+    atomicWriteJson(IDX(), idx, 1);
   });
 }
 
 function readIndex() {
-  // 2026-11-27:只有索引不存在才算空；读坏时不许回空表，
-  //   否则prune会拿空索引回写,把既有面板全变成孤儿
   let raw;
   try { raw = readFileSync(IDX(), 'utf8'); } catch (e) {
     if (e && e.code === 'ENOENT') return [];
@@ -130,7 +117,29 @@ export function readEvents(sinceSeq = 0) {
   return out.sort((a, b) => a.seq - b.seq);
 }
 
-/** 清理:超过7天的面板连同文件一起下掉(只看索引,不遍历目录);索引锁内重读再合并 */
+/** 按 7 天窗口与 500 行上限同步截断 _events.jsonl（仅在有裁剪时重写） */
+function pruneEvents(now) {
+  let raw;
+  try { raw = readFileSync(EVT(), 'utf8'); } catch (e) {
+    if (e && e.code === 'ENOENT') return;
+    throw e;
+  }
+  const origLines = raw.split('\n').filter((l) => l.trim());
+  const kept = [];
+  for (const line of origLines) {
+    let row;
+    try { row = JSON.parse(line); } catch { continue; }
+    const ts = Date.parse(row.at || 0);
+    if (Number.isFinite(ts) && now - ts > KEEP_MS) continue;
+    kept.push(line);
+  }
+  const trimmed = kept.length > MAX_EVENTS ? kept.slice(-MAX_EVENTS) : kept;
+  if (trimmed.length !== origLines.length) {
+    atomicWriteText(EVT(), trimmed.length ? trimmed.join('\n') + '\n' : '');
+  }
+}
+
+/** 清理:超过7天的面板连同文件与孤立侧车一起下掉,并同步按7天/500行截断_events.jsonl */
 export function prune(now = Date.now()) {
   return withLock(IDX_KEY, () => {
     const orig = readIndex();
@@ -146,7 +155,6 @@ export function prune(now = Date.now()) {
       const old = now - Date.parse(e.createdAt || 0) > KEEP_MS;
       if (old) {
         pruned += 1;
-        // 2026-12-07(Gemini 4 Neon): 主文件已删时也清理孤立的 .rev*.answer.json 侧车文件
         if (existsSync(fileOf(e.id))) {
           try { unlinkSync(fileOf(e.id)); } catch { /* 可吞:清不掉就留到下次 */ }
         }
@@ -158,11 +166,11 @@ export function prune(now = Date.now()) {
       }
       return !old;
     });
-    // 2026-12-07(Gemini 4 Neon): 仅在确实删了过期项时才重写 _index.json
     if (pruned > 0) {
       mkdirSync(DIR(), { recursive: true });
-      atomicWrite(IDX(), JSON.stringify(idx, null, 1));
+      atomicWriteJson(IDX(), idx, 1);
     }
+    pruneEvents(now);
     return idx.length;
   });
 }
@@ -206,8 +214,6 @@ export function openAsk(questions, meta = {}) {
   const ids = items.map((x) => x.id);
   if (new Set(ids).size !== ids.length) throw new Error('题目id重复:' + ids.join(','));
 
-  // 去重:同dedupeKey且仍待答时复用旧卡,只累加触发次数,不刷出第二张
-  // 2026-12-07(Gemini 4 Neon): 将 dedupeKey 命中重读与 triggerCount 自增放进面板锁内,消除并发覆盖竞态
   const dedupeKey = String(meta.dedupeKey || '');
   if (dedupeKey) {
     const idx = readIndex();
@@ -250,7 +256,6 @@ function normAnswer(item, v) {
   const choice = (Array.isArray(_rawChoice) ? _rawChoice : [_rawChoice]).map(String);
   const text = String(raw.text ?? raw.custom ?? '');
   let verdict = raw.verdict ?? null;
-  // 2026-12-03(Gemini 4 Neon):verdict入口同步支持Y/N/D等快捷映射(如{ verdict: 'Y' })
   if (verdict !== null) {
     const mapped = APPROVAL_SHORTCUTS.get(String(verdict).trim().toLowerCase());
     if (mapped) verdict = mapped;
@@ -264,12 +269,9 @@ function normAnswer(item, v) {
     }
     if (!verdict) throw new Error('审批题必须给verdict(支持approve/deny/defer或Y/N/D快捷确认):' + item.id);
   } else if (item.kind === 'multi') {
-    // 2026-12-07(Gemini 4 Neon): 拒绝 multi 空选 { choice: [] }
     if (!choice.length) throw new Error('多选题至少选一项:' + item.id);
     if (item.maxSelect && choice.length > item.maxSelect) throw new Error('多选超过上限' + item.maxSelect + ':' + item.id);
   } else if (item.kind === 'fill') {
-    // 旧调用把填空答案塞在selected里,这里兼容一次;新调用走text
-    // 2026-12-07(Gemini 4 Neon): 先 trim 再判 minLen,防止纯空白蒙混过关
     const body = (text || choice.join('／')).trim();
     if (body.length < item.minLen) throw new Error('填空少于下限' + item.minLen + ':' + item.id);
     if (item.maxLen && body.length > item.maxLen) throw new Error('填空超过上限' + item.maxLen + ':' + item.id);
@@ -278,7 +280,6 @@ function normAnswer(item, v) {
     if (!choice.length) throw new Error('选项题必须选一项:' + item.id);
     if (item.extraRequiredWhen && choice.includes(item.extraRequiredWhen) && !text.trim()) throw new Error('选了' + item.extraRequiredWhen + '必须填补充:' + item.id);
   } else {
-    // 2026-12-07(Gemini 4 Neon): 校验 single 必须且仅选一项,且在有效选项集合内
     if (choice.length !== 1) throw new Error('单选题必须且只能选一项:' + item.id);
     if (item.options.length > 0 && !item.options.some((o) => o.value === choice[0])) {
       throw new Error('单选题选项无效:' + choice[0] + '(' + item.id + ')');
@@ -291,7 +292,6 @@ export function answerAsk(id, answers, by = { kind: 'user', name: '大人' }) {
   return withLock(panelKey(id), () => {
     const state = read(id);
     if (state.closed) throw new Error('面板已收口关闭,禁止继续写入:' + id);
-    // 2026-12-07(Gemini 4 Neon): 拒绝数组形态的 answers
     if (!answers || typeof answers !== 'object' || Array.isArray(answers)) throw new Error('answers必须是对象');
 
     const next = {};
@@ -304,14 +304,12 @@ export function answerAsk(id, answers, by = { kind: 'user', name: '大人' }) {
     state.answers = { ...state.answers, ...next };
     state.rev = Number(state.rev || 0) + 1;
 
-    // 答案另存一份带版本的文件,独占创建:并发两个端同时答,后到的拿EEXIST,不覆盖先到的
     const ansFile = join(DIR(), state.id + '.rev' + state.rev + '.answer.json');
     const payload = JSON.stringify({ panelId: state.id, rev: state.rev, answeredBy: by, answeredAt: new Date().toISOString(), answers: next }, null, 1);
     try {
       writeFileSync(ansFile, payload, { encoding: 'utf8', flag: 'wx' });
     } catch (e) {
       if (e && e.code === 'EEXIST') {
-        // 2026-12-07(Gemini 4 Neon): 遇 EEXIST 重读磁盘上的胜出状态返回,不再返回未落盘的脏 state
         const winner = read(id);
         emit('dedupe', winner, Object.keys(next));
         return winner;
@@ -329,7 +327,6 @@ export function skipAsk(id, itemIds = [], by = { kind: 'user', name: '大人' })
   return withLock(panelKey(id), () => {
     const state = read(id);
     if (state.closed) throw new Error('面板已收口关闭:' + id);
-    // 2026-12-02(修):不给items时只跳可选题;原实现会把必答题一并算进去,撞到必答就整批报错
     const ids = itemIds.length ? itemIds : state.items.filter((x) => x.optional).map((x) => x.id);
     if (!ids.length) throw new Error('面板里没有可跳过的题:' + id);
     for (const k of ids) {
@@ -345,14 +342,8 @@ export function skipAsk(id, itemIds = [], by = { kind: 'user', name: '大人' })
   });
 }
 
-/**
- * 2026-12-06(Neon V5 根治建议): 把一次 answer 里的审批题裁决汇总成单一枚举
- * 目的: 门禁不再靠正则猜入参形态(JSON 串/对象/标签/快捷词), 只看结构化结论
- * 口径: 任一题 deny 即 deny; 无 deny 有 defer 即 defer; 全 approve 才 approve; 无审批题 none
- */
+/** 扫整张面板的非可选审批题, 任一 deny→deny; 有 defer 或未答→defer; 全 approve 才 approve */
 export function summarizeApproval(state) {
-  // 2026-12-06 二修(Neon V6): 只看本轮回填题号会漏判——先拒 q1 再单答 q2:Y 会误成 approve
-  // 口径: 扫整张面板的非可选审批题, 任一 deny→deny; 有 defer 或未答→defer; 全 approve 才 approve
   const rank = { none: 0, approve: 1, defer: 2, deny: 3 };
   let out = 'none';
   let seen = false;

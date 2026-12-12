@@ -1,14 +1,12 @@
 # pulse_watch.py —— 掉线看护:读 NapCat 日志尾，记「刚才掉线过」，下一轮注入提示(P6)
 # 做什么:读 NapCat 日志尾认出掉线时刻、写本目录 data/offline.json、30 分钟内给一行注入提示
-# 入口:scan_offline tail_lines note_offline offline_hint(自检:py -3 pulse_watch.py --self-test)
+# 入口:scan_offline tail_lines note_offline offline_hint refresh_and_hint(自检:py -3 pulse_watch.py --self-test)
 # 判据:py -3 pulse_watch.py --self-test → 造 3 行日志能认出离线时刻、状态往返一致、提示文本含「掉线」
-# 变更:2026-10-29(P6，AB 聊天问题修复):10:58:44「收到重启 Bot 请求」→ 离线 4 秒丢一条消息，会话里毫无提示
-# 变更:2026-11-27(E组) last_offline_at 改从日志行头解析，不再写「发现时间」
-# 变更:2026-12-02(Gemini 4 Neon): note_offline 改为唯一 .tmp 原子写盘，offline_hint 修复 naive 时间比较
+# 变更:2026-10-29~12-02 掉线看护、日志行头解析、原子写盘、扫描缓存
+# 变更:2026-12-12[Neon小姐]: 按 mtime_ns 缓存 offline.json、扫描缓存同步存 want_at、新增 refresh_and_hint 消灭单轮双读
 # 踩过:本件要能单文件跑自检，包上下文缺失时 from .pulse_alert import note 会失败——已 try/except 退化为空函数
-# 依赖:仅标准库 json/os/time/datetime；被谁用:main.py 的 inject_mood(读 state → 注入一行)
+# 依赖:仅标准库 json/os/time/datetime；被谁用:pulse_hooks.py 的 inject_mood(refresh_and_hint)
 # 不许做:不重启任何进程、不写 pulse.db(状态落本目录 data/offline.json)、不删件、不联网
-#         加轻量看护:每次请求顺手读日志尾 200 行，命中离线标记就记时刻；30 分钟内再问就注入一句「刚掉线过」
 """掉线看护（只读日志、只写本目录状态文件）。"""
 
 import json
@@ -29,17 +27,13 @@ TAIL_N = 200              # count：每次只看日志尾这么多行（够覆�
 HINT_WINDOW_MIN = 30      # minutes：掉线后这么多分钟内继续提示
 STATE_NAME = "offline.json"
 
-# 2026-12-06(Neon P1): 对话热路径每轮都读日志尾 64KB, 改成按 (路径, mtime, size) 缓存 20 秒;
-# 日志没动就不重复读盘, 只做两次 stat
 SCAN_CACHE_S = 20.0
-_SCAN_CACHE = {"at": 0.0, "key": None, "line": ""}
+_SCAN_CACHE = {"at": 0.0, "key": None, "line": "", "want_at": ""}
+_STATE_CACHE = {"key": None, "rec": {}}
 
-# NapCat 的掉线标记(不同版本措辞不同，宁可多认几种；只用于「记一笔」，不据此做破坏性动作)
-# 2026-10-29(女仆长口径):离线行「账号状态变更为离线」，重连行「正在快速登录」——两种都算「掉过线」
 OFF_MARKS = ("账号状态变更为离线", "账号状态变为离线", "状态变更为离线", "账号已离线", "掉线重连", "正在快速登录")
 
-
-_NOW_OVERRIDE = None   # 探针/仿真用：设成可调用或 datetime 即可打假钟；单文件跑仍走真钟
+_NOW_OVERRIDE = None
 
 
 def _now():
@@ -74,6 +68,7 @@ def log_candidates():
             out.append(p)
     return out
 
+
 def tail_lines(path: str, n: int = TAIL_N):
     """读文件尾 n 行（容错编码）。文件不在就回空表。"""
     try:
@@ -83,7 +78,6 @@ def tail_lines(path: str, n: int = TAIL_N):
             back = min(size, 64 * 1024)
             fh.seek(size - back)
             raw = fh.read()
-    # 可吞:日志还没生成或正被轮转，本拍按"无输出"算
     except OSError:
         return []
     text = raw.decode("utf-8", "replace")
@@ -99,16 +93,11 @@ def scan_offline(lines):
     return hit
 
 
-# NapCat bot 日志行头：`11-25 03:26:35 [info] ...`（无年份）
 _LOG_TS_RE = re.compile(r"^\s*(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})(?!\d)")
 
 
 def parse_offline_time(line, now=None):
-    """从日志事件行解析离线时刻（带 +08:00）；解析不出返回 None。
-
-    ⚠ 不得用「发现时间」顶替：日志里 07:08 掉线、11:00 才扫到，记 11:00 会把离线时长算错。
-    日志无年份：按当前年补；若算出比 now 晚一天以上，按跨年（去年）处理。
-    """
+    """从日志事件行解析离线时刻（带 +08:00）；解析不出返回 None。"""
     m = _LOG_TS_RE.search(str(line or ""))
     if not m:
         return None
@@ -126,12 +115,35 @@ def parse_offline_time(line, now=None):
     return dt
 
 
-def note_offline() -> str:
-    """探一次日志；命中就记**日志事件行**的离线时刻（同一行不重复记）。返回该时刻或空串。
+def _stat_key(sp: str):
+    st = os.stat(sp)
+    return (sp, st.st_mtime_ns, st.st_size, st.st_ino)
 
-    2026-10-29：两处日志都不在（或读不动）⇒ 直接回空串，**不抛错**——看护不能挡住对话。
-    2026-11-27(E组)：last_offline_at 只认日志行解析出的时刻；解析不出就留空，不写发现时间。
-    """
+
+def load_state() -> dict:
+    """按 (path, mtime_ns, size, ino) 缓存读取 offline.json，文件未改不重复读盘。"""
+    sp = state_path()
+    try:
+        skey = _stat_key(sp)
+    except OSError as e:
+        _STATE_CACHE.update({"key": None, "rec": {}})
+        note("watch.load_state", "state_unreadable", err=str(e)[:80])
+        return {}
+    if _STATE_CACHE["key"] == skey:
+        return dict(_STATE_CACHE["rec"])
+    try:
+        with open(sp, encoding="utf-8") as fh:
+            got = json.load(fh)
+        rec = got if isinstance(got, dict) else {}
+        _STATE_CACHE.update({"key": skey, "rec": dict(rec)})
+        return rec
+    except (OSError, ValueError) as e:
+        note("watch.load_state", "state_unreadable", err=str(e)[:80])
+        return {}
+
+
+def _refresh_state() -> dict:
+    """扫描日志并在变化时原子落盘，返回当前最新状态字典（单轮零双读）。"""
     key_parts = []
     for p in log_candidates():
         try:
@@ -143,6 +155,7 @@ def note_offline() -> str:
     now_mono = time.monotonic()
     if key and _SCAN_CACHE["key"] == key and now_mono - _SCAN_CACHE["at"] < SCAN_CACHE_S:
         line = _SCAN_CACHE["line"]
+        want_at = _SCAN_CACHE["want_at"]
     else:
         line = ""
         for p in log_candidates():
@@ -150,21 +163,18 @@ def note_offline() -> str:
                 line = scan_offline(tail_lines(p)) or ""
                 if line:
                     break
-        _SCAN_CACHE.update({"at": now_mono, "key": key, "line": line})
-    if not line:
-        return ""
-    event_at = parse_offline_time(line)
-    want_at = event_at.isoformat(timespec="seconds") if event_at else ""
+        event_at = parse_offline_time(line) if line else None
+        want_at = event_at.isoformat(timespec="seconds") if event_at else ""
+        _SCAN_CACHE.update({"at": now_mono, "key": key, "line": line, "want_at": want_at})
     prev = load_state()
-    # 同一行且已存的是「事件时刻」才直接复用；旧版写的发现时间会被重算覆盖
-    # 2026-12-07(Gemini 4 Neon): 写盘已截断 line[:200]，去重比对同步截断，避免长日志行重复 fsync
-    if prev.get("line") == line[:200] and str(prev.get("last_offline_at") or "") == want_at:
-        return want_at
-    if event_at is None:
+    if not line:
+        return prev
+    line_short = line[:200]
+    if prev.get("line") == line_short and str(prev.get("last_offline_at") or "") == want_at:
+        return prev
+    if not want_at:
         note("watch.time_parse", "offline_line_unparsed", line=line[:80])
-        rec = {"last_offline_at": "", "line": line[:200]}
-    else:
-        rec = {"last_offline_at": want_at, "line": line[:200]}
+    rec = {"last_offline_at": want_at, "line": line_short}
     sp = state_path()
     tmp = "%s.tmp.%d.%s" % (sp, os.getpid(), uuid.uuid4().hex[:8])
     try:
@@ -174,7 +184,10 @@ def note_offline() -> str:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, sp)
-    # 可吞:状态盘写不进去不影响返回，回内存里那份；留一行让下次排查看得见，不静默
+        try:
+            _STATE_CACHE.update({"key": _stat_key(sp), "rec": dict(rec)})
+        except OSError:
+            _STATE_CACHE.update({"key": None, "rec": dict(rec)})
     except OSError as e:
         if os.path.exists(tmp):
             try:
@@ -182,23 +195,11 @@ def note_offline() -> str:
             except OSError as _rm_e:
                 note("watch.tmp_cleanup", "offline tmp 清理失败", why=str(_rm_e)[:80])
         note("watch.state_write", "offline.json 写入失败", why=str(e)[:80])
-    return rec["last_offline_at"]
+    return rec
 
 
-def load_state() -> dict:
-    try:
-        with open(state_path(), encoding="utf-8") as fh:
-            got = json.load(fh)
-        return got if isinstance(got, dict) else {}
-    except (OSError, ValueError) as e:
-        note("watch.load_state", "state_unreadable", err=str(e)[:80])
-        return {}
-
-
-def offline_hint(window_min: int = HINT_WINDOW_MIN) -> str:
-    """掉线窗口内给一行注入提示；否则回空串。"""
-    rec = load_state()
-    raw = str(rec.get("last_offline_at") or "")
+def _hint_from_rec(rec: dict, window_min: int = HINT_WINDOW_MIN) -> str:
+    raw = str((rec or {}).get("last_offline_at") or "")
     if not raw:
         return ""
     try:
@@ -206,7 +207,6 @@ def offline_hint(window_min: int = HINT_WINDOW_MIN) -> str:
         if at.tzinfo is None:
             at = at.replace(tzinfo=TZ)
         mins = (_now() - at).total_seconds() / 60.0
-    # 可吞:时间戳是脏值或时区不兼容就当没有离线记录
     except (ValueError, TypeError):
         return ""
     if mins < 0 or mins > window_min:
@@ -214,6 +214,22 @@ def offline_hint(window_min: int = HINT_WINDOW_MIN) -> str:
     return ("掉线：%d 分钟前这边掉过线（看到的最后一行是「%s」）。那几秒的消息可能根本没到——"
             "她要说「刚才那句呢」，先按「没收到」处理，别认成自己没发出去。"
             % (int(mins), str(rec.get("line") or "")[:40]))
+
+
+def note_offline() -> str:
+    """探一次日志；命中就记日志事件行的离线时刻（同一行不重复记）。返回该时刻或空串。"""
+    rec = _refresh_state()
+    return str(rec.get("last_offline_at") or "")
+
+
+def offline_hint(window_min: int = HINT_WINDOW_MIN) -> str:
+    """掉线窗口内给一行注入提示；否则回空串。"""
+    return _hint_from_rec(load_state(), window_min=window_min)
+
+
+def refresh_and_hint(window_min: int = HINT_WINDOW_MIN) -> str:
+    """单轮合并入口：刷新日志状态并直接生成提示，消除单轮双读 offline.json。"""
+    return _hint_from_rec(_refresh_state(), window_min=window_min)
 
 
 def _self_test() -> None:
@@ -225,16 +241,20 @@ def _self_test() -> None:
     assert scan_offline(["11-25 03:26:30 [info] 接收 <- 私聊 x"]) is None
     ev = parse_offline_time(got, now=datetime(2026, 11, 27, 12, 0, tzinfo=TZ))
     assert ev and ev.isoformat(timespec="seconds") == "2026-11-25T03:26:35+08:00", ev
-    rec = {"last_offline_at": ev.isoformat(timespec="seconds"), "line": got}
+    rec = {"last_offline_at": (_now() - timedelta(minutes=5)).isoformat(timespec="seconds"), "line": got}
     os.makedirs(data_dir(), exist_ok=True)
-    with open(state_path(), "w", encoding="utf-8") as fh:
+    sp = state_path()
+    tmp = sp + ".selftest"
+    with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(rec, fh, ensure_ascii=False)
+    os.replace(tmp, sp)
     hint = offline_hint()
     assert "掉线" in hint and "没收到" in hint, hint
     old = {"last_offline_at": (_now() - timedelta(minutes=HINT_WINDOW_MIN + 5)).isoformat(timespec="seconds"),
            "line": got}
-    with open(state_path(), "w", encoding="utf-8") as fh:
+    with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(old, fh, ensure_ascii=False)
+    os.replace(tmp, sp)
     assert offline_hint() == "", "超窗口不该再提示"
     print("CASE1 命中离线行:", got)
     print("CASE2 状态往返 + 提示:", hint[:60], "...")

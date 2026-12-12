@@ -4,7 +4,7 @@ description: Use when the user reports a bug or asks to capture one — inspect 
 ---
 # 缺陷单
 
-> 2026-12-08(Gemini 4 Neon): 将「先自查日志与代码」排到「问人」之前，避免有现场证据可查却先停手追问，并清除全角句号
+> 2026-12-12: 输入栏补齐双侧日志锚点(DSH `dsh-guards.log` 与 AB `pluginlog`)
 
 ## 何时用
 用户报障、或要把一次故障落成可复现的缺陷条目时
@@ -12,7 +12,7 @@ description: Use when the user reports a bug or asks to capture one — inspect 
 ## 输入
 - 现象(看到了什么)与期望(应该怎样)
 - 复现步骤、环境(系统/版本/配置)
-- 相关日志或`文件:行号`
+- 相关日志或`文件:行号`（日志锚点：DSH 侧`dsh-guards.log`、AB 侧各插件`pluginlog`）
 
 ## 步骤
 1. 先自查日志与代码：把「现象 vs 期望」写成两行，优先翻本机日志、报错栈与可疑代码区，能直接复现或定位的直接落`文件:行号`与根因假设

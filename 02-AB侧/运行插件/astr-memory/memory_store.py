@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 # memory_store.py —— 记忆文件读写、侧车管理、过期判定与溯源（Layer 1）
-# 做什么:管理 memory.md 与 5 侧车读写、原子落盘、/mem 命令、复活去重与双版本戳
-# 入口:_ensure _load _entries _load_sections _render _route _put _save _append_if_absent
+# 做什么:管理 memory.md 与 5 侧车读写、单一写事务 commit_facts、原子落盘、/mem 命令、复活去重与双版本戳
+# 入口:_ensure _load _entries _load_sections _render _route _put commit_facts _save _append_if_absent
 #   _load_counts _bump_count _flush_counts _stale_load _stale_flush _stale_touch _stamp_body _entry_stale
-#   _usage _today_written _worth_recording file_stamp superseded_ids health_report mem_cmd_text write_lock
+#   _usage _today_written _worth_recording _write_off_skip file_stamp superseded_ids health_report mem_cmd_text write_lock
 # 判据:python3 -m compileall -q astr-memory
-# 变更:2026-12-02(Gemini 4 Neon): 移除 bind() 改为严格 Layer 1；补 _ASSERT_LOCK；修 _scan_today 逐行容错、
-#   _stamp_body/_entry_stale 对 [[公]]+〔MM-DD〕处理、_append_if_absent 复活不重复追加、/mem add 复活断言与双 mtime 版本戳
+# 变更:2026-12-12[Neon小姐]: 收口单一写事务 commit_facts、_put 改为纯内存变换去 defer_assertions；抽 _JsonSidecar；
+#   usage.jsonl 增加体积/行数截断；/mem compact 同步压缩 assertions.jsonl；补齐 health_report/superseded_ids 异常兜底
 # 踩过:复活仅写 assertions.jsonl 不改 memory.md，file_stamp 必须返回 (mem_mtime, assertions_mtime) 双戳
 # 依赖:标准库 + astrbot.api.logger + .abshared + .pluginlog + .memory_const
 
@@ -25,9 +25,9 @@ from astrbot.api import logger
 from .abshared import BJ_TZ, now_bj
 from .pluginlog import exc, info
 from .memory_const import (
-    DAILY_CAP, JINKUANG_TTL, MAX_ENTRIES, MIN_BLOB, PUB_MARK, SECTIONS, STALE_DAYS, WRITE_OFF,
-    _COUNTS_MAX_KEYS, _COUNTS_WRITE_MIN_GAP, _DURABLE_RE, _PUT_STOP_BIGRAM, _SCENE_RE,
-    bigrams, count_key, days_since, has_neg, mid, pub_stripped, similar, squeeze_punct, topic_key,
+    CAP_ADULT, CAP_SELF, DAILY_CAP, JINKUANG_TTL, MAX_ENTRIES, MIN_BLOB, PUB_MARK, SECTIONS, STALE_DAYS, WRITE_OFF,
+    _COUNTS_MAX_KEYS, _COUNTS_WRITE_MIN_GAP, _DATE_STAMP_RE, _DURABLE_RE, _PUT_STOP_BIGRAM, _SCENE_RE,
+    bigrams, count_key, days_since, extract_terms, has_neg, mid, pub_stripped, similar, squeeze_punct, topic_key,
 )
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -40,19 +40,71 @@ CUTOVER = os.path.join(DATA, "cap-cutover.txt")
 COUNTS = os.path.join(DATA, "usage_counts.json")
 KEYS = os.path.join(DATA, "usage_keys.json")
 
+_USAGE_MAX_BYTES = 256 * 1024   # bytes：usage.jsonl 触发截断的体积阈值
+_USAGE_KEEP_LINES = 1000        # lines：usage.jsonl 截断后保留的尾部行数
+
 _OFF_LOGGED = {"done": False}
 _TODAY = {"day": "", "n": 0}
 _TODAY_LOCK = threading.RLock()
-_COUNTS = {"d": None, "dirty": False, "last_write": 0.0}
-_COUNTS_LOCK = threading.RLock()
-_STALE = {"d": None, "last_write": 0.0}
-_STALE_LOCK = threading.RLock()
 _ASSERT_LOCK = threading.RLock()
 _W_LOCK = threading.RLock()
 
 # 兼容别名（供 check-usage-keys.py 同源正则校验及旧名引用）
 _squeeze_punct = squeeze_punct
 _mid = mid
+
+
+class _JsonSidecar:
+    """进程内缓存 + 限频原子落盘的 JSON dict 侧车。"""
+
+    def __init__(self, path_fn, tag: str, min_gap: float = _COUNTS_WRITE_MIN_GAP):
+        self._path_fn = path_fn
+        self.tag = tag
+        self.min_gap = float(min_gap)
+        self.lock = threading.RLock()
+        self._data = None
+        self._dirty = False
+        self._last_write = 0.0
+
+    def load(self) -> dict:
+        with self.lock:
+            if self._data is None:
+                try:
+                    with io.open(self._path_fn(), encoding="utf-8") as f:
+                        d = json.loads(f.read() or "{}")
+                except FileNotFoundError:
+                    d = {}
+                except Exception as e:  # noqa: BLE001
+                    exc(self.tag + ".load", e)
+                    d = {}
+                self._data = d if isinstance(d, dict) else {}
+            return self._data
+
+    def mark_dirty(self) -> None:
+        with self.lock:
+            self._dirty = True
+
+    def flush(self, force: bool = False, pre_write=None) -> bool:
+        with self.lock:
+            if not self._dirty or self._data is None:
+                return False
+            now = time.time()
+            if not force and now - self._last_write < self.min_gap:
+                return False
+            if callable(pre_write):
+                pre_write(self._data)
+            try:
+                _atomic_write(self._path_fn(), json.dumps(self._data, ensure_ascii=False))
+            except Exception as e:  # noqa: BLE001
+                exc(self.tag + ".flush", e)
+                return False
+            self._dirty = False
+            self._last_write = now
+            return True
+
+
+_counts_sc = _JsonSidecar(lambda: COUNTS, "_counts")
+_stale_sc = _JsonSidecar(lambda: STALE, "_stale")
 
 
 def _write_off_skip(where: str) -> None:
@@ -69,7 +121,7 @@ def health_report(now=None):
     try:
         with io.open(MEM, encoding="utf-8") as f:
             entries = sum(1 for ln in f if ln.strip().startswith("- "))
-    except OSError:
+    except (OSError, UnicodeError, TypeError):
         entries = 0
     last = None
     try:
@@ -79,9 +131,9 @@ def health_report(now=None):
                     continue
                 try:
                     last = datetime.fromisoformat(json.loads(ln)["ts"])
-                except (ValueError, KeyError):
+                except (ValueError, KeyError, TypeError):
                     continue
-    except OSError:
+    except (OSError, UnicodeError, TypeError):
         last = None
     if last is not None and last.tzinfo is None and now.tzinfo is not None:
         last = last.replace(tzinfo=now.tzinfo)
@@ -102,6 +154,21 @@ def health_report(now=None):
     }
 
 
+def _trim_usage_if_needed() -> None:
+    """usage.jsonl 超过体积阈值时截断保留尾部 _USAGE_KEEP_LINES 行（并在单行过大时继续控体积）。"""
+    try:
+        if os.path.getsize(USAGE) <= _USAGE_MAX_BYTES:
+            return
+        with io.open(USAGE, encoding="utf-8") as f:
+            lines = f.readlines()
+        kept = lines[-_USAGE_KEEP_LINES:]
+        while len(kept) > 1 and sum(len(x.encode("utf-8", "replace")) for x in kept) > _USAGE_MAX_BYTES:
+            kept = kept[max(1, len(kept) // 4):]
+        _atomic_write(USAGE, "".join(kept))
+    except (OSError, UnicodeError, TypeError) as e:
+        exc("_trim_usage", e)
+
+
 def _usage(event, **detail):
     """生效流水：记录 inject/extract 事件并顺手维护当日自动写入计数缓存。"""
     try:
@@ -120,6 +187,7 @@ def _usage(event, **detail):
             os.makedirs(DATA, exist_ok=True)
             with io.open(USAGE, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            _trim_usage_if_needed()
             if event == "extract":
                 _TODAY["n"] += int(detail.get("added") or 0)
     except Exception as e:  # noqa: BLE001
@@ -178,6 +246,18 @@ def _load():
         raise MemoryReadError("记忆文件读取失败:%s: %s" % (type(e).__name__, e)) from e
 
 
+def _replay_assertion(dead: set, rec: dict) -> None:
+    """按断言状态机单步更新 dead 集合（superseded_ids 与 commit_facts 共用）。"""
+    ev = rec.get("ev")
+    if ev == "supersede":
+        if rec.get("supersedes"):
+            dead.add(str(rec["supersedes"]))
+        if rec.get("id"):
+            dead.discard(str(rec["id"]))
+    elif ev == "add" and rec.get("id"):
+        dead.discard(str(rec["id"]))
+
+
 def superseded_ids() -> set:
     """被新条目取代的旧条 id 集合：按断言日志时序重放，后续同 id 再次 add 或 supersede 新落即复活。"""
     ids = set()
@@ -190,19 +270,11 @@ def superseded_ids() -> set:
                         continue
                     try:
                         rec = json.loads(s)
-                    except Exception:  # noqa: BLE001
+                    except (ValueError, TypeError):
                         continue
-                    if not isinstance(rec, dict):
-                        continue
-                    ev = rec.get("ev")
-                    if ev == "supersede":
-                        if rec.get("supersedes"):
-                            ids.add(str(rec["supersedes"]))
-                        if rec.get("id"):
-                            ids.discard(str(rec["id"]))
-                    elif ev == "add" and rec.get("id"):
-                        ids.discard(str(rec["id"]))
-        except FileNotFoundError:
+                    if isinstance(rec, dict):
+                        _replay_assertion(ids, rec)
+        except (OSError, UnicodeError, TypeError):
             return set()
     return ids
 
@@ -309,98 +381,50 @@ def _worth_recording(blob: str) -> tuple[bool, str]:
 
 def _load_counts() -> dict:
     """计数表（进程内缓存；首次调用读盘一次）。"""
-    with _COUNTS_LOCK:
-        if _COUNTS["d"] is None:
-            try:
-                with io.open(COUNTS, encoding="utf-8") as f:
-                    d = json.loads(f.read() or "{}")
-            except FileNotFoundError:
-                d = {}
-            except Exception as e:  # noqa: BLE001
-                exc("_load_counts", e)
-                d = {}
-            _COUNTS["d"] = d if isinstance(d, dict) else {}
-        return _COUNTS["d"]
+    return _counts_sc.load()
 
 
-def _write_counts(d: dict) -> None:
-    """计数表唯一写口。"""
-    _atomic_write(COUNTS, json.dumps(d, ensure_ascii=False))
+def _prune_counts_and_keys(d: dict) -> None:
+    """计数落盘前裁剪超限键并同步刷新 usage_keys.json 对账表。"""
+    if len(d) > _COUNTS_MAX_KEYS:
+        for k2, _ in sorted(d.items(), key=lambda kv: -kv[1])[_COUNTS_MAX_KEYS:]:
+            d.pop(k2, None)
+    try:
+        live = _entry_key_map()
+        if live:
+            for k2 in [k for k in d if k not in live]:
+                d.pop(k2, None)
+            _atomic_write(KEYS, json.dumps(live, ensure_ascii=False))
+    except Exception as e:  # noqa: BLE001
+        exc("_flush_counts.keys", e)
 
 
 def _flush_counts(force: bool = False) -> bool:
     """把脏计数落盘；默认 60 秒最多一次。"""
-    with _COUNTS_LOCK:
-        if not _COUNTS["dirty"] or _COUNTS["d"] is None:
-            return False
-        now = time.time()
-        if not force and now - _COUNTS["last_write"] < _COUNTS_WRITE_MIN_GAP:
-            return False
-        d = _COUNTS["d"]
-        if len(d) > _COUNTS_MAX_KEYS:
-            for k2, _ in sorted(d.items(), key=lambda kv: -kv[1])[_COUNTS_MAX_KEYS:]:
-                d.pop(k2, None)
-        # 2026-12-02(Gemini 4 Neon): _entry_key_map 移入 try/except 内防读盘异常中断计数落盘
-        try:
-            live = _entry_key_map()
-            if live:
-                for k2 in [k for k in d if k not in live]:
-                    d.pop(k2, None)
-                _atomic_write(KEYS, json.dumps(live, ensure_ascii=False))
-        except Exception as e:  # noqa: BLE001
-            exc("_flush_counts.keys", e)
-        try:
-            _write_counts(d)
-        except Exception as e:  # noqa: BLE001
-            exc("_flush_counts", e)
-            return False
-        _COUNTS["dirty"] = False
-        _COUNTS["last_write"] = now
-        return True
+    return _counts_sc.flush(force=force, pre_write=_prune_counts_and_keys)
 
 
 def _stale_load() -> dict:
     """「最近被提及」侧车(sha12 → epoch 秒)；读不到按空表。"""
-    with _STALE_LOCK:
-        if _STALE["d"] is None:
-            try:
-                with io.open(STALE, encoding="utf-8") as f:
-                    d = json.loads(f.read() or "{}")
-            except FileNotFoundError:
-                d = {}
-            except Exception as e:  # noqa: BLE001
-                exc("_stale_load", e)
-                d = {}
-            _STALE["d"] = d if isinstance(d, dict) else {}
-        return _STALE["d"]
+    return _stale_sc.load()
 
 
 def _stale_flush(force: bool = False) -> bool:
     """落盘降权侧车；默认 60 秒最多一次。"""
-    with _STALE_LOCK:
-        if _STALE["d"] is None:
-            return False
-        now = time.time()
-        if not force and now - _STALE["last_write"] < _COUNTS_WRITE_MIN_GAP:
-            return False
-        try:
-            _atomic_write(STALE, json.dumps(_STALE["d"], ensure_ascii=False))
-        except Exception as e:  # noqa: BLE001
-            exc("_stale_flush", e)
-            return False
-        _STALE["last_write"] = now
-        return True
+    return _stale_sc.flush(force=force)
 
 
 def _stale_touch(bodies) -> int:
     """条目被提及(命中/写入) ⇒ 刷新最近提及时刻；降权随之解除。"""
-    d = _stale_load()
     now = time.time()
     n = 0
-    with _STALE_LOCK:
+    with _stale_sc.lock:
+        d = _stale_sc.load()
         for b in bodies or ():
             d[mid(b)] = now
             n += 1
+        if n:
+            _stale_sc.mark_dirty()
     if n:
         _stale_flush()
     return n
@@ -413,7 +437,7 @@ def _stamp_body(group, body) -> str:
         return b
     is_pub = b.startswith(PUB_MARK)
     inner = pub_stripped(b) if is_pub else b
-    if not re.match(r"^〔\d{2}-\d{2}〕", inner):
+    if not _DATE_STAMP_RE.match(inner):
         inner = "〔%s〕%s" % (now_bj().strftime("%m-%d"), inner)
     return (PUB_MARK + inner) if is_pub else inner
 
@@ -423,8 +447,7 @@ def _entry_stale(body, group, now_ts=None) -> bool:
     now_ts = time.time() if now_ts is None else now_ts
     s = str(body or "")
     if str(group) == "近况":
-        inner = pub_stripped(s)
-        m = re.match(r"^〔(\d{2})-(\d{2})〕", inner)
+        m = _DATE_STAMP_RE.match(pub_stripped(s))
         if m:
             today = datetime.fromtimestamp(float(now_ts), tz=BJ_TZ)
             try:
@@ -452,11 +475,11 @@ def _entry_key_map() -> dict:
 def _bump_count(body: str) -> None:
     """某条记忆被注入一次就 +1。"""
     try:
-        with _COUNTS_LOCK:
-            d = _load_counts()
+        with _counts_sc.lock:
+            d = _counts_sc.load()
             k = count_key(body)
             d[k] = int(d.get(k, 0)) + 1
-            _COUNTS["dirty"] = True
+            _counts_sc.mark_dirty()
             _flush_counts()
     except Exception as e:  # noqa: BLE001
         exc("_bump_count", e)
@@ -523,18 +546,58 @@ def _render(secs: dict) -> str:
     return "\n".join(out)
 
 
-def _assertion(rec: dict) -> None:
-    """侧车追加一行（带 _ASSERT_LOCK 锁防并发交错）；失败不挡主流程。"""
+def _append_assertions(recs: list) -> None:
+    """侧车批量追加（单次 _ASSERT_LOCK 与文件打开）；失败不挡主流程。"""
+    if not recs:
+        return
     try:
-        rec = dict(rec)
-        rec.setdefault("ts", now_bj().strftime("%Y-%m-%dT%H:%M:%S"))
-        line = json.dumps(rec, ensure_ascii=False) + "\n"
+        ts = now_bj().strftime("%Y-%m-%dT%H:%M:%S")
+        lines = []
+        for r in recs:
+            rec = dict(r)
+            rec.setdefault("ts", ts)
+            lines.append(json.dumps(rec, ensure_ascii=False) + "\n")
         with _ASSERT_LOCK:
             os.makedirs(DATA, exist_ok=True)
             with io.open(ASSERTIONS, "a", encoding="utf-8") as f:
-                f.write(line)
+                f.writelines(lines)
     except Exception as e:  # noqa: BLE001
-        exc("_assertion", e)
+        exc("_append_assertions", e)
+
+
+def _compact_assertions(live_ids: set) -> tuple[int, int]:
+    """压缩 assertions.jsonl：仅保留仍存活条目的最新一条断言，清除归档旧条与冗余历史。"""
+    with _ASSERT_LOCK:
+        try:
+            with io.open(ASSERTIONS, encoding="utf-8") as f:
+                raw_lines = [ln.strip() for ln in f if ln.strip()]
+        except (OSError, UnicodeError, TypeError):
+            return 0, 0
+        latest = {}
+        order = []
+        for s in raw_lines:
+            try:
+                rec = json.loads(s)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(rec, dict):
+                continue
+            rid = str(rec.get("id") or "")
+            if not rid or rid not in live_ids:
+                continue
+            rec = dict(rec)
+            if rec.get("ev") == "supersede" and str(rec.get("supersedes") or "") not in live_ids:
+                rec["ev"] = "add"
+                rec.pop("supersedes", None)
+                rec.pop("old", None)
+            if rid in latest:
+                order.remove(rid)
+            latest[rid] = rec
+            order.append(rid)
+        kept_lines = [json.dumps(latest[rid], ensure_ascii=False) + "\n" for rid in order]
+        if len(kept_lines) != len(raw_lines):
+            _atomic_write(ASSERTIONS, "".join(kept_lines))
+        return len(raw_lines), len(kept_lines)
 
 
 def _active_count(secs: dict, self_cap=None, dead=None) -> int:
@@ -560,40 +623,17 @@ def _append_if_absent(secs: dict, group: str, body: str) -> bool:
 
 
 def _put_features(text: str) -> set:
-    """2026-12-07(Gemini 4 Neon): 提取极性覆写重叠特征——中文取 2 字滑窗去停用词，连续英文/数字按整词计 1 token。"""
-    s = str(text or "").lower()
-    feats = set(re.findall(r"[a-z0-9_]+", s))
-    for run in re.findall(r"[\u4e00-\u9fff]+", s):
-        for idx in range(len(run) - 1):
-            bg = run[idx:idx + 2]
-            if bg not in _PUT_STOP_BIGRAM:
-                feats.add(bg)
-    return feats
+    """提取极性覆写重叠特征——中文按连续片段 2 字滑窗去停用词，连续英文/数字按整词计 1 token。"""
+    return extract_terms(text, en_min=1, max_n=2, by_run=True, stop=_PUT_STOP_BIGRAM)
 
 
-def _put(secs: dict, group: str, body: str, ev: dict = None, defer_assertions: list = None) -> bool:
-    """写入一条：同主题/同组相反极性旧条按过去时保留，新条追加并落 assertions.jsonl；复活不重复追加。"""
-    if WRITE_OFF:
-        _write_off_skip("_put")
-        return False
+def _put(secs: dict, group: str, body: str, ev: dict = None, dead: set = None):
+    """纯内存变换：去重/同组极性覆写/同主题取代/新增，返回待写断言 dict（跳过则返回 None）；不触盘。"""
     ev = dict(ev or {})
     body = _stamp_body(group, body)
+    _sup = dead if dead is not None else set()
     global_list = [(g, i) for g, items in secs.items() for i in range(len(items))]
     key = topic_key(body)
-    _sup = set(superseded_ids())
-    if defer_assertions:
-        for _r in defer_assertions:
-            if _r.get("ev") == "supersede" and _r.get("supersedes"):
-                _sup.add(str(_r["supersedes"]))
-            elif _r.get("ev") == "add" and _r.get("id"):
-                _sup.discard(str(_r["id"]))
-
-    def _emit(rec: dict) -> None:
-        # 2026-12-07(Gemini 4 Neon): 支持 defer_assertions 延迟追加，确保 memory.md 先落盘再写 assertions.jsonl
-        if defer_assertions is not None:
-            defer_assertions.append(rec)
-        else:
-            _assertion(rec)
 
     # 先去重（跳过已作废旧条，允许改口后复活）
     for g, i in global_list:
@@ -601,8 +641,8 @@ def _put(secs: dict, group: str, body: str, ev: dict = None, defer_assertions: l
         if mid(old) in _sup:
             continue
         if similar(body, old):
-            return False
-    # 2026-12-07(Gemini 4 Neon): 极性覆写仅限同组触发，整词英文 + shared>=3 且覆盖较短句特征 >=50%
+            return None
+    # 极性覆写仅限同组触发：整词英文 + shared>=3 且覆盖较短句特征 >=50%
     new_neg = has_neg(body)
     new_feats = _put_features(body)
     for old in secs.get(group) or ():
@@ -614,9 +654,7 @@ def _put(secs: dict, group: str, body: str, ev: dict = None, defer_assertions: l
             min_len = min(len(new_feats), len(old_feats))
             if len(shared) >= 3 and min_len > 0 and len(shared) * 2 >= min_len:
                 _append_if_absent(secs, group, body)
-                _emit(dict(ev, ev="supersede", id=mid(body), supersedes=mid(old), group=group, old=old[:60]))
-                _stale_touch([body])
-                return True
+                return dict(ev, ev="supersede", id=mid(body), supersedes=mid(old), group=group, old=old[:60])
     # 同主题取代（与极性覆写保持落组一致，统一落入 group）
     for g, i in global_list:
         old = secs[g][i]
@@ -624,13 +662,54 @@ def _put(secs: dict, group: str, body: str, ev: dict = None, defer_assertions: l
             continue
         if key and topic_key(old) == key:
             _append_if_absent(secs, group, body)
-            _emit(dict(ev, ev="supersede", id=mid(body), supersedes=mid(old), group=group, old=old[:60]))
-            _stale_touch([body])
-            return True
+            return dict(ev, ev="supersede", id=mid(body), supersedes=mid(old), group=group, old=old[:60])
     _append_if_absent(secs, group, body)
-    _emit(dict(ev, ev="add", id=mid(body), group=group, body=body[:80]))
-    _stale_touch([body])
-    return True
+    return dict(ev, ev="add", id=mid(body), group=group, body=body[:80])
+
+
+def commit_facts(
+    items,
+    ev: dict = None,
+    *,
+    max_new: int = None,
+    check_channel_cap: bool = True,
+) -> list:
+    """单一写事务：加锁 → 容量校验 → 单次读 superseded_ids 并内存增量维护 → 先原子写 memory.md 再批量追加 assertions.jsonl。"""
+    if WRITE_OFF:
+        _write_off_skip("commit_facts")
+        return []
+    pairs = list(items or ())
+    if not pairs:
+        return []
+    with _W_LOCK:
+        secs = _load_sections()
+        dead = superseded_ids()
+        added = []
+        pending = []
+        before_total_rows = sum(len(v) for v in secs.values())
+        for group, body in pairs:
+            if max_new is not None and len(added) >= max_new:
+                break
+            if _active_count(secs, dead=dead) >= MAX_ENTRIES:
+                break
+            if check_channel_cap:
+                self_cap = (group == "她自己")
+                if _active_count(secs, self_cap=self_cap, dead=dead) >= (CAP_SELF if self_cap else CAP_ADULT):
+                    continue
+            stamped = _stamp_body(group, body)
+            rec = _put(secs, group, stamped, ev=ev, dead=dead)
+            if rec is not None:
+                _replay_assertion(dead, rec)
+                pending.append(rec)
+                added.append(stamped)
+        if not pending:
+            return []
+        after_total_rows = sum(len(v) for v in secs.values())
+        if after_total_rows != before_total_rows:
+            _atomic_write(MEM, _render(secs))
+        _append_assertions(pending)
+        _stale_touch(added)
+        return added
 
 
 def _atomic_write(path: str, body: str) -> None:
@@ -662,11 +741,10 @@ def _save(secs: dict) -> None:
 
 
 def mem_cmd_text(arg: str) -> str:
-    """记忆管理命令文本生成：/mem | /mem <组名> | /mem add [组名] 内容 | /mem del 序号。"""
+    """记忆管理命令文本生成：/mem | /mem <组名> | /mem add [组名] 内容 | /mem del 序号 | /mem compact。"""
     a = (arg or "").strip()
     secs = _load_sections()
     if not a:
-        # 2026-12-02(Gemini 4 Neon): 概览总数与分组计数统一剔除 superseded_ids()，口径与 _active_count 一致
         dead = superseded_ids()
         total = _active_count(secs, dead=dead)
         out = ["记忆 %d 条／上限 %d｜今日自动 %d 条（上限 %d）" % (total, MAX_ENTRIES, _today_written(), DAILY_CAP)]
@@ -677,7 +755,6 @@ def mem_cmd_text(arg: str) -> str:
         out.append("看某组：/mem 偏好｜记：/mem add 偏好 内容｜删：/mem del 序号｜归档：/mem compact")
         return "\n".join(out)
     if a in secs or a in SECTIONS:
-        # 2026-12-02(Gemini 4 Neon): 明细列表同步剔除 superseded_ids()，保留原文件行序以便 /mem del 对齐
         dead = superseded_ids()
         items = _entries(_load())
         picked = [(i, b) for i, (g, b) in enumerate(items, 1) if g == a and mid(b) not in dead]
@@ -686,7 +763,6 @@ def mem_cmd_text(arg: str) -> str:
         body = "\n".join("%2d. %s" % (i, b) for i, b in picked[:30])
         return "【%s】%d 条\n%s" % (a, len(picked), body)
     if a == "compact":
-        # 2026-12-03(Gemini 4 Neon): 手动归档已被 supersede 的旧条到 memory_archive.md，保持主库轻快
         if WRITE_OFF:
             _write_off_skip("mem_compact")
             return "停写中，未归档（旧件已停用）"
@@ -703,19 +779,25 @@ def mem_cmd_text(arg: str) -> str:
                     else:
                         keep_list.append(b)
                 kept_secs[g] = keep_list
-            if not archived:
+            live_ids = {mid(b) for bodies in kept_secs.values() for b in bodies}
+            if archived:
+                stamp = now_bj().strftime("%Y-%m-%d %H:%M")
+                arc_path = os.path.join(DATA, "memory_archive.md")
+                prev_arc = ""
+                if os.path.exists(arc_path):
+                    with open(arc_path, "r", encoding="utf-8") as _af:
+                        prev_arc = _af.read()
+                chunk = "## 归档 %s（%d 条）\n%s\n\n" % (stamp, len(archived), "\n".join("- " + x for x in archived))
+                _atomic_write(arc_path, prev_arc + chunk)
+                _save(kept_secs)
+            old_a, new_a = _compact_assertions(live_ids)
+            if not archived and old_a == new_a:
                 return "没有需要归档的已作废旧条"
-            stamp = now_bj().strftime("%Y-%m-%d %H:%M")
-            # 2026-12-03(Gemini 4 Neon): MEM 为 str，改用 os.path 拼接并读取旧归档
-            arc_path = os.path.join(DATA, "memory_archive.md")
-            prev_arc = ""
-            if os.path.exists(arc_path):
-                with open(arc_path, "r", encoding="utf-8") as _af:
-                    prev_arc = _af.read()
-            chunk = "## 归档 %s（%d 条）\n%s\n\n" % (stamp, len(archived), "\n".join("- " + x for x in archived))
-            _atomic_write(arc_path, prev_arc + chunk)
-            _save(kept_secs)
-        return "已归档 %d 条作废旧条到 memory_archive.md，当前有效 %d 条" % (len(archived), _active_count(kept_secs))
+        if archived:
+            return "已归档 %d 条作废旧条到 memory_archive.md（断言 %d→%d），当前有效 %d 条" % (
+                len(archived), old_a, new_a, len(live_ids),
+            )
+        return "已压缩断言日志（%d→%d 条），当前有效 %d 条" % (old_a, new_a, len(live_ids))
     if a.startswith("add ") or a.startswith("add："):
         rest = a[4:].lstrip("： ").strip()
         group = "事实"
@@ -730,25 +812,12 @@ def mem_cmd_text(arg: str) -> str:
         if WRITE_OFF:
             _write_off_skip("mem_add")
             return "停写中，未记（旧件已停用）：%s" % rest[:30]
-        with _W_LOCK:
-            secs = _load_sections()
-            dead_now = superseded_ids()
-            total_now = _active_count(secs, dead=dead_now)
-            rest = _stamp_body(group, rest)
-            was_dead = mid(rest) in dead_now
-            appended = _append_if_absent(secs, group, rest)
-            # 2026-12-02(Gemini 4 Neon): 复活旧条同样使有效条数 +1，同步受 MAX_ENTRIES 约束
-            if (appended or was_dead) and total_now >= MAX_ENTRIES:
-                if appended:
-                    secs[group].pop()
+        added = commit_facts([(group, rest)], ev={"src": "mem_cmd"}, check_channel_cap=False)
+        if not added:
+            if _active_count(_load_sections()) >= MAX_ENTRIES:
                 return "记忆已满（%d 条），先删几条再记。" % MAX_ENTRIES
-            # 2026-12-07(Gemini 4 Neon): 先落盘 memory.md 再写 assertions.jsonl
-            if appended:
-                _save(secs)
-            if was_dead:
-                _assertion({"ev": "add", "id": mid(rest), "group": group, "body": rest[:80], "src": "mem_cmd"})
-            _stale_touch([rest])
-        return "记到「%s」：%s" % (group, rest[:30])
+            return "已有相近记忆，未重复记录：%s" % rest[:30]
+        return "记到「%s」：%s" % (group, added[0][:30])
     if a.startswith("del "):
         try:
             idx = int(a[4:].strip())

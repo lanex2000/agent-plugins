@@ -1,12 +1,12 @@
 # tools_const.py —— 常量/阈值/词表/环境路径(纯数据，单一真源)
 # 做什么:工具层纯数据——搜索/撤回/闸阈值、私域词表、环境只读路径
 # 入口:BASE_URL/SEARCH_URL/FETCH_URL/HTTP_TIMEOUT/NUM_*/CHARS_*/OUT_MAX/ERROR_HINTS/GATE_DEFAULTS/ARTWORKS_ROOT/AB_*
-# 判据:py -3 -m compileall -q astr-tools && py -3 astr-tools/spec/test-f-send.py
+# 判据:python3 -m compileall -q astr-tools 通过且独立导入零副作用
 # 变更:2026-10-27 搬出常量；2026-11-28(Gemini 4 Neon) 去硬编码 QQ 号
 # 变更:2026-12-02(Gemini 4 Neon): 删STATE_NUM_PATTERN与PEP562垫片，合入tools_paths只读路径，ARTWORKS_ROOT支持环境变量
 # ⚠ 踩过:2026-10-27 群里发私域话与误撤正经回复 ⇒ 闸一律放在调 NapCat 之前，不靠提示词自律
 # 依赖:os(仅读环境变量与拼路径)
-# 被谁用:tools_gates.py/tools_napcat.py/tools_recall.py/tools_search.py/tools_probe.py/spec/scene_probe.py
+# 被谁用:main.py/tools_gates.py/tools_napcat.py/tools_recall.py/tools_search.py/tools_probe.py
 # 不许做:不写业务函数、不碰 IO、不写文件
 """astr-tools 的常量与只读环境路径层。"""
 

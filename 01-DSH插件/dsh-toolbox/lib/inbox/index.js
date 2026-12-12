@@ -5,6 +5,7 @@
  * 变更:2026-10-28 样式梳理(task-28):补五段头与「可吞:」注释;行为未改
  * 2026-11-28(Gemini 4 Neon): 增加sendKey 60s TTL、水合过滤accepted===false、ctl.prompt超时保护、requestId关联、413中止与ctx.effect清理(判据:node check.mjs)
  * 2026-11-29(deepseek):入站口四条浏览器硬拦截(Host/Origin/仅POST mcp/Content-Type)、无token默认503、413关连接、dispose补closeAllConnections
+ * 2026-12-12: 抽safeResolveToken并回写auth缓存,413复用json()
  * ⚠ 踩过:无TTL去重会让隔几分钟重发同指令被永久吞掉;req.destroy不置中止标志会继续触发end回400
  */
 import { createServer } from 'node:http';
@@ -56,7 +57,6 @@ export function apply(ctx, config = {}) {
 
   // 盘→内存水合:跳过accepted===false与已过TTL的记录
   const sentByKey = new Map();
-  // 2026-11-30(修):去重表与会话指针原来只增不减,长跑/反复热重载会一直涨
   const sweepTimer = setInterval(() => {
     const t = Date.now();
     for (const [k, v] of sentByKey) if (t - (v?.ts || 0) > dedupTtlMs) sentByKey.delete(k);
@@ -83,15 +83,17 @@ export function apply(ctx, config = {}) {
   for (const row of replyStore.rows.slice(-200)) replies.push(row);
   if (sendStore.bad || replyStore.bad) logger.warn?.('[dsh-inbox] 盘上有坏行:sends=' + sendStore.bad + ' replies=' + replyStore.bad);
   logger.info?.('[dsh-inbox] 落盘目录 ' + DATA_DIR + '｜有效去重 ' + sentByKey.size + ' 条｜回执缓存 ' + replyStore.rows.length + ' 条');
-  // 2026-11-29:token读不动不能把进程带崩，也不能当成「没配就放行」，一律按阻断计
-  let auth;
-  try {
-    auth = resolveToken();
-  } catch (e) {
-    logger.warn?.('[dsh-inbox] token 读取失败:' + String(e?.message ?? e));
-    auth = { token: '', source: 'error' };
+
+  // token读不动按阻断计并留痕，绝不打崩进程或裸奔放行
+  function safeResolveToken() {
+    try {
+      return resolveToken();
+    } catch (e) {
+      logger.warn?.('[dsh-inbox] token 读取失败:' + String(e?.message ?? e));
+      return { token: '', source: 'error' };
+    }
   }
-  // 2026-11-29:空token现在是默认503，日志不能再写auth=off(会被读成裸奔开放)
+  let auth = safeResolveToken();
   if (auth.token) logger.info?.('[dsh-inbox] auth=on source=' + auth.source);
   else {
     logger.warn?.('[dsh-inbox] auth=blocked reason=no_token'
@@ -164,8 +166,6 @@ export function apply(ctx, config = {}) {
 
     const request = { requestId: randomUUID(), sessionId, mode, content: [{ type: 'text', text }] };
     const ts = Date.now();
-    // 2026-12-02(修):宿主prompt现在强制要求第二参AbortSignal,少传直接抛TypeError
-    //   报错是throwIfAborted读不到,旧码只给了一个参
     const abort = new AbortController();
     const pending = withTimeout(Promise.resolve(ctl.prompt(request, abort.signal)), promptTimeoutMs, 'ctl.prompt')
       .catch((e) => { abort.abort(); throw e; });
@@ -207,7 +207,6 @@ export function apply(ctx, config = {}) {
   function readReply(args = {}) {
     const n = Number(args.limit ?? 1);
     const limit = Number.isFinite(n) && n > 0 ? Math.trunc(n) : 1;
-    // 2026-11-30(修):指定requestId时先取足量再过滤——原来先按limit截尾,前一条回执永远查不到
     const pool = replies.last(args.sessionId, args.requestId ? Math.max(limit, 50) : limit);
     let hit = pool;
     if (args.requestId) {
@@ -278,14 +277,16 @@ export function apply(ctx, config = {}) {
   }
 
   const server = createServer((req, res) => {
-    const json = (code, obj) => {
+    const json = (code, obj, extraHeaders, onEnd) => {
       if (res.writableEnded) return;
       const body = JSON.stringify(obj);
-      res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) });
-      res.end(body);
+      res.writeHead(code, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': Buffer.byteLength(body),
+        ...extraHeaders,
+      });
+      res.end(body, onEnd);
     };
-    // 2026-11-29:本机MCP只给CLI用。浏览器能打到的口子四条一起掐:Host白名单、
-    //带Origin或Sec-Fetch-Site一律拒、只认POST /mcp、Content-Type必须是json
     const host = String(req.headers.host || '').trim();
     if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(host)) return json(403, { error: 'forbidden host' });
     if (req.headers.origin !== undefined || req.headers['sec-fetch-site'] !== undefined) {
@@ -299,25 +300,18 @@ export function apply(ctx, config = {}) {
     if (!String(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) {
       return json(415, { error: 'unsupported media type' });
     }
-    // 2026-11-29:没配token就等于没鉴权，默认拒；本机调试要放开就显式设DSH_INBOX_ALLOW_NO_TOKEN=1
-    //插件绝不自动建token文件(建了就是默认开鉴权，当场掐断投递)
-    let authNow = auth;
-    if (!authNow.token) {
-      try {
-        authNow = resolveToken();
-      } catch (e) {
-        //可吞:token读不动按未配置处理并留痕，别让单次请求打崩进程
-        logger.warn?.('[dsh-inbox] token 读取失败:' + String(e?.message ?? e));
-        authNow = { token: '', source: 'error' };
-      }
+    // 没配token默认503阻断;动态补齐后回写auth缓存,避免后续每次重读盘
+    if (!auth.token) {
+      const resolved = safeResolveToken();
+      if (resolved.token) auth = resolved;
     }
-    if (!authNow.token) {
+    if (!auth.token) {
       if (process.env.DSH_INBOX_ALLOW_NO_TOKEN !== '1') {
         return json(503, { error: 'inbox token not configured' });
       }
     } else {
       const m = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || '');
-      if (!tokenMatches(m ? m[1].trim() : '', authNow.token)) {
+      if (!tokenMatches(m ? m[1].trim() : '', auth.token)) {
         return json(401, { error: 'unauthorized' });
       }
     }
@@ -325,23 +319,14 @@ export function apply(ctx, config = {}) {
     let size = 0;
     let aborted = false;
     const chunks = [];
-    // 2026-11-30(修):连接自己出错要停手,否则aborted永假、chunks继续涨
     req.on('error', () => { aborted = true; });
     req.on('data', (c) => {
       if (aborted) return;
       size += c.length;
       if (size > MAX_BODY) {
         aborted = true;
-        // 2026-11-29:回包写完再销毁连接,否则调用方还在灌数据、socket一直挂着
-        const body = JSON.stringify({ error: 'payload too large' });
-        res.writeHead(413, {
-          'content-type': 'application/json; charset=utf-8',
-          'content-length': Buffer.byteLength(body),
-          connection: 'close',
-        });
-        // 2026-11-30(修):先pause止血再回包,别让调用方继续灌满管道
         try { req.pause(); } catch { /* 可吞:流已断就无需pause */ }
-        res.end(body, () => req.destroy());
+        json(413, { error: 'payload too large' }, { connection: 'close' }, () => req.destroy());
         return;
       }
       chunks.push(c);
@@ -364,7 +349,6 @@ export function apply(ctx, config = {}) {
     });
   });
 
-  // 2026-11-30(修):热重载时旧实例close是异步的,新实例同tick listen会EADDRINUSE静默挂掉 ⇒ 退避重试
   let listenRetry = 0;
   let retryTimer = null;
   let disposed = false;
@@ -407,14 +391,13 @@ export function apply(ctx, config = {}) {
 
   const dispose = () => {
     disposed = true;
-    if (retryTimer) { try { clearTimeout(retryTimer); } catch {} retryTimer = null; }
-    try { clearInterval(sweepTimer); } catch { /* 可吞:退出时清定时器失败无补救 */ }
+    if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+    clearInterval(sweepTimer);
     if (typeof offSession === 'function') {
       try { offSession(); } catch { /* 可吞:取消监听失败不影响退出 */ }
       offSession = null;
     }
     try { server.close(); } catch { /* 可吞:插件退出时关本地server失败无补救 */ }
-    // 2026-11-29:close只停监听，活着的keep-alive连接会拖住退出
     try { server.closeAllConnections?.(); } catch { /* 可吞:老 Node 没有这个方法 */ }
   };
   if (typeof ctx?.effect === 'function') {

@@ -5,6 +5,7 @@
  * 变更:2026-12-02(Gemini 4 Neon):新建阶梯折旧、前缀冻结、协议配对与豁免工具探针
  * 2026-12-02(Gemini 4 Neon):补四边角断言(空串/null纯思考补占位、宿主前裁不漂移、数组tool_result保块结构、首条user被裁锚点续接)
  * 2026-12-03(Gemini 4 Neon):补空数组/纯空白text块纯思考补占位、AI SDK非text对象型output保对象形态、配置Number.isFinite校验、sessionKeyOf容错、跨回合清思考记账与热区首条tool配对assistant保护
+ * 2026-12-12: 补热区首条run_code不误折及字符串/对象型arguments/input/args统一折叠用例
  * ⚠ 踩过:每轮滑动裁剪会打穿Prefix Cache，必须断言两次折旧之间前缀逐字节全等
  */
 import assert from 'node:assert/strict'
@@ -82,7 +83,6 @@ test('阶梯触发与前缀冻结:两次折旧之间输出逐字节一致且热�
   const firstTool = r1.next[2]
   assert.equal(firstTool.tool_call_id, 'call_1')
   assert.match(firstTool.content, /^\[ctx-compact已折旧\|工具:read\|原长:\d+字\|需要时请重读\]$/)
-  // 热区首条tool(call_12)所配对的assistant思考链不被提前剥离,而call_11的assistant思考链已剥离
   const asst11 = r1.next.find((m) => m.role === 'assistant' && m.tool_calls?.[0]?.id === 'call_11')
   const asst12 = r1.next.find((m) => m.role === 'assistant' && m.tool_calls?.[0]?.id === 'call_12')
   assert.equal(asst11.reasoning_content, undefined)
@@ -106,16 +106,13 @@ test('宿主前裁历史后锚点精准对齐不多折且首条user被裁不断�
   for (let i = 1; i <= 15; i += 1) base.push(...makeToolTurn(i, 'read', 1200))
   const m1 = base.slice()
   handler({ messages: m1 }, () => null)
-  // 第12条tool(call_12)处于热区首条,原样保留
   const idx12Before = m1.findIndex((m) => m.tool_call_id === 'call_12')
   assert.equal(m1[idx12Before].content.startsWith('输出_12_'), true)
 
-  // 模拟宿主前裁掉前3条(含首条user和第1轮assistant/tool),再新来1轮user
   const trimmed = [{ role: 'user', content: '被裁后新首条' }, ...base.slice(3)]
   handler({ messages: trimmed }, () => null)
   const idx11After = trimmed.findIndex((m) => m.tool_call_id === 'call_11')
   const idx12After = trimmed.findIndex((m) => m.tool_call_id === 'call_12')
-  // call_11仍被折旧(未解冻),call_12仍未被多折(未下标漂移)
   assert.match(trimmed[idx11After].content, /^\[ctx-compact已折旧\|/)
   assert.equal(trimmed[idx12After].content.startsWith('输出_12_'), true)
 })
@@ -163,15 +160,13 @@ test('AI SDK非text对象型tool-result.output(json/error-text/content)折旧后
 })
 
 test('非有限配置校验与sessionKeyOf循环引用容错及跨回合清思考统计记账', () => {
-  // Number.isFinite校验
   const rBadCfg = compactHistory(
     [{ role: 'user', content: 'u1' }, { role: 'assistant', reasoning_content: 'r1', content: 'a1' }, { role: 'user', content: 'u2' }],
     { foldedBefore: 0, foldedAnchor: '', epochs: 0 },
-    { hotToolTurns: NaN, stepToolTurns: 'bad', minWatermarkStep: Infinity, watermarkChars: NaN, foldMinChars: null },
+    { hotToolTurns: NaN, stepToolTurns: 'bad', foldMinChars: null, runCodeFoldMinChars: Infinity },
   )
   assert.equal(rBadCfg.thinkingStripped, 1)
 
-  // mountDedupe:循环引用user.content不抛异常且跨user回合清思考(epochAdvanced===false)计入stats
   let handler = null
   const ctx = { on: (_ev, fn) => { handler = fn; return () => {} }, logger: {} }
   const mounted = mountDedupe(ctx, { compact: { maxSessions: NaN } })
@@ -237,7 +232,6 @@ test('跨user回合清思考按lastStrippedUserIdx去重记账防同回合重复
   const savedAfter1 = mounted.stats.compactSavedChars
   const logCountAfter1 = logs.length
 
-  // 同一user回合内再发一次请求(工具调用后):仍剥离思考但不重复累加stats或刷日志
   const call2 = [...base.map((m) => ({ ...m })), { role: 'assistant', content: '调工具' }]
   handler({ sessionId: 's-dedupe-turn', messages: call2 }, () => null)
   assert.equal(call2[1].reasoning_content, undefined)
@@ -245,36 +239,64 @@ test('跨user回合清思考按lastStrippedUserIdx去重记账防同回合重复
   assert.equal(mounted.stats.compactSavedChars, savedAfter1)
   assert.equal(logs.length, logCountAfter1)
 
-  // 进入第3个user回合:重新记账一次
   const call3 = [...base.map((m) => ({ ...m })), { role: 'assistant', reasoning_content: '第二回合思考', content: '答复2' }, { role: 'user', content: '第三回合' }]
   handler({ sessionId: 's-dedupe-turn', messages: call3 }, () => null)
   assert.equal(mounted.stats.compactThinking, 3)
 })
 
-
-// 2026-12-09(Gemini 4 Neon): P2 新增热区外 assistant 超长 run_code 入参折叠测试
-{
-  const bigCode = 'const x = ' + 'a'.repeat(1600) + ';';
-  const msgs = [{ role: 'user', content: 'start' }];
+test('热区外超长run_code折叠且热区首条run_code不被误折(兼容字符串与对象型入参)', () => {
+  const bigCode = 'const x = ' + 'a'.repeat(1600) + ';'
+  const msgs = [{ role: 'user', content: 'start' }]
   for (let i = 0; i < 14; i += 1) {
-    msgs.push({
-      role: 'assistant',
-      content: [{ type: 'tool_use', id: 'rc_' + i, name: 'run_code', input: { code: bigCode, description: 'step-' + i } }],
-    });
-    msgs.push({
-      role: 'user',
-      content: [{ type: 'tool_result', tool_use_id: 'rc_' + i, content: 'ok-' + i }],
-    });
+    if (i === 0) {
+      msgs.push({
+        role: 'assistant',
+        tool_calls: [{ id: 'rc_0', function: { name: 'run_code', arguments: JSON.stringify({ code: bigCode, description: 'str-args' }) } }],
+      })
+      msgs.push({ role: 'tool', tool_call_id: 'rc_0', name: 'run_code', content: 'ok-0' })
+    } else if (i === 1) {
+      msgs.push({
+        role: 'assistant',
+        tool_calls: [{ id: 'rc_1', function: { name: 'run_code', arguments: { code: bigCode, description: 'obj-args' } } }],
+      })
+      msgs.push({ role: 'tool', tool_call_id: 'rc_1', name: 'run_code', content: 'ok-1' })
+    } else if (i === 2) {
+      msgs.push({
+        role: 'assistant',
+        content: [{ type: 'tool-call', toolCallId: 'rc_2', toolName: 'run_code', args: JSON.stringify({ code: bigCode, description: 'sdk-str-args' }) }],
+      })
+      msgs.push({ role: 'tool', content: [{ type: 'tool-result', toolCallId: 'rc_2', toolName: 'run_code', output: 'ok-2' }] })
+    } else {
+      msgs.push({
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'rc_' + i, name: 'run_code', input: { code: bigCode, description: 'step-' + i } }],
+      })
+      msgs.push({
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'rc_' + i, content: 'ok-' + i }],
+      })
+    }
   }
-  const st = { foldedBefore: 0, foldedAnchor: '', epochs: 0 };
-  const res = compactHistory(msgs, st, { hotToolTurns: 4, stepToolTurns: 8, minWatermarkStep: 8, runCodeFoldMinChars: 1200 });
-  assert.ok(res.epochAdvanced, '达到 stepToolTurns 应推进水位线');
-  assert.ok(res.next, '应返回折叠后的消息数组');
-  const foldedFirst = res.next[1].content[0].input.code;
-  assert.ok(foldedFirst.startsWith('/* [ctx-compact已折旧|run_code|'), '热区外超长 run_code code 应被折叠');
-  assert.ok(foldedFirst.includes('step-0'), '折叠后应保留 description 语义');
-  const hotLast = res.next[res.next.length - 2].content[0].input.code;
-  assert.equal(hotLast, bigCode, '热区内 run_code code 必须保持原样');
-}
+  const st = { foldedBefore: 0, foldedAnchor: '', epochs: 0 }
+  const res = compactHistory(msgs, st, { hotToolTurns: 4, stepToolTurns: 8, runCodeFoldMinChars: 1200 })
+  assert.ok(res.epochAdvanced, '达到 stepToolTurns 应推进水位线')
+  assert.equal(st.foldedAnchor, 'tc:rc_10')
+
+  // 冷区:字符串 arguments / 对象 arguments / 字符串 args / 对象 input 均正确折叠并保留配对
+  const f0 = JSON.parse(res.next[1].tool_calls[0].function.arguments)
+  assert.ok(f0.code.startsWith('/* [ctx-compact已折旧|run_code|') && f0.code.includes('str-args'))
+  const f1 = res.next[3].tool_calls[0].function.arguments
+  assert.ok(f1.code.startsWith('/* [ctx-compact已折旧|run_code|') && f1.code.includes('obj-args'))
+  const f2 = JSON.parse(res.next[5].content[0].args)
+  assert.ok(f2.code.startsWith('/* [ctx-compact已折旧|run_code|') && f2.code.includes('sdk-str-args'))
+  const f9 = res.next[19].content[0].input.code
+  assert.ok(f9.startsWith('/* [ctx-compact已折旧|run_code|') && f9.includes('step-9'))
+
+  // 热区首条(rc_10, 对应 hotThinkStart)与末条(rc_13)均不可被误折
+  const hotFirst = res.next[21].content[0].input.code
+  assert.equal(hotFirst, bigCode, '热区首条 run_code 不得误折')
+  const hotLast = res.next[res.next.length - 2].content[0].input.code
+  assert.equal(hotLast, bigCode, '热区末条 run_code 必须保持原样')
+})
 
 console.log('CASES PASS total=' + passed)

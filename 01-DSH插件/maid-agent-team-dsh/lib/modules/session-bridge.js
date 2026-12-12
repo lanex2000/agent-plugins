@@ -2,8 +2,8 @@
  * 做什么:session-bridge —— 跨会话互通(列会话/投消息/读回执)，走本机 dsh-inbox MCP
  * 入口:registerSessionBridge(ctx, deps)
  * 判据:session_list 返回会话表;session_send 返回 requestId;session_read 能取回该 requestId 的回复
- * 变更:2026-12-08 新建(先走 sessionController.prompt 被拒);改走 inbox MCP —— Antigravity 侧 Neon 一直在用这条路
- * 2026-12-08(Gemini 4 Neon): http.request 接入 RPC_TIMEOUT_MS 超时销毁;detail 上限放宽至 4000 并附截断标记;清除全部工具描述全角句号并补 session_send.to 显式 id 提示
+ * 变更:2026-12-08 新建(先走 sessionController.prompt 被拒);改走 inbox MCP;接入超时与 detail 截断
+ * 2026-12-12 改用统一 resolveSessionId；加 256KB 响应流字节上限与 res.on('error')；session_list 在 live.ok===false 时透传失败不吞错
  * ⚠ 踩过:① sessionController.prompt 是内部低位接口,缺授权上下文一律 rejected;② render 必须放 output 里,放顶层能注册成功但不发面
  */
 import { request } from 'node:http';
@@ -11,10 +11,12 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { defineTool } from '../core/define-tool.js';
+import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 
 const ENDPOINT = { host: '127.0.0.1', port: 8799, path: '/mcp' };
 const TOKEN_PATH = join(homedir(), '.dsh', 'inbox-token');
 const RPC_TIMEOUT_MS = 20000;
+const MAX_RESP_BYTES = 256 * 1024;
 const DETAIL_MAX = 4000;
 
 function clipDetail(s) {
@@ -22,25 +24,13 @@ function clipDetail(s) {
   return str.length > DETAIL_MAX ? str.slice(0, DETAIL_MAX) + '...(已截断)' : str;
 }
 
-/**
- * 本会话 id,优先取工具调用上下文(execute 第二参),其次环境变量
- * ⚠ 踩过:DSH_SESSION_ID 只注入工具启动的子进程,插件在宿主主进程里读不到,单靠 env 永远是空串
- */
-function selfSessionId(context, explicit) {
-  const fromCtx = explicit
-    || context?.agent?.session?.id
-    || context?.session?.id
-    || context?.sessionId
-    || '';
-  return String(fromCtx || process.env.DSH_SESSION_ID || '').trim();
-}
-
 function rpc(toolName, args) {
   let token = '';
   try { token = String(readFileSync(TOKEN_PATH, 'utf8')).split(/\r?\n/)[0].trim(); } catch { /* 可吞:取不到 token 照发,由服务端回 401 */ }
   const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: toolName, arguments: args || {} } });
   return new Promise((resolve) => {
-    // 2026-12-08(Gemini 4 Neon): 接入 timeout: RPC_TIMEOUT_MS 与超时销毁,防止本机 RPC 挂死
+    let settled = false;
+    const done = (v) => { if (settled) return; settled = true; resolve(v); };
     const req = request({
       ...ENDPOINT,
       method: 'POST',
@@ -51,18 +41,31 @@ function rpc(toolName, args) {
         ...(token ? { Authorization: 'Bearer ' + token } : {}),
       },
     }, (res) => {
-      let raw = '';
-      res.setEncoding('utf8');
-      res.on('data', (chunk) => { raw += chunk; });
+      const chunks = [];
+      let bytes = 0;
+      res.on('data', (chunk) => {
+        if (settled) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        bytes += buf.length;
+        if (bytes > MAX_RESP_BYTES) {
+          req.destroy();
+          done({ ok: false, detail: 'RPC 响应超过 ' + MAX_RESP_BYTES + ' 字节上限已中止' });
+          return;
+        }
+        chunks.push(buf);
+      });
+      res.on('error', (e) => done({ ok: false, detail: String(e?.message || e).slice(0, 300) }));
       res.on('end', () => {
+        if (settled) return;
+        const raw = Buffer.concat(chunks).toString('utf8');
         let payload = null;
         try { payload = JSON.parse(raw); } catch { /* 可吞:非 JSON 原样回传,便于看清服务端原话 */ }
         const text = payload?.result?.content?.[0]?.text ?? raw;
-        resolve({ ok: payload?.result?.isError !== true && res.statusCode === 200, detail: clipDetail(text) });
+        done({ ok: payload?.result?.isError !== true && res.statusCode === 200, detail: clipDetail(text) });
       });
     });
     req.on('timeout', () => req.destroy(new Error('RPC timeout')));
-    req.on('error', (e) => resolve({ ok: false, detail: String(e?.message || e).slice(0, 300) }));
+    req.on('error', (e) => done({ ok: false, detail: String(e?.message || e).slice(0, 300) }));
     req.write(body);
     req.end();
   });
@@ -84,9 +87,10 @@ export function registerSessionBridge(ctx, deps = {}) {
     output: REPLY_OUT,
     async execute(_args, context) {
       const live = await rpc('inbox_list', {});
-      const mine = selfSessionId(context);
+      const mine = resolveSessionId(context, { fallback: '', useEnv: true });
       const hint = mine ? '｜本会话 id=' + mine + '（投递时带上，对方才能回）' : '';
-      if (live.ok && !/当前没有会话/.test(live.detail)) return { ok: true, detail: live.detail + hint };
+      if (!live.ok) return { ok: false, detail: live.detail + hint };
+      if (!/当前没有会话/.test(live.detail)) return { ok: true, detail: live.detail + hint };
       return { ok: true, detail: '宿主登记表不列持久会话（宿主行为，非故障），用显式 id 仍可投递' + hint };
     },
   })));
@@ -102,7 +106,7 @@ export function registerSessionBridge(ctx, deps = {}) {
     },
     output: REPLY_OUT,
     execute: (args, context) => {
-      const mine = selfSessionId(context, args?.from);
+      const mine = resolveSessionId(context, { explicit: args?.from, fallback: '', useEnv: true });
       const raw = String(args?.text ?? '');
       const text = mine && !raw.includes(mine) ? raw + '\n\n[from ' + mine + ']' : raw;
       return rpc('inbox_send', {
@@ -129,6 +133,6 @@ export function registerSessionBridge(ctx, deps = {}) {
     }),
   })));
 
-  try { LOGGER.info('会话互通注册返回：' + offs.map((o) => typeof o).join('/')); } catch { /* 可吞:日志失败不影响加载 */ }
+  LOGGER?.info('会话互通注册返回：' + offs.map((o) => typeof o).join('/'));
   return () => { for (const off of offs) { try { off?.(); } catch { /* 可吞:卸载失败不影响加载 */ } } };
 }

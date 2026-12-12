@@ -2,7 +2,7 @@
  * tool-spec.js —— 工具定义脚手架(2026-10-30 task-153:把重复的defineTool({...}) 骨架收成一处)
  * 做什么:toolSpec(name, description, parameters, props, render, execute, presentCall) 生成defineTool需要的选项对象
  * 入口:toolSpec
- * 判据:node --check；注册名单由scripts/inject-snapshot.mjs与桩ctx复核；红＝注册名单与桩ctx复核不符
+ * 判据:node --check；注册名单由scripts/check-surface.mjs与scripts/check-section-owners.mjs复核；红＝注册名单与面核不符
  * 变更:2026-10-30 新建(行为等价:输出schema仍为type=object/additionalProperties=false/各字段required=true)
  * ⚠ 踩过:① 2026-10-30 抽出后忘同步render/presentCall参数顺序，桩ctx一跑就报execute不是函数 ⇒ 现按位置解构、不用下标
  * ② 2026-11-01(执行-3 G-003):五段头缺「⚠ 踩过」一条，commentaudit headerMiss一直计它，补上

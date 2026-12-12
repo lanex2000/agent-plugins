@@ -11,7 +11,7 @@
 
 import { readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { COMMAND_TOOLS, resolveAnyPath, stripSafeQuoted, toolName } from "./shared.js";
+import { COMMAND_TOOLS, resolveAnyPath, stripSafeQuoted } from "./shared.js";
 import {
   SEARCH_TOOL_NAMES, ALLOWED_TOOLS, SEARCH_PROGRAMS, SPECIAL_PURPOSE, WRAPPERS,
   PKG_EXEC_SUBCOMMANDS, SQLITE_QUERY, EXEC_WORD, apiCallPattern, traversalPatterns,
@@ -284,20 +284,18 @@ function classifyCommand(text, depth = 0, writtenScripts = null) {
 
 /** 统一取文本 */
 function textOf(exec, keys) {
-  const a = exec?.arguments;
-  if (!a || typeof a !== "object") return "";
+  const a = exec.arguments;
   return keys.map((k) => (typeof a[k] === "string" ? a[k] : "")).filter(Boolean).join("\n");
 }
 
 /** 纯判定:返回null或{ kind, reason, sample } */
 export function decide(exec) {
-  const raw = String(exec?.name ?? exec?.tool?.name ?? exec?._tool ?? "");
-  const short = toolName(exec);
-  if (ALLOWED_TOOLS.has(short) || ALLOWED_TOOLS.has(raw) || raw.endsWith("/dsh_find")) return null;
+  const short = exec._tool;
+  if (ALLOWED_TOOLS.has(short)) return null;
   if (short && SEARCH_TOOL_NAMES.has(short)) return { kind: "tool", reason: short, sample: SAMPLE };
   // 2026-12-09(Gemini 4 Neon): 收紧 ops_load_sdk 白名单,拦截动态加载 glob/grep 类搜索工具回流工具面
   if (short === "ops_load_sdk") {
-    const a = exec?.arguments && typeof exec.arguments === "object" ? exec.arguments : {};
+    const a = exec.arguments;
     const reqList = [];
     for (const k of ["tools", "modules", "names", "sdk", "sdks", "targets"]) {
       if (Array.isArray(a[k])) reqList.push(...a[k]);

@@ -3,6 +3,7 @@
  * 入口:node maid-agent-team-dsh/scripts/ask-selftest.mjs
  * 判据:打印ASK SELFTEST PASS且退出码0;红＝任一步不符或取不回已答项
  * 变更:2026-11-25新建(大人令:提问工具超时不回交已答项)
+ * 2026-12-12 补充 prune 按 7 天/500 行截断 _events.jsonl 用例
  * ⚠ 踩过:数据根必须在import之前改env,paths.js在模块加载时读env
  */
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -92,7 +93,6 @@ if (ask.readEvents(seqs[seqs.length - 1]).length !== 0) throw new Error('sinceSe
 
 if (!existsSync(join(dir, 'ask', typed.id + '.rev1.answer.json'))) throw new Error('答案版本文件没落盘');
 
-// 2026-12-02:空items只跳可选题(原实现会把必答题算进去撞错);拒答要留痕
 const opt = ask.openAsk([
   { id: 'need', kind: 'approval', title: '必答题' },
   { id: 'opt', kind: 'single', title: '可选题', options: ['A'], optional: true },
@@ -106,13 +106,11 @@ ask.noteReject(opt.id, '测试拒答');
 const revs = ask.readEvents(0).filter((e) => e.type === 'reject');
 if (!revs.length) throw new Error('拒答没有事件');
 
-// 2026-12-03(Gemini 4 Neon):验证approval默认快捷选项与Y/N/D快捷确认
 const quick = ask.openAsk([{ id: 'g1', kind: 'approval', title: '确认执行run-gates --full?' }]);
 if (!ask.renderAsk(quick).includes('Y/同意')) throw new Error('approval缺默认快捷选项');
 const qAns = ask.answerAsk(quick.id, { g1: 'Y' });
 if (qAns.answers.g1.verdict !== 'approve') throw new Error('approval快捷Y未映射approve');
 
-// 2026-12-07(Gemini 4 Neon):验证入参严校、EEXIST重读磁盘胜出态、prune仅删项重写索引并清孤立侧车
 const vPanel = ask.openAsk([
   { id: 's1', kind: 'single', title: '单选', options: ['A', 'B'] },
   { id: 'm1', kind: 'multi', title: '多选', options: ['x', 'y'] },
@@ -126,7 +124,6 @@ mustThrow(() => ask.answerAsk(vPanel.id, { f1: { text: '   ' } }), '填空纯空
 mustThrow(() => ask.answerAsk(vPanel.id, { f1: { text: ' a ' } }), '填空trim后不足minLen未拒');
 ask.answerAsk(vPanel.id, { s1: 'A', m1: { choice: ['x'] }, f1: { text: ' ok ' } });
 
-// EEXIST 胜出态重读:预先占位 rev2 侧车文件,再次回答应返回磁盘上 rev1 胜出状态而非脏 rev2
 const clashFile = join(dir, 'ask', vPanel.id + '.rev2.answer.json');
 writeFileSync(clashFile, JSON.stringify({ panelId: vPanel.id, rev: 2, answers: {} }), 'utf8');
 const winState = ask.answerAsk(vPanel.id, { s1: 'B' });
@@ -134,16 +131,26 @@ if (winState.rev !== 1 || winState.answers.s1.choice[0] !== 'A') {
   throw new Error('EEXIST未重读磁盘胜出态:' + JSON.stringify({ rev: winState.rev, s1: winState.answers.s1 }));
 }
 
-// prune 无过期项不重写 _index.json,且过期项主文件已删时仍清理孤立侧车
+// prune 无过期项不重写 _index.json,且按 500 行上限与 7 天窗口截断 _events.jsonl
 const idxPath = join(dir, 'ask', '_index.json');
 const mtimeBefore = statSync(idxPath).mtimeMs;
 ask.prune(Date.now());
 if (statSync(idxPath).mtimeMs !== mtimeBefore) throw new Error('无过期项时prune重写了_index.json');
+
+const evtPath = join(dir, 'ask', '_events.jsonl');
+const nowMs = Date.now();
+const bulk = Array.from({ length: 550 }, (_, i) => JSON.stringify({ seq: 1000 + i, at: new Date(nowMs).toISOString(), panelId: 'p', rev: 0, type: 'open' }));
+writeFileSync(evtPath, bulk.join('\n') + '\n', 'utf8');
+ask.prune(nowMs);
+const afterCap = readFileSync(evtPath, 'utf8').trim().split('\n');
+if (afterCap.length !== 500) throw new Error('prune未按500行截断_events.jsonl:' + afterCap.length);
+
 unlinkSync(join(dir, 'ask', vPanel.id + '.json'));
 const orphanSidecar = join(dir, 'ask', vPanel.id + '.rev1.answer.json');
 if (!existsSync(orphanSidecar)) throw new Error('侧车文件不存在,无法测孤立清理');
-ask.prune(Date.now() + 8 * 24 * 3600 * 1000);
+ask.prune(nowMs + 8 * 24 * 3600 * 1000);
 if (existsSync(orphanSidecar) || existsSync(clashFile)) throw new Error('主文件已删时孤立侧车未清理');
+if (readFileSync(evtPath, 'utf8').trim() !== '') throw new Error('超过7天的_events.jsonl未清空');
 
 rmSync(dir, { recursive: true, force: true });
 console.log('ASK SELFTEST PASS ' + JSON.stringify({ answered: s.answered, remaining: s.remaining, concurrentPanels: opened.length, concurrentAnswers: ms.answered.length }));

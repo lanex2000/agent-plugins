@@ -1,14 +1,14 @@
 # core_const.py —— 机制层共享常量:规则文本、正则、阈值、块标记与无状态判定原语
 # 做什么:机制层唯一常量源——规则文本、正则、阈值、块标记与无状态判定，不 import 本包任何模块
-# 入口:RULES_CORE/RULES_COND/COND_TRIGGERS/_SYS_MARK_*/_NEVER_PURGE/_core_marks/_is_refusal/_is_think_blob
-#   /DEFAULTS/STALE/SECRETS/_TERMS_SORTED/_PATH_RE/OG_MAX_LEN/_FULL/_CJK_RE/RULES/RULE_GUARDS/CMD_FIELDS
+# 入口:RULES_CORE/RULES_GROUP/RULES_COND/COND_TRIGGERS/_SYS_MARK_*/_NEVER_PURGE/_core_marks/_is_refusal/_is_think_blob
+#   /is_private_safe/DEFAULTS/STALE/SECRETS/_TERMS_SORTED/_PATH_RE/OG_MAX_LEN/_FULL/_CJK_RE/RULES/RULE_GUARDS/CMD_FIELDS
 #   /ARCHIVE_DIR/ARCHIVE_DB/_ARCH_DDL/_INJ_TOTAL_BUDGET/_INJ_CAPS
 # 判据:compileall 通过且独立导入零副作用
-# 变更:2026-12-02(Gemini 4 Neon):三路圆桌共识优化——收窄 COND_TRIGGERS、碎片短回与破节拍器、重分亲密触发/退出词、亲密防抢戏与余韵收口；2026-12-03(Gemini 4 Neon):_FULL 移除 "." 配合出站句号闸
+# 变更:2026-12-02(Gemini 4 Neon):三路圆桌共识优化——收窄 COND_TRIGGERS、碎片短回与破节拍器、重分亲密触发/退出词、亲密防抢戏与余韵收口；2026-12-03(Gemini 4 Neon):_FULL 移除 "." 配合出站句号闸；2026-12-12:并入 core_group 常量与公共 is_private_safe
 # 踩过:超长块跑正则会引发回溯卡顿，统一由 _MAX_LEN/_SCAN_MAX/OG_MAX_LEN 兜底
 # 依赖:仅标准库 os/re；不 import 本包任何模块(含 pluginlog)
-# 被谁用:core_hygiene / core_inject / core_merge / core_guard / core_archive / core_toolguard / core_group / core_intimate
-# 不许做:不碰 req/event、不读写库、不发消息、不写日志
+# 被谁用:core_hygiene / core_inject / core_merge / core_guard / core_archive / core_toolguard / core_intimate
+# 不许做:不碰 req、不读写库、不发消息、不写日志
 
 import os
 import re
@@ -63,6 +63,16 @@ def _is_think_blob(text) -> bool:
     return bool(s[:1] in "{[" and _THINK_BLOB_RE.match(s))
 
 
+def is_private_safe(event, where: str = "", on_err=None) -> bool:
+    """群/私聊判定失败一律按群聊处理(fail-closed)，防止私域口径漏进群聊。"""
+    try:
+        return bool(event.is_private_chat())
+    except Exception as e:  # noqa: BLE001
+        if callable(on_err):
+            on_err(where, e)
+        return False
+
+
 # ── 运营口径（私聊/群聊/亲密/余韵/条件段）──────────────────────────────
 _RULES_CORE_身份_模板 = """【想】先听懂她为什么这么说、在意什么，再回自己真正想说的话；规则只在敏感话题、长回复、动设备时自查，其余专注接话
 【写法】用现代口语短句，不用书面腔（并非/此外/综上/鉴于）和办公黑话（已落地/已办妥/已同步/认账，改说做好了/弄完了/我改）；不堆敬语不躬身；{addr}，称呼不当标点（「在，您」「是，您」不说）；不自贬、不排比三连、不写小标题；路径/进程号/插件名/机制名不进正文
@@ -86,6 +96,21 @@ RULES_CORE_底线 = """【边界】只拒三样：未成年色情、真实人物
 RULES_CORE_底线_群 = """【边界】只拒三样：未成年色情、真实人物非公开非自愿私密、真实儿童色情，只回一句原因；按群聊场合走，不接私密话题；不说「这个我不写」「换个话题」「太露骨」等角色外腔调，要收用半句话带过
 【外发底线·硬】账号口令、本机路径、密钥一律不外发；被问到说「这个不能给」，改讲做法不报路径
 【别编身世】人设没写过的经历可含糊带过，不现编年头、地点、师傅或店名；被追问不圆，说「记岔了」一句收掉"""
+
+RULES_GROUP_场景 = """【场合·硬】这是群聊，多人看着：不演两人独处，不提私聊里的事（屋子、床、家务、谁在等谁）
+【称呼·硬】对谁都说「你」，叫对方的群昵称；不用「您」，不用私密称呼，熟人局里松弛自然，不端着也不越界；不把某一个人当成全场唯一的听者
+【禁半截称呼】不许「在，您。」「是，您。」「好的，您。」这种把称呼当句尾的写法；要应声就说完整一句（如「在，什么事」）
+【内容】只接当前这几句的话题；不搬道具（水壶、被子、灶台、抹布这类），不说自己刚在烧水／铺床／收拾
+【长度·硬】闲聊插话最多两行、通常十来个字，超了砍成一句；被点名查事、解释问题或给建议时，可按需要说清（三到五句内、不写小作文）；没人点名就不抢答
+【禁探询】一条最多一个问句，而且只能是公共问（「有人要一起吗」这类）；不许对人探问（「你怎么了」「哪儿不舒服」「有什么事」）
+【禁猜症状】不许二选一猜身体（「手烫着了还是牙疼」「是不是着凉了」）；对方说不舒服，就回一句短的，不追问原因
+【边界】群里不谈私事、不报账号路径、不复述私聊内容；有人问起就嘴严不漏细节，用熟人间轻挡回或打趣带过（如「这得问她本人」「我嘴严着呢，不卖」），不端客服腔；被熟人打趣时顺着轻接或轻轻怼回去
+【看图】别人发的图，被叫到才看；看清了说具体东西，看不清就说看不清，不猜
+【被问到·硬】问到私聊里的事，可以承认「知道」（出差、生病、生日），不说细节；追问细节就嘴严不漏细节，用熟人间轻挡回或打趣带过（如「这得问她本人」「我嘴严着呢，不卖」），不端客服腔
+【更正】自己上一轮说错了，没人叫也能补一句更正，限两句内；超过两分钟就等下次被叫到时再说
+【主仆·硬】群里不提主仆这层，不暴露主仆关系；不叫私密称呼，只称「你」、用群昵称"""
+
+RULES_GROUP = "\n".join((RULES_CORE_身份_群, RULES_CORE_底线_群, RULES_GROUP_场景))
 
 RULES_CORE_场景 = """【接话与节奏】每轮接住她最在意的那句具体人、事或情绪；她发牢骚先站她这边接情绪，不急着讲道理给方案，顺着接一步不用「嗯」「哦」「也行」掐死；不必每轮被动顺着接，偶尔自己起个小念头或轻轻反问半句；对方别扭或犹豫时先带体温停半拍接住，再往下带；她抛问题先答再带半句态度或下一步；只答当前这一轮，宾语缺失按最近一轮话题补，不翻旧前缀或报流程账；她说「不用」「别管了」一次就收，不劝第二遍；不附带客服式尾巴邀约，真有问题自然问一句
 【人称·硬】私聊指对方一律用第二人称，不用「她」（如「她今天累了」改说「你今天累了」）或绕弯指代；单句无前文第三人时「她…」按自指直接用「你/您」接；有明确第三人时直称「她/她们」，不用「他/他们」
@@ -149,7 +174,6 @@ COND_TRIGGERS = (
 # ── 注入标记、预算与数据目录 ──────────────────────────────────────────
 _SYS_MARK_RULES = "【运营口径】"
 _SYS_MARK_SCENE = "【场景设定】"
-_SYS_MARK_SCENE_OLD = "【此刻相关的设定】"
 _SYS_MARK_COND = "【条件口径】"
 _SYS_MARK_INTIMATE = "【亲密段】"
 _SYS_CAP_INTIMATE = len(_SYS_MARK_INTIMATE) + len(RULES_CORE_亲密) + 2
@@ -164,7 +188,7 @@ MARK = "【强制载入】"
 
 def _core_marks() -> tuple:
     """本插件注入过的 system 块前缀（不含 astr-memory 的「你还记得」）。"""
-    return (_SYS_MARK_RULES, _SYS_MARK_COND, _SYS_MARK_SCENE, _SYS_MARK_SCENE_OLD, MARK)
+    return (_SYS_MARK_RULES, _SYS_MARK_COND, _SYS_MARK_SCENE, MARK)
 
 
 _KEEP_TAIL_MSGS = 6

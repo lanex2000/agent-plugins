@@ -3,6 +3,7 @@
  * 入口:node scripts/mode-gate-selftest.mjs
  * 判据:末行打印 MODE GATE SELFTEST PASS;任意断言失败非零退出
  * 变更:2026-12-09(Gemini 4 Neon): 新建 P0 越权硬闸离线自检(直测 division + call-gate 真实联动与 index.js 源码接线断言)
+ * 2026-12-12 补充否定词排除、两级授权防同回合 duo(standby=true)->standby=false 绕过、head 白名单、suspect 待命硬拦与 resolveSessionId 用例
  * ⚠ 踩过:离线环境无宿主 @deepseek-ai/dsh-tools,不得直接 import lib/index.js 触发 define-tool.js 宿主硬校验
  */
 import assert from 'node:assert/strict';
@@ -12,17 +13,24 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import * as division from '../lib/modules/division.js';
-import { mountCallGate } from '../lib/core/call-gate.js';
+import { isMaidSubagent, mountCallGate } from '../lib/core/call-gate.js';
+import { resolveSessionId } from '../../_shared/core/session-id.mjs';
 
 const __dir = dirname(fileURLToPath(import.meta.url));
 const tempRoot = mkdtempSync(join(tmpdir(), 'maid-p0-selftest-'));
 
 try {
-  // 静态接线断言:确认 lib/index.js 真实挂接了 llm/stream 观察者、checkMaidModeGate 并删除了单步解锁误导示例
+  // 静态接线断言:确认 lib/index.js 真实挂接了 llm/stream 观察者、resolveSessionId、checkMaidModeGate 并无单步解锁误导示例
   const indexSrc = readFileSync(join(__dir, '../lib/index.js'), 'utf8');
   assert.ok(indexSrc.includes("ctx.on('llm/stream'"), 'lib/index.js 必须挂载 llm/stream 轮次指纹观察者');
+  assert.ok(indexSrc.includes('resolveSessionId('), 'lib/index.js 必须使用统一 resolveSessionId');
   assert.ok(indexSrc.includes('division.checkMaidModeGate('), 'lib/index.js 必须调用 division.checkMaidModeGate');
   assert.ok(!indexSrc.includes('standby: false, confirm: true'), 'maid_mode 工具描述不得残留单步解锁示例');
+
+  // 统一会话 id 解析:优先 agent.session.id
+  assert.equal(resolveSessionId({ agent: { session: { id: 's-agent' } }, session: { id: 's-sess' } }), 's-agent');
+  assert.equal(resolveSessionId({}, { fallback: null }), null);
+  assert.equal(isMaidSubagent({ role: 'head' }), false, 'head 角色应视为主格不误判为子格');
 
   // 搭建真实 call-gate 桩(无宿主依赖)
   const execHooks = [];
@@ -47,15 +55,15 @@ try {
     LOGGER: { info() {}, warn() {}, error() {} },
     RECORDER: { note() {} },
     CALLS: { tool() {} },
-    procedure: { check: () => ({ ok: true }) },
+    procedure: { evaluateCommand: () => ({ level: 'ok', findings: [] }), clipCommand: (s) => String(s) },
     DATA_ROOT: tempRoot,
-    ledgerRoot: tempRoot,
+    ledgerRoot: () => tempRoot,
     spawnGate,
   });
   assert.equal(execHooks.length, 1, 'call-gate 应挂载 1 条 tools/execute 钩子');
 
-  const fireToolExec = async (toolName, args) => {
-    return execHooks[0]({ name: toolName, toolName, tool: { name: toolName }, arguments: args, agent: { session: { id: sid } } }, async () => ({ ok: true }));
+  const fireToolExec = async (toolName, args, extra = {}) => {
+    return execHooks[0]({ name: toolName, toolName, tool: { name: toolName }, arguments: args, agent: { session: { id: sid }, ...(extra.agent || {}) }, ...extra }, async () => ({ ok: true }));
   };
 
   // 用例 1: 真实用户消息到来 -> 首次从 solo 切 team 同次传 standby=false 必须硬拒
@@ -69,7 +77,7 @@ try {
   assert.equal(g1.code, 'solo-to-team-standby-false');
   assert.ok(g1.note.includes('[越权硬闸]'));
 
-  // 用例 1b: 大人原话里没有授权词 -> 任何特权 maid_mode(开团/补票/解锁)一律硬拒(堵「先补票再派格」的空子)
+  // 用例 1b: 大人原话里没有授权词 -> 任何特权 maid_mode(开团/补票/解锁)一律硬拒
   const sidNoGrant = sid + '-nogrant';
   division.resetTurnAuth(sidNoGrant);
   const fpNg = division.extractLastUserFp([{ role: 'user', content: '看下这两个模块' }]);
@@ -77,17 +85,43 @@ try {
   const g1b = division.checkMaidModeGate({ curMode: 'team', want: 'team', hasStandbyArg: false, standby: undefined, sessionId: sidNoGrant });
   assert.equal(g1b.ok, false, '无授权词时禁止自助补票');
   assert.equal(g1b.code, 'no-user-grant');
+  assert.ok(!g1b.note.includes('等他'), '提示词不得用「他」指代大人');
   const g1c = division.checkMaidModeGate({ curMode: 'team', want: '', hasStandbyArg: true, standby: false, sessionId: sidNoGrant });
   assert.equal(g1c.code, 'no-user-grant', '无授权词时禁止自助解锁写盘');
   division.noteUserTurn(sidNoGrant, 'fp-2:4:x', '叫呗');
   const g1d = division.checkMaidModeGate({ curMode: 'team', want: 'team', hasStandbyArg: false, standby: undefined, sessionId: sidNoGrant });
-  assert.equal(g1d.ok, true, '大人说「叫呗」后放行');
+  assert.equal(g1d.ok, true, '大人说「叫呗」后放行 level 1 进团待命');
 
-  // 用例 2: solo 正常切 team(不传 standby) -> 放行并强制落 standby=true
+  // 用例 1c: 否定词与非唤人用法不得触发授权
+  for (const neg of ['别叫女仆', '不要叫人', '不用叫', '别开团', '不要开团', '这个模块名叫 foo', '先别开工']) {
+    assert.equal(division.getGrantLevel(neg), 0, '否定/非唤人短语不得授权: ' + neg);
+    assert.equal(division.isSpawnGrantText(neg), false, 'isSpawnGrantText 应拒: ' + neg);
+  }
+
+  // 用例 1d: 同回合 level 1 进团(duo standby=true)后再调 maid_mode({ standby: false }) 必须被待命锁硬拒
+  const sidBypass = sid + '-bypass';
+  division.resetTurnAuth(sidBypass);
+  division.noteUserTurn(sidBypass, 'fp-bypass:1', '叫一格先待命');
+  assert.equal(division.getGrantLevel('叫一格先待命'), 1, '「叫一格先待命」应为 level 1');
+  const gEnter = division.checkMaidModeGate({ curMode: 'solo', want: 'duo', hasStandbyArg: false, standby: undefined, sessionId: sidBypass });
+  assert.equal(gEnter.ok, true, 'level 1 允许 solo->duo(standby=true)');
+  const gBypass = division.checkMaidModeGate({ curMode: 'duo', want: '', hasStandbyArg: true, standby: false, sessionId: sidBypass });
+  assert.equal(gBypass.ok, false, '同回合 level 1 不得再调 standby=false 绕过待命锁');
+  assert.equal(gBypass.code, 'no-work-grant');
+
+  // 用例 2: solo 正常切 team(不传 standby) -> 放行并强制落 standby=true；子格 suspect 脚本在待命态必须被硬拦
   const g2 = division.checkMaidModeGate({ curMode: 'solo', want: 'team', hasStandbyArg: false, standby: undefined, sessionId: sid });
   assert.equal(g2.ok, true, 'solo->team 待命进团应放行');
   const st2 = division.writeMode(tempRoot, 'team', 'test', 'model', [], true);
   assert.equal(st2.standby, true);
+
+  let suspectBlocked = false;
+  try {
+    await fireToolExec('ops_bash', { command: 'node scripts/foo.mjs' }, { agent: { session: { id: sid }, name: 'maid1', isSubagent: true } });
+  } catch (e) {
+    suspectBlocked = String(e?.message || e).includes('[待命只读锁]');
+  }
+  assert.equal(suspectBlocked, true, '待命态下子格 suspect 工具调用必须被硬拦');
 
   // 用例 3: 余票 0 时真实触发 call-gate 拦截 spawn_teammate -> 自动上锁,同回合禁止自助补票/解锁
   division.grantSpawnTickets(tempRoot, 0, 'exhausted', sid);
@@ -125,7 +159,7 @@ try {
   const g4 = division.checkMaidModeGate({ curMode: 'team', want: 'team', hasStandbyArg: false, standby: undefined, sessionId: sid });
   assert.equal(g4.ok, false, '纯 tool_result 不得解冻同回合锁');
 
-  // 用例 5: 大人发出新消息 -> 轮次推进自动解冻,解锁写盘与开团恢复正常
+  // 用例 5: 大人发出新消息(level 2 开工令) -> 轮次推进自动解冻,解锁写盘与开团恢复正常
   const fp2 = division.extractLastUserFp([
     { role: 'user', content: '看下这两个模块' },
     { role: 'assistant', content: '已汇报' },
@@ -134,13 +168,14 @@ try {
   assert.notEqual(fp2, fp1, '新用户消息应生成新指纹');
   const adv5 = division.noteUserTurn(sid, fp2, '同意开团,开工');
   assert.equal(adv5.advanced, true, '新用户消息应推进轮次');
+  assert.equal(adv5.grantLevel, 2, '含「开工」应判定为 level 2');
 
   const g5a = division.checkMaidModeGate({ curMode: 'team', want: '', hasStandbyArg: true, standby: false, sessionId: sid });
   assert.equal(g5a.ok, true, '新用户消息后单独解锁写盘应放行');
   const g5b = division.checkMaidModeGate({ curMode: 'team', want: 'team', hasStandbyArg: false, standby: undefined, sessionId: sid });
   assert.equal(g5b.ok, true, '新用户消息后重发拉人票应放行');
 
-  console.log('MODE GATE SELFTEST PASS', JSON.stringify({ cases: 5, soloStandbyBlocked: true, sameTurnSelfGrantBlocked: true, toolResultIgnored: true, unlockedAfterUserMsg: true }));
+  console.log('MODE GATE SELFTEST PASS', JSON.stringify({ cases: 7, soloStandbyBlocked: true, sameTurnBypassBlocked: true, negExcluded: true, suspectStandbyBlocked: true }));
 } finally {
   division.resetTurnAuth();
   try { rmSync(tempRoot, { recursive: true, force: true }); } catch { /* 可吞:清理临时目录失败不影响测试结果 */ }

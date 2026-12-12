@@ -1,5 +1,5 @@
 /**
- * 做什么:stream-hook.mjs —— llm/stream钩子的注册骨架(单一真源，2026-10-27 抽件)
+ * 做什么:stream-hook.js —— llm/stream钩子的注册骨架(单一真源，2026-10-27 抽件)
  * 入口:installStreamHook、registerStream
  * 判据:node --check过；text-clean替换后node -e import过；开关env与日志文案grep逐字未变。
  * 变更:2026-10-28 样式梳理(task-28):补五段头与「可吞:」注释；行为未改

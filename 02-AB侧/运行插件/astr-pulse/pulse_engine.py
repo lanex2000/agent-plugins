@@ -1,8 +1,9 @@
 # pulse_engine.py —— pulse 的引擎层:心跳编排(EngineMixin)＋演化/仲裁两件的再导出
 # 做什么:EngineMixin 保留状态演化/触碰/启动自报等核心方法；每拍编排在 pulse_beat
 # 入口:class EngineMixin；_beat 与拍内方法在 pulse_beat.BeatMixin
-# 判据:python3 -m compileall -q astr-pulse && python3 astr-pulse/spec/test-pulse-vnext.py
+# 判据:python3 -m compileall -q astr-pulse && 离线冒烟测试 _run_db 与开机自报
 # 变更:2026-12-02(Gemini 4 Neon): 切换导入至 pulse_drives/pulse_rules，_boot_notice 接入统一 _call_llm 入口
+# 变更:2026-12-12[Neon小姐]: _boot_notice 写库经 _run_db 串行提交，SEND_* 切至 pulse_send
 # 踩过:_boot_notice 必须先置进程内 _boot_notice_fired 再落库，防库写失败时每拍重报
 import asyncio
 
@@ -12,7 +13,7 @@ from .pluginlog import info, warn
 from .pulse_arbiter import over_hits_table, resolve_table, tier_table
 from .pulse_beat import BeatMixin
 from .pulse_breaker import boot_note_attempt, boot_should_send
-from .pulse_compose import BOOT_NOTICE_PROMPT, SEND_OK, SEND_UNKNOWN, SYSTEM_PROMPT
+from .pulse_compose import BOOT_NOTICE_PROMPT, SYSTEM_PROMPT
 from .pulse_drives import (
     STAGE_CLOSE_GATE,
     STAGE_DAY_KEY,
@@ -31,6 +32,7 @@ from .pulse_rules import (
     BOOT_RUN_COOLDOWN_MINUTES,
     slot_bounds,
 )
+from .pulse_send import SEND_OK, SEND_UNKNOWN
 from .pulse_text import _now, _parse
 from .pulse_tick import _RUN_ID, DRIVE_TABLE, balance_table, tick_table
 
@@ -154,10 +156,10 @@ class EngineMixin(BeatMixin):
         _prev = _parse(st.get("last_boot_notice_at") or "")
         if _prev:
             if _prev.date() == _now().date():
-                self.save_fields(st, boot_run_id=_RUN_ID)
+                await self._run_db(self.save_fields, st, boot_run_id=_RUN_ID)
                 return False
             if (_now() - _prev).total_seconds() < BOOT_RUN_COOLDOWN_MINUTES * 60:
-                self.save_fields(st, boot_run_id=_RUN_ID)
+                await self._run_db(self.save_fields, st, boot_run_id=_RUN_ID)
                 return False
         _att = _parse(st.get("boot_attempt_at") or "")
         if _att and (_now() - _att).total_seconds() < BOOT_NOTICE_ATTEMPT_GAP_MIN * 60:
@@ -166,13 +168,13 @@ class EngineMixin(BeatMixin):
         text = (text or "").strip()
         if not text:
             warn("boot_notice", where="llm", why=str(err or "empty"))
-            self.save_fields(st, boot_attempt_at=_now().isoformat(timespec="seconds"))
+            await self._run_db(self.save_fields, st, boot_attempt_at=_now().isoformat(timespec="seconds"))
             return False
         self._last_reason_src = "boot_notice"
         _boot_res = await self._send_boot_with_retry(text, drives)
         if _boot_res is SEND_UNKNOWN:
             self._boot_notice_fired = True
-            self.save_fields(st, boot_run_id=_RUN_ID)
+            await self._run_db(self.save_fields, st, boot_run_id=_RUN_ID)
             logger.warning("[astr-pulse] 重启自报结果不明，不重发、待对账：%s" % text[:24])
             return False
         if not _boot_res:
@@ -181,10 +183,14 @@ class EngineMixin(BeatMixin):
                    "boot_attempt_n": int(st.get("boot_attempt_n") or 0)}
             if _done:
                 _kv["boot_run_id"] = _RUN_ID
-            self.save_fields(st, **_kv)
+            await self._run_db(self.save_fields, st, **_kv)
             return False
         self._boot_notice_fired = True
-        self.save_fields(st, last_boot_notice_at=_now().isoformat(timespec="seconds"), boot_run_id=_RUN_ID)
+        await self._run_db(
+            self.save_fields, st,
+            last_boot_notice_at=_now().isoformat(timespec="seconds"),
+            boot_run_id=_RUN_ID,
+        )
         logger.info("[astr-pulse] 重启后自报平安：%s" % text)
         return True
 

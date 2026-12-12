@@ -1,10 +1,11 @@
 /**
- * 做什么:components/shared.js —— 拦截链共用的工具名口径、命令提取、安全引号剥离与Map限容
- * 入口:COMMAND_TOOLS、JOB_TOOLS、shortName、toolName、cmdText、splitKeepingDelims、commandSegments、resolveAnyPath、stripComments、stripSafeQuoted、trimMap
+ * 做什么:components/shared.js —— 拦截链共用的工具名口径、路径提取、OK标志判定、命令提取、安全引号剥离与Map限容
+ * 入口:COMMAND_TOOLS、SHELL_TOOLS、JOB_TOOLS、READ_TOOLS、WRITE_INVALIDATE_TOOLS、shortName、toolName、cmdText、splitKeepingDelims、commandSegments、resolveAnyPath、normPath、extractReadPaths、extractWritePaths、hasOkFlag、stripComments、stripSafeQuoted、trimMap、stripDocHeredoc
  * 判据:node --check本文件；各闸探针用例读数不变(名单逐值同旧实现)
  * 变更:2026-11-23 建:命令工具集与作业结果集原来在四件里各写一份，抽成单一真源
  * 2026-11-30(Gemini 4 Neon): 统一抽出toolName/cmdText/stripSafeQuoted/trimMap供各闸复用,消除工具名漏读、引号误拦与Map泄漏
  * 2026-12-02(Gemini 4 Neon): 修复Windows路径尾\"吞段绕过(DSH-P0-3),禁止echo剥离跨&&/||/|/;吞并后续命令,并抽出stripComments供等待闸复用
+ * 2026-12-12(Gemini 4 Neon): 收口READ_TOOLS/WRITE_INVALIDATE_TOOLS/SHELL_TOOLS、extractReadPaths/extractWritePaths与hasOkFlag单一真源
  * ⚠ 踩过:名单只许加不许改语义——删错一个名字就是某类工具整片漏拦
  */
 
@@ -14,8 +15,36 @@ import { isAbsolute, resolve, win32 } from 'node:path';
 // 2026-11-29:补run_command/shell/cmd/exec——宿主换工具名时整串护栏不会空
 export const COMMAND_TOOLS = ['bash', 'pwsh', 'pwsh_local', 'ops_bash', 'terminal_send', 'run_command', 'shell', 'cmd', 'exec'];
 
+/** 命令+后台+代码执行工具全集 */
+export const SHELL_TOOLS = new Set([...COMMAND_TOOLS, 'ops_run_background', 'run_code', 'code']);
+
 /** 取作业结果的工具(等待闸与轮询闸只看这两件) */
 export const JOB_TOOLS = new Set(['job_output', 'ops_job_output']);
+
+/** 读文件工具全集(read-cache/repeat-guard/guards共用单一真源) */
+export const READ_TOOLS = new Set([
+  'read',
+  'read_file',
+  'ops_read_file',
+  'ops_read_files',
+  'ops_inspect_local_file',
+  'view_file',
+]);
+
+/** 写/改文件工具全集(含ops_batch与apply_patch,供写失效与连改统计共用) */
+export const WRITE_INVALIDATE_TOOLS = new Set([
+  'write',
+  'write_file',
+  'ops_write_file',
+  'edit',
+  'edit_file',
+  'ops_edit_file',
+  'ops_replace',
+  'create_file',
+  'save_file',
+  'ops_batch',
+  'apply_patch',
+]);
 
 /** 工具名取末段并小写(宿主可能带前缀) */
 export function shortName(name) {
@@ -104,6 +133,102 @@ export function resolveAnyPath(p, base = '') {
   if (/^[A-Za-z]:[\\/]/.test(s)) return win32.resolve(s);
   if (base && /^[A-Za-z]:[\\/]/.test(base) && !isAbsolute(s)) return win32.resolve(base, s);
   return isAbsolute(s) ? resolve(s) : (base ? resolve(base, s) : resolve(s));
+}
+
+/** 路径消解并统一斜杠小写,供缓存与写失效键对齐 */
+export function normPath(rawPath, base = '') {
+  const resolved = resolveAnyPath(rawPath, base);
+  return resolved ? resolved.replace(/\\/g, '/').toLowerCase() : '';
+}
+
+/** 提取读工具涉及的全部去重原始路径(兼容单文件与ops_read_files批量参数) */
+export function extractReadPaths(input) {
+  const a = input && typeof input === 'object'
+    ? (input.arguments && typeof input.arguments === 'object' ? input.arguments : input)
+    : {};
+  const out = [];
+  const add = (v) => {
+    if (typeof v === 'string' && v.trim()) out.push(v.trim());
+  };
+  add(a.path ?? a.file_path ?? a.filePath ?? a.AbsolutePath ?? a.target_file);
+  if (Array.isArray(a.files)) {
+    for (const f of a.files) {
+      if (typeof f === 'string') add(f);
+      else if (f && typeof f === 'object') add(f.path ?? f.file_path ?? f.filePath ?? f.AbsolutePath ?? f.target_file);
+    }
+  }
+  if (Array.isArray(a.paths)) {
+    for (const p of a.paths) add(p);
+  }
+  return [...new Set(out)];
+}
+
+/** 提取写盘工具涉及的全部路径(覆盖单文件写入、ops_batch与apply_patch;normalize=false时保留resolve原大小写) */
+export function extractWritePaths(exec, { normalize = true, tools = WRITE_INVALIDATE_TOOLS } = {}) {
+  const name = exec?._tool || toolName(exec);
+  if (!tools.has(name)) return [];
+  const args = exec?.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
+  const base = String(args.cwd || args.workdir || exec?.cwd || '');
+  const out = [];
+  const seen = new Set();
+  const add = (raw) => {
+    if (typeof raw !== 'string' || !raw.trim()) return;
+    const resolved = resolveAnyPath(raw.trim(), base);
+    if (!resolved) return;
+    const key = resolved.replace(/\\/g, '/').toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(normalize ? key : resolved);
+  };
+  add(args.file_path ?? args.filePath ?? args.path ?? args.target_file ?? '');
+  if (name === 'ops_batch') {
+    const ops = Array.isArray(args.operations) ? args.operations
+      : (Array.isArray(args.ops) ? args.ops : (Array.isArray(args.edits) ? args.edits : []));
+    for (const op of ops) {
+      if (!op || typeof op !== 'object') continue;
+      add(op.path ?? op.file_path ?? op.filePath ?? op.file ?? op.target_file ?? '');
+    }
+  } else if (name === 'apply_patch') {
+    const raw = String(args.patch ?? args.input ?? args.diff ?? args.content ?? '');
+    for (const line of raw.replace(/\r\n/g, '\n').split('\n')) {
+      const m1 = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+?)\s*$/.exec(line);
+      if (m1) { add(m1[1]); continue; }
+      const m2 = /^\*\*\*\s+Move\s+to:\s*(.+?)\s*$/.exec(line);
+      if (m2) { add(m2[1]); continue; }
+      const m3 = /^\+\+\+\s+(?:b\/)?(.+?)(?:\t.*)?$/.exec(line);
+      if (m3 && m3[1].trim() !== '/dev/null') add(m3[1]);
+    }
+  }
+  return out;
+}
+
+/** 统一豁免标志判定:先stripComments防注释绕过,同时兼容env、参数true/1/'1'与命令内显式赋值 */
+export function hasOkFlag(flag, execOrArgs, { text, requireReason = false } = {}) {
+  if (!flag) return false;
+  if (process.env[flag] === '1') return true;
+  const isExec = execOrArgs && typeof execOrArgs === 'object' && execOrArgs.arguments && typeof execOrArgs.arguments === 'object';
+  const args = isExec ? execOrArgs.arguments : (execOrArgs && typeof execOrArgs === 'object' ? execOrArgs : {});
+  const lower = flag.toLowerCase();
+  const rawVal = args[flag] !== undefined ? args[flag] : args[lower];
+  if (rawVal !== undefined && rawVal !== null) {
+    if (requireReason) {
+      if (typeof rawVal === 'string' && rawVal.trim().length > 0) return true;
+    } else if (rawVal === true || rawVal === 1 || String(rawVal).trim() === '1') {
+      return true;
+    }
+  }
+  let src = text;
+  if (src === undefined) {
+    const baseCmd = isExec && execOrArgs._normalized ? execOrArgs._cmd : cmdText(args);
+    const note = String(args.note ?? args.reason ?? args.hint ?? '');
+    src = note ? (baseCmd ? baseCmd + '\n' + note : note) : baseCmd;
+  }
+  if (!src) return false;
+  const clean = stripComments(String(src));
+  const re = requireReason
+    ? new RegExp('\\b' + flag + '\\s*=\\s*\\S+')
+    : new RegExp('\\b' + flag + '\\s*=\\s*["\']?(?:1|true)["\']?(?![\\w])', 'i');
+  return re.test(clean);
 }
 
 /** 引号感知剥注释:仅剥引号外的C块注释、PowerShell <#...#>、//(可选)与#注释(Gemini 4 Neon) */

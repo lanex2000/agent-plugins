@@ -2,14 +2,15 @@
 # 挂点：由profile的bundles列表按包名整体挂入，宿主按order 5排在各预设之后；不插进别的预设条目内部
 # 开关：profile的cordis.yml里把本件enabled置false，或把包名从bundles列表移除，即整件不加载
 # 逃生口：从bundles列表删掉包名并重启宿主，BMPT预设即从预设表消失；本文件不写宿主状态，摘掉即回滚
-# 2026-10-31 大人令立档，要点：
+# 要点：
 # 1) 工具走代码呈现(PTC)，一次run_code里可连调多件工具
-# 2) 不挂persona：女仆人设由maid-agent-team-dsh注入，它还会清掉所有persona段，
-# BMPT专属规矩由maid-agent-team-dsh里的bmpt-rules段补(只在agentPreset=bmpt时生效；2026-12-01 Gemini 4 Neon同步包名)
+# 2) 不挂persona：女仆人设与BMPT专属规矩由maid-agent-team-dsh注入(bmpt-rules段仅在agentPreset=bmpt时生效)
 # 3) 不挂skill/workflow/goal/schedule/present
-# 4) 压缩保留：触发线 0.7，摘要走flash且自带输出上限；工具结果裁剪收到插件默认档(8k/4k/1k)
-# 5) 挂dsh-tool-cordis只读运行时巡检：查活服务、槽位与主题token用；宿主已在web-app层provide(cordis-host-runner/cordis-inspect-providers)，本件只inject不provide
-# 2026-12-08(Gemini 4 Neon): 解除第18行与search-guard冲突，修正第52行过期注释，减轻第65行小改动模板要求并清除全角句号
+# 4) 分层上下文治理：
+#    - L1(单条防爆): tool-result-pruner 8k/4k/1k 裁剪超长单条工具输出
+#    - L2(高频保缓存): dsh-toolbox/dedupe.js 跨回合清思考 + stepToolTurns=120 阶梯折旧(含热区外超长run_code入参)
+#    - L3(宿主兜底): compaction-basic 保留 thresholdRatio=0.7(保护99%+ KV缓存,避免过早整段摘要打穿前缀),摘要走flash
+# 5) 挂dsh-tool-cordis只读运行时巡检(宿主已在web-app层provide,本件只inject)
 - insert:
     - id: preset-bmpt
       name: '@deepseek-ai/dsh-agent-preset'
@@ -43,14 +44,11 @@
           - id: tool-jobs
             name: '@deepseek-ai/dsh-tool-jobs'
 
-          # ── 文件：基础件保留，ops_* 由profile的dsh-ops组件提供 ──
+          # ── 文件：基础件保留，ops_* 由profile的dsh-ops组件提供；不挂tool-fs-search(改走dsh_find) ──
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
-          # 2026-12-06: 摘掉 tool-fs-search(glob/grep). 搜索闸 100% 拦它们,
-          # 工具面留着只会诱使模型去调然后被打回, 白烧往返(Neon 建议)
 
-
-          # ── 计划模式：提示词换成中文短版(2026-12-08(Gemini 4 Neon): 修正旧注，计划模式提问按规模走maid_ask或ask_user_question) ──
+          # ── 计划模式：中文短版，提问按规模走maid_ask或ask_user_question ──
           - id: planning
             name: cordis:group
             group: true
@@ -87,9 +85,7 @@
           - id: tool-ask-user
             name: '@deepseek-ai/dsh-tool-ask-user'
 
-          # ── 分工：web-app层把host的subagent族全禁了，preset不补就一件都见不到 ──
-          # 只补团队这一支：toolName取spawn_teammate(女仆团链路认这个名字)
-          # 不挂subagent/subagent_fork/workflow/ralph，maid的禁子代理闸要剥的正是那几件
+          # ── 分工：仅补团队spawn_teammate，不挂subagent/subagent_fork/workflow/ralph ──
           - id: tool-subagent-control
             name: '@deepseek-ai/dsh-tool-subagent-control'
             config:
@@ -100,7 +96,7 @@
               provider: spawn
               toolName: spawn_teammate
 
-          # ── 压缩：保留自动压缩，阈值提前、尾巴留长、摘要走flash ──
+          # ── 压缩(L3兜底+L1单条裁剪)：与dedupe.js(L2阶梯折旧)分层协作，保留0.7阈值保护99%+ KV缓存 ──
           - id: compaction
             name: cordis:group
             group: true
@@ -127,6 +123,3 @@
                   thresholdChars: 8192
                   headChars: 4096
                   tailChars: 1024
-
-          # 巡检件(tool-cordis)已挂入本文件；团队工具(dsh-experimental-tool-agent-team)仍按需补，缺了再加
-          # 装完开新会话看工具清单，缺件说明patch没挂上

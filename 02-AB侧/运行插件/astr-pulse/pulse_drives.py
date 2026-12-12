@@ -9,9 +9,9 @@
 
 # pulse_drives —— pulse 的数值面(维度默认值/阈值/超限/档位/余波)
 # 依赖:标准库
-# 被谁用:pulse_const(shim 汇总后由各消费方 import)
-# 不许做:不写函数、不写 IO、不改字面量——正文由 pulse_const_a/b/c 原样切片
-# 入口:DEFAULTS THRESHOLDS OVER_NEED SAT_DAMP AFTERMATH STAGE_* K_HOUR*
+# 被谁用:main / pulse_arbiter / pulse_beat / pulse_compose / pulse_engine / pulse_hooks / pulse_send / pulse_store / pulse_tables / pulse_text / pulse_tick
+# 不许做:不写 IO、不读写库、不发消息
+# 入口:DEFAULTS THRESHOLDS OVER_NEED SAT_DAMP AFTERMATH STAGE_* K_HOUR* positive_bump positive_eval
 
 
 NEG_PER_NOREPLY = 6.0

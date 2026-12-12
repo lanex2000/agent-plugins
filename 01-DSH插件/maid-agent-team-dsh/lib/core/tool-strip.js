@@ -140,7 +140,7 @@ export function wireDesktopStrips(ctx, opts = {}) {
   const note = (text) => {
     if (seen.has(text)) return;
     seen.add(text);
-    try { logger.info('[maid-agent-team-dsh] 装配闸：' + text); } catch { /* 可吞：日志失败不挡装配 */ }
+    logger.info?.('[maid-agent-team-dsh] 装配闸：' + text);
     try { record('装配闸：' + text); } catch { /* 可吞：打点失败不挡装配 */ }
   };
   const dispose = ctx.on('system-prompt/assemble', async function (assembly, context, next) {

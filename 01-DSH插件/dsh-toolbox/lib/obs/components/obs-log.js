@@ -3,7 +3,7 @@
  * 入口:mountObsLog
  * 判据:与旧dsh-obs-log逐字一致——片名obs-YYYYMMDD.jsonl、；红＝用例FAIL或rc≠0
  * 键序ts,pid,tag,ev(及plugin/version/profileFromArgv/profileFromEnv/pane/cwd)、北京时间戳；
- * ⚠ 2026-10-28 校：`memoFile:true` **仍会按日换片**(写入器按filedDay校验，见`lib/obs/obs-writer.mjs:45-56`)，旧文「跨零点不换片」已作废；
+ * ⚠ 2026-10-28 校：`memoFile:true` **仍会按日换片**(写入器按filedDay校验，见`_shared/core/obs-writer.mjs`)，旧文「跨零点不换片」已作废；
  * 仅plugin字段为dsh-obs属预期
  * 变更:2026-10-28 样式梳理(task-28):补五段头与「可吞:」注释；行为未改
  * 2026-11-28(Gemini 4 Neon): 修正package.json跳3层路径,将SELF改为引用计数消除并发竞态,挂ctx.effect对称还原reg.get/register与定时器(判据:node check.mjs)
@@ -17,7 +17,7 @@
  * ④ skill-call / skill-result技能取用
  * ⑤ tool-call / tool-done工具调用(只记argKeys，不记参数值)
  *
- * 与旧件的关系:逻辑逐段照搬，只把写入器换成lib/obs/obs-writer.mjs(单一真源)。
+ * 与旧件的关系:逻辑逐段照搬，只把写入器换成 _shared/core/obs-writer.mjs(单一真源，原 lib/obs/obs-writer.js 已删)
  * ⚠ memoFile:true仍要保留(省一次stat/exists)，但它**不再等于**「跨零点不换文件」:写入器现在缓存日片名的同时记住它算自哪一天，
  * 日期一变就重算(2026-10-28 跨零点实测过:00:01 曾落进昨日片，已修)。
  *
@@ -30,7 +30,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { makeJsonlWriter } from '../obs-writer.js'
+import { makeJsonlWriter } from '../../../../_shared/core/obs-writer.mjs'
 
 /** 包名(自识别用):旧件与自身那条plugin-load都不用重复记。 */
 const SELF_NAME = 'dsh-obs'

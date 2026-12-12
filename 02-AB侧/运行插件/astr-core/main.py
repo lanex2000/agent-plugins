@@ -1,10 +1,10 @@
 # main.py —— astr-core 插件入口:只放合成类与钩子注册，业务、文案、正则、阈值全在职责模块
 # 做什么:插件入口薄壳，只做合成类的多重继承与钩子注册
 # 入口:class AstrCorePlugin(本模块唯一的 star.Star 子类，必须最后定义)
-# 判据:compileall 与 spec/test-core-vnext.py 通过；重启后 Loading plugin astr-core 无 ImportError
-# 变更:2026-12-02(Gemini 4 Neon):vNext 重构——移除 CacheProbe 与 note_usage，p-50 更名 budget_warn，显式调用 star.Star.__init__ 并设 self.config
+# 判据:python3 -m compileall -q astr-core 通过；重启后 Loading plugin astr-core 无 ImportError
+# 变更:2026-12-02(Gemini 4 Neon):vNext 重构；2026-12-12:terminate() 统一调用 MsgMerge/Hygiene/ChatArchive.close() 异步回收资源与 _media_tasks；注册/注销 reply_guard 槽位
 # 踩过:本模块只能有一个 star.Star 子类且必须定义在末尾；terminate 必须写在类体中不挂装饰器
-# 依赖:core_hygiene / core_inject / core_merge / core_guard / core_archive / core_toolguard / core_intimate / abshared
+# 依赖:core_hygiene / core_inject / core_merge / core_guard / core_reply_guard / core_archive / core_toolguard / core_intimate / abshared
 # 被谁用:AstrBot 插件加载器(模块路径 data.plugins.astr-core.main)
 # 不许做:不写业务计算、不写字面量文案、不写 SQL/正则/裸阈值；方法体只做转发
 
@@ -14,21 +14,21 @@ from astrbot.api.event.filter import EventMessageType
 
 from .abshared import (
     register_intimate_abandon_consumer,
-    register_intimate_checker,
     register_intimate_phase_checker,
     register_outgoing_normalizer,
+    register_reply_guard,
 )
 from .core_archive import ChatArchive
 from .core_guard import OutputGuard, normalize
 from .core_hygiene import Hygiene
 from .core_inject import Inject
 from .core_intimate import (
-    active as intimate_active,
     consume_abandoned as intimate_consume_abandoned,
     mark as mark_intimate,
     phase as intimate_phase,
 )
 from .core_merge import MsgMerge
+from .core_reply_guard import reply_guard
 from .core_toolguard import ToolGuard
 
 
@@ -45,7 +45,7 @@ class AstrCorePlugin(Hygiene, Inject, OutputGuard, ToolGuard, MsgMerge, ChatArch
         MsgMerge.__init__(self, context, config)
         ChatArchive.__init__(self, context, config)
         register_outgoing_normalizer(normalize)
-        register_intimate_checker(intimate_active)
+        register_reply_guard(reply_guard)
         register_intimate_phase_checker(intimate_phase)
         register_intimate_abandon_consumer(intimate_consume_abandoned)
 
@@ -55,14 +55,12 @@ class AstrCorePlugin(Hygiene, Inject, OutputGuard, ToolGuard, MsgMerge, ChatArch
 
     async def terminate(self) -> None:
         register_outgoing_normalizer(None)
-        register_intimate_checker(None)
+        register_reply_guard(None)
         register_intimate_phase_checker(None)
         register_intimate_abandon_consumer(None)
-        st_map = getattr(self, "_st", None) or {}
-        for st in list(st_map.values()):
-            self._kill(st)
-        st_map.clear()
-        await Hygiene._stop_sweeper(self)
+        await MsgMerge.close(self)
+        await Hygiene.close(self)
+        await ChatArchive.close(self)
 
     @filter.event_message_type(EventMessageType.ALL, priority=10)
     async def on_msg(self, event: AstrMessageEvent):
