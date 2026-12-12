@@ -243,7 +243,7 @@ export function check(exec) {
   return {
     source: NAME,
     detail: 'BLOCK period ' + hit.file + ':' + hit.line + ' net=' + hit.netAdded,
-    message: '[句号闸]拦下写入' + hit.file + '第' + (hit.lines?.length > 1 ? hit.lines.join('、') : hit.line) + '行含全角句号「' + PERIOD + '」:「' + hit.snippet + '」;正文请改用.或换行,确需保留请先调maid_ask或ask_user_question获批(自填PERIOD_OK=1无效)',
+    message: '[句号闸]拦下写入' + hit.file + '第' + (hit.lines?.length > 1 ? hit.lines.join('、') : hit.line) + '行含全角句号「' + PERIOD + '」:「' + hit.snippet + '」;正文请改用.或换行,确需保留请先调ask_user_question(GUI点选)或maid_ask(纯文本落盘贴正文)获批(自填PERIOD_OK=1无效)',
   };
 }
 

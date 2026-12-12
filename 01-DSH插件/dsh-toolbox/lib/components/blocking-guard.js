@@ -122,7 +122,7 @@ export function check(exec) {
   return {
     source: NAME,
     detail: 'BLOCK wait ' + hit.reason + ' :: ' + hit.sample,
-    message: '[长等待闸]拦下:' + hit.reason + ';长任务改走ops_run_background后台跑,确需同步等请先调maid_ask或ask_user_question获批后一次性放行(自填BLOCKING_OK=1无效)',
+    message: '[长等待闸]拦下:' + hit.reason + ';长任务改走ops_run_background后台跑,确需同步等请先调ask_user_question(GUI点选)或maid_ask(纯文本落盘贴正文)获批后一次性放行(自填BLOCKING_OK=1无效)',
   };
 }
 

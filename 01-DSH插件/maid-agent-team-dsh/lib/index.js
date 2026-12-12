@@ -336,6 +336,17 @@ export async function apply(ctx, config = {}) {
           }
           if (!want && !hasStandbyArg) {
             const tk = division.readSpawnTickets(DATA_ROOT, sid);
+            if (args.slots != null || args.confirm === true) {
+              return Promise.resolve({
+                ok: false,
+                mode: preCur.mode,
+                standby: preCur.standby,
+                updatedAt: preCur.updatedAt || '',
+                reason: '',
+                spawnTickets: tk.remaining,
+                note: '领票或授权须同时给 mode(如 duo 或 team),不可仅传 slots/confirm;仅读当前状态请勿传 mode/standby/slots/confirm',
+              });
+            }
             return Promise.resolve({
               ok: true,
               mode: preCur.mode,

@@ -180,7 +180,7 @@ export function check(exec, mode = defaultMode) {
   return {
     source: NAME,
     detail: 'BLOCK lead heavy-gate :: ' + hit.matched,
-    message: '[重门禁闸]拦下重门禁命令:' + hit.matched + ';主格绝不依赖宿主弹窗,请先调maid_ask(approval面板)或ask_user_question请大人确认Y/N,获批后带GATE_RUN_OK=1再执行',
+    message: '[重门禁闸]拦下重门禁命令:' + hit.matched + ';请先调ask_user_question(GUI点选卡片)或maid_ask(纯文本落盘,须把题面贴进对话)请大人确认Y/N,获批后带GATE_RUN_OK=1再执行',
   };
 }
 

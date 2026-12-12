@@ -21,8 +21,8 @@ export function check(exec) {
   return {
     source: NAME,
     detail: "BLOCK_TEAM_NO_ASK mode=" + wantMode,
-    message: "[工序闸·拦] 开团要先问过大人:必须先用 maid_ask(dedupeKey/题id 以 maid_team 开头) 或 ask_user_question(id 以 maid_team 开头) 征得大人同意并回填,传 confirm=true 不可绕过",
-    fixHint: '先调 maid_ask(action:"open",dedupeKey:"maid_team_confirm",questions:[{id:"maid_team_confirm",kind:"approval",title:"是否开团"}]) 等大人回复同意后再切 ' + wantMode,
+    message: "[工序闸·拦] 开团要先问过大人:单题审批优先调 ask_user_question(id 以 maid_team 开头,有GUI点选卡片),多题长确认可用 maid_ask(纯文本落盘无弹窗,须把题面贴进对话正文等大人文字回复后再跨轮 answer 回填),传 confirm=true 不可绕过",
+    fixHint: '先调 ask_user_question(id 以 maid_team 开头,如 maid_team_confirm) 请大人点选同意后再切 ' + wantMode,
   };
 }
 

@@ -86,7 +86,7 @@ export function check(exec) {
   return {
     source: NAME,
     detail: 'BLOCK irreversible :: ' + hit.sample,
-    message: '[不可逆闸]拦下:' + hit.reason + ';请先调maid_ask或ask_user_question说明回退办法并请大人审批,获批后一次性放行(自填IRREVERSIBLE_OK无效)',
+    message: '[不可逆闸]拦下:' + hit.reason + ';请先调ask_user_question(GUI点选)或maid_ask(纯文本落盘贴正文)说明回退办法并请大人审批,获批后一次性放行(自填IRREVERSIBLE_OK无效)',
   };
 }
 

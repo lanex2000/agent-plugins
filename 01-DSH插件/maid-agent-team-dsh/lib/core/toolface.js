@@ -143,7 +143,7 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
       };
       const offAsk = ctx.tools.register(defineTool(toolSpec(
         'maid_ask',
-        '选项题面板(不阻塞):多题或需大人慢慢看的确认优先用maid_ask(无120s超时、逐题落盘不丢已答项);open开面板,answer回填,skip标记跳过,status查进度,close收口;五题型kind=approval/single/multi/fill/choice_extra,其中approval默认带Y/N/D快捷选项并支持Y/N/D快捷确认,返回ok/action/id/text/approval/teamApproved/dedupeKey',
+        '纯文本落盘问答台账(无Web GUI弹窗/按钮):单题快捷审批优先用宿主ask_user_question;多题或需大人慢慢看的确认再用maid_ask(无120s超时、逐题落盘不丢已答项),open后必须把返回题面与Y/N/D选项原样贴进本轮对话正文给大人看;open开卡,answer回填,skip标记跳过,status查进度,close收口;五题型kind=approval/single/multi/fill/choice_extra,其中approval默认带Y/N/D快捷选项并支持Y/N/D快捷确认,返回ok/action/id/text/approval/teamApproved/dedupeKey',
         {
           action: { type: 'string', description: 'open | answer | skip | status | close' },
           id: { type: 'string', description: 'answer/skip/status/close 时的面板号' },
@@ -168,7 +168,7 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
                 author: { kind: 'maid', name: String(args.author || '女仆长') },
                 ...turnOpts,
               });
-              const openText = ask.renderAsk(st) + '\n[待回复] 请把上述选项展示给大人并停步等回复,严禁同轮自答或继续开团/派活';
+              const openText = ask.renderAsk(st) + '\n[纯文本台账·无GUI弹窗] 宿主界面不会渲染此卡片,你必须把上面题面与 Y/N/D 选项原样贴进本轮对话正文给大人看,停步等大人文字回复后再跨轮调 action=answer(严禁让大人点不存在的弹窗,严禁同轮自答或继续开团/派活)';
               return askReply(true, action, st.id, openText, st);
             }
             if (action === 'answer') {

@@ -36,7 +36,7 @@ export function check(normExec) {
       return {
         source: NAME,
         detail: 'BLOCK hash-self-verify :: ' + tag,
-        message: '[禁算哈希闸] 禁止在命令行/脚本里算文件哈希或 MD5 做无效自证(' + tag + ');git push/复制/同源打包退出码为 0 即视为到位,直接报结果即可;确需核校验和请先调 maid_ask 或 ask_user_question 获批后一次性放行',
+        message: '[禁算哈希闸] 禁止在命令行/脚本里算文件哈希或 MD5 做无效自证(' + tag + ');git push/复制/同源打包退出码为 0 即视为到位,直接报结果即可;确需核校验和请先调 ask_user_question(GUI点选) 或 maid_ask(纯文本落盘贴正文) 获批后一次性放行',
         fixHint: '直接按退出码报结果(打包数/路径/commit号);若大人明确要求算校验和,先经提问工具获批再执行',
       };
     }
