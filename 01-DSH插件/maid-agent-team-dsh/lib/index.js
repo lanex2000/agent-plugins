@@ -291,6 +291,18 @@ export async function apply(ctx, config = {}) {
           const hasStandbyArg = typeof args.standby === 'boolean';
           const sid = resolveSessionId(context, { fallback: 'global' });
           const preCur = division.readMode(DATA_ROOT);
+          if (want && !division.MODE_NAMES.includes(want)) {
+            const tk = division.readSpawnTickets(DATA_ROOT, sid);
+            return Promise.resolve({
+              ok: false,
+              mode: preCur.mode,
+              standby: preCur.standby,
+              updatedAt: preCur.updatedAt || '',
+              reason: '',
+              spawnTickets: tk.remaining,
+              note: '参数错误：未知模式 ' + want + '（仅支持 ' + division.MODE_NAMES.join('/') + '）',
+            });
+          }
           const gateCheck = division.checkMaidModeGate({
             curMode: preCur.mode,
             want,
@@ -345,12 +357,14 @@ export async function apply(ctx, config = {}) {
                 note: (st.standby ? '已开启待命只读锁(standby=true,禁子格写盘)' : '已解锁开工(standby=false,子格可按写域写盘)') + '(保留拉人票=' + tk.remaining + '张与已占名册)',
               });
             }
+            const shouldResetSlugs = want === 'solo' || (preCur.mode === 'solo' && want !== 'solo');
+            const keepSlugs = spawnGate.usedSlugs.length ? [...spawnGate.usedSlugs] : preCur.usedSlugs;
             const nextStandby = want === 'solo' ? false : (preCur.mode === 'solo' ? true : (hasStandbyArg ? args.standby : undefined));
-            const st = division.writeMode(DATA_ROOT, want, args.reason || '', 'model', [], nextStandby);
+            const st = division.writeMode(DATA_ROOT, want, args.reason || '', 'model', shouldResetSlugs ? [] : keepSlugs, nextStandby);
             const wantSlots = want === 'solo'
               ? 0
               : (args.slots != null ? args.slots : (division.DEFAULT_SLOTS[want] ?? 0));
-            spawnGate.resetSlugs();
+            if (shouldResetSlugs) spawnGate.resetSlugs();
             const tk = division.grantSpawnTickets(DATA_ROOT, wantSlots, args.reason || ('maid_mode ' + want), sid);
             LOGGER.info('maid_mode self-grant ' + want + ' confirm=' + String(args.confirm === true) + ' standby=' + String(st.standby) + ' slots=' + tk.remaining);
             emitPromptChange();
@@ -417,12 +431,19 @@ export async function apply(ctx, config = {}) {
               if (commit.startsWith('-') || !/^[0-9A-Za-z._/~^-]+$/.test(commit)) {
                 return { ok: false, action: 'scope', commit, files: 0, hit: 0, outOfScope: [], text: '改动卡失败：commit 只接受单个提交名' };
               }
-              const stat = await new Promise((resolve, reject) => {
-                cp.execFile('git', ['-C', repo, 'show', '--stat', '--oneline', '--no-renames', '--end-of-options', commit],
+              const rawFiles = await new Promise((resolve, reject) => {
+                cp.execFile('git', ['-C', repo, '-c', 'core.quotepath=false', 'diff-tree', '--no-commit-id', '--name-only', '-r', '--root', '--end-of-options', commit],
                   { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, timeout: 15000 },
                   (err, out) => (err ? reject(err) : resolve(out)));
               });
-              return { action: 'scope', ...review.changeCard({ taskId: String(args.task_id || ''), commit, statLines: stat.split('\n'), scopes: Array.isArray(args.scopes) ? args.scopes : [] }) };
+              const touched = rawFiles.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+              const card = review.changeCard({ taskId: String(args.task_id || ''), commit, touched, scopes: Array.isArray(args.scopes) ? args.scopes : [] });
+              const MAX_OUT = 30;
+              const cappedOut = card.outOfScope.length > MAX_OUT
+                ? [...card.outOfScope.slice(0, MAX_OUT), '...共' + card.outOfScope.length + '项']
+                : card.outOfScope;
+              const cappedText = card.text.length > 4000 ? card.text.slice(0, 4000) + '...(已截断)' : card.text;
+              return { action: 'scope', ...card, outOfScope: cappedOut, text: cappedText };
             } catch (e) {
               return { ok: false, action: 'scope', commit: String(args.commit || ''), files: 0, hit: 0, outOfScope: [], text: '改动卡失败：' + String((e && e.message) || e) };
             }

@@ -41,9 +41,9 @@ const panelKey = (id) => 'ask:panel:' + String(id);
 const IDX_KEY = 'ask:index';
 
 function fileOf(id) {
-  const safe = String(id ?? '').replace(/[^A-Za-z0-9_-]/g, '');
-  if (!safe) throw new Error('ask面板id为空或含非法字符');
-  return join(DIR(), safe + '.json');
+  const raw = String(id ?? '');
+  if (!raw || !/^[A-Za-z0-9_-]+$/.test(raw)) throw new Error('ask面板id为空或含非法字符:' + raw);
+  return join(DIR(), raw + '.json');
 }
 
 function read(id) {
@@ -215,45 +215,48 @@ export function openAsk(questions, meta = {}) {
   if (new Set(ids).size !== ids.length) throw new Error('题目id重复:' + ids.join(','));
 
   const dedupeKey = String(meta.dedupeKey || '');
-  if (dedupeKey) {
-    const idx = readIndex();
-    for (let i = idx.length - 1; i >= 0; i -= 1) {
-      if (idx[i].dedupeKey !== dedupeKey) continue;
-      const reused = withLock(panelKey(idx[i].id), () => {
-        let old = null;
-        try { old = read(idx[i].id); } catch { return null; }
-        if (!old || old.closed) return null;
-        old.triggerCount = Number(old.triggerCount || 1) + 1;
-        writeLocked(old);
-        emit('dedupe', old);
-        return old;
-      });
-      if (reused) return reused;
+  const createOrReuse = () => {
+    if (dedupeKey) {
+      const idx = readIndex();
+      for (let i = idx.length - 1; i >= 0; i -= 1) {
+        if (idx[i].dedupeKey !== dedupeKey) continue;
+        const reused = withLock(panelKey(idx[i].id), () => {
+          let old = null;
+          try { old = read(idx[i].id); } catch { return null; }
+          if (!old || old.closed) return null;
+          old.triggerCount = Number(old.triggerCount || 1) + 1;
+          writeLocked(old);
+          emit('dedupe', old);
+          return old;
+        });
+        if (reused) return reused;
+      }
     }
-  }
 
-  const now = new Date();
-  const state = {
-    id: newId(),
-    createdAt: now.toISOString(),
-    expiresAt: new Date(now.getTime() + KEEP_MS).toISOString(),
-    author: meta.author || { kind: 'maid', name: '女仆长' },
-    dedupeKey,
-    triggerCount: 1,
-    rev: 0,
-    closed: false,
-    items,
-    answers: {},
+    const now = new Date();
+    const state = {
+      id: newId(),
+      createdAt: now.toISOString(),
+      expiresAt: new Date(now.getTime() + KEEP_MS).toISOString(),
+      author: meta.author || { kind: 'maid', name: '女仆长' },
+      dedupeKey,
+      triggerCount: 1,
+      rev: 0,
+      closed: false,
+      items,
+      answers: {},
+    };
+    withLock(panelKey(state.id), () => { writeLocked(state); emit('open', state); });
+    return state;
   };
-  withLock(panelKey(state.id), () => { writeLocked(state); emit('open', state); });
-  return state;
+  return dedupeKey ? withLock('ask:dedupe:' + dedupeKey, createOrReuse) : createOrReuse();
 }
 
 /** 校验并归一化答案:多选越限、填空超长、选其他没填,一律拒收 */
 function normAnswer(item, v) {
   const raw = typeof v === 'string' ? { choice: [v] } : (v || {});
   const _rawChoice = raw.choice ?? raw.selected ?? [];
-  const choice = (Array.isArray(_rawChoice) ? _rawChoice : [_rawChoice]).map(String);
+  let choice = (Array.isArray(_rawChoice) ? _rawChoice : [_rawChoice]).map(String);
   const text = String(raw.text ?? raw.custom ?? '');
   let verdict = raw.verdict ?? null;
   if (verdict !== null) {
@@ -269,15 +272,25 @@ function normAnswer(item, v) {
     }
     if (!verdict) throw new Error('审批题必须给verdict(支持approve/deny/defer或Y/N/D快捷确认):' + item.id);
   } else if (item.kind === 'multi') {
+    choice = [...new Set(choice)];
     if (!choice.length) throw new Error('多选题至少选一项:' + item.id);
     if (item.maxSelect && choice.length > item.maxSelect) throw new Error('多选超过上限' + item.maxSelect + ':' + item.id);
+    if (item.options.length > 0) {
+      const bad = choice.find((c) => !item.options.some((o) => o.value === c));
+      if (bad !== undefined) throw new Error('多选题选项无效:' + bad + '(' + item.id + ')');
+    }
   } else if (item.kind === 'fill') {
     const body = (text || choice.join('／')).trim();
     if (body.length < item.minLen) throw new Error('填空少于下限' + item.minLen + ':' + item.id);
     if (item.maxLen && body.length > item.maxLen) throw new Error('填空超过上限' + item.maxLen + ':' + item.id);
     return { choice: [], text: body, verdict, skipped: false, at: new Date().toISOString() };
   } else if (item.kind === 'choice_extra') {
+    choice = [...new Set(choice)];
     if (!choice.length) throw new Error('选项题必须选一项:' + item.id);
+    if (item.options.length > 0) {
+      const bad = choice.find((c) => !item.options.some((o) => o.value === c));
+      if (bad !== undefined) throw new Error('选项题选项无效:' + bad + '(' + item.id + ')');
+    }
     if (item.extraRequiredWhen && choice.includes(item.extraRequiredWhen) && !text.trim()) throw new Error('选了' + item.extraRequiredWhen + '必须填补充:' + item.id);
   } else {
     if (choice.length !== 1) throw new Error('单选题必须且只能选一项:' + item.id);

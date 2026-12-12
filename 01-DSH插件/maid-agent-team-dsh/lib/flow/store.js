@@ -106,8 +106,10 @@ function sidecarCheck(rec) {
 }
 
 function setCurrent(task) {
-  ensureDir();
-  atomicWriteJson(join(activeFlowDir(), 'current.json'), { task }, 2);
+  return withLock('flow:current', () => {
+    ensureDir();
+    atomicWriteJson(join(activeFlowDir(), 'current.json'), { task }, 2);
+  });
 }
 
 /** force重开失败时把当前指针还原成调用前快照;快照读不到(如路径被占成目录)就不动,不盖主错。 */

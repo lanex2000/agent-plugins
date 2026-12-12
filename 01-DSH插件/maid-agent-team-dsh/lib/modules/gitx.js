@@ -12,7 +12,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 export const NAME = 'gitx';
 
@@ -130,13 +130,20 @@ export function statusOf(path) {
 export function commitAll(path, message, opts = {}) {
   const st = statusOf(path);
   if (!st.repo) return { ok: false, error: '不在git仓库里：' + path };
-  if (st.branch === 'main' && !opts.allowMain) {
-    return { ok: false, error: '当前在main：先开分支或worktree再提交[allowMain可破例]' };
+  const br = String(st.branch || '').trim();
+  const isProtected = !br || br === 'main' || br === 'master' || br === 'HEAD' || br === '(detached)';
+  if (isProtected && !opts.allowMain) {
+    return { ok: false, error: '当前在受保护分支/游离态(' + (br || 'HEAD') + ')：先开分支或worktree再提交[allowMain可破例]' };
   }
   const msg = String(message || '').trim();
   if (!msg) return { ok: false, error: '提交信息不能为空[写清产物与判据]' };
-  if (git(st.repo, ['add', '-A']) === null) return { ok: false, error: 'git add 失败' };
-  const pending = (git(st.repo, ['status', '--porcelain']) || '').trim();
+  const targetAbs = resolve(String(path || '.'));
+  const repoAbs = resolve(st.repo);
+  const rel = relative(repoAbs, targetAbs).replace(/\\/g, '/');
+  const isSubPath = Boolean(rel) && rel !== '.' && !rel.startsWith('..') && !isAbsolute(rel);
+  const addArgs = isSubPath ? ['add', '-A', '--', rel] : ['add', '-A'];
+  if (git(st.repo, addArgs) === null) return { ok: false, error: 'git add 失败' };
+  const pending = (git(st.repo, ['diff', '--cached', '--name-only']) || '').trim();
   if (!pending) return { ok: false, sha: st.head, branch: st.branch, noChanges: true, error: '没有改动可提交（HEAD 仍是 ' + st.head + '）' };
   // 2026-11-24:去掉--no-verify——原来绕过了仓内commit-msg钩子(强制「判据:」行),等于自带闸自己拆
   if (git(st.repo, ['commit', '-m', msg]) === null) return { ok: false, error: 'git commit 失败（看仓内 commit-msg 钩子的报错）' };

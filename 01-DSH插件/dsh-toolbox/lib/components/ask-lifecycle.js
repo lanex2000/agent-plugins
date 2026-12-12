@@ -1,17 +1,32 @@
 /**
  * 做什么:components/ask-lifecycle.js —— 提问工具生命周期管理:ask_user_question 超时/部分答案落盘兜底 + maid_ask/ask_user_question 同意票签发
- * 入口:saveAskPartial、noteAskApproval、parseAskApproval
+ * 入口:saveAskPartial、noteAskApproval、parseAskApproval、reset
  * 判据:node --check;test/guards.cases.mjs 与 test/gate-guard.cases.mjs 全绿
  * 变更:2026-12-12[Neon小姐] 自 lib/guards/index.js 拆出,统一审批词正则并保持 guards/index.js 外部导出 100% 兼容
- * ⚠ 踩过:ask_user_question 拒绝回答绝不可误发 gate/team 票;team 票仅由 id 以 maid_team 开头的问题签发
+ * 2026-12-12: 修复 structured==='none' 短路 bug;新增 maid_ask 同轮自问自答防线与 reset() 清理 openedPanels
+ * ⚠ 踩过:ask_user_question 拒绝回答绝不可误发 gate/team 票;team 票仅由 id 以 maid_team 开头的问题签发;同轮 maid_ask open+answer 严禁自签票
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DSH_SCRATCH } from "../../../_shared/core/dsh-paths.mjs";
 import { bjTimestamp } from "../../../_shared/core/obs-writer.mjs";
 import * as gateGuard from "./gate-guard.js";
+import { trimMap } from "./shared.js";
 
 const ASK_PARTIAL_DIR = () => process.env.DSH_ASK_PARTIAL_DIR || join(DSH_SCRATCH, "ask-partial");
+
+/** 记录本会话 maid_ask(action=open) 产出的 panelId 对应 turn,用于阻断同轮自问自答 */
+const openedPanels = new Map();
+const MAX_OPENED_PANELS = 256;
+
+export function reset() {
+  openedPanels.clear();
+}
+
+function turnOf(normExec) {
+  const raw = normExec?._turnId ?? normExec?.turnId ?? normExec?.turn ?? normExec?.rootCallId ?? normExec?.agent?.turnId ?? normExec?.agent?.turn ?? "";
+  return String(raw || "").trim();
+}
 
 /** 统一审批词正则:同时服务 maid_ask 与 ask_user_question，避免双份口径漂移 */
 const YES_WORD = "(?:y|yes|ok|approve|同意|开团|批准|确认)";
@@ -86,14 +101,45 @@ export function saveAskPartial(normExec, res = null, err = null) {
 }
 
 /** 识别 maid_ask / ask_user_question 同意答复并签发 gate/team 票 */
-export function noteAskApproval(normExec, res, sid, savedPartial = null) {
+export function noteAskApproval(normExec, res, sid, savedPartial = null, emit = null) {
   if (normExec._tool === "maid_ask") {
-    const act = String(normExec.arguments.action || "").toLowerCase();
+    const act = String(normExec.arguments.action || "open").toLowerCase();
     const payload = res && typeof res === "object" && res.value && typeof res.value === "object" ? res.value : res;
-    const structured = payload && typeof payload === "object" ? payload.approval : undefined;
-    const approved = structured ? structured === "approve" : parseAskApproval(normExec.arguments.answers);
     const notErrored = !(res && typeof res === "object" && res.isError === true);
-    if (act === "answer" && notErrored && payload?.ok !== false && approved) gateGuard.markAskApproved?.(sid, "gate");
+    const sidKey = String(sid || "global");
+    const curTurn = turnOf(normExec);
+
+    if (act === "open") {
+      if (notErrored && payload?.ok !== false) {
+        const panelId = String(payload?.panelId || payload?.id || normExec.arguments?.panelId || normExec.arguments?.id || "").trim();
+        if (panelId && curTurn) {
+          openedPanels.set(sidKey + "|" + panelId, { sid: sidKey, turn: curTurn, ts: normExec._ts || Date.now() });
+          trimMap(openedPanels, MAX_OPENED_PANELS);
+        }
+      }
+      return;
+    }
+
+    const structured = payload && typeof payload === "object" ? payload.approval : undefined;
+    const approved = (structured && structured !== "none")
+      ? structured === "approve"
+      : parseAskApproval(normExec.arguments.answers);
+    if (act === "answer" && notErrored && payload?.ok !== false && approved) {
+      const panelId = String(normExec.arguments?.panelId || normExec.arguments?.id || payload?.panelId || payload?.id || "").trim();
+      const key = panelId ? (sidKey + "|" + panelId) : "";
+      const opened = key ? openedPanels.get(key) : null;
+      if (opened && opened.turn && curTurn && opened.turn === curTurn) {
+        const detail = "REJECT same-turn maid_ask self-answer sid=" + sidKey + " panelId=" + panelId + " turn=" + curTurn;
+        if (typeof emit === "function") {
+          emit({ source: "ask-lifecycle", detail, ...(normExec._rootCallId ? { rootCallId: normExec._rootCallId } : {}) });
+        } else {
+          console.warn("[ask-lifecycle] " + detail);
+        }
+        return;
+      }
+      if (key) openedPanels.delete(key);
+      gateGuard.markAskApproved?.(sid, "gate");
+    }
     return;
   }
   if (normExec._tool === "ask_user_question" && !savedPartial) {

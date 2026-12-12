@@ -6,7 +6,8 @@
  * 2026-12-03(Gemini 4 Neon): 新增paths多目录数组入参(不拆分号),支持一次并查多目录并去重
  * 2026-12-07(Gemini 4 Neon): 扫描循环外预编译正则(非法正则立即返回invalid-regex)并加时间预算超时早停
  * 2026-12-12: 统一结构化files[]输出(补齐mtime/line/preview),直喂ops_read_files
- * ⚠ 踩过:回退必须有上限——文件数、单文件字节、总耗时都要卡,否则"唯一入口"变全盘读
+ * 2026-12-12: literal:false 增加单行长度上限(8192)防 ReDoS 回溯,并为 files[].matches 增加总字符上限(16_000)联动 truncated
+ * ⚠ 踩过:回退必须有上限——文件数、单文件字节、总耗时、正则行长与匹配总字符都要卡,否则"唯一入口"变全盘读或ReDoS卡死
  */
 
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs';
@@ -25,6 +26,9 @@ const TEXT = 200;
 const PREVIEW_MAX = 160;
 const DEFAULT_MAX_MATCHES_PER_FILE = 50;
 const MAX_MATCHES_PER_FILE_CAP = 200;
+export const MAX_REGEX_LINE_LEN = 8192;
+export const MAX_MATCHES_TOTAL_CHARS = 16_000;
+const MAX_MATCHES_TOTAL_CHARS_CAP = 64_000;
 
 const SKIP_DIRS = new Set(['node_modules', '.git', '.svn', '__pycache__', '.venv', 'venv', 'dist', 'build', '.next', 'target', 'runtime']);
 
@@ -113,6 +117,7 @@ export function lineMatches(line, needle, literal, caseSensitive) {
   if (literal) {
     return caseSensitive ? line.includes(needle) : line.toLowerCase().includes(needle.toLowerCase());
   }
+  if (line.length > MAX_REGEX_LINE_LEN) return false;
   try {
     return new RegExp(needle, caseSensitive ? '' : 'i').test(line);
   } catch {
@@ -147,6 +152,7 @@ export function searchContent(args = {}) {
   const depthMax = toNum(args.depth, DEFAULT_DEPTH, 32);
   const limit = toNum(args.max, DEFAULT_LIMIT, MAX_LIMIT);
   const maxMatchesPerFile = Math.min(limit, toNum(args.maxMatchesPerFile, DEFAULT_MAX_MATCHES_PER_FILE, MAX_MATCHES_PER_FILE_CAP));
+  const maxMatchesChars = toNum(args.maxMatchesChars, MAX_MATCHES_TOTAL_CHARS, MAX_MATCHES_TOTAL_CHARS_CAP);
   const offset = Math.max(0, Math.trunc(Number(args.offset) || 0));
   // 2026-12-07(Gemini 4 Neon): 加时间预算(默认6000ms),超时早停并标记truncated:true
   const timeBudgetMs = toNum(args.timeBudgetMs, DEFAULT_TIME_BUDGET_MS, MAX_TIME_BUDGET_MS);
@@ -157,6 +163,7 @@ export function searchContent(args = {}) {
   const files = [];
   let scanned = 0;
   let totalLines = 0;
+  let totalMatchChars = 0;
   let truncated = false;
   let timedOut = false;
 
@@ -199,6 +206,10 @@ export function searchContent(args = {}) {
         if ((i & 1023) === 1023 && Date.now() >= deadline) { truncated = true; timedOut = true; break; }
         const row = rows[i];
         if (!row) continue;
+        if (compiledRe && row.length > MAX_REGEX_LINE_LEN) {
+          truncated = true;
+          continue;
+        }
         const matched = compiledRe
           ? compiledRe.test(row)
           : (caseSensitive ? row.includes(needle) : row.toLowerCase().includes(needleLower));
@@ -206,7 +217,13 @@ export function searchContent(args = {}) {
         fileMatchCount += 1;
         totalLines += 1;
         if (hits.length < maxMatchesPerFile) {
-          hits.push({ line: i + 1, text: row.slice(0, TEXT) });
+          const snippet = row.slice(0, TEXT);
+          if (totalMatchChars + snippet.length <= maxMatchesChars) {
+            hits.push({ line: i + 1, text: snippet });
+            totalMatchChars += snippet.length;
+          } else {
+            truncated = true;
+          }
         } else {
           truncated = true;
         }

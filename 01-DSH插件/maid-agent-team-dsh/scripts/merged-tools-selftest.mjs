@@ -62,7 +62,17 @@ export async function load(url, context, nextLoad) {
                 return;
               }
               const parsed = JSON.parse(body || '{}');
-              const reply = handler(parsed, opts) || { statusCode: 200, body: '{}' };
+              let reply;
+              try {
+                reply = handler(parsed, opts) || { statusCode: 200, body: '{}' };
+              } catch (err) {
+                req.emit('error', err);
+                return;
+              }
+              if (reply && reply.error) {
+                req.emit('error', reply.error);
+                return;
+              }
               const res = new EventEmitter();
               res.statusCode = reply.statusCode ?? 200;
               onRes(res);
@@ -145,10 +155,14 @@ try {
   const rpcCalls = [];
   let readPollCount = 0;
   let mockMode = 'normal';
-  globalThis.__MAID_MOCK_HTTP__ = (payload) => {
+  globalThis.__MAID_MOCK_HTTP__ = (payload, opts) => {
     const name = payload?.params?.name;
     const args = payload?.params?.arguments || {};
-    rpcCalls.push({ name, args });
+    rpcCalls.push({ name, args, opts });
+    if (mockMode === 'inbox-down') {
+      const e = new AggregateError([Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8799'), { code: 'ECONNREFUSED' })], '');
+      return { error: e };
+    }
     if (name === 'inbox_list') {
       if (mockMode === 'list-error') return { statusCode: 500, body: { error: { code: -32000, message: 'inbox down' } } };
       if (mockMode === 'list-empty') return { statusCode: 200, body: { result: { content: [{ text: '当前没有会话' }] } } };
@@ -225,15 +239,27 @@ try {
   assert.equal(sSendClamp.ok, true);
   assert.ok(sSendClamp.detail.includes('[短等 8000ms 暂未收到回执'), 'waitMs 必须钳制到 8000ms 上限');
 
-  // 1f. read 分派
+  // 1f. read 分派 + INBOX_TOKEN 鉴权头 + AggregateError 降级提示 + pollReceipt 超时限制
   mockMode = 'normal';
+  process.env.INBOX_TOKEN = 'test-env-token-xyz';
   const sRead = await maidSession.execute({ action: 'read', to: 'session-target', requestId: 'fa912cf8-1234-5678', limit: 2 }, {});
+  delete process.env.INBOX_TOKEN;
   assert.equal(sRead.ok, true);
   assert.equal(sRead.detail, '历史回复内容');
   const lastRead = rpcCalls.filter((c) => c.name === 'inbox_read').at(-1);
   assert.equal(lastRead.args.sessionId, 'session-target');
   assert.equal(lastRead.args.requestId, 'fa912cf8-1234-5678');
   assert.equal(lastRead.args.limit, 2);
+  assert.equal(lastRead.opts?.headers?.Authorization, 'Bearer test-env-token-xyz', '设置 INBOX_TOKEN 必须自动携带鉴权头');
+
+  const pollCall = rpcCalls.find((c) => c.name === 'inbox_read' && c.opts && c.opts.timeout < 20000);
+  assert.ok(pollCall && pollCall.opts.timeout <= 8000, 'pollReceipt 单次 RPC timeout 必须受剩余 waitMs 限制');
+
+  mockMode = 'inbox-down';
+  const sDown = await maidSession.execute({ action: 'list' }, {});
+  assert.equal(sDown.ok, false);
+  assert.ok(sDown.detail.includes('未启动或不可达'), 'AggregateError/ECONNREFUSED 必须给出明确降级提示');
+  mockMode = 'normal';
 
   // ── 2. maid_team: 合并动作分派 + 多会话并发 spawnGate.reserve(toolName, sidA/sidB) 隔离验证 ──
   const maidTeam = tools.get('maid_team');
@@ -278,6 +304,35 @@ try {
 
   const tUnknown = await maidTeam.execute({ action: 'invalid' });
   assert.equal(tUnknown.ok, false);
+
+  // 2a-extra: deskassist 过滤 null/非对象与 staleMinutes 钳制;division 仓根通配 "."/"/"
+  const tBoardDirty = await maidTeam.execute({
+    action: 'board',
+    tasks: [null, 'bad', 123, [], { id: '3', subject: '合法项', status: 'in_progress', updatedAt: new Date(Date.now() - 120_000).toISOString() }],
+    staleMinutes: -5,
+  });
+  assert.equal(tBoardDirty.ok, true);
+  assert.equal(tBoardDirty.total, 1, 'board 应过滤 null 与非对象元素');
+  assert.equal(tBoardDirty.nudgeCount, 1, 'staleMinutes<=0 应钳制为 1 分钟');
+
+  const tSplitRootDot = await maidTeam.execute({
+    action: 'split',
+    blocks: 2,
+    allWrite: true,
+    serialSlower: true,
+    scopesA: ['.'],
+    scopesB: ['lib/a.js'],
+  });
+  assert.equal(tSplitRootDot.mode, 'hold', 'scopesA="." 应视为仓根通配与任意路径重叠');
+  const tSplitRootSlash = await maidTeam.execute({
+    action: 'split',
+    blocks: 2,
+    allWrite: true,
+    serialSlower: true,
+    scopesA: ['/'],
+    scopesB: ['lib/b.js'],
+  });
+  assert.equal(tSplitRootSlash.mode, 'hold', 'scopesA="/" 应视为仓根通配与任意路径重叠');
 
   // 2b. 多会话并发 spawnGate.reserve(toolName, sidA/sidB) 隔离验证(走 index.js 真实装配出的 tools/execute 钩子)
   const execHooks = hooks.get('tools/execute') || [];
@@ -329,6 +384,13 @@ try {
   assert.equal(skLoad.lines, 5);
   assert.equal(skLoad.truncated, true);
 
+  const skClampLow = await skillTool.execute({ name: 'dev-workflow', load: true, maxLines: 0 });
+  assert.equal(skClampLow.ok, true);
+  assert.equal(skClampLow.lines, 1, 'maxLines<=0 应钳制到 1');
+  const skClampHigh = await skillTool.execute({ name: 'dev-workflow', load: true, maxLines: 9999 });
+  assert.equal(skClampHigh.ok, true);
+  assert.ok(skClampHigh.lines <= 600, 'maxLines 超大值应钳制到 600');
+
   const skMiss = await skillTool.execute({ name: 'not-a-real-skill-xyz' });
   assert.equal(skMiss.ok, true);
   assert.equal(skMiss.found, false);
@@ -373,7 +435,7 @@ try {
     task_id: 't-scope',
     commit: 'HEAD',
     repo: tempRepo,
-    scopes: ['lib/'],
+    scopes: ['./lib/'],
   });
   assert.equal(rvScopeOk.action, 'scope');
   assert.equal(rvScopeOk.ok, true);
@@ -381,18 +443,96 @@ try {
   assert.equal(rvScopeOk.hit, 1);
   assert.deepEqual(rvScopeOk.outOfScope, []);
 
-  // ── 5. ctx.effect 清理链验证(maid_mode / maid_review / maid_session 热重载卸载) ──
+  // 4b. 大 diff 截断与提交说明含 | 不误判
+  mkdirSync(join(tempRepo, 'bulk'), { recursive: true });
+  for (let i = 0; i < 35; i += 1) writeFileSync(join(tempRepo, 'bulk', 'f' + i + '.txt'), String(i), 'utf8');
+  git(['add', 'bulk']);
+  git(['commit', '-m', 'feat: keep | pipe | safe']);
+  const rvBig = await maidReview.execute({
+    action: 'scope',
+    task_id: 't-big',
+    commit: 'HEAD',
+    repo: tempRepo,
+    scopes: ['lib/'],
+  });
+  assert.equal(rvBig.ok, false);
+  assert.equal(rvBig.files, 35, 'diff-tree 不受提交说明含 | 影响');
+  assert.equal(rvBig.outOfScope.length, 31, 'outOfScope 展示列表应截断为 30 项 + 尾注');
+  assert.equal(rvBig.outOfScope[30], '...共35项');
+  assert.ok(rvBig.text.includes('...共35项'));
+
+  // ── 4c. maid_mode: 非法 mode 报参数错误;已在 duo 补票不清空 usedSlugs ──
+  const maidMode = tools.get('maid_mode');
+  const mBad = await maidMode.execute({ mode: 'bogus' }, { agent: { session: { id: 'sid-mode' } } });
+  assert.equal(mBad.ok, false);
+  assert.ok(mBad.note.includes('参数错误'), '非法 mode 必须报参数错误而非无授权');
+
+  division.noteUserTurn('sid-mode', 'fp-mode-1', '开团叫人');
+  const mDuo = await maidMode.execute({ mode: 'duo', confirm: true, slots: 1 }, { agent: { session: { id: 'sid-mode' } } });
+  assert.equal(mDuo.ok, true);
+  division.writeUsedSlugs(tempRoot, ['alpha']);
+  const mTopup = await maidMode.execute({ mode: 'duo', confirm: true, slots: 2 }, { agent: { session: { id: 'sid-mode' } } });
+  assert.equal(mTopup.ok, true);
+  assert.deepEqual(division.readMode(tempRoot).usedSlugs, ['alpha'], '已在 duo 中补票不得清空已占名册');
+  const mSolo = await maidMode.execute({ mode: 'solo' }, { agent: { session: { id: 'sid-mode' } } });
+  assert.equal(mSolo.ok, true);
+  assert.deepEqual(division.readMode(tempRoot).usedSlugs, [], '切回 solo 应清空已占名册');
+
+  // ── 4d. maid_git: 未知 action 拒收、master/detached 保护、子路径定向暂存 ──
+  const maidGit = tools.get('maid_git');
+  const gUnknown = await maidGit.execute({ action: 'push', path: tempRepo });
+  assert.equal(gUnknown.ok, false);
+  assert.ok(gUnknown.text.includes('未知 action'));
+  const gDef = await maidGit.execute({ path: tempRepo });
+  assert.equal(gDef.ok, true);
+  assert.equal(gDef.action, 'status');
+
+  // master/main 保护与 detached HEAD 保护
+  git(['checkout', '-B', 'master']);
+  writeFileSync(join(tempRepo, 'lib', 'm.js'), 'export const m = 1;\n', 'utf8');
+  const gMasterBlock = await maidGit.execute({ action: 'commit', path: tempRepo, message: 'test master block' });
+  assert.equal(gMasterBlock.ok, false, 'master 分支无 allowMain 必须被保护');
+  const headSha = git(['rev-parse', 'HEAD']).trim();
+  git(['checkout', '--detach', headSha]);
+  const gDetachBlock = await maidGit.execute({ action: 'commit', path: tempRepo, message: 'test detach block' });
+  assert.equal(gDetachBlock.ok, false, 'detached HEAD 无 allowMain 必须被保护');
+
+  // 特性分支子路径定向暂存:仅提交 lib/sub.js,不动外层 untrack.txt
+  git(['checkout', '-B', 'feat/sub-stage']);
+  writeFileSync(join(tempRepo, 'lib', 'sub.js'), 'export const sub = 1;\n', 'utf8');
+  writeFileSync(join(tempRepo, 'outside.txt'), 'leave me alone\n', 'utf8');
+  const gSubCommit = await maidGit.execute({ action: 'commit', path: join(tempRepo, 'lib', 'sub.js'), message: 'test sub path commit' });
+  assert.equal(gSubCommit.ok, true, '子路径提交应成功');
+  const porcelainAfter = git(['status', '--porcelain']);
+  assert.ok(porcelainAfter.includes('outside.txt'), '子路径提交不得把仓内其他未跟踪文件一并提交');
+
+  // ── 4e. maid_flow: reviewer 缺省回退女仆长 & status 省略 task 自动读 current.json ──
+  const flowDir = join(tempRoot, 'flow-state');
+  process.env.MAID_FLOW_DIR = flowDir;
+  const maidFlow = tools.get('maid_flow');
+  const fOpen = await maidFlow.execute({ action: 'open', task: 'task-99', writer: 'maid-1', scopes: ['lib/'], acceptance: ['node --check'] });
+  assert.equal(fOpen.ok, true);
+  assert.equal(fOpen.record.reviewer, '女仆长', 'maid_flow open 省略 reviewer 应回退女仆长');
+  const fStatusCur = await maidFlow.execute({ action: 'status' });
+  assert.equal(fStatusCur.ok, true);
+  assert.equal(fStatusCur.status.task, 'task-99', 'maid_flow status 省略 task 应自动读 current.json');
+
+  // ── 5. ctx.effect 清理链验证(全部 8 工具热重载卸载) ──
   for (const cleanup of effects) cleanup();
-  assert.ok(disposedTools.includes('maid_mode'), 'maid_mode 注册清理函数必须挂载到 ctx.effect');
-  assert.ok(disposedTools.includes('maid_review'), 'maid_review 注册清理函数必须挂载到 ctx.effect');
-  assert.ok(disposedTools.includes('maid_session'), 'maid_session 注册清理函数必须挂载到 ctx.effect');
+  const expectDisposed = ['maid_mode', 'maid_review', 'maid_session', 'maid_git', 'maid_team', 'maid_ask', 'maid_flow', 'skill'];
+  for (const name of expectDisposed) {
+    assert.ok(disposedTools.includes(name), name + ' 注册清理函数必须挂载到 ctx.effect');
+  }
 
   console.log('MERGED TOOLS SELFTEST PASS', JSON.stringify({
-    maid_session: 'list/send/read/waitMs-clamp',
-    maid_team: 'board/split/concurrent-spawnGate-isolation',
-    skill: 'list/load/maxLines',
-    maid_review: 'scope-hit/outOfScope/bad-commit',
-    disposedTools: ['maid_mode', 'maid_review', 'maid_session'],
+    maid_session: 'list/send/read/waitMs-clamp/token/down-hint',
+    maid_team: 'board/split/root-wildcard/concurrent-spawnGate-isolation',
+    skill: 'list/load/maxLines-clamp',
+    maid_review: 'scope-hit/outOfScope-cap/pipe-safe',
+    maid_mode: 'invalid-mode/keep-usedSlugs',
+    maid_git: 'unknown-action/branch-protect/subpath-add',
+    maid_flow: 'default-reviewer/status-current',
+    disposedTools: expectDisposed,
   }));
 } finally {
   clearInterval(keepAlive);

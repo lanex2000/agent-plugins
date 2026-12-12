@@ -497,5 +497,90 @@ expect('SG 管道尾带-r递归仍拦', Boolean(sg.check(nx({ name: 'ops_bash', 
   expect('OBS normalizeObsFields规整rootCallId/shortCircuit/fixHint', normObs.rootCallId === 'root-42' && normObs.shortCircuit === true && normObs.fixHint.length <= 120 && !/[\r\n。]/.test(normObs.fixHint), true);
 }
 
+// 2026-12-12: ask-lifecycle 精修回归(approval:'none'回退、maid_ask同轮自答阻断/跨轮放行/历史面板放行与卸载reset)
+{
+  const askMod = await import('../lib/components/ask-lifecycle.js');
+  const gateMod = await import('../lib/components/gate-guard.js');
+  askMod.reset();
+  gateMod.resetCounters();
+
+  // approval:'none' 回退 parseAskApproval
+  askMod.noteAskApproval(
+    nx({ name: 'maid_ask', sessionId: 'ask_none_ok', _turnId: 'tn1', arguments: { action: 'answer', id: 'p_none_1', answers: '{"q1":"Y"}' } }),
+    { ok: true, id: 'p_none_1', approval: 'none' },
+    'ask_none_ok',
+  );
+  expect('ASK approval:none回退parseAskApproval同意签票', gateMod.hasRecentAsk('ask_none_ok', 'gate'), true);
+
+  askMod.noteAskApproval(
+    nx({ name: 'maid_ask', sessionId: 'ask_none_no', _turnId: 'tn1', arguments: { action: 'answer', id: 'p_none_2', answers: '{"q1":"N"}' } }),
+    { ok: true, id: 'p_none_2', approval: 'none' },
+    'ask_none_no',
+  );
+  expect('ASK approval:none回退parseAskApproval拒绝不签票', gateMod.hasRecentAsk('ask_none_no', 'gate'), false);
+
+  // 同轮 open + answer 自问自答拒绝签票并记日志
+  const rejectLogs = [];
+  askMod.noteAskApproval(
+    nx({ name: 'maid_ask', sessionId: 'ask_self_1', _turnId: 'turn_1', arguments: { action: 'open', questions: [{ id: 'g1', kind: 'approval', title: 'run?' }] } }),
+    { ok: true, action: 'open', id: 'panel_same_1', approval: 'none' },
+    'ask_self_1',
+    null,
+    (hit) => rejectLogs.push(hit),
+  );
+  askMod.noteAskApproval(
+    nx({ name: 'maid_ask', sessionId: 'ask_self_1', _turnId: 'turn_1', arguments: { action: 'answer', id: 'panel_same_1', answers: '{"g1":"Y"}' } }),
+    { ok: true, action: 'answer', id: 'panel_same_1', approval: 'approve' },
+    'ask_self_1',
+    null,
+    (hit) => rejectLogs.push(hit),
+  );
+  expect('ASK maid_ask同轮自答不签gate票并记日志',
+    !gateMod.hasRecentAsk('ask_self_1', 'gate') && rejectLogs.some((h) => h.source === 'ask-lifecycle' && /same-turn/i.test(h.detail)),
+    true);
+
+  // 跨轮(turn推进后)正常签票
+  askMod.noteAskApproval(
+    nx({ name: 'maid_ask', sessionId: 'ask_self_1', _turnId: 'turn_2', arguments: { action: 'answer', id: 'panel_same_1', answers: '{"g1":"Y"}' } }),
+    { ok: true, action: 'answer', id: 'panel_same_1', approval: 'approve' },
+    'ask_self_1',
+    null,
+    (hit) => rejectLogs.push(hit),
+  );
+  expect('ASK maid_ask跨轮正常签gate票', gateMod.hasRecentAsk('ask_self_1', 'gate'), true);
+
+  // 非同轮open的历史面板直接answer正常签票
+  askMod.noteAskApproval(
+    nx({ name: 'maid_ask', sessionId: 'ask_hist_1', _turnId: 'turn_9', arguments: { action: 'answer', id: 'panel_old_99', answers: '{"g1":"Y"}' } }),
+    { ok: true, action: 'answer', id: 'panel_old_99', approval: 'approve' },
+    'ask_hist_1',
+  );
+  expect('ASK maid_ask历史面板正常签gate票', gateMod.hasRecentAsk('ask_hist_1', 'gate'), true);
+
+  // guards/index.js 卸载 effect 调用 askLifecycle.reset() 清理 openedPanels
+  let disposeGuards = null;
+  let gExec = null;
+  applyGuards(
+    {
+      on: (ev, fn) => { if (ev === 'tools/execute') gExec = fn; return () => {}; },
+      effect: (fn) => { disposeGuards = fn(); },
+    },
+    { textGuard: { enabled: false }, outputGuard: { enabled: false }, readCache: { enabled: false } },
+  );
+  await gExec(
+    { name: 'maid_ask', sessionId: 'ask_reset_1', _turnId: 'tr_1', arguments: { action: 'open' } },
+    async () => ({ ok: true, action: 'open', id: 'panel_rst_1', approval: 'none' }),
+  );
+  disposeGuards();
+  askMod.noteAskApproval(
+    nx({ name: 'maid_ask', sessionId: 'ask_reset_1', _turnId: 'tr_1', arguments: { action: 'answer', id: 'panel_rst_1', answers: '{"g1":"Y"}' } }),
+    { ok: true, action: 'answer', id: 'panel_rst_1', approval: 'approve' },
+    'ask_reset_1',
+  );
+  expect('ASK 卸载effect调用askLifecycle.reset清空openedPanels', gateMod.hasRecentAsk('ask_reset_1', 'gate'), true);
+  askMod.reset();
+  gateMod.resetCounters();
+}
+
 console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);
 process.exit(bad === 0 ? 0 : 1);

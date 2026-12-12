@@ -27,12 +27,12 @@ export async function registerFlowTools(ctx, logger = console) {
     logger.info?.('[maid-flow] 工具面不可用（ctx.tools.register 缺失）⇒ maid_flow 未注册');
     return 0;
   }
-  ctx.tools.register(defineTool({
+  const offFlow = ctx.tools.register(defineTool({
     name: 'maid_flow',
     description: '任务流：open（必填 reviewer、writer；inquiry 可选问询件路径；acceptance 验收命令、scopes 写作用域；force 显式重开并留档旧状态）／review（approve|changes_requested，退回 notes 带文件:行号）／resubmit（退回修完重提审核）／status／card。不提交、不改任务板。返回 ok+record/status/error。',
     parameters: {
       action: { type: 'string', required: true, description: 'open | review | resubmit | status | card' },
-      task: { type: 'string', required: true, description: 'task-<数字>' },
+      task: { type: 'string', description: 'task-<数字>（status 可省略，默认读 current.json 当前任务）' },
       acceptance: { type: 'array', items: { type: 'string' }, description: 'open 用：验收命令清单（收单/四审的判据读数来源）' },
       inquiry: { type: 'string', description: 'open 可选：问询件路径（复杂功能改动时可附，无需强行捏造临时文件）' },
       scopes: { type: 'array', items: { type: 'string' }, description: 'open 用：写作用域前缀；派单与收单都按它核越界' },
@@ -48,17 +48,25 @@ export async function registerFlowTools(ctx, logger = console) {
     },
     async execute(a = {}) {
       const task = String(a.task ?? '').trim();
+      if (a.action === 'status' && !task) {
+        try {
+          return { ok: true, status: status() };
+        } catch (e) {
+          return { ok: false, error: String((e && e.message) || e) };
+        }
+      }
       if (!/^task-\d+$/.test(task)) return { ok: false, error: 'task 必须是 task-<数字>' };
       const { acceptance, scopes } = argsOf(a);
       try {
         if (a.action === 'open') {
-          // store侧硬约束:写的人不许自审 ⇒ 没有reviewer/writer就直接报，不落半条流
-          if (!String(a.reviewer ?? '').trim()) return { ok: false, error: 'open 必须给 reviewer（写的人不许自审）' };
-          if (!String(a.writer ?? '').trim()) return { ok: false, error: 'open 必须给 writer（写这单的人）' };
-          if (String(a.writer).trim() === String(a.reviewer).trim()) return { ok: false, error: 'writer 不能与 reviewer 是同一个' };
+          // store侧硬约束:写的人不许自审 ⇒ reviewer 缺省回退「女仆长」，writer 必填
+          const reviewer = String(a.reviewer ?? '').trim() || '女仆长';
+          const writer = String(a.writer ?? '').trim();
+          if (!writer) return { ok: false, error: 'open 必须给 writer（写这单的人）' };
+          if (writer === reviewer) return { ok: false, error: 'writer 不能与 reviewer 是同一个' };
           // 2026-12-01(Gemini 4 Neon): inquiry改为可选，不再强迫捏造scratch/_inquiry.md
           const inquiry = String(a.inquiry ?? '').trim();
-          return { ok: true, record: open({ task, acceptance, scopes, reviewer: a.reviewer, inquiry, writer: a.writer, force: Boolean(a.force) }) };
+          return { ok: true, record: open({ task, acceptance, scopes, reviewer, inquiry, writer, force: Boolean(a.force) }) };
         }
         if (a.action === 'resubmit') {
           return { ok: true, record: resubmit({ task, note: Array.isArray(a.notes) ? a.notes.join(';') : String(a.notes ?? '') }) };
@@ -66,7 +74,8 @@ export async function registerFlowTools(ctx, logger = console) {
         if (a.action === 'review') {
           const verdict = (a.verdict === 'approve' || a.verdict === 'approved') ? 'approve' : a.verdict === 'changes_requested' ? 'changes_requested' : a.verdict;
           if (verdict !== 'approve' && verdict !== 'changes_requested') return { ok: false, error: 'verdict 只能是 approve/approved 或 changes_requested' };
-          return { ok: true, record: review({ task, verdict, notes: Array.isArray(a.notes) ? a.notes : a.notes ? [a.notes] : [], reviewer: a.reviewer }) };
+          const reviewer = String(a.reviewer ?? '').trim() || '女仆长';
+          return { ok: true, record: review({ task, verdict, notes: Array.isArray(a.notes) ? a.notes : a.notes ? [a.notes] : [], reviewer }) };
         }
         if (a.action === 'status') return { ok: true, status: status(task) };
         if (a.action === 'card') {
@@ -81,6 +90,7 @@ export async function registerFlowTools(ctx, logger = console) {
       }
     },
   }));
+  if (typeof ctx.effect === 'function' && typeof offFlow === 'function') ctx.effect(() => offFlow);
   logger.info?.('[maid-flow] 工具面已注册：maid_flow（1 件）');
   return 1;
 }

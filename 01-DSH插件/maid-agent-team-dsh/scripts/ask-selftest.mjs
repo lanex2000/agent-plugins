@@ -152,5 +152,28 @@ ask.prune(nowMs + 8 * 24 * 3600 * 1000);
 if (existsSync(orphanSidecar) || existsSync(clashFile)) throw new Error('主文件已删时孤立侧车未清理');
 if (readFileSync(evtPath, 'utf8').trim() !== '') throw new Error('超过7天的_events.jsonl未清空');
 
+// 2026-12-12 精修用例:fileOf 拒收非法字符、dedupeKey 并发去重、multi/choice_extra 去重与选项校验
+mustThrow(() => ask.statusAsk('../evil'), 'fileOf含../未拒');
+mustThrow(() => ask.statusAsk('a/b'), 'fileOf含斜杠未拒');
+mustThrow(() => ask.statusAsk('a b'), 'fileOf含空格未拒');
+mustThrow(() => ask.statusAsk(''), 'fileOf空id未拒');
+
+const concDedupe = await Promise.all(Array.from({ length: 4 }, () => Promise.resolve()
+  .then(() => ask.openAsk([{ id: 'd1', kind: 'approval', title: '并发去重' }], { dedupeKey: 'conc-dedupe-1' }))));
+if (new Set(concDedupe.map((p) => p.id)).size !== 1) throw new Error('并发同dedupeKey开出多张卡:' + concDedupe.map((p) => p.id).join(','));
+
+const strictPanel = ask.openAsk([
+  { id: 'm2', kind: 'multi', title: '多选校验', options: ['a', 'b', 'c'], maxSelect: 2 },
+  { id: 'c2', kind: 'choice_extra', title: '附加校验', options: ['x', 'other'], extraRequiredWhen: 'other' },
+]);
+mustThrow(() => ask.answerAsk(strictPanel.id, { m2: { choice: ['a', 'bad'] } }), '多选非法选项未拒');
+mustThrow(() => ask.answerAsk(strictPanel.id, { c2: { choice: ['bad'] } }), 'choice_extra非法选项未拒');
+const dedupedAns = ask.answerAsk(strictPanel.id, {
+  m2: { choice: ['a', 'a', 'b'] },
+  c2: { choice: ['x', 'x'] },
+});
+if (dedupedAns.answers.m2.choice.join(',') !== 'a,b') throw new Error('multi未去重:' + JSON.stringify(dedupedAns.answers.m2.choice));
+if (dedupedAns.answers.c2.choice.join(',') !== 'x') throw new Error('choice_extra未去重:' + JSON.stringify(dedupedAns.answers.c2.choice));
+
 rmSync(dir, { recursive: true, force: true });
 console.log('ASK SELFTEST PASS ' + JSON.stringify({ answered: s.answered, remaining: s.remaining, concurrentPanels: opened.length, concurrentAnswers: ms.answered.length }));

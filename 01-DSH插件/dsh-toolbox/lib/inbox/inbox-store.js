@@ -1,12 +1,13 @@
 /**
  * 做什么:dsh-inbox的落盘面(数据根与两份jsonl:sends/replies,读写与去重键、按会话独立回复环)
- * 入口:DATA_DIR/SEND_LOG/REPLY_LOG/sendKey/appendJsonl/readJsonl/makeReplyBuffer
- * 判据:node --check;index.js导出仍name/inject/apply三名;按会话分缓存不互相挤占
+ * 入口:DATA_DIR/SEND_LOG/REPLY_LOG/MAX_SESSIONS/sendKey/appendJsonl/readJsonl/makeReplyBuffer
+ * 判据:node --check;index.js导出仍name/inject/apply三名;按会话分缓存不互相挤占且会话数有界防泄漏
  * 变更:2026-10-30 补「入口」「变更」「⚠ 踩过」(行为未改)
  * 2026-11-28(Gemini 4 Neon): 修正DATA_DIR跳3层指向仓根_logs/dsh-inbox,并将makeReplyBuffer改为按会话独立缓存(判据:node check.mjs)
  * 2026-11-29(deepseek):裁剪改按字节预算从尾部留完整行，且临时件+rename原子替换
  * 2026-12-12:原子落盘改复用 _shared/core/atomic-fs.mjs
- * ⚠ 踩过:盘是唯一跨重启事实;原版全局共享50条回复环会导致高频会话挤掉低频会话回执
+ * 2026-12-12:为 bySession Map 增加 MAX_SESSIONS(128) 上限与最旧会话淘汰策略防内存泄漏
+ * ⚠ 踩过:盘是唯一跨重启事实;原版全局共享50条回复环会导致高频会话挤掉低频会话回执;bySession 必须设上限防长期运行泄漏
  */
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
@@ -18,6 +19,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 export const DATA_DIR = process.env.DSH_INBOX_DIR || join(HERE, '..', '..', '..', '_logs', 'dsh-inbox');
 export const SEND_LOG = join(DATA_DIR, 'sends.jsonl');
 export const REPLY_LOG = join(DATA_DIR, 'replies.jsonl');
+export const MAX_SESSIONS = 128;
 
 /** 去重键:同会话+同模式+同正文=>同一件事(换UUID也认得出来) */
 export function sendKey(sessionId, mode, text) {
@@ -69,8 +71,9 @@ export function readJsonl(file) {
   return { rows, bad };
 }
 
-/** 按会话独立缓存最近若干条助手回复(供inbox_read取) */
-export function makeReplyBuffer(limit = 50) {
+/** 按会话独立缓存最近若干条助手回复(供inbox_read取),超出 maxSessions 时淘汰最旧会话 */
+export function makeReplyBuffer(limit = 50, maxSessions = MAX_SESSIONS) {
+  const sessionCap = Math.max(1, Math.trunc(Number(maxSessions) || MAX_SESSIONS));
   const bySession = new Map();
   const all = [];
   return {
@@ -78,7 +81,18 @@ export function makeReplyBuffer(limit = 50) {
       if (!row) return;
       const sid = String(row.sessionId || '?');
       let list = bySession.get(sid);
-      if (!list) { list = []; bySession.set(sid, list); }
+      if (list) {
+        bySession.delete(sid);
+        bySession.set(sid, list);
+      } else {
+        list = [];
+        bySession.set(sid, list);
+        while (bySession.size > sessionCap) {
+          const oldest = bySession.keys().next().value;
+          if (oldest === undefined) break;
+          bySession.delete(oldest);
+        }
+      }
       list.push(row);
       if (list.length > limit) list.splice(0, list.length - limit);
       all.push(row);
@@ -91,6 +105,9 @@ export function makeReplyBuffer(limit = 50) {
         return list.slice(-count);
       }
       return all.slice(-count);
+    },
+    sessionCount() {
+      return bySession.size;
     },
   };
 }

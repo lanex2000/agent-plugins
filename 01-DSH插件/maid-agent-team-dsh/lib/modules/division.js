@@ -201,21 +201,24 @@ export function writeUsedSlugs(dataRoot, usedSlugs) {
   return patchModeState(dataRoot, { usedSlugs, updatedAt: cur.updatedAt });
 }
 
-/** 写作用域归一:反斜杠→斜杠、小写、去尾斜杠、去 ./ 前缀 */
+/** 写作用域归一:反斜杠→斜杠、小写、去尾斜杠、去 ./ 前缀;仓根 "."/"/" 归一为 "." */
 export function normalizeScope(scope) {
-  return String(scope == null ? '' : scope)
-    .replace(/\\/g, '/')
-    .replace(/^\.\//, '')
+  const raw = String(scope == null ? '' : scope).trim().replace(/\\/g, '/');
+  if (!raw) return '';
+  if (/^(?:\.\/?)+$/.test(raw) || /^\/+$/.test(raw)) return '.';
+  return raw
+    .replace(/^(?:\.\/)+/, '')
     .replace(/\/+$/, '')
     .trim()
     .toLowerCase();
 }
 
-/** 前缀重叠判定:归一后相等、或一方是另一方的前缀(按路径段边界)⇒ 重叠 */
+/** 前缀重叠判定:归一后相等、任一方为仓根 "."、或一方是另一方的前缀(按路径段边界)⇒ 重叠 */
 export function scopesOverlap(a, b) {
   const x = normalizeScope(a);
   const y = normalizeScope(b);
   if (!x || !y) return false;
+  if (x === '.' || y === '.') return true;
   if (x === y) return true;
   return x.startsWith(y + '/') || y.startsWith(x + '/');
 }

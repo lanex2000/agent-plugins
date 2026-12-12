@@ -9,6 +9,7 @@
  * 2026-12-03(搜索闸白名单化): 内容检索回退(content.js)、结果分页(total/nextOffset)、同参3秒缓存、超时16s→8s;新增paths多目录数组入参
  * 2026-12-12: 删除死壳defineTool与var补丁,拆parseRows/formatRows消除多目录二次JSON编解码与重复IPC正则
  * 2026-12-12: 新增queries[]批量检索(上限10条/去重/batch[]统计)与统一结构化files[]输出,直喂ops_read_files
+ * 2026-12-12: queries[]批量模式共享总时间预算(默认10_000ms),透传剩余预算给每次searchContent防止长阻塞
  * ⚠ 踩过:es.exe输出编码随系统区域变化(UTF-8 / GBK都见过)——解码要两级兜底，不许只写一种
  *
  * 只读边界:不删、不改、不打开、不起GUI、不重建索引。查询失败只回错误，不动文件系统。
@@ -41,6 +42,8 @@ const FILETIME_EPOCH = 116444736000000000n;
 const NUM_DEFAULT = 20;
 const NUM_MAX = 128;
 export const BATCH_QUERIES_MAX = 10;
+export const BATCH_TIME_BUDGET_MS = 10_000;
+const BATCH_TIME_BUDGET_CAP_MS = 30_000;
 const TIMEOUT_MS = 8000;
 const OUT_MAX = 8192;
 const CACHE_TTL = 3000;
@@ -372,6 +375,7 @@ export function apply(ctx, config = {}) {
   }
 
   const customRunEs = typeof config?.runEs === 'function' ? config.runEs : null;
+  const customSearchContent = typeof config?.searchContent === 'function' ? config.searchContent : searchContent;
   const es = customRunEs ? (config?.esPath || 'mock-es') : esPath(config);
   const execEs = customRunEs || runEsWithRevive;
   if (!es) logger.warn?.('[dsh-everything] 没找到 es.exe，dsh_find 会在调用时报错（可用 config.esPath 或 DSH_EVERYTHING_ES 指定）');
@@ -462,23 +466,43 @@ export function apply(ctx, config = {}) {
     }
     const limit = clampLimit(safeArgs.max);
     const isContentMode = String(safeArgs.mode || '').toLowerCase() === 'content';
+    const rawBudget = Number(safeArgs.timeBudgetMs ?? config?.batchTimeBudgetMs);
+    const batchBudgetMs = Number.isFinite(rawBudget) && rawBudget > 0
+      ? Math.max(1, Math.min(BATCH_TIME_BUDGET_CAP_MS, Math.trunc(rawBudget)))
+      : BATCH_TIME_BUDGET_MS;
+    const batchDeadline = Date.now() + batchBudgetMs;
     const seenMap = new Map();
     const allDeduped = [];
     const displayedFiles = [];
     const batch = [];
     const groupLines = [];
     let anySubTruncated = false;
+    let batchTimedOut = false;
     let succeeded = 0;
     let firstErr = null;
 
     for (let i = 0; i < norm.queries.length; i += 1) {
       const q = norm.queries[i];
       const contentMatch = /^content:(.*)$/i.exec(q);
+      const isContentSub = Boolean(contentMatch) || isContentMode;
+      if (isContentSub) {
+        const remainingMs = batchDeadline - Date.now();
+        if (remainingMs <= 0) {
+          batchTimedOut = true;
+          anySubTruncated = true;
+          batch.push({ query: q, count: 0, truncated: true, error: `已达批量时间预算(${batchBudgetMs}ms)跳过` });
+          groupLines.push(`[${i + 1}/${norm.queries.length}] query=${JSON.stringify(q)} (跳过: 批量时间预算耗尽)`);
+          continue;
+        }
+      }
+
       let subRes;
       if (contentMatch) {
-        subRes = searchContent({ ...safeArgs, queries: undefined, query: undefined, content: contentMatch[1].trim(), offset: 0, max: limit });
+        const remainingMs = Math.max(1, batchDeadline - Date.now());
+        subRes = customSearchContent({ ...safeArgs, queries: undefined, query: undefined, content: contentMatch[1].trim(), offset: 0, max: limit, timeBudgetMs: remainingMs });
       } else if (isContentMode) {
-        subRes = searchContent({ ...safeArgs, queries: undefined, query: undefined, content: q, offset: 0, max: limit });
+        const remainingMs = Math.max(1, batchDeadline - Date.now());
+        subRes = customSearchContent({ ...safeArgs, queries: undefined, query: undefined, content: q, offset: 0, max: limit, timeBudgetMs: remainingMs });
       } else {
         subRes = await runFilenameQuery({ ...safeArgs, queries: undefined, content: undefined, query: q, offset: 0, max: limit });
       }
@@ -544,10 +568,11 @@ export function apply(ctx, config = {}) {
     const rawBody = groupLines.join('\n');
     const textTruncated = rawBody.length > OUT_MAX;
     const lines = textTruncated ? rawBody.slice(0, OUT_MAX) + '\n……（截断）' : rawBody;
-    const truncated = anySubTruncated || allDeduped.length > displayedFiles.length || textTruncated;
+    const truncated = anySubTruncated || batchTimedOut || allDeduped.length > displayedFiles.length || textTruncated;
+    const budgetSuffix = batchTimedOut ? `（已达批量时间预算 ${batchBudgetMs}ms 提前停止）` : (truncated ? '（已达上限或部分截断）' : '');
     const note = displayedFiles.length
-      ? `批量 ${norm.queries.length} 组查询，去重后 ${displayedFiles.length}/${allDeduped.length} 条${truncated ? '（已达上限或部分截断）' : ''}`
-      : `批量 ${norm.queries.length} 组查询，均未命中`;
+      ? `批量 ${norm.queries.length} 组查询，去重后 ${displayedFiles.length}/${allDeduped.length} 条${budgetSuffix}`
+      : `批量 ${norm.queries.length} 组查询，均未命中${budgetSuffix}`;
 
     return {
       ok: true,
@@ -658,9 +683,9 @@ export function apply(ctx, config = {}) {
         if (!contentQuery) {
           return { ok: false, count: 0, lines: '', files: [], reason: 'invalid-args', note: '内容检索缺少关键词(content/query 不能为空)' };
         }
-        return searchContent({ ...safeArgs, content: contentQuery });
+        return customSearchContent({ ...safeArgs, content: contentQuery });
       }
-      if (contentQuery) return searchContent({ ...safeArgs, content: contentQuery });
+      if (contentQuery) return customSearchContent({ ...safeArgs, content: contentQuery });
       return runFilenameQuery(safeArgs);
     },
     presentCall: (args) => ({ card: 'generic', title: 'dsh_find 检索', kind: 'other', rawInput: args }),

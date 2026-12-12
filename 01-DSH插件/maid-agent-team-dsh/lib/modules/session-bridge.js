@@ -56,9 +56,32 @@ function hasReceipt(readRes) {
   return Boolean(text) && !text.includes('暂无缓存的助手回复');
 }
 
-function rpc(toolName, args) {
-  let token = '';
-  try { token = String(readFileSync(TOKEN_PATH, 'utf8')).split(/\r?\n/)[0].trim(); } catch { /* 可吞:取不到 token 照发,由服务端回 401 */ }
+function formatRpcError(e) {
+  const codes = [];
+  if (e?.code) codes.push(String(e.code));
+  if (Array.isArray(e?.errors)) {
+    for (const sub of e.errors) {
+      if (sub?.code) codes.push(String(sub.code));
+    }
+  }
+  const rawMsg = String(e?.message || '').trim()
+    || (Array.isArray(e?.errors) ? e.errors.map((sub) => String(sub?.message || sub?.code || '')).filter(Boolean).join('; ') : '')
+    || String(e || '未知错误');
+  const isDown = codes.some((c) => c === 'ECONNREFUSED' || c === 'ENOENT' || c === 'EHOSTUNREACH')
+    || /ECONNREFUSED|AggregateError/i.test(rawMsg)
+    || (e && e.name === 'AggregateError');
+  if (isDown) {
+    return '本机 dsh-inbox 服务未启动或不可达(' + ENDPOINT.host + ':' + ENDPOINT.port + ')：请确认 DSH 宿主与 dsh-inbox MCP 已运行（降级跳过跨会话互通，不影响当前会话）';
+  }
+  return rawMsg.slice(0, 300);
+}
+
+function rpc(toolName, args, timeoutMs = RPC_TIMEOUT_MS) {
+  let token = String(process.env.INBOX_TOKEN || '').trim();
+  if (!token) {
+    try { token = String(readFileSync(TOKEN_PATH, 'utf8')).split(/\r?\n/)[0].trim(); } catch { /* 可吞:取不到 token 照发,由服务端回 401 */ }
+  }
+  const effTimeout = Math.max(50, Math.min(RPC_TIMEOUT_MS, Number.isFinite(Number(timeoutMs)) ? Math.trunc(Number(timeoutMs)) : RPC_TIMEOUT_MS));
   const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: toolName, arguments: args || {} } });
   return new Promise((resolve) => {
     let settled = false;
@@ -66,7 +89,7 @@ function rpc(toolName, args) {
     const req = request({
       ...ENDPOINT,
       method: 'POST',
-      timeout: RPC_TIMEOUT_MS,
+      timeout: effTimeout,
       headers: {
         'Content-Type': 'application/json; charset=utf-8',
         'Content-Length': Buffer.byteLength(body),
@@ -104,7 +127,7 @@ function rpc(toolName, args) {
       });
     });
     req.on('timeout', () => req.destroy(new Error('RPC timeout')));
-    req.on('error', (e) => done({ ok: false, detail: String(e?.message || e).slice(0, 300) }));
+    req.on('error', (e) => done({ ok: false, detail: formatRpcError(e) }));
     req.write(body);
     req.end();
   });
@@ -113,13 +136,17 @@ function rpc(toolName, args) {
 async function pollReceipt(sessionId, requestId, waitMs) {
   const deadline = Date.now() + waitMs;
   while (Date.now() < deadline) {
-    const step = Math.min(POLL_INTERVAL_MS, Math.max(1, deadline - Date.now()));
+    const rem = deadline - Date.now();
+    if (rem <= 0) break;
+    const step = rem <= POLL_INTERVAL_MS ? Math.max(1, Math.floor(rem / 2)) : POLL_INTERVAL_MS;
     await sleep(step);
+    const left = deadline - Date.now();
+    if (left <= 0) break;
     const readRes = await rpc('inbox_read', {
       ...(sessionId ? { sessionId } : {}),
       requestId,
       limit: 1,
-    });
+    }, left);
     if (!readRes?.ok) return null;
     if (hasReceipt(readRes)) return readRes;
   }

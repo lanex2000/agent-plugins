@@ -8,8 +8,8 @@
  * 2026-12-12: 增补单条结构化files[]、内容模式files[](mtime/line/preview)、queries[]批量去重与上限保护测试
  * ⚠ 踩过:样本目录必须自建自清,别落进仓
  */
-import { apply, buildArgs, renderRows, normalizeQueries, BATCH_QUERIES_MAX } from '../lib/everything/index.js';
-import { searchContent, lineMatches, normalizeSearchDir, decodeTextBuffer } from '../lib/everything/content.js';
+import { apply, buildArgs, renderRows, normalizeQueries, BATCH_QUERIES_MAX, BATCH_TIME_BUDGET_MS } from '../lib/everything/index.js';
+import { searchContent, lineMatches, normalizeSearchDir, decodeTextBuffer, MAX_REGEX_LINE_LEN, MAX_MATCHES_TOTAL_CHARS } from '../lib/everything/content.js';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -208,6 +208,64 @@ try {
   disposeEffect();
   await toolDef.execute({ query: 'cachetest', max: 5 });
   expect('CACHE 卸载effect清空CACHE后重查再次调es', esCalls, 2);
+}
+
+// 2026-12-12: 批量共享时间预算、ReDoS超长行跳过与matches总字符上限回归
+{
+  // ReDoS 防护: literal:false 跳过 >8192 字符超长行,不卡死且标 truncated:true
+  const evilLine = 'a'.repeat(MAX_REGEX_LINE_LEN + 2000) + 'c';
+  const t0 = Date.now();
+  expect('REDOS lineMatches跳过超长行正则', lineMatches(evilLine, '(a+)+b', false, false), false);
+  const redosDir = mkdtempSync(join(tmpdir(), 'dsh-find-redos-'));
+  try {
+    writeFileSync(join(redosDir, 'min.js'), evilLine + '\nshort_hit_token\n');
+    const rRedos = searchContent({ path: redosDir, content: '(a+)+b|short_hit_token', literal: false, max: 10 });
+    const elapsed = Date.now() - t0;
+    expect('REDOS searchContent跳过超长行不卡死且仍命中短行并标truncated',
+      rRedos.ok && rRedos.count === 1 && rRedos.truncated === true && elapsed < 1000,
+      true);
+
+    // files[].matches 总字符上限(16_000)触顶置 truncated:true
+    const bigLines = Array.from({ length: 120 }, (_, i) => 'MATCH_' + String(i).padStart(3, '0') + '_' + 'x'.repeat(180)).join('\n');
+    writeFileSync(join(redosDir, 'big1.txt'), bigLines);
+    writeFileSync(join(redosDir, 'big2.txt'), bigLines);
+    const rCap = searchContent({ path: redosDir, content: 'MATCH_', max: 128, maxMatchesPerFile: 200 });
+    const totalChars = rCap.files.reduce((sum, f) => sum + (f.matches || []).reduce((s, m) => s + String(m.text || '').length, 0), 0);
+    expect('CAP files[].matches总字符不超MAX_MATCHES_TOTAL_CHARS且标truncated',
+      rCap.ok && totalChars > 0 && totalChars <= MAX_MATCHES_TOTAL_CHARS && rCap.truncated === true,
+      true);
+  } finally {
+    rmSync(redosDir, { recursive: true, force: true });
+  }
+
+  // queries[] 批量共享总时间预算: 透传剩余预算给 searchContent, 耗尽后跳过后续查询并标 truncated:true
+  const seenBudgets = [];
+  let budgetTool = null;
+  apply({
+    logger: { info() {}, warn() {} },
+    tools: { register(def) { budgetTool = def; return () => {}; } },
+  }, {
+    esPath: 'mock-es-budget',
+    batchTimeBudgetMs: 40,
+    searchContent: (a) => {
+      seenBudgets.push(a.timeBudgetMs);
+      // 模拟首条查询消耗完预算(忙等45ms)
+      const end = Date.now() + 45;
+      while (Date.now() < end) { /* wait */ }
+      return { ok: true, count: 1, total: 1, lines: '', files: [{ path: '/tmp/' + a.content + '.js', line: 1, preview: a.content }], truncated: false, nextOffset: 1, note: '', reason: '' };
+    },
+  });
+  const budgetRes = await budgetTool.execute({ queries: ['q1', 'q2', 'q3'], mode: 'content', path: '/tmp', max: 10 });
+  expect('BATCH 共享时间预算透传并耗尽早停标truncated',
+    BATCH_TIME_BUDGET_MS === 10_000
+      && budgetRes.ok
+      && seenBudgets.length === 1
+      && seenBudgets[0] <= 40
+      && budgetRes.batch.length === 3
+      && budgetRes.batch[1].truncated === true
+      && Boolean(budgetRes.batch[1].error)
+      && budgetRes.truncated === true,
+    true);
 }
 
 console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);

@@ -7,6 +7,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { apply } from '../lib/inbox/index.js';
+import { makeReplyBuffer, MAX_SESSIONS } from '../lib/inbox/inbox-store.js';
 
 let passed = 0;
 async function test(name, fn) {
@@ -124,6 +125,34 @@ await test('server.listen 同步抛错早退时立即 clearInterval(sweepTimer) 
   } finally {
     globalThis.clearInterval = origClear;
   }
+});
+
+await test('inbox-store bySession 受 MAX_SESSIONS(128) 上限约束并淘汰最旧会话', async () => {
+  assert.equal(MAX_SESSIONS, 128);
+  const buf = makeReplyBuffer(5);
+  for (let i = 1; i <= MAX_SESSIONS + 5; i += 1) {
+    buf.push({ sessionId: 's-' + i, text: 'msg-' + i });
+  }
+  assert.equal(buf.sessionCount(), MAX_SESSIONS);
+  // 最旧的 5 个会话应被淘汰
+  for (let i = 1; i <= 5; i += 1) {
+    assert.deepEqual(buf.last('s-' + i, 5), []);
+  }
+  // 较新会话正常保留
+  assert.equal(buf.last('s-6', 1)[0]?.text, 'msg-6');
+  assert.equal(buf.last('s-' + (MAX_SESSIONS + 5), 1)[0]?.text, 'msg-' + (MAX_SESSIONS + 5));
+
+  // 活跃会话被再次 push 后刷新热度,淘汰最久未活跃的会话
+  const lru = makeReplyBuffer(5, 3);
+  lru.push({ sessionId: 'a', text: 'a1' });
+  lru.push({ sessionId: 'b', text: 'b1' });
+  lru.push({ sessionId: 'c', text: 'c1' });
+  lru.push({ sessionId: 'a', text: 'a2' }); // 刷新 a
+  lru.push({ sessionId: 'd', text: 'd1' }); // 应淘汰 b
+  assert.equal(lru.sessionCount(), 3);
+  assert.deepEqual(lru.last('b', 5), []);
+  assert.equal(lru.last('a', 1)[0]?.text, 'a2');
+  assert.equal(lru.last('d', 1)[0]?.text, 'd1');
 });
 
 console.log('CASES PASS total=' + passed);

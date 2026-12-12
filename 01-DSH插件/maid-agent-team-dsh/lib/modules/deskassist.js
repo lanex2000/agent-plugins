@@ -52,8 +52,11 @@ function buildText(rows, byStatus, nudge) {
  */
 export function summarize(tasks = [], opt = {}) {
   const now = Number(opt.now || Date.now());
-  const stale = Number(opt.staleMinutes || STALE_MINUTES);
-  const rows = (Array.isArray(tasks) ? tasks : []).map((t) => {
+  const rawStale = opt.staleMinutes == null || opt.staleMinutes === '' ? NaN : Number(opt.staleMinutes);
+  const stale = Number.isFinite(rawStale) ? Math.max(1, Math.trunc(rawStale)) : STALE_MINUTES;
+  const rows = (Array.isArray(tasks) ? tasks : [])
+    .filter((t) => t && typeof t === 'object' && !Array.isArray(t))
+    .map((t) => {
     const mins = computeAgeMinutes(t.updatedAt || t.createdAt, now);
     return {
       id: t.id || '?',

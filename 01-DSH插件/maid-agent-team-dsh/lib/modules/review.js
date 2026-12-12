@@ -118,16 +118,24 @@ export function completeAllowed(dataRoot, taskId) {
 
 /** 改动卡(J3):把git show --stat摘要与scopes命中渲染成一张人读卡。 */
 export function changeCard({ taskId = '', commit = '', statLines = [], scopes = [], touched = [], criteria = [] } = {}) {
-  const norm = (s) => String(s).replace(/\\/g, '/').toLowerCase();
-  const body = statLines.filter((l) => /\|/.test(l)).map((l) => norm(l.split('|')[0].trim())).filter((x) => x && !/files? changed|insertion|deletion/i.test(x));
+  const norm = (s) => String(s ?? '').trim().replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '').toLowerCase();
+  const body = (Array.isArray(touched) && touched.length > 0)
+    ? touched.map(norm).filter(Boolean)
+    : statLines.filter((l) => /\|/.test(l)).map((l) => norm(l.split('|')[0].trim())).filter((x) => x && !/files? changed|insertion|deletion/i.test(x));
   const declared = scopes.map(norm).filter(Boolean);
-  const hit = declared.filter((s) => body.some((b) => b === s || b.startsWith(s.replace(/\/$/, '') + '/')));
-  const outOfScope = body.filter((b) => !declared.some((s) => b === s || b.startsWith(s.replace(/\/$/, '') + '/')));
-  const md = [
+  const matchScope = (b, s) => s === '.' || b === s || b.startsWith(s + '/');
+  const hit = declared.filter((s) => body.some((b) => matchScope(b, s)));
+  const outOfScope = body.filter((b) => !declared.some((s) => matchScope(b, s)));
+  const MAX_SHOW = 30;
+  const outDisplay = outOfScope.length > MAX_SHOW
+    ? outOfScope.slice(0, MAX_SHOW).join('、') + '...共' + outOfScope.length + '项'
+    : outOfScope.join('、');
+  const rawMd = [
     '改动卡｜task=' + (taskId || '(未写)') + '｜commit=' + (commit || '(未写)'),
     '- 文件数：' + body.length + '；scopes 命中：' + hit.length + '/' + declared.length,
-    outOfScope.length ? '- 越界：' + outOfScope.join('、') : '- 越界：无',
+    outOfScope.length ? '- 越界：' + outDisplay : '- 越界：无',
     criteria.length ? '- 判据：' + criteria.join('；') : '- 判据：(未写)',
   ].join('\n');
+  const md = rawMd.length > 4000 ? rawMd.slice(0, 4000) + '...(已截断)' : rawMd;
   return { ok: outOfScope.length === 0, commit, files: body.length, hit: hit.length, outOfScope, text: md };
 }

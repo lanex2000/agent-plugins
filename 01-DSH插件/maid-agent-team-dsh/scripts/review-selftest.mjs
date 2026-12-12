@@ -33,6 +33,11 @@ try {
   eq(completeAllowed(d, 't1').ok === true, 'approved 应放行');
   const card = changeCard({ taskId: 't1', commit: 'abc1234', statLines: ['1 file changed', ' lib/a.js | 2 +-'], scopes: ['lib/a.js'] });
   eq(card.ok === true && card.files === 1, '改动卡应命中 scope');
+  const cardDot = changeCard({ taskId: 't1', commit: 'abc1234', touched: ['lib/a.js', 'lib/sub/very/long/path/file.js'], scopes: ['./lib/'] });
+  eq(cardDot.ok === true && cardDot.files === 2 && cardDot.hit === 1, '改动卡应去前导./并支持touched列表');
+  const manyFiles = Array.from({ length: 35 }, (_, i) => 'other/f' + i + '.js');
+  const cardCap = changeCard({ taskId: 't1', commit: 'abc1234', touched: manyFiles, scopes: ['lib/'] });
+  eq(cardCap.ok === false && cardCap.outOfScope.length === 35 && cardCap.text.includes('...共35项'), '改动卡越界展示应截断并附...共N项');
 } finally { rmSync(d, { recursive: true, force: true }); }
 
 // 并发record:round按锁内重读递增,5条记录的round不能重复

@@ -20,7 +20,7 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
  // ── git嵌入:把「读数/分类/受控提交」收成一个工具 ──
   try {
     if (typeof ctx.tools?.register === 'function') {
-      ctx.tools.register(defineTool(toolSpec(
+      const offGit = ctx.tools.register(defineTool(toolSpec(
         'maid_git',
         'git 闸：status（默认）读分支/HEAD/脏项与未跟踪；classify 按仓内六类判路径归属；commit 仅在非 main 提交（allowMain 只给大人明示时），message 写产物与判据;返回 ok/action/text',
         {
@@ -31,26 +31,31 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
         },
         [['ok', 'boolean'], ['action', 'string'], ['text', 'string']],
         (_a, v) => [{ type: 'text', text: 'maid_git｜' + v.action + '｜' + v.text }],
-        function (args) {
-          const action = String(args.action || 'status').toLowerCase();
-          const target = args.path || process.cwd();
+        function (args = {}) {
+          const rawAction = String(args?.action ?? '').trim().toLowerCase();
+          const action = rawAction || 'status';
+          const target = args?.path || process.cwd();
           if (action === 'classify') {
             const c = gitx.classifyPath(target);
             return Promise.resolve({ ok: true, action, text: c.class + ' ' + c.label + '（git：' + c.git + '）｜' + c.rule });
           }
           if (action === 'commit') {
-            const r = gitx.commitAll(target, args.message, { allowMain: Boolean(args.allowMain) });
+            const r = gitx.commitAll(target, args?.message, { allowMain: Boolean(args?.allowMain) });
             const _txt = r.ok ? ('已提交 ' + r.sha + ' @' + r.branch) : (r.noChanges ? String(r.error) : String(r.error || '提交失败'));
             return Promise.resolve({ ok: Boolean(r.ok), action, text: _txt });
           }
-          const st = gitx.statusOf(target);
-          const text = st.repo
-            ? (st.repo + '｜' + st.branch + ' @' + st.head + '｜改动 ' + st.dirty + ' 项，未跟踪 ' + st.untracked + ' 项')
-            : ('不在 git 仓库：' + target);
-          return Promise.resolve({ ok: true, action: 'status', text });
+          if (action === 'status') {
+            const st = gitx.statusOf(target);
+            const text = st.repo
+              ? (st.repo + '｜' + st.branch + ' @' + st.head + '｜改动 ' + st.dirty + ' 项，未跟踪 ' + st.untracked + ' 项')
+              : ('不在 git 仓库：' + target);
+            return Promise.resolve({ ok: true, action: 'status', text });
+          }
+          return Promise.resolve({ ok: false, action, text: '未知 action：' + action + '（仅支持 status／classify／commit）' });
         },
         undefined
       )));
+      if (typeof ctx.effect === 'function' && typeof offGit === 'function') ctx.effect(() => offGit);
       LOGGER.info('git 闸：maid_git 工具已注册（status／classify／commit）');
     }
   } catch (e) { LOGGER.warn('maid_git 注册失败：' + String((e && e.message) || e)); }
@@ -58,7 +63,7 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
  // ── 团队只读辅助:分工四判据闸(split) + 任务板汇总(board) 合一 ──
   try {
     if (typeof ctx.tools?.register === 'function') {
-      ctx.tools.register(defineTool({
+      const offTeam = ctx.tools.register(defineTool({
         name: 'maid_team',
         description: '团队只读辅助统一入口(不改盘):action=board 汇总 team_task_list 任务板(待办/在办/已完成/超时催办,staleMinutes 默认 24);action=split 跑分工四判据闸(块数>=2/每块改盘/串行更慢/写域不重叠,块>=3 或现役>=4 走 team 其余 duo,判据齐仍须大人点名)',
         parameters: {
@@ -92,23 +97,28 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
           render: (_a, v) => [{ type: 'text', text: 'maid_team｜' + String(v?.action ?? '') + '｜' + String(v?.text ?? '') }],
         },
         execute(args = {}) {
-          const action = String(args.action || '').trim().toLowerCase();
-          if (action === 'board') {
-            const s = deskassist.summarize(args.tasks, { staleMinutes: args.staleMinutes });
-            return Promise.resolve({ ok: true, action: 'board', total: s.total, text: s.text, nudgeCount: s.nudge.length });
+          const action = String(args?.action || '').trim().toLowerCase();
+          try {
+            if (action === 'board') {
+              const s = deskassist.summarize(args.tasks, { staleMinutes: args.staleMinutes });
+              return Promise.resolve({ ok: true, action: 'board', total: s.total, text: s.text, nudgeCount: s.nudge.length });
+            }
+            if (action === 'split') {
+              const scopes = (Array.isArray(args.scopesA) || Array.isArray(args.scopesB))
+                ? { a: Array.isArray(args.scopesA) ? args.scopesA : [], b: Array.isArray(args.scopesB) ? args.scopesB : [] }
+                : null;
+              const r = division.judge({ ...args, scopes, members: args.members });
+              const note = r.fails.length ? 'hold：判据不齐，先自己动手（违 ' + r.fails.length + ' 条）' : '三条判据齐，仍须大人点名才开团';
+              const text = r.verdict + ' → ' + r.mode + (r.fails.length ? '｜' + r.fails.join('；') : '');
+              return Promise.resolve({ ok: true, action: 'split', verdict: r.verdict, mode: r.mode, fails: r.fails, note, text });
+            }
+            return Promise.resolve({ ok: false, action: action || '(空)', text: '未知 action（仅支持 board／split）' });
+          } catch (e) {
+            return Promise.resolve({ ok: false, action: action || '(空)', text: 'maid_team 出错：' + String((e && e.message) || e) });
           }
-          if (action === 'split') {
-            const scopes = (Array.isArray(args.scopesA) || Array.isArray(args.scopesB))
-              ? { a: Array.isArray(args.scopesA) ? args.scopesA : [], b: Array.isArray(args.scopesB) ? args.scopesB : [] }
-              : null;
-            const r = division.judge({ ...args, scopes, members: args.members });
-            const note = r.fails.length ? 'hold：判据不齐，先自己动手（违 ' + r.fails.length + ' 条）' : '三条判据齐，仍须大人点名才开团';
-            const text = r.verdict + ' → ' + r.mode + (r.fails.length ? '｜' + r.fails.join('；') : '');
-            return Promise.resolve({ ok: true, action: 'split', verdict: r.verdict, mode: r.mode, fails: r.fails, note, text });
-          }
-          return Promise.resolve({ ok: false, action: action || '(空)', text: '未知 action（仅支持 board／split）' });
         },
       }));
+      if (typeof ctx.effect === 'function' && typeof offTeam === 'function') ctx.effect(() => offTeam);
       LOGGER.info('团队辅助：maid_team 已注册（board／split，只读不改盘）');
     }
   } catch (e) { LOGGER.warn('团队辅助工具注册失败：' + String((e && e.message) || e)); }
@@ -116,15 +126,15 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
   // ── 选项题面板:不阻塞,开完就走,答案随时回填,不会因超时丢已答项 ──
   try {
     if (typeof ctx.tools?.register === 'function') {
-      ctx.tools.register(defineTool(toolSpec(
+      const offAsk = ctx.tools.register(defineTool(toolSpec(
         'maid_ask',
         '选项题面板(不阻塞):多题或需大人慢慢看的确认优先用maid_ask(无120s超时、逐题落盘不丢已答项);open开面板,answer回填,skip标记跳过,status查进度,close收口;五题型kind=approval/single/multi/fill/choice_extra,其中approval默认带Y/N/D快捷选项并支持Y/N/D快捷确认,返回ok/action/id/text',
         {
           action: { type: 'string', description: 'open | answer | skip | status | close' },
           id: { type: 'string', description: 'answer/skip/status/close 时的面板号' },
-          questions: { type: 'string', description: 'open 用:JSON 数组字符串,每题 {id,kind,title,options[{value,label,desc}],maxSelect,minLen,maxLen,extraRequiredWhen,optional,scope{kind,target,detail},reversible,blocker}' },
-          answers: { type: 'string', description: 'answer用:JSON对象字符串,{题目id:{choice:[],text:"",verdict:"approve|deny|defer"}}(approval亦支持直接传"Y"/"N"/"D"快捷确认)' },
-          items: { type: 'string', description: 'skip 用:JSON 数组字符串,要跳过的题号;省略表示全部可选题' },
+          questions: { type: 'string', description: 'open 用:原生数组或 JSON 数组字符串,每题 {id,kind,title,options[{value,label,desc}],maxSelect,minLen,maxLen,extraRequiredWhen,optional,scope{kind,target,detail},reversible,blocker}' },
+          answers: { type: 'string', description: 'answer 用:原生对象或 JSON 对象字符串,{题目id:{choice:[],text:"",verdict:"approve|deny|defer"}}(approval亦支持直接传"Y"/"N"/"D"快捷确认)' },
+          items: { type: 'string', description: 'skip 用:原生数组或 JSON 数组字符串,要跳过的题号;省略表示全部可选题' },
           dedupeKey: { type: 'string', description: 'open 用:同类动作同一目标的去重键,同键仍待答时复用旧卡' },
           author: { type: 'string', description: 'open 用:出题者名,缺省女仆长' },
         },
@@ -167,6 +177,7 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
           }
         }
       )));
+      if (typeof ctx.effect === 'function' && typeof offAsk === 'function') ctx.effect(() => offAsk);
     }
   } catch (e) {
     LOGGER?.warn?.('maid_ask 注册失败（不影响其余工具）:' + String(e && e.message || e));

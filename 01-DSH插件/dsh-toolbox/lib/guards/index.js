@@ -4,6 +4,7 @@
  *   mountWaitAgentGuard、mountSearchGuard、mountIrreversibleGuard、mountRepeatGuard、mountApprovalGate、mountGateGuard、mountPeriodGuard、saveAskPartial、noteAskApproval、buildChain、apply
  * 判据:node --check本文件；红＝任一mount缺失或链顺序错；textGuard.mount(ctx 须位于 ctx.on("tools/execute" 之前
  * 变更:2026-12-12[Neon小姐](方案3): 纯编排器化——拆出 team-gate、resident-process-guard、ask-lifecycle、ptc-monitor、guard-state，复用 _shared/core/{session-id,obs-writer}.mjs
+ * 2026-12-12: 透传 emit 给 noteAskApproval 记录同轮自答拒绝日志，并在卸载清理回调中调用 askLifecycle.reset()
  * ⚠ 踩过:textGuard.mount(ctx 必须先于 ctx.on("tools/execute" 注册，否则 check-tool-hook-order.mjs 判红
  */
 import { appendFileSync, mkdirSync } from "node:fs";
@@ -13,7 +14,7 @@ import { bjTimestamp, resolveRootCallId, runWithRootCallId, sanitizeFixHint } fr
 import { resolveSessionId } from "../../../_shared/core/session-id.mjs";
 import { gateSection } from "../../../_shared/gate-modes.mjs";
 import * as approvalGate from "../components/approval-gate.js";
-import { noteAskApproval, saveAskPartial } from "../components/ask-lifecycle.js";
+import * as askLifecycle from "../components/ask-lifecycle.js";
 import * as blockingGuard from "../components/blocking-guard.js";
 import * as deleteGuard from "../components/delete-guard.js";
 import * as foreground from "../components/foreground.js";
@@ -32,6 +33,8 @@ import { JOB_TOOLS, READ_TOOLS, WRITE_INVALIDATE_TOOLS, cmdText, extractWritePat
 import * as teamGate from "../components/team-gate.js";
 import * as textGuard from "../components/text-guard.js";
 import * as waitAgentGuard from "../components/wait-agent-guard.js";
+
+const { noteAskApproval, saveAskPartial } = askLifecycle;
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(HERE, "..", "..", "..");
@@ -250,7 +253,7 @@ export function apply(ctx, config = {}) {
     repeatGuard.noteOutcome?.(normExec, res);
 
     const savedPartial = saveAskPartial(normExec, res, null);
-    noteAskApproval(normExec, res, sid, savedPartial);
+    noteAskApproval(normExec, res, sid, savedPartial, emit);
 
     if (isHostEnvelope) {
       const hints = [...warnHints, savedPartial?.hint].filter(Boolean);
@@ -288,6 +291,7 @@ export function apply(ctx, config = {}) {
       readCache.reset?.();
       repeatGuard.reset?.();
       gateGuard.resetCounters?.();
+      askLifecycle.reset?.();
     });
   }
 
