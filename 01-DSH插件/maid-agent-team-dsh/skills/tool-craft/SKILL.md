@@ -14,10 +14,9 @@ description: Use when about to run tools one call at a time — batch searches, 
 | 工具 | 取值 |
 |---|---|
 | `dsh_find` | `{ ok, count, lines, files? }`；文本在 `lines`，命中文件在 `files` |
-| `ops_read_files` | `data.items[i].items[j].text`（文件→行） |
-| `ops_inspect_local_file` | `data.items[j].text` |
-| `ops_bash` | `stdout.text` / `exitCode` / `kind` |
-| `ops_stat` | `data.bytes` / `data.revision` |
+| `read` | `lines[].text`（行号+正文），`totalLines` |
+| `pwsh` | `stdout.text` / `exitCode` / `kind` |
+| `terminal_read` | `text` / `lineBegin` / `lineEnd` |
 | `maid_session` | `{ ok, detail }`；`action='send'` 可带 `waitMs`（0~8000ms）直接带回即时回执 |
 | `skill` | `{ ok, found, text, total?, file?, lines?, truncated? }`；无 `name` 列清单，有 `name` 默认读正文 |
 
@@ -26,7 +25,7 @@ description: Use when about to run tools one call at a time — batch searches, 
 ```ts
 const hit = await tools.dsh_find({ path: "<repo>", content: "关键词", literal: true, max: 8 })
 const files = (hit.files ?? []).map((f) => String(f.path ?? f)).slice(0, 3)
-const rd = await Promise.all(files.map((p) => tools.ops_read_files({ files: [{ path: p, limit: 40 }] })))
+const rd = await Promise.all(files.map((p) => tools.read({ file_path: p, limit: 40 })))
 console.log(JSON.stringify({ hits: hit.count, read: rd.length }))
 ```
 
@@ -34,24 +33,24 @@ console.log(JSON.stringify({ hits: hit.count, read: rd.length }))
 
 ```ts
 const [a, b] = await Promise.all([
-  tools.ops_inspect_local_file({ path: p1 }),
-  tools.ops_inspect_local_file({ path: p2 }),
+  tools.read({ file_path: p1 }),
+  tools.read({ file_path: p2 }),
 ])
-console.log(JSON.stringify({ a: a.data?.lineCount, b: b.data?.lineCount }))
+console.log(JSON.stringify({ a: a.lines.length, b: b.lines.length }))
 ```
 
 ## 范式 C 改完当场验
 
 ```ts
-await tools.ops_edit_file({ file_path: f, old_string: "x", new_string: "y" })
-const chk = await tools.ops_bash({ command: "node --check " + f, description: "syntax check" })
+await tools.edit({ file_path: f, old_string: "x", new_string: "y" })
+const chk = await tools.pwsh({ command: "node --check " + f, description: "syntax check" })
 console.log(JSON.stringify({ exitCode: chk.exitCode }))
 ```
 
 ## 范式 D 大输出在沙箱内自筛
 
 ```ts
-const r = await tools.ops_bash({ command: "…大输出命令…", description: "dump" })
+const r = await tools.pwsh({ command: "…大输出命令…", description: "dump" })
 const rows = String(r.stdout?.text ?? "").split("\n").filter((l) => l.includes("ERROR")).slice(0, 20)
 console.log(rows.join("\n"))
 ```
@@ -61,7 +60,7 @@ console.log(rows.join("\n"))
 
 ## 三条硬纪律
 
-1. **读文件一次读齐**：改文件前用 `ops_read_files` 一次传多个行段，或 `ops_inspect_local_file` 一次给 300~400 行
+1. **读文件一次读齐**：改文件前用 `read` 的 `offset`/`limit` 一次读够 300~400 行，多文件就并发多个 `read`
    对同一文件第二次读＝第一次没读够的信号，别靠 `inspect` 一段段试
 2. **搜内容先确认路径**：`dsh_find` 用 `content:` 前，先确认那个目录里有这个文件
    空结果优先判「Everything 没索引到」，不是「没有」；多个词一次查（`content:"a|b"`）
@@ -78,4 +77,4 @@ console.log(rows.join("\n"))
 
 - 一个 `run_code` 里子调用数 ≥2 且闭环（搜到就读、改完就验）
 - 连续 2 次 `run_code` 各仅 1 个常规子调用时，`ptc-monitor.js` 尾注 `[ptc-hint]` 软提醒（每会话上限 8 条）
-- 同一轮内重复读记 `dsh-guards.log` 的 `read:repeat`，12 轮热窗内重复读触发 `[ptc-hint] 重复读:`；内层写工具（含 `ops_batch`/`apply_patch`）会自动失效对应路径读缓存，写后重读不误报
+- 同一轮内重复读记 `dsh-guards.log` 的 `read:repeat`，12 轮热窗内重复读触发 `[ptc-hint] 重复读:`；内层写工具（含 `apply_patch`）会自动失效对应路径读缓存，写后重读不误报

@@ -48,7 +48,7 @@
 | `approval-gate` | 跨批高风险变更/写盘需审批确认 | 审批票或 `APPROVAL_GATE_OFF=1` |
 | `delete-guard` | 直删命令(`rm`/`Remove-Item` 等) | 回收站写法或 scratch 与 Temp |
 | `wait-agent-guard` | `wait_agent`/阻塞 `job_output`/`sleep>=60s`/裸 `wait`/`tail -f` | 短等 `sleep 1~15s` 放行或非 BMPT 档 |
-| `search-guard` | 白名单化:拦搜索程序(`grep`/`rg`/`find`/`fd`/`ls`/`dir`/`tree`/`jq`/`es` 等)、包装器与 `ops_load_sdk` 拉 `glob`/`grep` | `dsh_find`/`read`/`read_image`、特殊用途命令(`git`/`hg`/`svn`),总开关 `SEARCH_GUARD_OFF=1` |
+| `search-guard` | 白名单化:拦搜索程序(`grep`/`rg`/`find`/`fd`/`ls`/`dir`/`tree`/`jq`/`es`/`Get-ChildItem` 等)与包装器(`ops_load_sdk` 那条随 dsh-ops 停用) | `dsh_find`/`read`/`read_image`、特殊用途命令(`git`/`hg`/`svn`),总开关 `SEARCH_GUARD_OFF=1` |
 | `gate-guard` | 拦重门禁命令与跨边界批跑,保护主会话不被长门禁卡死 | 单文件 `node --check`、`gen-persona.mjs --write`、单条定向 `.cases.mjs` 或近期 gate 票 |
 | `period-guard` | 拦写入/编辑 `.md`/`.txt` 正文时净新增全角句号 | 归档/第三方/test/spec 目录豁免 |
 | `text-guard` | 写后文本卫生与 `.js` 语法检查(失败回滚,覆盖 `ops_batch`/`apply_patch`) | 达标即放 |
@@ -76,7 +76,7 @@
 
 - `guards` 只挂一个 `tools/execute` 钩子,链数组顺序即拦截顺序;加闸要进 `buildChain`,别另挂钩子;`textGuard.mount(ctx)` 须位于 `ctx.on("tools/execute")` 之前
 - `delete-guard` 的命令工具集不含 `run_code`,代码里 fs 删除由 `irreversible-guard` 兜;别以为删除闸能管住 `run_code`
-- 内层工具调用同样过 `tools/execute`(`ops_bash` 实测被 `foreground` 拦),不经过的是代码里直接 fs 操作
+- 内层工具调用同样过 `tools/execute`(当年 `ops_bash` 实测被 `foreground` 拦,现宿主 `pwsh` 同理),不经过的是代码里直接 fs 操作
 - `everything` 的 es 调用有 IPC not found 自愈:先自拉 Everything 再重试一次,两次都失败才报
 - `inbox` 重投按「会话+模式+正文」的 sha256 键去重;键改了等于关掉去重
 - `stream` 去重后必须原样 `next()`,不改造流
