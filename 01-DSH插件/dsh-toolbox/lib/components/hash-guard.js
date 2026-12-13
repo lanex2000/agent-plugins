@@ -20,6 +20,9 @@ const HASH_CMD_RE = [
   { tag: 'hashlib', re: /\bhashlib\.(?:new|md5|sha1|sha224|sha256|sha384|sha512|blake2b|blake2s|file_digest)\s*\(/i },
   { tag: 'crypto.createHash', re: /\bcreateHash\s*\(/i },
   { tag: 'dotnet-hash', re: /\b(?:System\.Security\.Cryptography\.)?(?:(?:SHA(?:1|256|384|512)|MD5|HashAlgorithm)(?:Managed|CryptoServiceProvider)?\]?\s*(?:::|\.)\s*(?:Create|HashData)\s*\(|(?:SHA(?:1|256|384|512)|MD5)(?:Managed|CryptoServiceProvider)\b)/i },
+  { tag: 'git-hash-object', re: /\bgit(?:\.exe)?\b[^\n;|&]*\bhash-object\b/i },
+  { tag: 'crc32/checksum', re: /\b(?:zlib\.(?:crc32|adler32)|binascii\.crc32|xxh(?:32|64|128)?sum|rhash|fciv)\b/i },
+  { tag: 'crypto-subtle-digest', re: /\bcrypto\.subtle\.digest\s*\(/i },
 ];
 
 export function check(normExec) {

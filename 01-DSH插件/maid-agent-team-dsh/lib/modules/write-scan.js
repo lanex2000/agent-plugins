@@ -50,7 +50,7 @@ const WRAPPER_SPECS = [
   { code: true, re: /\bnode(?:\.exe)?(?:\s+(?:-[A-Za-z0-9]+|--[A-Za-z0-9-]+(?:=\S+)?))*\s+(?:-[ep]|--eval(?:=|\s+)|--print(?:=|\s+))\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')/gi },
 ];
 const SHELL_TOOLS = new Set(['ops_run_background', 'ops_bash', 'pwsh', 'pwsh_local', 'bash', 'terminal_send', 'cmd', 'run_command', 'shell', 'exec']);
-const FILE_WRITE_TOOLS = new Set(['write', 'edit', 'ops_write_file', 'ops_edit_file', 'ops_replace', 'ops_remove', 'ops_batch', 'apply_patch']);
+const FILE_WRITE_TOOLS = new Set(['write', 'edit', 'write_file', 'edit_file', 'create_file', 'delete_file', 'remove_file', 'patch_file', 'ops_write_file', 'ops_edit_file', 'ops_replace', 'ops_remove', 'ops_batch', 'apply_patch']);
 
 function stripQuotes(s) {
   return String(s).replace(/'(?:[^'\\]|\\.)*'/g, "''").replace(/"(?:[^"\\]|\\.)*"/g, '""');

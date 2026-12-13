@@ -247,61 +247,111 @@ function normUsedSlugs(list) {
   return out;
 }
 
-export function readMode(dataRoot) {
-  try {
-    const raw = readFileSync(join(dataRoot, STATE_DIR, STATE_FILE), 'utf8');
-    const j = JSON.parse(raw);
-    if (MODE_NAMES.includes(j.mode)) {
-      const standby = j.mode === 'solo' ? false : (j.standby !== false);
-      return {
-        mode: j.mode,
-        standby,
-        updatedAt: j.updatedAt || null,
-        reason: j.reason || '',
-        by: j.by || '',
-        usedSlugs: normUsedSlugs(j.usedSlugs),
-      };
-    }
-  } catch { /* 可吞：没状态文件 = 默认 solo */ }
+const MODE_DEFAULT_BUCKET = 'global';
+const MAX_MODE_SESSIONS = 128;
+
+function modeBucketKey(sessionId) {
+  const s = sessionId != null ? String(sessionId).trim() : '';
+  return s || MODE_DEFAULT_BUCKET;
+}
+
+function modeLockKey(dataRoot) {
+  return join(dataRoot, STATE_DIR, STATE_FILE);
+}
+
+function defaultModeState() {
   return { mode: 'solo', standby: false, updatedAt: null, reason: '', by: '', usedSlugs: [] };
 }
 
-/** 统一 division.json 原子局部更新，消除 writeMode / setStandby / writeUsedSlugs 重复写盘 */
-function patchModeState(dataRoot, patch = {}) {
-  const cur = readMode(dataRoot);
-  const mode = patch.mode ?? cur.mode;
-  if (!MODE_NAMES.includes(mode)) {
-    throw new Error('未知模式：' + mode + '（可用：' + MODE_NAMES.join('/') + '）');
-  }
-  const standby = mode === 'solo'
-    ? false
-    : (typeof patch.standby === 'boolean' ? patch.standby : cur.standby);
-  const dir = join(dataRoot, STATE_DIR);
-  mkdirSync(dir, { recursive: true });
-  return atomicWriteJson(join(dir, STATE_FILE), {
-    mode,
+function normModeEntry(j) {
+  if (!j || typeof j !== 'object' || !MODE_NAMES.includes(j.mode)) return null;
+  const standby = j.mode === 'solo' ? false : (j.standby !== false);
+  return {
+    mode: j.mode,
     standby,
-    updatedAt: 'updatedAt' in patch ? patch.updatedAt : new Date().toISOString(),
-    reason: 'reason' in patch ? String(patch.reason || '') : cur.reason,
-    by: 'by' in patch ? String(patch.by || '') : cur.by,
-    usedSlugs: 'usedSlugs' in patch ? normUsedSlugs(patch.usedSlugs) : normUsedSlugs(cur.usedSlugs),
+    updatedAt: j.updatedAt || null,
+    reason: j.reason || '',
+    by: j.by || '',
+    usedSlugs: normUsedSlugs(j.usedSlugs),
+  };
+}
+
+function readModeStoreRaw(dataRoot) {
+  try {
+    const raw = readFileSync(join(dataRoot, STATE_DIR, STATE_FILE), 'utf8');
+    const j = JSON.parse(raw);
+    if (j && typeof j === 'object' && j.sessions && typeof j.sessions === 'object') {
+      const sessions = {};
+      for (const [k, v] of Object.entries(j.sessions)) {
+        const entry = normModeEntry(v);
+        if (entry) sessions[k] = entry;
+      }
+      return sessions;
+    }
+    // 兼容旧版单文件扁平格式: 仅归入 global 桶，避免真实会话误继承旧全局锁
+    const legacy = normModeEntry(j);
+    return legacy ? { [MODE_DEFAULT_BUCKET]: legacy } : {};
+  } catch { /* 可吞：没状态文件 = 空表 */ }
+  return {};
+}
+
+function pruneModeSessions(sessions) {
+  const entries = Object.entries(sessions);
+  if (entries.length <= MAX_MODE_SESSIONS) return sessions;
+  entries.sort((a, b) => String(b[1]?.updatedAt || '').localeCompare(String(a[1]?.updatedAt || '')));
+  return Object.fromEntries(entries.slice(0, MAX_MODE_SESSIONS));
+}
+
+export function readMode(dataRoot, sessionId = null) {
+  const key = modeBucketKey(sessionId);
+  const sessions = readModeStoreRaw(dataRoot);
+  return sessions[key] || defaultModeState();
+}
+
+/** 统一 division.json 按 sessionId 分桶加锁原子更新，彻底隔离跨窗口待命锁与名册 */
+function patchModeState(dataRoot, patch = {}, sessionId = null) {
+  return withLock(modeLockKey(dataRoot), () => {
+    const key = modeBucketKey(sessionId);
+    const sessions = readModeStoreRaw(dataRoot);
+    const cur = sessions[key] || defaultModeState();
+    const mode = patch.mode ?? cur.mode;
+    if (!MODE_NAMES.includes(mode)) {
+      throw new Error('未知模式：' + mode + '（可用：' + MODE_NAMES.join('/') + '）');
+    }
+    const standby = mode === 'solo'
+      ? false
+      : (typeof patch.standby === 'boolean' ? patch.standby : cur.standby);
+    const nextEntry = {
+      mode,
+      standby,
+      updatedAt: 'updatedAt' in patch ? patch.updatedAt : new Date().toISOString(),
+      reason: 'reason' in patch ? String(patch.reason || '') : cur.reason,
+      by: 'by' in patch ? String(patch.by || '') : cur.by,
+      usedSlugs: 'usedSlugs' in patch ? normUsedSlugs(patch.usedSlugs) : normUsedSlugs(cur.usedSlugs),
+    };
+    sessions[key] = nextEntry;
+    const pruned = pruneModeSessions(sessions);
+    const dir = join(dataRoot, STATE_DIR);
+    mkdirSync(dir, { recursive: true });
+    atomicWriteJson(join(dir, STATE_FILE), { version: 2, sessions: pruned });
+    return nextEntry;
   });
 }
 
-export function writeMode(dataRoot, mode, reason = '', by = '', usedSlugs = [], standby = undefined) {
+export function writeMode(dataRoot, mode, reason = '', by = '', usedSlugs = [], standby = undefined, sessionId = null) {
   const nextStandby = mode === 'solo' ? false : (typeof standby === 'boolean' ? standby : true);
-  return patchModeState(dataRoot, { mode, standby: nextStandby, reason, by, usedSlugs });
+  return patchModeState(dataRoot, { mode, standby: nextStandby, reason, by, usedSlugs }, sessionId);
 }
 
 /** 单独切换待命只读锁(standby),保留现行 mode/usedSlugs 与元数据;solo 恒为 false */
-export function setStandby(dataRoot, flag) {
-  return patchModeState(dataRoot, { standby: Boolean(flag) });
+export function setStandby(dataRoot, flag, sessionId = null) {
+  return patchModeState(dataRoot, { standby: Boolean(flag) }, sessionId);
 }
 
-/** 更新 division.json 中的已占 slug 列表,保留现行 mode 与元数据 */
-export function writeUsedSlugs(dataRoot, usedSlugs) {
-  const cur = readMode(dataRoot);
-  return patchModeState(dataRoot, { usedSlugs, updatedAt: cur.updatedAt });
+/** 更新 division.json 中对应会话的已占 slug 列表,保留现行 mode 与元数据 */
+export function writeUsedSlugs(dataRoot, usedSlugs, sessionId = null) {
+  const cur = readMode(dataRoot, sessionId);
+  return patchModeState(dataRoot, { usedSlugs, updatedAt: cur.updatedAt }, sessionId);
 }
 
 /** 写作用域归一:反斜杠→斜杠、小写、去尾斜杠、去 ./ 前缀;仓根 "."/"/" 归一为 "." */
@@ -433,8 +483,9 @@ const MAX_TURN_AUTH_SESSIONS = 64;
 
 // 先剔除否定短语与非唤人用法，防止「别叫/不要叫/不叫/没让开团/暂缓开工/名叫」误判为授权
 const GRANT_NEG_RE = /(?:(?:先|暂)?(?:不要|不用|不必|无需|无须|不许|禁止|严禁|不能|不可|没让|未让|暂缓|取消|勿|别|不|没|未)[^\n，。！？、；,;]{0,4}(?:解锁写盘|解除待命|解除只读|准许动盘|可以动盘|开始写盘|准许写盘|放行写盘|解除锁|解开待命|上工令|开工|开团|进团|建团|组团|开.{0,2}票|补票|加一?格|点名|解锁|动盘|写盘|开干|动手|叫|拉|派))|(?:(?:名叫|叫做|叫作|叫什么|叫啥|叫哪|它叫|这叫|那叫|变量叫|函数叫|文件叫|方法叫|字段叫|插件叫|工具叫|模块叫))/g;
-const WORK_GRANT_RE = /开工|上工令|解锁写盘|解除待命|解除只读|准许动盘|可以动盘|开始写盘|准许写盘|放行写盘|解除锁|解开待命/;
-const SPAWN_GRANT_RE = /叫(?:呗|吧|人|女仆|助理|[一二两三四五\d]格|个)|(?:多|再)叫|点名|开(?!.{0,2}(?:发|支|车|机)票).{0,2}票|补票|派(?:格|个|下去|女仆|助理)|开团|进团|建团|组团|加一?格|拉(?:人|一格|个)/;
+const STANDBY_HOLD_RE = /(?:仅|先)?待命|不准.{0,6}(?:工作|干活|动盘|写盘|动手)|禁止.{0,6}(?:工作|干活|动盘|写盘)|(?:不要|别|勿).{0,4}(?:工作|干活|动盘|写盘|动手)/;
+const WORK_GRANT_RE = /开工|上工令|解锁(?:写盘)?|解除待命|解除只读|准许动盘|可以动盘|开始写盘|准许写盘|放行写盘|放开|解除锁|解开待命|开干|动手|开始干活/;
+const SPAWN_GRANT_RE = /叫(?:呗|吧|人|女仆|助理|[一二两三四五\d]格|个)|(?:叫|拉)[^\s，。！？、；,;]{1,4}(?:来|过来|出来|上来|进来|进团|帮忙|待命)|把[^\s，。！？、；,;]{1,4}(?:叫|拉)(?:来|过来|出来|上来|进来|进团)|(?:多|再)叫|点名|开(?!.{0,2}(?:发|支|车|机)票).{0,2}票|补票|领票|派(?:格|个|下去|女仆|助理)|开团|进团|建团|组团|加一?格|拉(?:人|一格|个)/;
 
 function normSid(sessionId) {
   return String(sessionId || 'global').trim() || 'global';
@@ -444,7 +495,7 @@ function getTurnAuth(sessionId) {
   const sid = normSid(sessionId);
   let st = TURN_AUTH.get(sid);
   if (!st) {
-    st = { userTurnSeq: 0, userFp: '', blockedAtSeq: null, blockedAtTs: 0, grantLevel: 0 };
+    st = { userTurnSeq: 0, userFp: '', lastUserText: '', blockedAtSeq: null, blockedAtTs: 0, grantLevel: 0 };
     TURN_AUTH.set(sid, st);
     if (TURN_AUTH.size > MAX_TURN_AUTH_SESSIONS) {
       const oldest = TURN_AUTH.keys().next().value;
@@ -481,7 +532,7 @@ function userMsgTextOf(msg) {
   return '';
 }
 
-/** 单次扫描 llm/stream 的 messages 提取末条真实 user 消息指纹与原文(跳过纯 tool_result 包装，指纹不含易随裁剪变化的下标 i) */
+/** 单次扫描 llm/stream 的 messages 提取末条真实 user 消息指纹与原文(跳过纯 tool_result 包装；并入消息 id/时间戳或紧邻前一条 assistant 摘要，同文连发可分且不受头部裁剪与同轮工具循环影响) */
 export function extractLastUser(messages) {
   if (!Array.isArray(messages) || messages.length === 0) return { fp: '', text: '' };
   for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -489,7 +540,19 @@ export function extractLastUser(messages) {
     if (!m || m.role !== 'user' || isToolResultOnlyUserMsg(m)) continue;
     const text = userMsgTextOf(m).trim();
     if (!text) continue;
-    const h = createHash('sha256').update(text).digest('hex').slice(0, 16);
+    const msgKey = String(m.id ?? m.messageId ?? m.uuid ?? m.seq ?? m.timestamp ?? m.createdAt ?? '').trim();
+    let anchor = msgKey;
+    if (!anchor) {
+      for (let j = i - 1; j >= 0; j -= 1) {
+        const prev = messages[j];
+        if (!prev || prev.role !== 'assistant') continue;
+        const pText = userMsgTextOf(prev).trim();
+        const pId = String(prev.id ?? prev.messageId ?? prev.timestamp ?? '').trim();
+        anchor = pId || (pText ? createHash('sha256').update(pText).digest('hex').slice(0, 12) : 'asst');
+        break;
+      }
+    }
+    const h = createHash('sha256').update(anchor + '\0' + text).digest('hex').slice(0, 16);
     return { fp: `${text.length}:${h}`, text };
   }
   return { fp: '', text: '' };
@@ -505,10 +568,12 @@ export function extractLastUserText(messages) {
 
 /** 判定用户原话的授权等级: 0=无授权, 1=进团待命/开票, 2=开工写盘(含1) */
 export function getGrantLevel(text) {
-  const cleaned = String(text || '').replace(GRANT_NEG_RE, ' ').trim();
+  const raw = String(text || '');
+  const holdStandby = STANDBY_HOLD_RE.test(raw);
+  const cleaned = raw.replace(GRANT_NEG_RE, ' ').trim();
   if (!cleaned) return 0;
-  if (WORK_GRANT_RE.test(cleaned)) return 2;
-  if (SPAWN_GRANT_RE.test(cleaned)) return 1;
+  if (!holdStandby && WORK_GRANT_RE.test(cleaned)) return 2;
+  if (SPAWN_GRANT_RE.test(cleaned) || (holdStandby && WORK_GRANT_RE.test(cleaned))) return 1;
   return 0;
 }
 
@@ -541,10 +606,19 @@ export function noteUserTurn(sessionId, fp = '', text = '') {
   if (!cleanFp || cleanFp !== st.userFp) {
     st.userTurnSeq += 1;
     st.userFp = cleanFp || ('manual:' + st.userTurnSeq);
+    st.lastUserText = String(text || '').trim().slice(0, 60);
     st.grantLevel = getGrantLevel(text);
     return { advanced: true, userTurnSeq: st.userTurnSeq, userFp: st.userFp, grant: st.grantLevel >= 1, grantLevel: st.grantLevel };
   }
   return { advanced: false, userTurnSeq: st.userTurnSeq, userFp: st.userFp, grant: st.grantLevel >= 1, grantLevel: st.grantLevel };
+}
+
+/** 结构化审批(ask_user_question / maid_ask 审批通过)直接授予本回合授权等级,不再强迫大人猜关键词 */
+export function noteStructuredGrant(sessionId, level = 1) {
+  const st = getTurnAuth(sessionId);
+  const lv = Math.max(0, Math.min(2, Number(level) || 0));
+  if (lv > Number(st.grantLevel || 0)) st.grantLevel = lv;
+  return { userTurnSeq: st.userTurnSeq, grantLevel: st.grantLevel };
 }
 
 /** 标记本回合发生过 spawn_teammate 闸拦:在下一条真实用户消息到来前锁死 maid_mode 自助授权 */
@@ -597,23 +671,25 @@ export function checkMaidModeGate({ curMode, want, hasStandbyArg, standby, sessi
     return {
       ok: false,
       code: 'solo-to-team-standby-false',
-      note: '[越权硬闸] 首次从 solo 切入 ' + normWant + ' 禁止同次传 standby=false;必须先以 standby=true(只读待命) 进团,等大人下开工令后再单独调 maid_mode({ standby: false }) 解锁',
+      note: '[越权硬闸] 首次从 solo 切入 ' + normWant + ' 必须先以 standby=true(只读待命) 进团,禁止同次传 standby=false;人齐待命后等大人明确下开工令再调 maid_mode({ standby: false }) 解锁',
     };
   }
   if (requiredLevel > 0) {
     const level = getUserGrantLevel(sessionId);
     if (level < requiredLevel) {
+      const seenRaw = String(TURN_AUTH.get(normSid(sessionId))?.lastUserText || '').replace(/\s+/g, ' ').slice(0, 40);
+      const seenTip = seenRaw ? ('（本轮看到的原话：「' + seenRaw + '」）') : '（本轮未捕获到大人原话）';
       if (requiredLevel === 2 && level >= 1) {
         return {
           ok: false,
           code: 'no-work-grant',
-          note: '[越权硬闸] 本回合大人仅授权进团待命(level 1),未下「开工/上工令/解锁写盘」令(level 2),禁止解除待命只读锁;先把方案报给大人,等大人一句话',
+          note: '[越权硬闸] 本回合大人仅授权进团待命(level 1),未下「开工/解锁/放开/动手」令(level 2)' + seenTip + ',禁止解除待命只读锁;先把方案报给大人,等大人一句话',
         };
       }
       return {
         ok: false,
         code: 'no-user-grant',
-        note: '[越权硬闸] 本回合大人原话里没有「点名/叫/开票/开工」一类授权词,禁止自助开团、补票或解锁写盘;先把方案与读数报给大人,等大人一句话',
+        note: '[越权硬闸] 本回合大人原话里没有「点名/叫/开票/开工/解锁」一类授权词且未通过结构化审批卡' + seenTip + ',禁止自助开团、补票或解锁写盘;优先用 ask_user_question(id 以 maid_team 开头) 请大人点选确认',
       };
     }
   }

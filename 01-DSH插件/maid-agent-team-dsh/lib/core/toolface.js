@@ -174,6 +174,9 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
             if (action === 'answer') {
               const ans = typeof args.answers === 'string' ? JSON.parse(args.answers) : args.answers;
               const st = ask.answerAsk(args.id, ans, undefined, turnOpts);
+              if (ask.isTeamPanel(st) && ask.summarizeApproval(st) === 'approve') {
+                division.noteStructuredGrant(sid, 1);
+              }
               return askReply(true, action, st.id, ask.renderAsk(st), st);
             }
             if (action === 'skip') {

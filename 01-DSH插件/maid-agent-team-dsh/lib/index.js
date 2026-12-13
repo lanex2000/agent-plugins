@@ -119,17 +119,26 @@ export async function apply(ctx, config = {}) {
     } catch { /* 可吞:动态读roster失败回退文件 */ }
     return division.readMemberCount(DATA_ROOT);
   };
-  const initUsedSlugs = (() => {
-    try {
-      const st = division.readMode(DATA_ROOT);
-      return Array.isArray(st.usedSlugs) ? [...st.usedSlugs] : [];
-    } catch { return []; }
-  })();
+  const usedSlugsBySid = new Map();
+  const getSessionSlugs = (sessionId = null) => {
+    const key = sessionId != null && String(sessionId).trim() ? String(sessionId).trim() : 'global';
+    if (!usedSlugsBySid.has(key)) {
+      try {
+        const st = division.readMode(DATA_ROOT, key);
+        usedSlugsBySid.set(key, Array.isArray(st.usedSlugs) ? [...st.usedSlugs] : []);
+      } catch {
+        usedSlugsBySid.set(key, []);
+      }
+    }
+    return usedSlugsBySid.get(key);
+  };
   const spawnGate = {
-    usedSlugs: initUsedSlugs,
-    resetSlugs() {
-      this.usedSlugs.length = 0;
-      try { division.writeUsedSlugs(DATA_ROOT, []); } catch { /* 可吞:清空已占slug落盘失败不影响运行 */ }
+    get usedSlugs() { return getSessionSlugs('global'); },
+    getSlugs(sessionId = null) { return getSessionSlugs(sessionId); },
+    resetSlugs(sessionId = null) {
+      const list = getSessionSlugs(sessionId);
+      list.length = 0;
+      try { division.writeUsedSlugs(DATA_ROOT, [], sessionId); } catch { /* 可吞:清空已占slug落盘失败不影响运行 */ }
     },
     reserve(toolName, sessionId = null) {
       if (!ts.spawnGateEnabled()) return { ok: true, consumed: false };
@@ -150,8 +159,8 @@ export async function apply(ctx, config = {}) {
       LOGGER.info('拉人票扣减:tool=' + toolName + ' sid=' + (sid || '-') + ' remaining=' + res.remaining + '/' + res.granted);
       return { ok: true, consumed: true, remaining: res.remaining };
     },
-    commit() {
-      try { division.writeUsedSlugs(DATA_ROOT, this.usedSlugs); } catch { /* 可吞:回写已占slug失败不影响刷新 */ }
+    commit(_toolName = '', sessionId = null) {
+      try { division.writeUsedSlugs(DATA_ROOT, getSessionSlugs(sessionId), sessionId); } catch { /* 可吞:回写已占slug失败不影响刷新 */ }
       emitPromptChange();
     },
     refund(toolName, sessionId = null) {
@@ -189,11 +198,12 @@ export async function apply(ctx, config = {}) {
     }
   } catch (e) { LOGGER.warn('常驻段注入失败:' + String((e && e.message) || e)); }
   if (typeof ctx.on === 'function') {
-    const offMode = ctx.on('system-prompt/assemble', async (assembly, _context, next) => {
+    const offMode = ctx.on('system-prompt/assemble', async (assembly, context, next) => {
       const out = typeof next === 'function' ? await next() : assembly;
       if (!out || !Array.isArray(out.sections)) return out;
       try {
-        const st = division.readMode(DATA_ROOT);
+        const sid = resolveSessionId(context, { fallback: 'global' });
+        const st = division.readMode(DATA_ROOT, sid);
         const drop = st.mode === 'solo' ? 'maid-division' : 'maid-agent-team:solo';
         const wantName = st.mode === 'solo' ? 'maid-agent-team:solo' : 'maid-division';
         const wantOrder = st.mode === 'solo' ? 1 : 2;
@@ -301,7 +311,7 @@ export async function apply(ctx, config = {}) {
           const want = String(args.mode || '').trim().toLowerCase();
           const hasStandbyArg = typeof args.standby === 'boolean';
           const sid = resolveSessionId(context, { fallback: 'global' });
-          const preCur = division.readMode(DATA_ROOT);
+          const preCur = division.readMode(DATA_ROOT, sid);
           if (want && !division.MODE_NAMES.includes(want)) {
             const tk = division.readSpawnTickets(DATA_ROOT, sid);
             return Promise.resolve({
@@ -365,7 +375,7 @@ export async function apply(ctx, config = {}) {
             // 无损切换待命锁:仅传 standby 或已在目标团队模式且未重发 slots 时,不动拉人票也不清空 usedSlugs
             const isStandbyOnly = hasStandbyArg && (!want || (preCur.mode === want && want !== 'solo' && args.slots == null));
             if (isStandbyOnly) {
-              const st = division.setStandby(DATA_ROOT, args.standby);
+              const st = division.setStandby(DATA_ROOT, args.standby, sid);
               const tk = division.readSpawnTickets(DATA_ROOT, sid);
               LOGGER.info('maid_mode standby=' + String(st.standby) + ' mode=' + st.mode + ' keepSlots=' + tk.remaining);
               emitPromptChange();
@@ -380,13 +390,14 @@ export async function apply(ctx, config = {}) {
               });
             }
             const shouldResetSlugs = want === 'solo' || (preCur.mode === 'solo' && want !== 'solo');
-            const keepSlugs = spawnGate.usedSlugs.length ? [...spawnGate.usedSlugs] : preCur.usedSlugs;
+            const curSlugs = spawnGate.getSlugs(sid);
+            const keepSlugs = curSlugs.length ? [...curSlugs] : preCur.usedSlugs;
             const nextStandby = want === 'solo' ? false : (preCur.mode === 'solo' ? true : (hasStandbyArg ? args.standby : undefined));
-            const st = division.writeMode(DATA_ROOT, want, args.reason || '', 'model', shouldResetSlugs ? [] : keepSlugs, nextStandby);
+            const st = division.writeMode(DATA_ROOT, want, args.reason || '', 'model', shouldResetSlugs ? [] : keepSlugs, nextStandby, sid);
             const wantSlots = want === 'solo'
               ? 0
               : (args.slots != null ? args.slots : (division.DEFAULT_SLOTS[want] ?? 0));
-            if (shouldResetSlugs) spawnGate.resetSlugs();
+            if (shouldResetSlugs) spawnGate.resetSlugs(sid);
             const curTurnSeq = division.getUserTurnSeq(sid);
             const skipDupGrant = want !== 'solo' && wantSlots > 0 && curTurnSeq > 0 && ticketGrantedTurn.get(sid) === curTurnSeq;
             const tk = skipDupGrant
@@ -400,7 +411,7 @@ export async function apply(ctx, config = {}) {
             const grantNote = skipDupGrant ? '本回合已领过拉人票，不再重复发放；当前余票=' + tk.remaining + '张' : '一次性拉人票=' + tk.remaining + '张';
             return Promise.resolve({ ok: true, mode: st.mode, standby: st.standby, updatedAt: st.updatedAt, reason: st.reason, spawnTickets: tk.remaining, note: '已切到 ' + division.MODES[st.mode].label + '(已触发刷新;待命双端锁=' + (st.standby ? '开' : '关') + ';' + grantNote + ')' });
           } catch (e) {
-            const cur = division.readMode(DATA_ROOT);
+            const cur = division.readMode(DATA_ROOT, sid);
             const tk = division.readSpawnTickets(DATA_ROOT, sid);
             return Promise.resolve({ ok: false, mode: want || cur.mode, standby: cur.standby, updatedAt: '', reason: '', spawnTickets: tk.remaining, note: String((e && e.message) || e) });
           }

@@ -6,7 +6,7 @@
     "resident-process": "block",
     "foreground": "warn-once",
     "repo-guard": "block",
-    "delete-guard": "warn",
+    "delete-guard": "block",
     "wait-agent-guard": "block",
     "search-guard": "block",
     "text-guard": "block",

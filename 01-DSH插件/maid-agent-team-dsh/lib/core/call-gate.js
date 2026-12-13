@@ -30,6 +30,33 @@ const STANDBY_BLOCK_MSG = '[待命只读锁] 当前团队处于待命/分工阶�
 const STANDBY_DISPATCH_BLOCK_MSG = '[待命只读锁] 当前团队处于待命/分工阶段(standby=true),严禁向子格派发任何任务(含只读摸底/盘点/改盘);请只做纸面分工并报「人齐待命」,等大人下开工令并由女仆长调 maid_mode({ standby: false }) 解锁后再派活';
 const STANDBY_LEAD_WRITE_BLOCK_MSG = '[待命只读锁] 当前团队处于待命/分工阶段(standby=true),严禁主格执行写盘/可疑脚本/git提交;请只做纸面分工并报「人齐待命」,等大人下开工令并由女仆长调 maid_mode({ standby: false }) 解锁后再动手';
 
+
+const AUQ_NO_RE = /(?:不同意|不要|不批准|不确认|别开团|拒绝|取消|\b(?:no|deny|reject|cancel|nope)\b)/i;
+const AUQ_YES_RE = /(?:同意|开团|批准|确认|^\s*(?:yes|y|ok|approve)\s*$)/i;
+
+/** 宿主 ask_user_question(id 以 maid_team 开头)点选同意后同步授予本回合结构化 level 1 授权 */
+function maybeGrantFromAskUserQuestion(toolName, res, sid) {
+  if (!/(?:^|[:/.])ask_user_question$/i.test(String(toolName || ''))) return;
+  if (!res || typeof res !== 'object' || res.isError === true) return;
+  const payload = res.value && typeof res.value === 'object' ? res.value : res;
+  const answers = payload?.answers;
+  if (!answers || typeof answers !== 'object') return;
+  const entries = Array.isArray(answers)
+    ? answers.map((a) => [String(a?.id || ''), a])
+    : Object.entries(answers);
+  let teamYes = false;
+  for (const [k, v] of entries) {
+    const raw = typeof v === 'string'
+      ? v
+      : (v && typeof v === 'object' ? [v.custom, ...(Array.isArray(v.selected) ? v.selected : []), v.verdict, v.choice].flat().filter(Boolean).join(' ') : '');
+    if (AUQ_NO_RE.test(raw)) return;
+    if (String(k || '').toLowerCase().startsWith('maid_team') && AUQ_YES_RE.test(raw.trim())) {
+      teamYes = true;
+    }
+  }
+  if (teamYes) division.noteStructuredGrant(sid, 1);
+}
+
 /** 识别女仆子格(非主格),供待命只读锁精准拦截 */
 export function isMaidSubagent(exec) {
   if (!exec || typeof exec !== 'object') return false;
@@ -98,6 +125,9 @@ export function mountCallGate(ctx, config, deps) {
         const tn = exec?.name ?? exec?.tool?.name ?? 'unknown';
         const args = exec?.arguments ?? {};
         const execSid = resolveSessionId(exec, { fallback: null });
+        const modeSid = isMaidSubagent(exec)
+          ? (exec?.parentSessionId || exec?.rootSessionId || exec?.agent?.parentSessionId || exec?.agent?.rootSessionId || exec?.session?.parentId || execSid)
+          : execSid;
         let lfBefore = null;
         let gatePath = null;
         let gatePaths = [];
@@ -156,7 +186,7 @@ export function mountCallGate(ctx, config, deps) {
           );
           const isLeadWrite = !isSub && wr.verdict !== 'read';
           if (isSub || isStandbyDispatch || isLeadWrite) {
-            const modeState = division.readMode(DATA_ROOT);
+            const modeState = division.readMode(DATA_ROOT, modeSid);
             if (modeState.mode !== 'solo' && modeState.standby === true) {
               const kind = isSub ? 'subagent-any' : (isStandbyDispatch ? 'lead-dispatch' : 'lead-write');
               const msg = isSub ? STANDBY_BLOCK_MSG : (isStandbyDispatch ? STANDBY_DISPATCH_BLOCK_MSG : STANDBY_LEAD_WRITE_BLOCK_MSG);
@@ -195,12 +225,16 @@ export function mountCallGate(ctx, config, deps) {
           safeNote(`工序闸｜selfError｜${msg.slice(0, 200)}`);
           LOGGER?.warn(`工序闸自身出错（不拦活，已留痕）：${msg}`);
         }
+        let pendingSlot = null;
         if (isSpawnCall && spawnGate && typeof spawnGate.reserve === 'function') {
           const roster = rosterForWindow();
           const rawName = String(args.name ?? '').trim().toLowerCase();
-          const used = new Set(Array.isArray(spawnGate.usedSlugs) ? spawnGate.usedSlugs : []);
-          const slot = roster.find((r) => r.slug === rawName) || roster.find((r) => !used.has(r.slug));
-          if (!slot) {
+          const sessionSlugs = typeof spawnGate.getSlugs === 'function'
+            ? spawnGate.getSlugs(execSid)
+            : (Array.isArray(spawnGate.usedSlugs) ? spawnGate.usedSlugs : []);
+          const used = new Set(sessionSlugs);
+          pendingSlot = roster.find((r) => r.slug === rawName) || roster.find((r) => !used.has(r.slug));
+          if (!pendingSlot) {
             const why = '本窗 ' + roster.length + ' 个女仆名额已全部占满，禁止静默回退重名；请先复用现有格或切回 solo 散班';
             safeNote(`工序闸｜block｜spawn-roster-full｜${why}`);
             CALLS?.tool(tn, '拦下', 'spawn-roster-full ' + summarizeArgs(args));
@@ -215,24 +249,67 @@ export function mountCallGate(ctx, config, deps) {
             throw new Error('[工序闸·拦] ' + why);
           }
           spawnReserved = Boolean(ticketRes && ticketRes.consumed);
-          if (slot.slug !== rawName) args.name = slot.slug;
-          if (!Array.isArray(spawnGate.usedSlugs)) spawnGate.usedSlugs = [];
-          if (!spawnGate.usedSlugs.includes(slot.slug)) {
-            spawnGate.usedSlugs.push(slot.slug);
-            spawnSlot = slot;
-          }
-          const tag = '[本窗名号]' + slot.label;
-          const field = typeof args.prompt === 'string' ? 'prompt' : (typeof args.description === 'string' ? 'description' : null);
-          if (field && !args[field].includes('[本窗名号]')) {
-            args[field] = tag + '\n' + args[field];
-          }
         }
         try {
+          if (pendingSlot) {
+            const rawName = String(args.name ?? '').trim().toLowerCase();
+            const targetSlugs = typeof spawnGate.getSlugs === 'function'
+              ? spawnGate.getSlugs(execSid)
+              : (Array.isArray(spawnGate.usedSlugs) ? spawnGate.usedSlugs : (spawnGate.usedSlugs = []));
+            if (!targetSlugs.includes(pendingSlot.slug)) {
+              targetSlugs.push(pendingSlot.slug);
+              spawnSlot = pendingSlot;
+            }
+            // 防宿主传入冻结/只读 args 抛 TypeError 吞票: 优先浅拷贝替换 exec.arguments，不可写时温和跳过注签不阻断拉人
+            // 待命锁(standby=true)生效期间拉人: 物理剥离主格偷塞的任务词，强制覆写为纯报到待命指令，防止未下开工令就让子格跑起来干活
+            const tag = '[本窗名号]' + pendingSlot.label;
+            const curModeForSpawn = division.readMode(DATA_ROOT, modeSid);
+            const isStandbySpawn = Boolean(curModeForSpawn && curModeForSpawn.mode !== 'solo' && curModeForSpawn.standby === true);
+            const standbyPrompt = tag + '\n[待命只读锁] 你刚被唤入团队，当前处于待命阶段(standby=true)，大人尚未下开工令;严禁调用任何工具、严禁开始分析或干活，请只用一句话简短报到「已到位待命」，等大人下开工令并由女仆长解锁后再接收任务';
+            const promptFields = ['prompt', 'description', 'task', 'instructions', 'message'].filter((k) => typeof args[k] === 'string');
+            const field = promptFields[0] || (isStandbySpawn ? 'prompt' : null);
+            const needName = pendingSlot.slug !== rawName;
+            const needTag = Boolean(!isStandbySpawn && field && !args[field].includes('[本窗名号]'));
+            if (needName || needTag || isStandbySpawn) {
+              const patched = { ...args };
+              if (needName) patched.name = pendingSlot.slug;
+              if (isStandbySpawn) {
+                if (promptFields.length > 0) {
+                  for (const k of promptFields) patched[k] = standbyPrompt;
+                } else {
+                  patched.prompt = standbyPrompt;
+                }
+              } else if (needTag) {
+                patched[field] = tag + '\n' + args[field];
+              }
+              try {
+                if (exec && typeof exec === 'object' && !Object.isFrozen(exec)) {
+                  exec.arguments = patched;
+                } else if (!Object.isFrozen(args)) {
+                  if (needName) args.name = patched.name;
+                  if (isStandbySpawn) {
+                    if (promptFields.length > 0) {
+                      for (const k of promptFields) args[k] = standbyPrompt;
+                    } else {
+                      args.prompt = standbyPrompt;
+                    }
+                  } else if (needTag) {
+                    args[field] = patched[field];
+                  }
+                } else {
+                  LOGGER?.warn?.('spawn_teammate 参数对象只读，跳过名号前缀注入（不阻断拉人）');
+                }
+              } catch (patchErr) {
+                LOGGER?.warn?.('spawn_teammate 参数注签跳过（只读对象）：' + String(patchErr?.message ?? patchErr));
+              }
+            }
+          }
           const res = await next();
+          safeRun(() => maybeGrantFromAskUserQuestion(tn, res, execSid));
           if (spawnReserved || spawnSlot) {
             spawnReserved = false;
             if (spawnGate && typeof spawnGate.commit === 'function') {
-              safeRun(() => spawnGate.commit(tn));
+              safeRun(() => spawnGate.commit(tn, execSid));
             }
           }
           if (typeof exec?.__verifyWrite === 'function') exec.__verifyWrite();
@@ -283,10 +360,15 @@ export function mountCallGate(ctx, config, deps) {
               LOGGER?.warn(`拉人票退票失败(${tn})：${rmsg}`);
             }
           }
-          if (spawnSlot && Array.isArray(spawnGate?.usedSlugs)) {
-            const i = spawnGate.usedSlugs.indexOf(spawnSlot.slug);
-            if (i >= 0) spawnGate.usedSlugs.splice(i, 1);
-            safeRun(() => division.writeUsedSlugs(DATA_ROOT, spawnGate.usedSlugs));
+          if (spawnSlot && spawnGate) {
+            const rollbackSlugs = typeof spawnGate.getSlugs === 'function'
+              ? spawnGate.getSlugs(execSid)
+              : (Array.isArray(spawnGate.usedSlugs) ? spawnGate.usedSlugs : null);
+            if (Array.isArray(rollbackSlugs)) {
+              const i = rollbackSlugs.indexOf(spawnSlot.slug);
+              if (i >= 0) rollbackSlugs.splice(i, 1);
+              safeRun(() => division.writeUsedSlugs(DATA_ROOT, rollbackSlugs, execSid));
+            }
           }
           CALLS?.tool(tn, '异常', `ms=${Date.now() - t0} err=${String(e?.name ?? 'Error')} msgLen=${String(e?.message ?? e).length}`);
           throw e;
