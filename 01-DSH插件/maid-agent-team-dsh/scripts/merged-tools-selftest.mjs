@@ -470,13 +470,13 @@ try {
   division.noteUserTurn('sid-mode', 'fp-mode-1', '开团叫人');
   const mDuo = await maidMode.execute({ mode: 'duo', confirm: true, slots: 1 }, { agent: { session: { id: 'sid-mode' } } });
   assert.equal(mDuo.ok, true);
-  division.writeUsedSlugs(tempRoot, ['alpha']);
+  division.writeUsedSlugs(tempRoot, ['alpha'], 'sid-mode');
   const mTopup = await maidMode.execute({ mode: 'duo', confirm: true, slots: 2 }, { agent: { session: { id: 'sid-mode' } } });
   assert.equal(mTopup.ok, true);
-  assert.deepEqual(division.readMode(tempRoot).usedSlugs, ['alpha'], '已在 duo 中补票不得清空已占名册');
+  assert.deepEqual(division.readMode(tempRoot, 'sid-mode').usedSlugs, ['alpha'], '已在 duo 中补票不得清空已占名册');
   const mSolo = await maidMode.execute({ mode: 'solo' }, { agent: { session: { id: 'sid-mode' } } });
   assert.equal(mSolo.ok, true);
-  assert.deepEqual(division.readMode(tempRoot).usedSlugs, [], '切回 solo 应清空已占名册');
+  assert.deepEqual(division.readMode(tempRoot, 'sid-mode').usedSlugs, [], '切回 solo 应清空已占名册');
 
   // ── 4d. maid_git: 未知 action 拒收、master/detached 保护、子路径定向暂存 ──
   const maidGit = tools.get('maid_git');

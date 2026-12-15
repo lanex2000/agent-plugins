@@ -21,10 +21,6 @@ let pass = 0;
 let fail = 0;
 const JS_FILES = [
   "chief-partner/hooks/model-identity.mjs",
-  "chuanban-token-analytics/sidecars/token_analytics/app.js",
-  "chuanban-token-analytics/sidecars/token_analytics/main.mjs",
-  "chuanban-token-analytics/sidecars/token_analytics/quota_cli.mjs",
-  "chuanban-token-analytics/sidecars/token_analytics/sqlite_reader.mjs",
   "context-guard/hooks/budget-watch.mjs",
   "context-guard/hooks/lib.mjs",
   "context-guard/hooks/output-guard.mjs",
@@ -151,13 +147,15 @@ async function verifyContextGuard() {
   const cpLine = JSON.stringify({ type: "CHECKPOINT" }) + "\n";
   const txFlow = async () => {
     const tx = path.join(TMP, "cg-tx.jsonl");
+    const pinSec = Math.floor(Date.now() / 1000) - 5;
     fs.writeFileSync(tx, cpLine + JSON.stringify({ type: "GENERIC", content: "a" }) + "\n", "utf8");
+    fs.utimesSync(tx, pinSec, pinSec);
     await call("read-guard.mjs", { conversationId: "c-tx", transcriptPath: tx, toolCall: { args: { Path: small } } });
     const ts1 = stateOf("c-tx");
     const initialSize = fs.statSync(tx).size;
     const rawTx = fs.readFileSync(tx, "utf8");
     fs.writeFileSync(tx, rawTx.replace("CHECKPOINT", "CHECKPOINX"), "utf8");
-    const stM = fs.statSync(tx); fs.utimesSync(tx, stM.atime, new Date(ts1.txMtimeMs));
+    fs.utimesSync(tx, pinSec, pinSec);
     await call("read-guard.mjs", { conversationId: "c-tx", transcriptPath: tx, toolCall: { args: { Path: small } } });
     const zero = stateOf("c-tx");
     fs.writeFileSync(tx, rawTx, "utf8");

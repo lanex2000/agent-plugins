@@ -112,7 +112,7 @@ try {
   // 用例 2: solo 正常切 team(不传 standby) -> 放行并强制落 standby=true；子格 suspect 脚本在待命态必须被硬拦
   const g2 = division.checkMaidModeGate({ curMode: 'solo', want: 'team', hasStandbyArg: false, standby: undefined, sessionId: sid });
   assert.equal(g2.ok, true, 'solo->team 待命进团应放行');
-  const st2 = division.writeMode(tempRoot, 'team', 'test', 'model', [], true);
+  const st2 = division.writeMode(tempRoot, 'team', 'test', 'model', [], true, sid);
   assert.equal(st2.standby, true);
 
   let suspectBlocked = false;
