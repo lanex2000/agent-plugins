@@ -95,7 +95,7 @@ Args:
 
 Args:
  group_id(string): 当前群
- confirm(bool): true才撤
+ confirm(boolean): true才撤
  by_id(string): 指定id
  before_id(string): 比它旧
  after_id(string): 比它新"""
@@ -138,7 +138,7 @@ Args:
         return await nc.qq_react(self, event, message_id, emoji_id)
 
     @filter.llm_tool(name="find_files")
-    async def find_files(self, event: AstrMessageEvent, query: str, path: str = "",
+    async def find_files(self, event: AstrMessageEvent, query: str, path: str,
                          max_results: int = 20, mode: str = "name",
                          dirs: str = "no", sort: str = "path",
                          newest_first: bool = False) -> str:

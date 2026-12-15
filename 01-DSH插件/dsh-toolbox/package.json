@@ -20,6 +20,7 @@
     "./stream": "./lib/stream/index.js",
     "./everything": "./lib/everything/index.js",
     "./inbox": "./lib/inbox/index.js",
+    "./maid-lore": "./lib/maid-lore/index.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },

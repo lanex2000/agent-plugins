@@ -9,6 +9,7 @@
  * 2026-12-01(Gemini 4 Neon): bmpt-rules order调为PERSONA_ORDER+3，避开solo(1)与maid-division(2)双撞号
  * 2026-12-07(Gemini 4 Neon): currentModel按sessionId隔离限容Map,syncSisterSections命中即透传保KV缓存,清全角句号
  * 2026-12-12: __sisterModePatched 改为记录包装实例状态(卸载必清自身标记、失活可重包);仅在明确观测到 deepseek 模型时追加 DEEPSEEK_THINKING_LINE
+ * 2026-12-14: 修桌面端子格语态卡漂移——按context.agent经subagents.namesOf动态识别slug,子格取各自voiceCardFor与本窗名册标签;主格solo/team及识别不出一律回落原head/headSolo逻辑(判据:scripts/persona-role-stub.cases.mjs)
  * ⚠ 踩过:见文内带 ⚠ 的段落(逐条都在注释里)
  */
 /**
@@ -27,7 +28,7 @@ import { BMPT_RULES } from './bmpt-rules.js'
 import { DSH_HOME } from '../../../_shared/core/dsh-paths.mjs'
 import { bjTimestamp } from '../../../_shared/core/obs-writer.mjs'
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs'
-import { resolvePost, assignName, formatLabel, resolveRole, ROLE_VOICE_CARDS, voiceCardFor } from './naming.js'
+import { resolvePost, assignName, formatLabel, resolveRole, ROLE_VOICE_CARDS, voiceCardFor, rosterForWindow } from './naming.js'
 
 const STATE_FILE = join(DSH_HOME, 'sister-mode.json')
 // 诊断日志:默认关闭，设DSH_TUI_SISTER_DEBUG=1才写 ~/.dsh/sister-mode.log
@@ -106,6 +107,55 @@ let APPLY_COUNT = 0
 
 function detectRole() {
   return resolveRole({ paneId: null, paneIds: [], override: process.env.DSH_MAID_ROLE || '' })
+}
+
+const TEAMMATE_SLUG_RE = /^(?:assistant|support|maid[1-9]\d*)$/
+
+/** 归一化子格slug:namesOf可能给嵌套路径,只认末段;主格lead/head与陌生名返null,回落原head逻辑 */
+function normalizeTeammateSlug(value) {
+  if (typeof value !== 'string') return null
+  let raw = value.trim().toLowerCase()
+  if (!raw) return null
+  const cut = Math.max(raw.lastIndexOf('/'), raw.lastIndexOf(':'))
+  if (cut >= 0) raw = raw.slice(cut + 1)
+  return TEAMMATE_SLUG_RE.test(raw) ? raw : null
+}
+
+/** 桌面端context.agent是活跃Agent,其名册名在subagents.namesOf(agent).self;字段兜底供离线桩/旧宿主 */
+function detectTeammateSlug(context, subagents) {
+  const agent = context?.agent
+  if (agent && subagents && typeof subagents.namesOf === 'function') {
+    try {
+      const names = subagents.namesOf(agent)
+      const self = names && typeof names.self === 'string' ? names.self : ''
+      const slug = normalizeTeammateSlug(self)
+      if (slug) return slug
+      if (self === 'lead') return null
+    } catch { /* 可吞:非活跃Agent或离线桩取不到名册名时,退回上下文字段识别 */ }
+  }
+  for (const holder of [context, context?.scope, agent, agent?.options]) {
+    if (!holder || typeof holder !== 'object') continue
+    for (const key of ['slug', 'agentSlug', 'role', 'agentRole', 'name', 'agentName']) {
+      const slug = normalizeTeammateSlug(holder[key])
+      if (slug) return slug
+    }
+  }
+  return null
+}
+
+/** 子格roleLine=本窗名册标签+该slug专属语态卡;maid5+/support走支援线 */
+function buildTeammateRoleLine(slug) {
+  let label = ''
+  for (const row of rosterForWindow()) {
+    if (row && row.slug === slug) { label = row.label; break }
+  }
+  if (!label) {
+    const m = /^maid([1-9]\d*)$/.exec(slug)
+    if (slug === 'support') label = '支援'
+    else if (m && Number(m[1]) > 4) label = '支援' + String(Number(m[1]) - 4)
+  }
+  if (!label) return ''
+  return '【本格职分】' + label + '(' + slug + ')\n【职分语态卡】' + voiceCardFor(slug)
 }
 
 /** Cordis插件名(loader诊断用) */
@@ -197,11 +247,15 @@ export function apply(ctx) {
     // 仅在明确观测到 deepseek 模型时才追加 DEEPSEEK_THINKING_LINE,避免未知模型首轮误拼后次轮前缀翻转
     const observedModel = sessionModels.get(sessionKey) ?? ''
     const sister = service.resolve(observedModel)
+    let subagents = null
+    try { subagents = typeof ctx.get === 'function' ? ctx.get('subagents') : ctx.subagents } catch { subagents = null /* 可吞:子格名册服务不可用就按主格原逻辑 */ }
+    const teammateSlug = detectTeammateSlug(context, subagents)
+    const teammateLine = teammateSlug ? buildTeammateRoleLine(teammateSlug) : ''
     const isSolo = assembly.sections.some((x) => x?.name === 'maid-agent-team:solo')
     const soloCard = sessionRole.role === 'head' ? voiceCardFor('headSolo') : sessionVoiceCard
-    const roleLine = isSolo
+    const roleLine = teammateLine || (isSolo
       ? '【本格职分】' + sessionRole.label + '(' + sessionRole.role + ')\n【职分语态卡】' + soloCard
-      : sessionRoleLine
+      : sessionRoleLine)
     const wantPersonaText = sister.persona + (roleLine ? ('\n' + roleLine) : '')
     const wantBmpt = readAgentPreset(context) === BMPT_PRESET_ID
     const wantBmptOrder = PERSONA_ORDER + 3

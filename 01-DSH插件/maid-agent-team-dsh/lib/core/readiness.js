@@ -3,6 +3,7 @@
  * 入口:SHARED_DIR_NAME、collectSharedImports、checkReadiness
  * 判据:node --check;checkReadiness().ok=false时entry不建日志、不注册工具、不注入段;缺规则Markdown必红
  * 变更:2026-11-27(C组)建:此前入口只硬编四件_shared,规则Markdown与新增共享件漏检,且自检晚于日志副作用
+ * 变更:2026-12-14: collectSharedImports的模块级/g正则IMPORT_SPEC改用matchAll克隆匹配,杜绝lastIndex跨调用残留
  * ⚠ 踩过:清单硬编会漂——共享件或规则段一加,自检仍绿;故依赖一律从源码import与RULE_SECTIONS现算,不抄第二份表
  */
 import { readFileSync, readdirSync, statSync } from 'node:fs';
@@ -64,9 +65,8 @@ export function collectSharedImports(pluginRoot = PLUGIN_ROOT) {
     try { text = readFileSync(file, 'utf8'); } catch { continue; }
     const from = fromLib ? relative(pluginRoot, file).split(sep).join('/') : SHARED_DIR_NAME + '/' + relative(sharedRoot, file).split(sep).join('/');
     const code = stripComments(text);
-    IMPORT_SPEC.lastIndex = 0;
-    let m;
-    while ((m = IMPORT_SPEC.exec(code))) {
+    // 2026-12-14: 改用matchAll自带克隆正则,不依赖模块级/g正则的lastIndex复位(原实现已显式复位,此处彻底去状态)
+    for (const m of code.matchAll(IMPORT_SPEC)) {
       const spec = m[1];
       if (!spec.startsWith('.')) continue;
       const abs = resolveLocal(file, spec);

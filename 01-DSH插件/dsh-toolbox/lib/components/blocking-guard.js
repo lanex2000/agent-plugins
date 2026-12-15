@@ -4,6 +4,8 @@
  * 判据:node --check;node test/guards.cases.mjs全PASS;红=该拦未拦、裸填BLOCKING_OK=1绕过或该放未放
  * 变更:2026-11-25建(实测长sleep与循环下载卡死会话)
  * 2026-12-12: 移除自填BLOCKING_OK=1改为一次性提问票;补多参sleep求和、无/t timeout、cat -Wait与Python while True+sleep
+ * 变更:2026-12-14: 修P1-9——for里做下载改为解析for循环体后只判循环体内是否含下载调用,无关片段不再同现即误判
+ * 变更:2026-12-14(终审返工): 括号/花括号深度扫描跳过引号字面量(含转义与模板串),循环体内字符串带}不再截断漏拦
  * ⚠ 踩过:wait-agent-guard曾对sleep>1s一刀切导致与本闸互锁,现两闸统一>=60s口径
  */
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
@@ -54,6 +56,61 @@ function sleepSegmentMs(seg) {
   return totalMs;
 }
 
+/** 跳过引号字面量(支持反斜杠转义;单双引号遇裸换行按未闭合截止,模板串可跨行),返回字面量之后的下标 */
+function skipQuotedLiteral(s, i) {
+  const q = s[i];
+  let j = i + 1;
+  while (j < s.length) {
+    if (s[j] === '\\') { j += 2; continue; }
+    if (s[j] === q) return j + 1;
+    if ((q === '"' || q === "'") && s[j] === '\n') return j;
+    j += 1;
+  }
+  return j;
+}
+
+/** 2026-12-14: 原实现只要文本里同时出现两个无关片段就判下载循环造成误杀;改为定位for循环体本身再看是否含下载调用;终审返工:扫括号/花括号时跳过引号字面量防字符串里的括号截断 */
+function forLoopHasDownload(t) {
+  const re = /\bfor\s*\(/g;
+  let m;
+  while ((m = re.exec(t))) {
+    let i = m.index + m[0].length;
+    let depth = 1;
+    while (i < t.length && depth > 0) {
+      const c = t[i];
+      if (c === '"' || c === "'" || c === '`') { i = skipQuotedLiteral(t, i); continue; }
+      if (c === '(') depth += 1;
+      else if (c === ')') depth -= 1;
+      i += 1;
+    }
+    if (depth !== 0) continue;
+    let j = i;
+    while (j < t.length && /\s/.test(t[j])) j += 1;
+    let body = '';
+    if (t[j] === '{') {
+      let d = 0;
+      let k = j;
+      while (k < t.length) {
+        const c = t[k];
+        if (c === '"' || c === "'" || c === '`') { k = skipQuotedLiteral(t, k); continue; }
+        if (c === '{') d += 1;
+        else if (c === '}') { d -= 1; if (d === 0) { k += 1; break; } }
+        k += 1;
+      }
+      body = t.slice(j, k);
+    } else {
+      let k = j;
+      while (k < t.length && t[k] !== ';' && t[k] !== '\n') {
+        if (t[k] === '"' || t[k] === "'" || t[k] === '`') { k = skipQuotedLiteral(t, k); continue; }
+        k += 1;
+      }
+      body = t.slice(j, k);
+    }
+    if (/(https?\.(get|request)|curl\.exe|Invoke-WebRequest|Start-BitsTransfer)/i.test(body)) return true;
+  }
+  return false;
+}
+
 function timedHit(t, isShell = true) {
   const sleepRe = /(?:(?:^|[\s;&|('"])(sleep|Start-Sleep)\b|\.\s*(sleep)\s*(?=\())([^|;&\n]*)/gi;
   let m;
@@ -92,7 +149,7 @@ function timedHit(t, isShell = true) {
   if (/\b(?:while|for)\s*\(/.test(t) && /(await\s+new\s+Promise|setTimeout|setInterval|Start-Sleep|sleep)/i.test(t) && !isShortPollLoop(t)) {
     return { why: '循环里带长等待' };
   }
-  if (/\bfor\s*\(/.test(t) && /(https?\.(get|request)|curl\.exe|Invoke-WebRequest|Start-BitsTransfer)/i.test(t)) return { why: 'for里做下载' };
+  if (forLoopHasDownload(t)) return { why: 'for里做下载' };
   return null;
 }
 

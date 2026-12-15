@@ -7,6 +7,8 @@
  * 2026-11-29(deepseek):补inject;只代理https;init过滤undefined且headers过undici.Headers;卸载走活动槽+透传
  * 2026-12-07(Gemini 4 Neon): activeAgent 改为 apply() 内局部变量 liveAgent 防热重载链式闭包复活,兼容小写 https_proxy/http_proxy
  * 2026-12-12: 强制 redirect=manual 防跨域名重定向上代理;校验 http:/https: proxyUrl 并设 ProxyAgent 超时;覆盖 body 时取消旧流;保留单槽委托防热重载叠层
+ * 变更:2026-12-14: PROXY_HEADERS_TIMEOUT_MS 60s→300s防误杀Gemini长思考首包;热重载existing.active时不再空return,重建agent并更新同槽代理URI
+ * 变更:2026-12-14(终审返工): 旧槽未绑定ctx.effect dispose时覆盖/清空前显式close旧ProxyAgent;已绑定dispose的仍由旧cleanup收尾防重复误伤
  * ⚠ 踩过:Node的fetch不读系统代理,直接url.includes会误伤查询参数,覆盖globalThis.fetch不还原会在热重载时叠层
  */
 import { createRequire } from "node:module";
@@ -14,7 +16,7 @@ import { dirname, join } from "node:path";
 
 const DEFAULT_PROXY_URL = "http://127.0.0.1:7890";
 const PROXY_CONNECT_TIMEOUT_MS = 15_000;
-const PROXY_HEADERS_TIMEOUT_MS = 60_000;
+const PROXY_HEADERS_TIMEOUT_MS = 300_000; // 2026-12-14: 60s过短会误杀Gemini长思考首包,放宽至300s
 const PROXIED_HOSTS = new Set([
   "generativelanguage.googleapis.com",
   "www.googleapis.com",
@@ -138,9 +140,18 @@ function buildUndiciInit(input, init, agent, undici) {
   return merged;
 }
 
+/** 安全关闭被替换且无dispose兜底的旧ProxyAgent(失败只记日志,不影响新实例) */
+function closeAgentQuietly(agent) {
+  try {
+    if (agent && typeof agent.close === "function") {
+      Promise.resolve(agent.close()).catch(() => { /* 可吞:旧代理连接池关闭失败不阻断新实例 */ });
+    }
+  } catch { /* 可吞:同步close异常不影响新实例 */ }
+}
+
 export function apply(ctx) {
   const existing = globalThis[SLOT];
-  if (existing?.active) return;
+  // 2026-12-14: 不再因existing.active直接return;热重载重建agent并写回同一slot,代理URI/超时配置才会更新(单槽委托仍防叠层)
   try {
     const requireFromRuntime = runtimeRequire();
     const undici = requireFromRuntime("undici");
@@ -154,13 +165,18 @@ export function apply(ctx) {
     // 单槽委托:仅当原槽位仍在调用链顶(或处于活跃链)且未被外层直接覆写脱离时复用
     let slot = existing && globalThis.fetch === existing.wrapper ? existing : null;
     if (slot) {
+      // 2026-12-14终审返工: 被替换的旧agent若旧槽未绑定ctx.effect dispose(无effect重复apply),在此显式回收防连接池孤儿;已绑定dispose的交给旧cleanup收尾
+      const prevAgent = slot.agent;
+      if (prevAgent && prevAgent !== agent && !(slot.disposeBound && slot.disposeBound.has(prevAgent))) closeAgentQuietly(prevAgent);
       slot.agent = agent;
       slot.undici = undici;
       slot.active = true;
     } else {
       if (existing) {
+        const prevAgent = existing.agent;
         existing.active = false;
         existing.agent = null;
+        if (prevAgent && prevAgent !== agent && !(existing.disposeBound && existing.disposeBound.has(prevAgent))) closeAgentQuietly(prevAgent);
       }
       const original = globalThis.fetch;
       slot = { active: true, agent, undici, original, wrapper: null };
@@ -177,7 +193,10 @@ export function apply(ctx) {
     }
 
     if (ctx && typeof ctx.effect === "function") {
+      if (!slot.disposeBound) slot.disposeBound = new WeakSet();
+      slot.disposeBound.add(agent);
       ctx.effect(() => () => {
+        try { slot.disposeBound?.delete(agent); } catch { /* 可吞:清理标记失败不影响卸载 */ }
         if (slot.agent === agent) {
           slot.active = false;
           slot.agent = null;
@@ -186,9 +205,7 @@ export function apply(ctx) {
             delete globalThis[SLOT];
           }
         }
-        if (typeof agent.close === "function") {
-          Promise.resolve(agent.close()).catch(() => { /* 可吞:卸载关闭代理连接池失败不阻断退出 */ });
-        }
+        closeAgentQuietly(agent);
       });
     }
   } catch (error) {

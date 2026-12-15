@@ -30,7 +30,8 @@ DECIDE_GAP_S = 600         # 两次决策尝试的最小间隔(秒)
 SHAPE_SILENT_S = 3600      # 连拒三次静默(秒)
 
 SNAPSHOT_SECONDS = 300     # pulse_history 快照间隔：5 分钟一行
-MIN_QUIET_HOURS = 1.0      # 静默 1 小时才允许开口
+MIN_QUIET_HOURS = 2.0      # 静默 2 小时才允许开口，避免刚聊完 1 小时就催
+AWAY_SILENT_HOURS = 4.0    # 她明确说出门/去忙后静默 4 小时，等她回来再说
 LONG_ABSENT_HOURS = 12.0   # 久未出现 12 小时
 PRESENCE_MINUTES = 30
 ASK_QUIET_IN_SCENE = 0.25
@@ -43,7 +44,7 @@ NIGHT_START_HOUR = 18
 WINDOW_QUOTA = {"day": (1, 3), "night": (1, 3), "dawn": (0, 0)}
 SLOT_HOURS = 4
 SLOT_MAX = 2
-COOLDOWN_RANGE = {"day": (0.67, 1.5), "night": (0.67, 1.25), "dawn": (1.0, 2.0)}
+COOLDOWN_RANGE = {"day": (1.5, 3.0), "night": (1.5, 2.5), "dawn": (2.0, 3.0)}
 
 FLOOR_MIN_GAP_SEC = 3600
 FLOOR_TOPIC_GAP_SEC = 1800
@@ -141,6 +142,14 @@ _BODY_FEEDBACK_RE = re.compile(
 )
 
 _ACT_SEG_RE = re.compile(r"（[^）]*）|\([^)]*\)|\[[^\]]*\]")
+
+_AWAY_RE = re.compile(
+    r"(?:我|先|现在)?(?:出去了?|出门了?|出去一[下趟]|出门一[下趟]|有事出去|先忙了?|去忙了?|"
+    r"去开会|去上课|去洗澡|去睡了?|先睡了?|去买菜|去买东西|下楼一[下趟]|开车去了?|在外面)"
+)
+_RETURN_RE = re.compile(
+    r"(?:我)?(?:回来了?|到家了?|忙完了?|洗完了?|开完会了?|下课了?|睡醒了?|醒了)"
+)
 
 # ── 重审闭环常量(迁自 pools/daily.json、pools/mood.json、pulse_pools.py) ────
 EXCEPTION_WORDS = (

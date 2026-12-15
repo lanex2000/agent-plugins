@@ -4,6 +4,7 @@
 # 判据:python3 -m compileall -q astr-pulse && 离线冒烟测试外发门禁与单线程异步落盘
 # 变更:2026-12-12[Neon小姐]: 从 pulse_compose.py 拆出外发职责，承接 abshared.napcat_delete，异步热路径经 _run_db 串行落盘
 # 踩过:免配额(reminder/boot_notice)不得覆写 last_msg_id/at/umo；CancelledError 在 _in_flight 时不得丢配额占位
+# 变更:2026-12-14: 修P2-7——QUIET_HOURS判断兼容跨零点区间(lo>hi时 h>=lo or h<hi)
 # 依赖:abshared、pluginlog、pulse_breaker、pulse_drives、pulse_rules、pulse_store、pulse_text、标准库
 # 被谁用:main(AstrPulse Mixin)、pulse_beat、pulse_compose、pulse_engine
 from datetime import timedelta
@@ -181,7 +182,10 @@ def check_send_gates(
             }, bypasses, stale_updates
 
     _h = now_dt.hour
-    if QUIET_HOURS[0] <= _h < QUIET_HOURS[1]:
+    # 2026-12-14: 静默时段兼容跨零点区间(如(23,7)): lo<hi走原判断,lo>hi为晚上到次日凌晨
+    _qlo, _qhi = QUIET_HOURS[0], QUIET_HOURS[1]
+    _in_quiet = (_qlo <= _h < _qhi) if _qlo < _qhi else ((_h >= _qlo or _h < _qhi) if _qlo > _qhi else False)
+    if _in_quiet:
         if not early and (exempt_quiet or force):
             bypasses.append(("quiet_hours", {
                 "reason_src": str(reason), "hour": _h, "force": bool(force),

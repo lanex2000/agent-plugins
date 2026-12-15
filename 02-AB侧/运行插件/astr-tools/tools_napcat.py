@@ -6,6 +6,7 @@
 # 变更:2026-10-27/11-27 搬出方法体、读接口绑UMO、撤回三锚重读与原子认领、异步to_thread
 # 变更:2026-12-02(Gemini 4 Neon): _guard_payload_text跳过空文本段防OneBot分段误拒；OB_ALLOW切直导tools_gates，删死分支与冗余扫描
 # 变更:2026-12-12: onebot_action(delete_msg) 复检收口复用 _refresh_one；AB 大优化 5/6a 引入 TTLCache 投影缓存、写后前缀失效与 4 个强类型轻工具
+# 变更:2026-12-14: 修P1-6——私聊归属判定补user_id/sender.user_id;刷新/撤回/拉历史/透传动作/私聊直发全部改走napcat_api.acall与abnet.anapcat_send异步池;set_online_status/get_stranger_info限私聊或主人
 # ⚠ 踩过:黑名单永远补不全 ⇒ 坚持 OB_ALLOW 25项白名单默认拒；无会话只读动作不触 _ctx
 # 依赖:abshared.py、tools_const.py、tools_gates.py、tools_cache.py、napcat_api.py、tools_recall.py、pluginlog
 # 被谁用:main.py(AstrToolsPlugin 的 gate_future_task/recall_messages/onebot_action/qq_* 委托到这里)
@@ -19,8 +20,9 @@ import time
 
 from astrbot.api.event import AstrMessageEvent
 
-from .abshared import archive_direct, last_napcat_sent_text, napcat_send, now_bj, outgoing_text
-from .napcat_api import _call, _ctx, _pull, resolve_bot_id
+from .abnet import anapcat_send
+from .abshared import archive_direct, now_bj, outgoing_text
+from .napcat_api import _ctx, acall, apull, resolve_bot_id
 from .pluginlog import exc, info, warn
 from .tools_cache import TTLCache
 from .tools_const import (
@@ -29,7 +31,7 @@ from .tools_const import (
     TOOL_OUT_MSG_MAX,
 )
 from .tools_gates import (
-    GLOBAL_LIST_ACTS, OB_ALLOW, _bad_image_path, _group_target, _image_paths_in,
+    GLOBAL_LIST_ACTS, OB_ALLOW, PRIVATE_OR_MASTER_ACTS, _bad_image_path, _group_target, _image_paths_in,
     _is_master, _is_private, _private_hits, _texts_in, read_scope_param, safe_int,
     same_session, session_of,
 )
@@ -282,11 +284,22 @@ async def gate_future_task(self, event: AstrMessageEvent, req) -> None:
 
 
 def _msg_in_session(m, kind, target) -> bool:
-    """读回的原消息是否属于当前会话：类型与对端 id 都要对上，读不出一律 False。"""
+    """读回的原消息是否属于当前会话：群看group_id；私聊收件在user_id/sender.user_id,发件在target_id。读不出一律 False。"""
+    if not isinstance(m, dict):
+        return False
     mt = str(m.get("message_type") or "")
-    peer = str(m.get("group_id") or m.get("target_id") or "")
     want = "group" if kind == "group" else "private"
-    return bool(mt) and bool(peer) and mt == want and peer == str(target)
+    if not mt or mt != want:
+        return False
+    tgt = str(target or "").strip()
+    if not tgt:
+        return False
+    if want == "group":
+        return str(m.get("group_id") or "") == tgt
+    # 2026-12-14: 私聊对端发来的消息 target_id 常为机器人自身或缺失,对端在 user_id/sender.user_id;机器人自己发的在 target_id
+    sender = m.get("sender") if isinstance(m.get("sender"), dict) else {}
+    candidates = [m.get("target_id"), m.get("user_id"), sender.get("user_id")]
+    return any(v is not None and str(v) not in ("", "0") and str(v) == tgt for v in candidates)
 
 
 def _is_mine(m) -> bool:
@@ -299,11 +312,11 @@ def _is_mine(m) -> bool:
     return bid > 0 and uid > 0 and uid == bid
 
 
-def _refresh_one(mid, win, kind, target):
-    """执行前重读一条：重算年龄、重核本人与会话，顺手留住原文。返回 ((age,mid,text), 原因)。"""
+async def _refresh_one(mid, win, kind, target):
+    """执行前重读一条(异步通道)：重算年龄、重核本人与会话，顺手留住原文。返回 ((age,mid,text), 原因)。"""
     now = int(time.time())
     try:
-        got = _call("/get_msg", {"message_id": int(mid)}, timeout=DEL_TIMEOUT)
+        got = await acall("/get_msg", {"message_id": int(mid)}, timeout=DEL_TIMEOUT, retry_read=True)
     except Exception as e:
         exc("onebot_action._refresh_one.get_msg", e)
         return None, "读不到原消息：%s" % str(e)[:40]
@@ -326,6 +339,10 @@ def _refresh_one(mid, win, kind, target):
 async def _read_guard(act, payload, umo, event, prefetched=None):
     """读接口/表情的会话绑定：全量列表权限 → 参数级 → 消息级；无会话参数的媒体/转发读接口仅私聊放行。"""
     a = str(act or "")
+    # 2026-12-14: set_online_status/get_stranger_info虽在白名单,但会改全局在线状态/查陌生人资料,群聊非主人禁止触发
+    if a in PRIVATE_OR_MASTER_ACTS and not _is_private(event) and not _is_master(event):
+        warn("gate", rule="S4-read", action="reject_private_or_master", umo=umo, act=a)
+        return "已拒绝（S4 权限边界）：%s 仅允许私聊或主人调用，群聊非主人禁止。" % a
     if a in GLOBAL_LIST_ACTS:
         if not _is_private(event) and not _is_master(event):
             warn("gate", rule="S4-read", action="reject_global_list", umo=umo, act=a)
@@ -348,7 +365,7 @@ async def _read_guard(act, payload, umo, event, prefetched=None):
         except (TypeError, ValueError):
             return "参数不合法：%s 需要整数 message_id" % a
         try:
-            got = await asyncio.to_thread(_call, "/get_msg", {"message_id": mid_i}, timeout=DEL_TIMEOUT)
+            got = await acall("/get_msg", {"message_id": mid_i}, timeout=DEL_TIMEOUT, retry_read=True)
         except Exception as e:
             exc("onebot_action.read_guard.get_msg", e)
             return "已拒绝（S4 读接口读不到原消息）：%s" % e
@@ -396,7 +413,7 @@ async def recall_messages(self, event: AstrMessageEvent,
     _bad_note = ("（另有 %d 个非法项不认：%s）" % (len(_bad), "、".join(_bad[:6]))) if _bad else ""
 
     try:
-        r = await asyncio.to_thread(_pull, kind, target, HIST_COUNT)
+        r = await apull(kind, target, HIST_COUNT)
     except Exception as e:
         exc("recall_messages.pull", e, kind=kind)
         return "撤回失败：拉不到消息历史（%s）" % e
@@ -556,7 +573,7 @@ async def recall_messages(self, event: AstrMessageEvent,
     _refresh_rej = []
     refreshed = []
     for k in range(0, len(todo), BATCH):
-        got = await asyncio.gather(*[asyncio.to_thread(_refresh_one, it[1], win, kind, target)
+        got = await asyncio.gather(*[_refresh_one(it[1], win, kind, target)
                                      for it in todo[k:k + BATCH]])
         for it, (new, why) in zip(todo[k:k + BATCH], got):
             if new is None:
@@ -573,13 +590,13 @@ async def recall_messages(self, event: AstrMessageEvent,
     if not todo:
         return "这条令已撤过或正在撤（记账去重，未再发 delete_msg）：跳过 %d 条。" % _dup_n
 
-    def _one(item):
-        """撤一条；NTEvent 超时是偶发，重试 2 次（间隔 350ms）。"""
+    async def _one(item):
+        """撤一条(异步通道)；NTEvent 超时是偶发，重试 2 次（间隔 350ms）。"""
         age, mid = item[0], item[1]
         last = ""
         for attempt in range(SEND_RETRY_MAX):
             try:
-                res = _call("/delete_msg", {"message_id": int(mid)}, timeout=DEL_TIMEOUT)
+                res = await acall("/delete_msg", {"message_id": int(mid)}, timeout=DEL_TIMEOUT, retry_read=False)
                 if str(res.get("status") or "").lower() == "ok" and int(res.get("retcode") or 0) == 0:
                     return (mid, age, True, "", attempt)
                 last = str(res.get("message") or res.get("err") or "status!=ok")[:60]
@@ -587,13 +604,13 @@ async def recall_messages(self, event: AstrMessageEvent,
                 # 可吞:错误已记进 last，随返回值交给调用方
                 last = "%s: %s" % (type(e).__name__, str(e)[:50])
             if attempt < SEND_RETRY_MAX - 1:
-                time.sleep(SEND_RETRY_SLEEP)
+                await asyncio.sleep(SEND_RETRY_SLEEP)
         return (mid, age, False, last, SEND_RETRY_MAX)
 
     t0 = time.time()
     results = []
     for k in range(0, len(todo), BATCH):
-        got = await asyncio.gather(*[asyncio.to_thread(_one, it)
+        got = await asyncio.gather(*[_one(it)
                                      for it in todo[k:k + BATCH]])
         results.extend(got)
         if time.time() - t0 > DEL_BUDGET and k + BATCH < len(todo):
@@ -705,7 +722,7 @@ async def onebot_action(self, event: AstrMessageEvent,
             warn("gate", rule="S11'", hits=mid_i, action="bad_ctx", umo=umo)
             return "已拒绝（S11' 只撤本会话）：无法识别当前会话（%s）。" % e
         _win = self._recall_window(umo)
-        ok_rec, why = await asyncio.to_thread(_refresh_one, mid_i, _win, cur_kind, cur_target)
+        ok_rec, why = await _refresh_one(mid_i, _win, cur_kind, cur_target)
         if ok_rec is None:
             warn("gate", rule="S11'", hits=mid_i, action="reject", umo=umo, err=why[:60])
             return "已拒绝（S11' 撤回复检）：%s。" % why
@@ -733,13 +750,23 @@ async def onebot_action(self, event: AstrMessageEvent,
             return "已拒发（统一出口）：%s" % e
 
     if _priv_pure_str:
+        # 2026-12-14: 私聊直发改走abnet.anapcat_send异步池(写操作固定不重试);保留outgoing_text归一化与回执校验
+        _body_txt = ""
         try:
-            _mid = await asyncio.to_thread(napcat_send, _priv_uid, payload.get("message"), umo=umo)
+            _body_txt = outgoing_text(payload.get("message"), umo_kind="friend", umo=umo)
+            _resp = await anapcat_send("private", _priv_uid, _body_txt, timeout=8.0)
+            if (not isinstance(_resp, dict) or str(_resp.get("status") or "").lower() != "ok"
+                    or int(_resp.get("retcode") or 0) != 0):
+                raise RuntimeError("状态失败：%r" % (_resp,))
+            _mid_raw = (_resp.get("data") or {}).get("message_id")
+            if not _mid_raw:
+                raise RuntimeError("没拿到 message_id：%r" % (_resp,))
+            _mid = int(_mid_raw)
         except Exception as e:
             warn("tool", name="send_private_msg", ok=0, err=str(e)[:120])
             return "发送失败：%s" % e
         _invalidate_session_cache(umo)
-        _arch_txt = last_napcat_sent_text(_mid) or _visible_text(payload)
+        _arch_txt = _body_txt or _visible_text(payload)
         # 2026-12-07(Gemini 4 Neon): archive_direct 放线程池执行，避免阻塞事件循环
         await asyncio.to_thread(_archive_tool_send, umo, _arch_txt, _mid, "ab-tools-direct")
         info("tool", name="send_private_msg", ok=1, message_id=_mid)
@@ -756,7 +783,7 @@ async def onebot_action(self, event: AstrMessageEvent,
         res = _prefetched["res"]
     else:
         try:
-            res = await asyncio.to_thread(_call, "/" + act, payload, ONEBOT_CALL_TIMEOUT)
+            res = await acall("/" + act, payload, ONEBOT_CALL_TIMEOUT)
         except Exception as e:
             warn("tool", name="onebot_action", ok=0,
                  ms=int((time.perf_counter() - t0) * 1000),

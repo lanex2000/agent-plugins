@@ -10,6 +10,7 @@
  * 2026-12-09(Gemini 4 Neon): spawn_teammate 被拦时调用 division.markSpawnBlocked(sid) 锁定同回合 maid_mode 自助授权
  * 2026-12-12 统一改用 resolveSessionId；主格角色白名单补 'head'；将 suspect 纳入子格待命硬拦
  * 2026-12-12(小Neon DSH-C): team_task_update 进待命派发锁；standby 同步拦主格非 read 写盘；全格硬拦 SUBAGENT_TOOL_NAMES 及子格 spawn；slug 满员硬拒且回滚落盘
+ * 变更:2026-12-14: 修P0-4否定词(不开团/否/稍后/延后/defer);修P1-8已占用slug先拒不耗票、宿主isError/ok:false错误信封按失败退票回滚slug;终审返工:writeGate纯文件工具判定改逐hit核对,混写fs-write不再绕过
  * ⚠ 踩过:钩子里的日志/审计失败可以吞，但不许反过来拦活；只有「工序闸·拦」与「待命只读锁」向外抛
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -31,7 +32,7 @@ const STANDBY_DISPATCH_BLOCK_MSG = '[待命只读锁] 当前团队处于待命/�
 const STANDBY_LEAD_WRITE_BLOCK_MSG = '[待命只读锁] 当前团队处于待命/分工阶段(standby=true),严禁主格执行写盘/可疑脚本/git提交;请只做纸面分工并报「人齐待命」,等大人下开工令并由女仆长调 maid_mode({ standby: false }) 解锁后再动手';
 
 
-const AUQ_NO_RE = /(?:不同意|不要|不批准|不确认|别开团|拒绝|取消|\b(?:no|deny|reject|cancel|nope)\b)/i;
+const AUQ_NO_RE = /(?:不同意|不要|不批准|不确认|不通过|没同意|未同意|不开团|别开团|不想开团|暂不开团|拒绝|取消|否决|延后|稍后|暂缓|先缓|再等等|\b(?:no|deny|reject|cancel|nope|defer|later)\b|^\s*否(?:\s|[，,。.;；]|$)|[，,。.;；]\s*否(?:\s|[，,。.;；]|$))/i;
 const AUQ_YES_RE = /(?:同意|开团|批准|确认|^\s*(?:yes|y|ok|approve)\s*$)/i;
 
 /** 宿主 ask_user_question(id 以 maid_team 开头)点选同意后同步授予本回合结构化 level 1 授权 */
@@ -197,7 +198,9 @@ export function mountCallGate(ctx, config, deps) {
           }
           if (wr.verdict === 'write') {
             const why = 'F3写盘：' + wr.hits.join(',');
-            if (!wr.hits.includes('file-tool')) {
+            // 2026-12-14终审返工: 仅当命中全部是纯文件工具(宿主file-tool或run_code内tools.write/edit)才免告警;混入fs-write等仍按writeGate warn/block
+            const isPureFileTool = wr.hits.length > 0 && wr.hits.every((h) => h === 'file-tool' || h === 'tools-write' || h === 'tools-write-bracket');
+            if (!isPureFileTool) {
               const wgPolicy = String(config?.writeGate || maidModes.writeGate || 'warn').toLowerCase();
               if (wgPolicy !== 'off') {
                 safeNote(`工序闸｜${wgPolicy === 'block' ? 'block' : 'warn'}｜${why}｜cmdLen=${cmd.length}`);
@@ -233,6 +236,13 @@ export function mountCallGate(ctx, config, deps) {
             ? spawnGate.getSlugs(execSid)
             : (Array.isArray(spawnGate.usedSlugs) ? spawnGate.usedSlugs : []);
           const used = new Set(sessionSlugs);
+          // 2026-12-14: 点名已占用slug时先拒,不能耗票重名拉人
+          if (rawName && used.has(rawName)) {
+            const why = '名号 ' + rawName + ' 已被占用，禁止重名拉人；请复用现有格或改用未占用名号';
+            safeNote(`工序闸｜block｜spawn-slug-occupied｜${why}`);
+            CALLS?.tool(tn, '拦下', 'spawn-slug-occupied ' + summarizeArgs(args));
+            throw new Error('[工序闸·拦] ' + why);
+          }
           pendingSlot = roster.find((r) => r.slug === rawName) || roster.find((r) => !used.has(r.slug));
           if (!pendingSlot) {
             const why = '本窗 ' + roster.length + ' 个女仆名额已全部占满，禁止静默回退重名；请先复用现有格或切回 solo 散班';
@@ -306,10 +316,31 @@ export function mountCallGate(ctx, config, deps) {
           }
           const res = await next();
           safeRun(() => maybeGrantFromAskUserQuestion(tn, res, execSid));
+          const spawnResultError = Boolean(res && typeof res === 'object' && (res.isError === true || res.ok === false));
           if (spawnReserved || spawnSlot) {
-            spawnReserved = false;
-            if (spawnGate && typeof spawnGate.commit === 'function') {
-              safeRun(() => spawnGate.commit(tn, execSid));
+            if (spawnResultError) {
+              // 2026-12-14: 宿主以{isError:true}错误信封返回(不抛异常)时不能commit烧票;按失败退票并回滚slug
+              if (spawnReserved && spawnGate && typeof spawnGate.refund === 'function') {
+                safeRun(() => spawnGate.refund(tn, execSid));
+              }
+              if (spawnSlot && spawnGate) {
+                const rollbackSlugs = typeof spawnGate.getSlugs === 'function'
+                  ? spawnGate.getSlugs(execSid)
+                  : (Array.isArray(spawnGate.usedSlugs) ? spawnGate.usedSlugs : null);
+                if (Array.isArray(rollbackSlugs)) {
+                  const i = rollbackSlugs.indexOf(spawnSlot.slug);
+                  if (i >= 0) rollbackSlugs.splice(i, 1);
+                  safeRun(() => division.writeUsedSlugs(DATA_ROOT, rollbackSlugs, execSid));
+                }
+              }
+              safeNote(`工序闸｜spawn-result-error｜${tn}｜已按失败退票并回滚slug`);
+              spawnReserved = false;
+              spawnSlot = null;
+            } else {
+              spawnReserved = false;
+              if (spawnGate && typeof spawnGate.commit === 'function') {
+                safeRun(() => spawnGate.commit(tn, execSid));
+              }
             }
           }
           if (typeof exec?.__verifyWrite === 'function') exec.__verifyWrite();

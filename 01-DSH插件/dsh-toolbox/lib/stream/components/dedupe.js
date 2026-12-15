@@ -9,6 +9,7 @@
  * 2026-12-07(Gemini 4 Neon): dedupeMessages改为正序保留首次出现防打穿KV Prefix Cache;sessionStates记lastStrippedUserIdx防同回合重复记账与写jsonl
  * 2026-12-09(Gemini 4 Neon): stepToolTurns温和调至120,并在水位线推进时折叠热区外assistant中超长run_code的code入参(>1200字)保留description
  * 2026-12-12: 抽统一工具块迭代器iterAssistantToolCalls与toolIdsOf;修hotThinkStart边界防热区首条run_code误折;foldRunCodeArgs统一兼容字符串与对象型入参;清理step/minWatermarkStep同为120的死分支
+ * 2026-12-14: 修P1-9——foldToolPayload对象型折旧保留原type(含error-json);会话状态lastStrippedUserIdx改存末条user消息指纹lastStrippedUserFp,宿主前裁历史不再错位
  * ⚠ 踩过:见文内带 ⚠ 的段落(逐条都在注释里)
  *
  * 依赖:../stream-hook.js(只此一份)
@@ -373,7 +374,7 @@ function foldToolPayload(val, toolName, minChars) {
     return {
       changed: true,
       savedChars: Math.max(0, rawLen - ph.length),
-      value: { type: val.type === 'error-text' ? 'error-text' : 'text', value: ph },
+      value: { type: val.type || 'text', value: ph }, // 2026-12-14: 保留原类型(含error-json/error-text),不再把非text类型一律压成text丢错误类别
     }
   }
   if (val && typeof val === 'object') {
@@ -537,6 +538,18 @@ function foldRunCodeArgs(msg, minChars = 1200) {
  * @param {{foldedBefore:number, foldedAnchor?:string, epochs:number}} [state]
  * @param {Partial<typeof DEFAULT_COMPACT>} [cfg]
  */
+function userTurnFp(msg) {
+  if (!msg || typeof msg !== 'object') return ''
+  const id = String(msg.id ?? msg.messageId ?? msg.uuid ?? '').trim()
+  if (id) return 'id:' + id
+  let raw = ''
+  try { raw = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content ?? '') } catch { raw = '' }
+  // FNV-1a 32位:只作跨回合指纹,不要求密码学强度;避免存裸下标在宿主前裁历史后错位
+  let h = 2166136261
+  for (let i = 0; i < raw.length; i += 1) { h ^= raw.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0 }
+  return 'h:' + raw.length.toString(36) + ':' + h.toString(36)
+}
+
 export function compactHistory(messages, state = { foldedBefore: 0, foldedAnchor: '', epochs: 0 }, cfg = {}) {
   const stats = {
     thinkingStripped: 0,
@@ -544,6 +557,7 @@ export function compactHistory(messages, state = { foldedBefore: 0, foldedAnchor
     savedChars: 0,
     foldedBefore: state.foldedBefore || 0,
     lastUserIdx: -1,
+    lastUserFp: '',
     epochAdvanced: false,
     next: messages,
   }
@@ -569,13 +583,15 @@ export function compactHistory(messages, state = { foldedBefore: 0, foldedAnchor
   }
 
   let lastUserIdx = -1
+  let lastUserFp = ''
   const toolIdxs = []
   for (let i = 0; i < messages.length; i += 1) {
     const m = messages[i]
-    if (m?.role === 'user' && !isPureToolResultUser(m)) lastUserIdx = i
+    if (m?.role === 'user' && !isPureToolResultUser(m)) { lastUserIdx = i; lastUserFp = userTurnFp(m) }
     if (isToolResultMessage(m)) toolIdxs.push(i)
   }
   stats.lastUserIdx = lastUserIdx
+  stats.lastUserFp = lastUserFp
 
   // 推进水位线(只在越过stepToolTurns时整块跳步,平时保持前缀冻结)
   if (toolIdxs.length > hot) {
@@ -702,7 +718,7 @@ export function mountDedupe(ctx, config = {}) {
         }
       }
     }
-    st = { foldedBefore: 0, foldedAnchor: '', epochs: 0, lastStrippedUserIdx: -1 }
+    st = { foldedBefore: 0, foldedAnchor: '', epochs: 0, lastStrippedUserFp: '' }
     sessionStates.set(key, st)
     while (sessionStates.size > maxSessions) {
       const oldest = sessionStates.keys().next().value
@@ -742,14 +758,14 @@ export function mountDedupe(ctx, config = {}) {
           }
           let crossTurnThinkAccounted = false
           if (compact.epochAdvanced) {
-            if (compact.thinkingStripped > 0) st.lastStrippedUserIdx = compact.lastUserIdx
+            if (compact.thinkingStripped > 0) st.lastStrippedUserFp = compact.lastUserFp
             stats.compactEpochs += 1
             stats.compactThinking += compact.thinkingStripped
             stats.compactTools += compact.toolsFolded
             stats.compactSavedChars += compact.savedChars
             logger.info?.('[ctx-dedupe-dsh] 阶梯折旧推进至#' + compact.foldedBefore + '（清思考' + compact.thinkingStripped + '条、折工具' + compact.toolsFolded + '条、省约' + compact.savedChars + '字）')
-          } else if (compact.thinkingStripped > 0 && compact.lastUserIdx !== (st.lastStrippedUserIdx ?? -1)) {
-            st.lastStrippedUserIdx = compact.lastUserIdx
+          } else if (compact.thinkingStripped > 0 && compact.lastUserFp && compact.lastUserFp !== (st.lastStrippedUserFp ?? '')) {
+            st.lastStrippedUserFp = compact.lastUserFp
             crossTurnThinkAccounted = true
             stats.compactThinking += compact.thinkingStripped
             stats.compactSavedChars += compact.savedChars

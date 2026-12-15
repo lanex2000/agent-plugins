@@ -6,6 +6,7 @@
  * 行为判据:dsh_find查E:/Dev下 *.png，能回出路径与修改时间
  * 变更:2026-10-28 新建(大人令:DSH侧没有Everything插件，补一个，与AB侧find_files同口径)
  * 2026-11-01 失败不再静默:es有stderr(如Error 8 IPC not found)一律抛，别把连不上当没找到
+ * 变更:2026-12-14: buildArgs补齐args.ext→ext:a;b拼接(校验仅字母数字_-+防注入),非内容检索也生效
  * 2026-12-03(搜索闸白名单化): 内容检索回退(content.js)、结果分页(total/nextOffset)、同参3秒缓存、超时16s→8s;新增paths多目录数组入参
  * 2026-12-12: 删除死壳defineTool与var补丁,拆parseRows/formatRows消除多目录二次JSON编解码与重复IPC正则
  * 2026-12-12: 新增queries[]批量检索(上限10条/去重/batch[]统计)与统一结构化files[]输出,直喂ops_read_files
@@ -307,6 +308,16 @@ export function buildArgs(args = {}) {
     }
     out.push(...tokens);
   }
+  // 2026-12-14: 补齐ext参数——非内容检索也拼成Everything语法 ext:a;b(内容检索由content.js的extsOf处理)
+  const rawExt = args.ext;
+  const extList = (Array.isArray(rawExt) ? rawExt : String(rawExt ?? '').split(','))
+    .map((x) => String(x).trim().replace(/^\.+|\.+$/g, '').toLowerCase())
+    .filter(Boolean);
+  if (extList.some((e) => !/^[a-z0-9_+-]+$/.test(e))) {
+    throw new Error('[dsh_find]ext 只接受逗号分隔的扩展名(字母/数字/_/-/+),防止注入检索语法');
+  }
+  const exts = [...new Set(extList)];
+  if (exts.length) out.push('ext:' + exts.join(';'));
   return { argv: out, limit: n, offset, query: q, paths: dirList };
 }
 
@@ -590,7 +601,7 @@ export function apply(ctx, config = {}) {
   // 直传已编译JSON Schema给ctx.tools.register(避免模块级TLA导致bundle启用失败)
   const disposeTool = ctx.tools.register({
     name: 'dsh_find',
-    description: '本机文件检索(Everything索引,只读):按名字/正则找文件、按内容词检索、看某目录里有什么、按修改时间或大小排序;并列词建议用|合并查完,如query:"foo|bar"或content:"foo|bar",literal:false;支持queries:["q1","q2"]批量检索(最多10条,按路径去重并附batch统计);多目录传paths:["dirA","dirB"](不拆分号);内容检索必须给path或paths,走受限本地扫描(maxFiles/maxBytesPerFile可调),不会全盘扫;结果统一返回结构化files:[{path,size?,mtime?,line?,preview?}]可直接喂ops_read_files;结果可翻页(offset/nextOffset);连不上Everything会明确报ok=false,别把报错当「没找到」;不删、不改、不打开文件',
+    description: '本机文件检索(Everything索引,只读):按名字/正则找文件、按内容词检索、看某目录里有什么、按修改时间或大小排序;并列词建议用|合并查完,如query:"foo|bar"或content:"foo|bar",literal:false;支持queries:["q1","q2"]批量检索(最多10条,按路径去重并附batch统计);多目录传paths:["dirA","dirB"](不拆分号);内容检索必须给path或paths,走受限本地扫描(maxFiles/maxBytesPerFile可调),不会全盘扫;结果统一返回结构化files:[{path,size?,mtime?,line?,preview?}]可直接喂宿主read;结果可翻页(offset/nextOffset);连不上Everything会明确报ok=false,别把报错当「没找到」;不删、不改、不打开文件',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -606,7 +617,7 @@ export function apply(ctx, config = {}) {
         sort: { type: 'string', description: 'path=按路径（默认）／date=按修改时间／size=按大小' },
         desc: { type: 'boolean', description: 'sort 为 date 或 size 时是否倒序（默认正序）' },
         content: { type: 'string', description: '内容检索词（给了就走内容检索，必须同时给path或paths；多词合并传content:"a|b",literal:false）' },
-        ext: { type: 'string', description: '扩展名过滤，逗号分隔，如 ts,md' },
+        ext: { type: 'string', description: '扩展名过滤，逗号分隔，如 ts,md（名字/路径/正则/内容检索均生效）' },
         offset: { type: 'number', description: '结果游标（翻页用）' },
         maxFiles: { type: 'number', description: '内容检索最多扫多少个文件，默认 2000，上限 20000' },
         maxBytesPerFile: { type: 'number', description: '单文件最大字节，默认 1MB，上限 8MB' },

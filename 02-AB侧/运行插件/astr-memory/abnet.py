@@ -1,8 +1,9 @@
 # abnet.py —— 四件共用异步外部通道层(单一真源＝astr-core，经 scripts/shared-sync.py 同步至各件，勿手改副本)
 # 做什么:统一异步 HTTP 连接池、并发限流、短窗熔断、有界流读、读重试/写不重试红线、Token mtime 缓存与 NapCat 异步封装
-# 入口:read_token_cached/get_http_session/close_http_session/ahttp_post/ahttp_get/anapcat_post/anapcat_send/CircuitOpenError
+# 入口:read_token_cached/get_http_session/acquire_http_session/release_http_session/close_http_session/ahttp_post/ahttp_get/anapcat_post/anapcat_send/CircuitOpenError
 # 判据:四份副本 sha256 相同(shared-sync.py --check exit 0)；compileall 与离线冒烟验证通过
 # 变更:2026-12-12:新建统一异步外部通道层(AB 大优化 4)
+# 变更:2026-12-14:修P0-3——_ahttp_request改用acquire_http_session/release_http_session引用计数;acquire选池与refs++并入同一把锁处理session_closing;retire task保留引用;release归零时同锁摘取待关会话直接关闭
 # 踩过:跨插件同进程存在多份模块副本，会话池/限流/熔断/Token 缓存须存进程级公共格(sys.modules["abnet_state"])并自动感知事件循环切换
 # 依赖:标准库 asyncio/datetime/email.utils/json/logging/math/os/pathlib/sys/threading/time/types；可选 aiohttp(AstrBot 运行时自带)
 # 被谁用:astr-core / astr-memory / astr-pulse / astr-tools / astr-tts
@@ -178,6 +179,20 @@ async def _safe_close_session(sess) -> None:
         _log.debug("_safe_close_session ignored %s: %s", type(e).__name__, e)
 
 
+_RETIRE_TASKS: set = set()
+
+
+def _retire_on_loop(loop, sess) -> None:
+    """在指定loop上起收尾task并保留强引用直到完成,防create_task返回值被GC提前回收。"""
+    try:
+        task = loop.create_task(_safe_close_session(sess))
+    except Exception as e:  # noqa: BLE001
+        _log.debug("_retire_on_loop ignored %s: %s", type(e).__name__, e)
+        return
+    _RETIRE_TASKS.add(task)
+    task.add_done_callback(_RETIRE_TASKS.discard)
+
+
 def _retire_session(old_sess, old_loop, cur_loop) -> None:
     """安全收尾被替换的旧 ClientSession，避免跨 event loop 切换时静默泄漏连接。"""
     if old_sess is None or getattr(old_sess, "closed", True):
@@ -185,10 +200,10 @@ def _retire_session(old_sess, old_loop, cur_loop) -> None:
     try:
         if old_loop is not None and not old_loop.is_closed():
             if old_loop is cur_loop:
-                cur_loop.create_task(_safe_close_session(old_sess))
+                _retire_on_loop(cur_loop, old_sess)
                 return
             if old_loop.is_running():
-                old_loop.call_soon_threadsafe(old_loop.create_task, _safe_close_session(old_sess))
+                old_loop.call_soon_threadsafe(_retire_on_loop, old_loop, old_sess)
                 return
         conn = getattr(old_sess, "connector", None)
         if conn is not None and not getattr(conn, "closed", True):
@@ -229,24 +244,55 @@ def get_http_session():
 
 def acquire_http_session():
     """引用计数式借用进程级共享连接池，配对 release_http_session() 使用。"""
-    sess = get_http_session()
+    if aiohttp is None:
+        raise RuntimeError("aiohttp 未安装，无法创建异步 HTTP 会话")
+    loop = asyncio.get_running_loop()
     box = _state()
+    old_sess = None
+    old_loop = None
     with box.lock:
-        box.session_refs = int(getattr(box, "session_refs", 0)) + 1
+        # 2026-12-14: 会话选择与refs++合并在同一把锁内,不再get_http_session后再单独加计数(消除与release/close的TOCTOU)
+        sess = box.session
+        alive = sess is not None and not getattr(sess, "closed", True) and box.session_loop is loop
+        if alive and not bool(getattr(box, "session_closing", False)):
+            box.session_refs = int(getattr(box, "session_refs", 0)) + 1
+            return sess
+        if alive:
+            # 已标记待关但仍有在途借用:继续计数借用同一池,由最后归还者统一关闭;不能另建新池,否则旧借用归还会错减新池计数
+            box.session_refs = int(getattr(box, "session_refs", 0)) + 1
+            return sess
+        old_sess = sess
+        old_loop = box.session_loop
+        connector = aiohttp.TCPConnector(limit=32, limit_per_host=12, ttl_dns_cache=300)
+        timeout = aiohttp.ClientTimeout(total=15.0)
+        sess = aiohttp.ClientSession(connector=connector, timeout=timeout)
+        box.session = sess
+        box.session_loop = loop
+        box.session_refs = 1
+        box.session_closing = False
+    if old_sess is not None:
+        _retire_session(old_sess, old_loop, loop)
     return sess
 
 
 async def release_http_session() -> bool:
     """归还共享连接池引用；常规请求只减计数保持连接池复用，仅当已标记停机关闭且归零时才关闭共享池。"""
     box = _state()
-    should_close = False
+    sess_to_close = None
     with box.lock:
+        # 2026-12-14: 归零判定与摘取待关会话在同锁内完成并直接关闭该session,不再二次调force=True误关新借用的池
         cur = int(getattr(box, "session_refs", 0))
         nxt = max(0, cur - 1)
         box.session_refs = nxt
-        should_close = (nxt == 0 and bool(getattr(box, "session_closing", False)))
-    if should_close:
-        return await close_http_session(force=True)
+        if nxt == 0 and bool(getattr(box, "session_closing", False)):
+            sess_to_close = box.session
+            box.session = None
+            box.session_loop = None
+            box.session_refs = 0
+            box.session_closing = False
+    if sess_to_close is not None:
+        await _safe_close_session(sess_to_close)
+        return True
     return False
 
 
@@ -422,20 +468,24 @@ async def _ahttp_request(
         for attempt in range(max_attempts):
             try:
                 async with sem:
-                    session = get_http_session()
-                    req_kw: dict = {"timeout": req_timeout}
-                    if headers is not None:
-                        req_kw["headers"] = headers
-                    if json_body is not None:
-                        req_kw["json"] = json_body
-                    elif data is not None:
-                        req_kw["data"] = data
-                    async with session.request(method, url, **req_kw) as resp:
-                        status = int(resp.status)
-                        resp_headers = {str(k): str(v) for k, v in (resp.headers or {}).items()}
-                        raw = await _read_bounded(resp.content, max_bytes)
-                        if len(raw) > max_bytes:
-                            raise ValueError("HTTP 响应体超过上限 %d 字节" % max_bytes)
+                    # 2026-12-14: 接入引用计数借用/归还;重载关池会等在途请求全部归零,不再拔掉在途连接
+                    session = acquire_http_session()
+                    try:
+                        req_kw: dict = {"timeout": req_timeout}
+                        if headers is not None:
+                            req_kw["headers"] = headers
+                        if json_body is not None:
+                            req_kw["json"] = json_body
+                        elif data is not None:
+                            req_kw["data"] = data
+                        async with session.request(method, url, **req_kw) as resp:
+                            status = int(resp.status)
+                            resp_headers = {str(k): str(v) for k, v in (resp.headers or {}).items()}
+                            raw = await _read_bounded(resp.content, max_bytes)
+                            if len(raw) > max_bytes:
+                                raise ValueError("HTTP 响应体超过上限 %d 字节" % max_bytes)
+                    finally:
+                        await release_http_session()
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001

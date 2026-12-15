@@ -39,3 +39,7 @@
         enabled: true
         port: 8799
         sessionId: ''
+    - id: dsh-toolbox-maid-lore
+      name: 'dsh-toolbox/maid-lore'
+      config:
+        enabled: true

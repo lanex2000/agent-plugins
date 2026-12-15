@@ -4,6 +4,7 @@
  * 判据:node --check;node test/output-guard.cases.mjs末行CASES PASS;红=超长未截/破代理对/改写豁免工具/清理误删
  * 变更:2026-12-02(Gemini 4 Neon)vNext第4剪新建:写时单次截断<=6800字(低于tool-result-pruner 8192)+落盘+TTL/LRU双上限清理
  * 2026-12-02(Gemini 4 Neon): 兼容MCP风格res.content数组、多槽总长预算分摊HARD_CAP、结构化横幅正则与首行FULL_OUTPUT_OK、rmdirSync防并发误删、补cmd/exec与data.stderr(DSH-P1-1/P1-2b)
+ * 变更:2026-12-14: 过期引导清理——落盘横幅与fixHint改指宿主read(正则兼容旧ops_read_file横幅)
  * ⚠ 踩过:只可在tools/execute返回瞬间写时截断,绝不在llm/stream改写历史;嵌套PTC须靠结构化横幅防二次截断
  */
 import { createHash } from "node:crypto";
@@ -17,7 +18,7 @@ export const NAME = "output-guard";
 export const MARKER = "[output-guard 已截断";
 const SHORT_MARKER = "[输出已截断]";
 
-const MARKER_BANNER_RE = /\[output-guard 已截断 \| 原长:\d+B\/\d+字\/\d+行 \| 工具:[a-z0-9_-]+ \| (?:完整输出已落盘:[^|\]]+|落盘跳过) \| 按需用read\/ops_read_file分片读取\]/;
+const MARKER_BANNER_RE = /\[output-guard 已截断 \| 原长:\d+B\/\d+字\/\d+行 \| 工具:[a-z0-9_-]+ \| (?:完整输出已落盘:[^|\]]+|落盘跳过) \| 按需用read(?:\/ops_read_file)?分片读取\]/;
 const FULL_OK_LINE_RE = /^\s*(?:\/\/\s*|#\s*)?FULL_OUTPUT_OK(?:\s*=\s*1)?\s*(?:\r?\n|$)/;
 
 const DEFAULT_MAX_BYTES = 10240;
@@ -226,7 +227,7 @@ export function truncateText(text, meta = {}) {
     + " | 原长:" + check.bytes + "B/" + check.chars + "字/" + check.lines.length + "行"
     + " | 工具:" + sanitizeToolToken(tool)
     + (spillPath ? (" | 完整输出已落盘:" + spillPath) : " | 落盘跳过")
-    + " | 按需用read/ops_read_file分片读取]\n\n";
+    + " | 按需用read分片读取]\n\n";
 
   let head = check.lines.length <= 2
     ? safeSliceHead(text, HEAD_MAX_CHARS)
@@ -253,7 +254,7 @@ export function truncateText(text, meta = {}) {
   // 2026-12-02(Gemini 4 Neon):删除死分支maxBody,极窄预算(avail===0)保留完整极简标记保障幂等;error/stack绝不塌缩为SHORT_MARKER
   const out = (avail > 0 || preserveHeadTail) ? (head + usedBanner + tail) : SHORT_MARKER;
   const fixHint = spillPath
-    ? '用 ops_read_file(path:"' + spillPath + '",offset:1,limit:120) 分片读落盘全文,或传 no_truncate:true 重跑'
+    ? '用 read(file_path:"' + spillPath + '",offset:1,limit:120) 分片读落盘全文,或传 no_truncate:true 重跑'
     : '缩小输出范围或传 no_truncate:true / 首行加 FULL_OUTPUT_OK 重跑';
   const finalText = preserveHeadTail
     ? out

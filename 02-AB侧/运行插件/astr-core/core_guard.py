@@ -2,12 +2,14 @@
 # 做什么:出口规范器——标点归一、去 Markdown 残迹、尾巴问句、密文打码、同回合去重、跨回合重复闸与思考块兜底
 # 入口:class OutputGuard、normalize/fix_punct/_protect/_restore/_is_dup_send/_close_bracket_has_cjk
 # 判据:python3 -m compileall -q astr-core 通过；仅在 guard 跑单次 normalize，代码块与行内码完好
+# 变更:2026-12-14:修P1-5——tool_respond归档改asyncio.to_thread;修P2-7——_PENDING键兼容tool_call_id并加同会话同工具兜底匹配
 # 变更:2026-12-02(Gemini 4 Neon):vNext 重构；2026-12-03(Gemini 4 Neon):出站句号闸；2026-12-12:围栏掩码前移保护代码块、跨会话直发按目标 session 判闸与缓存、guard 逐段异常兜底、句号双句号收口与 64 键 FIFO 上限/close 清理
 # 踩过:polish_response 与 guard 双跑 normalize 会剥掉围栏并破坏代码块 # 注释；fix_punct 扫整段前缀会误改代码标点
 # 依赖:core_const、core_intimate、core_reply_guard(reply_guard)、abshared(last_user_text/remember_user_text/archive_direct)、pluginlog、标准库
 # 被谁用:main
 # 不许做:不改结构、不另发消息、不碰 req、不写库
 
+import asyncio
 import difflib
 import json
 import re
@@ -176,6 +178,28 @@ def _strip_leaked_tags(text: str) -> tuple[str, list[str]]:
     masked, fences = _mask_fences(text)
     work, hits = _strip_leaked_tags_raw(masked)
     return _unmask_fences(work, fences), hits
+
+
+def _tool_call_id_of(*objs) -> str:
+    """从tool/tool_result/args等尽力取宿主tool_call_id(兼容dict与对象;不取裸id避免误把工具自身id当调用id)。"""
+    keys = ("tool_call_id", "toolCallId", "call_id", "callId")
+    for obj in objs:
+        if obj is None:
+            continue
+        if isinstance(obj, dict):
+            for k in keys:
+                v = obj.get(k)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+        else:
+            for k in keys:
+                try:
+                    v = getattr(obj, k, None)
+                except Exception:  # noqa: BLE001
+                    v = None
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+    return ""
 
 
 def _prune_pending(now=None) -> None:
@@ -464,7 +488,7 @@ def normalize(text: str, intimate: bool = False) -> tuple[str, list[str]]:
     if n_te or n_tp:
         hits.append("波浪号")
 
-    # 3+ 连句号→省略号，剥除行尾及闭引号/闭括号前 。+，双句号收口为省略号，余下句中单句号转半角 "."
+    # 3+ 连句号→省略号，剥除行尾及闭引号/闭括号前 。+，双句号收口为省略号，余下句中单句号转全角逗号避免半角 "." 割裂口语
     body = _ELLIPSIS_CJK_RE.sub("…", body)
     body, n_end = _TAIL_PERIOD_RE.subn("", body)
     if n_end:
@@ -474,7 +498,7 @@ def normalize(text: str, intimate: bool = False) -> tuple[str, list[str]]:
         body = body.replace("。。", "…")
     if "。" in body:
         hits.append("全角句号")
-        body = body.replace("。", ".")
+        body = re.sub(r"，{2,}", "，", body.replace("。", "，"))
 
     tm = _TAIL_INVITE_RE.search(body)
     if tm:
@@ -609,9 +633,16 @@ class OutputGuard:
                     )
                     kw["text"] = new
                     _prune_pending()
-                    _PENDING[self._call_key(event, tool, kw)] = {
+                    entry = {
                         "texts": [new], "name": name, "args": dict(kw), "ts": time.time(),
+                        "sid": _sess_key(event), "tool_call_id": _tool_call_id_of(tool, kw),
                     }
+                    keys = [self._call_key(event, tool, kw)]
+                    if entry["tool_call_id"]:
+                        keys.append(("toolcall", _sess_key(event), name, entry["tool_call_id"]))
+                    entry["aliases"] = keys
+                    for _k in keys:
+                        _PENDING[_k] = entry
                 return
             if name != "send_message_to_user":
                 return
@@ -628,11 +659,18 @@ class OutputGuard:
                 exc("OutputGuard.remember_send.baseline", e)
             if texts:
                 _prune_pending()
-                _PENDING[self._call_key(event, tool, kw)] = {
+                entry = {
                     "texts": texts, "name": name, "args": dict(kw),
                     "target_umo": str(kw.get("session") or "").strip(),
                     "baseline": baseline, "ts": time.time(),
+                    "sid": _sess_key(event), "tool_call_id": _tool_call_id_of(tool, kw),
                 }
+                keys = [self._call_key(event, tool, kw)]
+                if entry["tool_call_id"]:
+                    keys.append(("toolcall", _sess_key(event), name, entry["tool_call_id"]))
+                entry["aliases"] = keys
+                for _k in keys:
+                    _PENDING[_k] = entry
         except Exception as e:  # noqa: BLE001
             exc("OutputGuard.remember_send", e)
             info("gate", rule="output", detail=f"直发过闸异常，参数已保持原有改写状态：{e}")
@@ -665,7 +703,36 @@ class OutputGuard:
         """真实回执后 pop _PENDING、按目标会话写入 _SENT/_LAST_SENT/_RECENT 并补档。"""
         key = self._call_key(event, tool, tool_args)
         _prune_pending()
-        pending = _PENDING.pop(key, None)
+        cid = _tool_call_id_of(tool_result, tool, tool_args)
+        candidates = [key]
+        if cid:
+            candidates.append(("toolcall", _sess_key(event), self._tool_name(tool), cid))
+        pending = None
+        for _k in candidates:
+            pending = _PENDING.pop(_k, None)
+            if pending is not None:
+                break
+        if pending is None:
+            # 2026-12-14: 宿主回传的tool_args是拷贝/被改写导致JSON键漂移时,按tool_call_id或同会话同工具最近一条兜底匹配
+            match_key = None
+            if cid:
+                for _k, _v in list(_PENDING.items()):
+                    if isinstance(_v, dict) and _v.get("tool_call_id") == cid:
+                        match_key = _k
+                        break
+            if match_key is None:
+                _tname = self._tool_name(tool)
+                _sid = _sess_key(event)
+                for _k, _v in reversed(list(_PENDING.items())):
+                    if isinstance(_v, dict) and _v.get("sid") == _sid and _v.get("name") == _tname:
+                        match_key = _k
+                        break
+            if match_key is not None:
+                pending = _PENDING.pop(match_key, None)
+        if pending is not None:
+            for _alias in pending.get("aliases") or []:
+                if _alias != key:
+                    _PENDING.pop(_alias, None)
         if not pending or self._tool_failed(tool_result):
             return
         pargs = pending.get("args") or {}
@@ -697,7 +764,8 @@ class OutputGuard:
         _remember_sent_key(target_skey, "\n".join(texts))
         info("gate", rule="output", detail="记下已发：%s %d 段（真实回执后）" % (pname, len(texts)))
         if pname == "send_message_to_user":
-            self._archive_direct(event, pargs, texts)
+            # 2026-12-14: 修P1-5——归档直写SQLite会持线程锁+sqlite timeout阻塞事件循环,放线程池执行
+            await asyncio.to_thread(self._archive_direct, event, pargs, texts)
 
     def _archive_direct(self, ev, kw, texts) -> None:
         try:

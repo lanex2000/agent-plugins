@@ -6,6 +6,7 @@
  * 2026-11-28(Gemini 4 Neon): 增加sendKey 60s TTL、水合过滤accepted===false、ctl.prompt超时保护、requestId关联、413中止与ctx.effect清理(判据:node check.mjs)
  * 2026-11-29(deepseek):入站口四条浏览器硬拦截(Host/Origin/仅POST mcp/Content-Type)、无token默认503、413关连接、dispose补closeAllConnections
  * 2026-12-12: 抽safeResolveToken并回写auth缓存,413复用json()
+ * 变更:2026-12-14: 修P1-7——listSessions合并ctl.list与session/event、replies、sends见过的活跃会话(标live/seen);中间工具过渡assistant/message不再提前消费requestId(标interim);new URL加try/catch;disposed后跳过ctx.on订阅
  * ⚠ 踩过:无TTL去重会让隔几分钟重发同指令被永久吞掉;req.destroy不置中止标志会继续触发end回400
  */
 import { createServer } from 'node:http';
@@ -34,6 +35,24 @@ function extractMessageText(message) {
     .join('\n');
 }
 
+/** 判定assistant/message是否为调工具前的中间过渡:带tool_use/函数调用块或stop_reason=tool_use;中间过渡不消费requestId */
+function isToolTransitionMessage(event, message) {
+  const data = event?.data && typeof event.data === 'object' ? event.data : {};
+  const msg = message && typeof message === 'object' ? message : {};
+  const content = Array.isArray(msg.content) ? msg.content : (Array.isArray(data.content) ? data.content : []);
+  for (const b of content) {
+    const t = String(b?.type || '').toLowerCase();
+    if (t === 'tool_use' || t === 'tool_call' || t === 'toolcall' || t === 'tool-use' || t === 'function_call') return true;
+  }
+  for (const holder of [msg, data]) {
+    for (const k of ['tool_calls', 'toolCalls', 'functionCalls', 'toolUses']) {
+      if (Array.isArray(holder?.[k]) && holder[k].length > 0) return true;
+    }
+  }
+  const stop = String(msg.stop_reason ?? msg.stopReason ?? msg.finish_reason ?? msg.finishReason ?? data.stopReason ?? data.stop_reason ?? data.finishReason ?? data.finish_reason ?? '').toLowerCase();
+  return /tool_use|tool_calls|tool-call|function_call/.test(stop);
+}
+
 function withTimeout(promise, ms, label) {
   let timer = null;
   const timeout = new Promise((_, reject) => {
@@ -57,6 +76,23 @@ export function apply(ctx, config = {}) {
   const replies = makeReplyBuffer(50);
   // 按 sessionId 维护有界 FIFO 队列(每会话上限32条),防止并发 queue 投递回执串台
   const pendingRequestsBySession = new Map();
+  // 2026-12-14: 经session/event或replies/sends见过的活跃会话(ctl.list可能漏报桌面端未登记会话)
+  const seenSessions = new Map();
+  const MAX_SEEN_SESSIONS = 128;
+  function noteSeenSession(sessionId, meta = {}) {
+    const id = String(sessionId ?? '').trim();
+    if (!id || id === '?') return;
+    const prev = seenSessions.get(id) || {};
+    const title = String(meta.title ?? prev.title ?? '').trim();
+    const updatedAt = meta.updatedAt ? String(meta.updatedAt) : (prev.updatedAt || String(meta.at || new Date().toISOString()));
+    seenSessions.delete(id);
+    seenSessions.set(id, { id, title, updatedAt });
+    while (seenSessions.size > MAX_SEEN_SESSIONS) {
+      const oldest = seenSessions.keys().next().value;
+      if (oldest === undefined) break;
+      seenSessions.delete(oldest);
+    }
+  }
   function enqueuePendingRequest(sessionId, requestId) {
     const sid = String(sessionId);
     let q = pendingRequestsBySession.get(sid);
@@ -127,7 +163,10 @@ export function apply(ctx, config = {}) {
     setSentKey(row.key, { ...row, ts });
   }
   const replyStore = readJsonl(REPLY_LOG);
-  for (const row of replyStore.rows.slice(-200)) replies.push(row);
+  for (const row of replyStore.rows.slice(-200)) {
+    replies.push(row);
+    if (row?.sessionId) noteSeenSession(row.sessionId, { at: row.at, updatedAt: row.at });
+  }
   if (sendStore.bad || replyStore.bad) logger.warn?.('[dsh-inbox] 盘上有坏行:sends=' + sendStore.bad + ' replies=' + replyStore.bad);
   logger.info?.('[dsh-inbox] 落盘目录 ' + DATA_DIR + '｜有效去重 ' + sentByKey.size + ' 条｜回执缓存 ' + replyStore.rows.length + ' 条');
 
@@ -232,6 +271,7 @@ export function apply(ctx, config = {}) {
     appendJsonl(SEND_LOG, row);
     if (accepted) {
       setSentKey(key, { ...row, ts: doneTs });
+      noteSeenSession(sessionId, { updatedAt: row.at });
     } else {
       removePendingRequest(sessionId, request.requestId);
       sentByKey.delete(key);
@@ -241,15 +281,39 @@ export function apply(ctx, config = {}) {
 
   async function listSessions() {
     const ctl = getController();
-    if (!ctl) return { ok: false, text: 'sessionController不可用' };
-    const rows = listSessionRows(await ctl.list());
-    if (rows.length === 0) return { ok: true, text: '当前没有会话' };
-    const lines = rows.map((r) => {
-      const id = pickSessionId(r) ?? '?';
-      const title = r?.title ?? r?.header?.title ?? '';
-      const t = r?.updatedAt ?? r?.updated_at ?? r?.header?.updatedAt ?? '';
-      return id + '  ' + (title || '(无标题)') + '  ' + t;
-    });
+    if (!ctl && seenSessions.size === 0) return { ok: false, text: 'sessionController不可用' };
+    let rows = [];
+    let listErr = '';
+    if (ctl) {
+      try { rows = listSessionRows(await ctl.list()); } catch (e) { listErr = String(e?.message ?? e); }
+    }
+    // 2026-12-14: 合并ctl.list()与近期经session/event/replies见过的活跃会话,来源标live/seen;避免inbox_list失明而inbox_read有回执
+    const merged = new Map();
+    for (const r of rows) {
+      const id = pickSessionId(r);
+      if (!id) continue;
+      merged.set(String(id), {
+        id: String(id),
+        title: r?.title ?? r?.header?.title ?? '',
+        updatedAt: r?.updatedAt ?? r?.updated_at ?? r?.header?.updatedAt ?? '',
+        source: 'live',
+      });
+    }
+    for (const s of seenSessions.values()) {
+      const cur = merged.get(s.id);
+      if (cur) {
+        if (!cur.title && s.title) cur.title = s.title;
+        if (!cur.updatedAt && s.updatedAt) cur.updatedAt = s.updatedAt;
+        continue;
+      }
+      merged.set(s.id, { id: s.id, title: s.title || '', updatedAt: s.updatedAt || '', source: 'seen' });
+    }
+    if (merged.size === 0) {
+      return listErr ? { ok: false, text: '会话列举失败:' + listErr } : { ok: true, text: '当前没有会话' };
+    }
+    const list = [...merged.values()].sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
+    const lines = list.map((r) => r.id + '  ' + (r.title || '(无标题)') + '  ' + r.updatedAt + '  [' + r.source + ']');
+    if (listErr) lines.push('(ctl.list失败,仅列已见过的活跃会话:' + listErr + ')');
     return { ok: true, text: lines.join('\n') };
   }
 
@@ -341,7 +405,8 @@ export function apply(ctx, config = {}) {
     if (req.headers.origin !== undefined || req.headers['sec-fetch-site'] !== undefined) {
       return json(403, { error: 'cross-site request rejected' });
     }
-    const reqPath = new URL(req.url || '/', 'http://127.0.0.1').pathname;
+    let reqPath = '/';
+    try { reqPath = new URL(req.url || '/', 'http://127.0.0.1').pathname; } catch { return json(400, { error: 'bad request url' }); }
     if (req.method === 'GET' && (reqPath === '/health' || reqPath === '/')) {
       return json(200, { ok: true, plugin: name });
     }
@@ -408,6 +473,7 @@ export function apply(ctx, config = {}) {
     if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
     clearInterval(sweepTimer);
     pendingRequestsBySession.clear();
+    seenSessions.clear();
     if (typeof offSession === 'function') {
       try { offSession(); } catch { /* 可吞:取消监听失败不影响退出 */ }
       offSession = null;
@@ -439,19 +505,31 @@ export function apply(ctx, config = {}) {
     return;
   }
 
-  try {
-    offSession = ctx.on?.('session/event', (session, event) => {
-      if (!event || event.type !== 'assistant/message') return;
-      const text = extractMessageText(event?.data?.message);
-      if (!text) return;
-      const sessionId = session?.header?.id ?? session?.id ?? '?';
-      const requestId = dequeuePendingRequest(sessionId, event?.data?.requestId ?? null);
-      const row = { sessionId, requestId, text, at: new Date().toISOString() };
-      replies.push(row);
-      try { appendJsonl(REPLY_LOG, row); } catch (e) { logger.warn?.('[dsh-inbox] 回执落盘失败:' + String(e?.message ?? e)); }
+  const onSessionEvent = (session, event) => {
+    if (disposed || !event) return;
+    const sessionId = String(session?.header?.id ?? session?.id ?? event?.data?.sessionId ?? event?.sessionId ?? '?');
+    // session/event里见到的一切会话都记为活跃(含未在ctl.list登记的桌面会话),供inbox_list合并
+    noteSeenSession(sessionId, {
+      title: session?.header?.title ?? session?.title ?? event?.data?.title,
+      updatedAt: session?.header?.updatedAt ?? session?.updatedAt ?? undefined,
     });
-  } catch (e) {
-    logger.warn?.('[dsh-inbox] 订阅session/event失败:' + String(e?.message ?? e));
+    if (event.type !== 'assistant/message') return;
+    const message = event?.data?.message;
+    const text = extractMessageText(message);
+    if (!text) return;
+    const transition = isToolTransitionMessage(event, message);
+    // 2026-12-14: 工具调用前的中间过渡语不dequeue,requestId留给最终答复(waitMs才不会拿半截话、最终答复带req)
+    const requestId = transition ? null : dequeuePendingRequest(sessionId, event?.data?.requestId ?? null);
+    const row = { sessionId, requestId, text, at: new Date().toISOString(), ...(transition ? { interim: true } : {}) };
+    replies.push(row);
+    try { appendJsonl(REPLY_LOG, row); } catch (e) { logger.warn?.('[dsh-inbox] 回执落盘失败:' + String(e?.message ?? e)); }
+  };
+  if (!disposed) {
+    try {
+      offSession = ctx.on?.('session/event', onSessionEvent);
+    } catch (e) {
+      logger.warn?.('[dsh-inbox] 订阅session/event失败:' + String(e?.message ?? e));
+    }
   }
   if (typeof ctx?.effect === 'function') {
     ctx.effect(() => dispose);

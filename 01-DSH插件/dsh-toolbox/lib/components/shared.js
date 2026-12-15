@@ -1,12 +1,13 @@
 /**
  * 做什么:components/shared.js —— 拦截链共用的工具名口径、路径提取、OK标志判定、命令提取、安全引号剥离与Map限容
- * 入口:COMMAND_TOOLS、SHELL_TOOLS、JOB_TOOLS、READ_TOOLS、WRITE_INVALIDATE_TOOLS、shortName、toolName、cmdText、splitKeepingDelims、commandSegments、resolveAnyPath、normPath、extractReadPaths、extractWritePaths、hasOkFlag、stripComments、stripSafeQuoted、trimMap、stripDocHeredoc
+ * 入口:COMMAND_TOOLS、SHELL_TOOLS、JOB_TOOLS、READ_TOOLS、WRITE_INVALIDATE_TOOLS、REMOVE_TOOLS、shortName、toolName、cmdText、splitKeepingDelims、commandSegments、resolveAnyPath、normPath、extractReadPaths、extractWritePaths、hasOkFlag、stripComments、stripSafeQuoted、trimMap、stripDocHeredoc
  * 判据:node --check本文件；各闸探针用例读数不变(名单逐值同旧实现)
  * 变更:2026-11-23 建:命令工具集与作业结果集原来在四件里各写一份，抽成单一真源
  * 2026-11-30(Gemini 4 Neon): 统一抽出toolName/cmdText/stripSafeQuoted/trimMap供各闸复用,消除工具名漏读、引号误拦与Map泄漏
  * 2026-12-02(Gemini 4 Neon): 修复Windows路径尾\"吞段绕过(DSH-P0-3),禁止echo剥离跨&&/||/|/;吞并后续命令,并抽出stripComments供等待闸复用
  * 2026-12-12(Gemini 4 Neon): 收口READ_TOOLS/WRITE_INVALIDATE_TOOLS/SHELL_TOOLS、extractReadPaths/extractWritePaths与hasOkFlag单一真源
  * 2026-12-12: 重写stripDocHeredoc防注释/引号误触发吞行,未闭合定界符fail-closed回退原文
+ * 变更:2026-12-14: REMOVE_TOOLS上提为单一真源(补宿主remove/delete_file/ops_delete_file),repo-guard/delete-guard/ptc-monitor共用
  * ⚠ 踩过:名单只许加不许改语义——删错一个名字就是某类工具整片漏拦
  */
 
@@ -45,6 +46,9 @@ export const WRITE_INVALIDATE_TOOLS = new Set([
   'ops_batch',
   'apply_patch',
 ]);
+
+/** 删文件工具全集(宿主remove/delete_file/ops_delete_file与旧ops_remove;repo-guard/delete-guard/ptc-monitor共用) */
+export const REMOVE_TOOLS = new Set(['remove', 'delete_file', 'ops_delete_file', 'ops_remove']);
 
 /** 工具名取末段并小写(宿主可能带前缀) */
 export function shortName(name) {

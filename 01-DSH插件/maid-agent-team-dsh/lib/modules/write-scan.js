@@ -7,6 +7,8 @@
  * 2026-11-28(Gemini 4 Neon): 补齐bash/pwsh_local/terminal_send与ops_*写盘工具识别(判据:node --check)
  * 2026-12-12(小Neon DSH-C): 工具名按[:/.]取末段；补maid_git(commit)、git.exe(/i)、node --eval/--print、heredoc与独立fs/promises写规则
  * 边界:不做IO、不改状态；规则只判文本
+ * 变更:2026-12-14: codeHits先剥JS注释/字符串/regex字面量再判(依赖引号文本的规则对去注释文本判);模板字面量插值表达式递归保留进bare防绕过
+ * 变更:2026-12-14(终审返工): 取消codeHits无条件塞file-tool;纯文件工具判定移交call-gate,混写fs写盘时不再绕过writeGate
  * ⚠ 踩过:(暂无)
  */
 
@@ -95,11 +97,121 @@ function opaqueScript(text) {
   return /\b(bash|node|pwsh|powershell|python3?|py)(?:\.exe)?\b[^\n]{0,100}\.(sh|mjs|js|ps1|py)\b/i.test(String(text ?? ''));
 }
 
+/** 剥离JS注释与字符串/正则字面量:bare去掉注释和静态字面量内容(查标识符类规则),noComments只去注释(查依赖引号内文本的规则与exec参数字符串);模板字面量只剥静态段,插值表达式保留进bare */
+function stripJsCodeNoise(code) {
+  const src = String(code ?? '');
+  const n = src.length;
+  const BT = String.fromCharCode(96);
+  const prevSig = (s) => { let j = s.length - 1; while (j >= 0 && /\s/.test(s[j])) j -= 1; return j >= 0 ? s[j] : ''; };
+  const regexAllowed = (s) => {
+    const p = prevSig(s);
+    if (!p) return true;
+    if ('(,=:[!&|?{};+*-%^~<>'.includes(p)) return true;
+    const m = /([A-Za-z_$][\w$]*)\s*$/.exec(s);
+    return Boolean(m && /^(?:return|case|throw|typeof|instanceof|in|of|delete|void|new|await|yield|else|do)$/.test(m[1]));
+  };
+  function scanCode(from, stopOnBrace) {
+    let bare = '';
+    let noComments = '';
+    let braceDepth = 0;
+    let i = from;
+    while (i < n) {
+      const ch = src[i];
+      const next = src[i + 1];
+      if (stopOnBrace && ch === '}' && braceDepth === 0) return { bare, noComments, next: i + 1 };
+      if (stopOnBrace) {
+        if (ch === '{') braceDepth += 1;
+        else if (ch === '}') braceDepth -= 1;
+      }
+      if (ch === '/' && next === '/') {
+        i += 2;
+        while (i < n && src[i] !== '\n') i += 1;
+        bare += ' '; noComments += ' ';
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        i += 2;
+        while (i < n && !(src[i] === '*' && src[i + 1] === '/')) { if (src[i] === '\n') { bare += '\n'; noComments += '\n'; } i += 1; }
+        i += 2;
+        bare += ' '; noComments += ' ';
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        const q = ch; let j = i + 1;
+        while (j < n) {
+          if (src[j] === '\\') { j += 2; continue; }
+          if (src[j] === q) { j += 1; break; }
+          if (src[j] === '\n') break;
+          j += 1;
+        }
+        noComments += src.slice(i, j);
+        bare += q + q;
+        i = j;
+        continue;
+      }
+      if (ch === BT) {
+        // 2026-12-14: 模板字面量扫描出未转义插值起点,用递归花括号深度吸收可执行表达式(支持嵌套{}、引号与嵌套模板),只剥纯静态段
+        let j = i + 1;
+        let raw = BT;
+        let bareTpl = BT + BT;
+        while (j < n) {
+          let k = j;
+          while (k < n) {
+            if (src[k] === '\\') { k += 2; continue; }
+            if (src[k] === BT || (src[k] === '$' && src[k + 1] === '{')) break;
+            k += 1;
+          }
+          raw += src.slice(j, k);
+          if (k >= n) { j = n; break; }
+          if (src[k] === BT) { raw += BT; j = k + 1; break; }
+          raw += '$' + '{';
+          const inner = scanCode(k + 2, true);
+          raw += inner.noComments + '}';
+          bareTpl += ' ' + inner.bare + ' ';
+          j = inner.next;
+        }
+        noComments += raw;
+        bare += bareTpl;
+        i = j;
+        continue;
+      }
+      if (ch === '/' && regexAllowed(noComments)) {
+        let j = i + 1, inClass = false;
+        while (j < n) {
+          const c = src[j];
+          if (c === '\\') { j += 2; continue; }
+          if (c === '[') inClass = true;
+          else if (c === ']') inClass = false;
+          else if (c === '/' && !inClass) { j += 1; break; }
+          else if (c === '\n') break;
+          j += 1;
+        }
+        while (j < n && /[a-z]/i.test(src[j])) j += 1;
+        noComments += src.slice(i, j);
+        bare += ' ';
+        i = j;
+        continue;
+      }
+      bare += ch; noComments += ch; i += 1;
+    }
+    return { bare, noComments, next: i };
+  }
+  return scanCode(0, false);
+}
+
+/** 依赖引号内文本的规则(模式串/import说明符/SQL/括号取属性名)对去注释文本判;其余标识符类规则对剥净文本判 */
+const STRING_DEPENDENT = new Set(['fs-promises-fn', 'open-write', 'python-write', 'db-write', 'sqlite-api', 'tools-write-bracket']);
+
 function codeHits(code) {
+  const { bare, noComments } = stripJsCodeNoise(code);
   const out = [];
-  for (const [name, re] of CODE) if (re.test(code)) out.push(name);
-  for (const m of code.matchAll(CMD_FIELD)) if (shellHits(m[1]).length) out.push('cmd-string');
-  for (const m of code.matchAll(EXEC_CALL)) if (shellHits(m[3]).length) out.push('exec-string');
+  for (const [name, re] of CODE) {
+    const hay = STRING_DEPENDENT.has(name) ? noComments : bare;
+    if (!re.test(hay)) continue;
+    out.push(name);
+  }
+  for (const m of noComments.matchAll(CMD_FIELD)) if (shellHits(m[1]).length) out.push('cmd-string');
+  for (const m of noComments.matchAll(EXEC_CALL)) if (shellHits(m[3]).length) out.push('exec-string');
   return [...new Set(out)];
 }
 

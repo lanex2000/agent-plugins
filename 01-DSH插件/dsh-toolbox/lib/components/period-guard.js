@@ -4,11 +4,13 @@
  * 判据:node --check;node test/period-guard.cases.mjs末行CASES PASS;红=正文漏拦、..穿越豁免、裸填PERIOD_OK=1绕过或老文件编辑误拦
  * 变更:2026-12-03(Gemini 4 Neon): 新建DSH句号硬闸
  * 2026-12-12: 移除参数PERIOD_OK=1绕过改为一次性提问票;normPath经posix.normalize消解..;apply_patch跟踪*** Move to:
+ * 变更:2026-12-14: 修P1-6——豁免01-创作目录;一次性period票在同rootCallId内对后续命中复用(10分钟TTL上限),新增reset供卸载清表
  * ⚠ 踩过:编辑老文档时上下文可能带历史句号,只判new_string相对old_string净新增才不会把正常修改卡死
  */
 import { posix } from 'node:path';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 import * as gateGuard from './gate-guard.js';
+import { trimMap } from './shared.js';
 
 export const NAME = 'period-guard';
 export const defaultMode = 'block';
@@ -19,7 +21,7 @@ export const BATCH_TOOLS = new Set(['ops_batch']);
 export const PATCH_TOOLS = new Set(['apply_patch']);
 
 const TARGET_EXT_RE = /\.(?:md|txt)$/i;
-const EXEMPT_PATH_RE = /(?:^|\/)(?:docs\/归档|第三方|dsh-ops|test|spec)(?:\/|$)/i;
+const EXEMPT_PATH_RE = /(?:^|\/)(?:docs\/归档|01-创作|第三方|dsh-ops|test|spec)(?:\/|$)/i;
 const URL_RE = /https?:\/\/[^\s)>"'`\]]+/gi;
 const INLINE_CODE_RE = /`[^`]*`/g;
 const PERIOD = '\u3002';
@@ -235,11 +237,32 @@ export function decide(exec) {
   return hit;
 }
 
+/** 同rootCallId复用当次审批票:一次run_code内多处edit只核销一次,后续命中同一rootCallId直接放行(防11连撞STOP-RETRY) */
+const approvedRoots = new Map();
+const ROOT_REUSE_TTL_MS = 10 * 60 * 1000;
+
+export function reset() {
+  approvedRoots.clear();
+}
+
 export function check(exec) {
   if (process.env.PERIOD_OK === '1') return null;
   const hit = findHit(exec);
   if (!hit) return null;
-  if (gateGuard.consumeAskApproved(resolveSessionId(exec), 'period')) return null;
+  const sid = resolveSessionId(exec);
+  const rootKey = String(exec?._rootCallId || exec?.rootCallId || '').trim();
+  const now = Date.now();
+  if (rootKey) {
+    const seenAt = approvedRoots.get(sid + '|' + rootKey);
+    if (typeof seenAt === 'number' && (now - seenAt) <= ROOT_REUSE_TTL_MS) return null;
+  }
+  if (gateGuard.consumeAskApproved(sid, 'period')) {
+    if (rootKey) {
+      approvedRoots.set(sid + '|' + rootKey, now);
+      trimMap(approvedRoots, 256);
+    }
+    return null;
+  }
   return {
     source: NAME,
     detail: 'BLOCK period ' + hit.file + ':' + hit.line + ' net=' + hit.netAdded,

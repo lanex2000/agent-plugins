@@ -3,6 +3,7 @@
  * 入口:noteInnerReadRepeat、noteSearchEvasion、collectPostExecHints、trackInnerPostExecute、finishRunCodePostExecute、runPostExecute
  * 判据:node --check;test/guards.cases.mjs 与 test/output-guard.cases.mjs 全绿
  * 变更:2026-12-12[Neon小姐] 自 lib/guards/index.js 拆出
+ * 变更:2026-12-14: REMOVE_TOOLS改用shared单一真源;读截断提示限READ_TOOLS且看结构化字段/文本块;run_code收口先按toolName判定再清rootSubCalls
  * ⚠ 踩过:内层写失效必须覆盖 ops_batch/apply_patch,避免 PTC 重复读误报
  */
 import { resolveRootCallId } from "../../../_shared/core/obs-writer.mjs";
@@ -13,6 +14,7 @@ import * as readCache from "./read-cache.js";
 import * as searchGuard from "./search-guard.js";
 import {
   READ_TOOLS,
+  REMOVE_TOOLS,
   WRITE_INVALIDATE_TOOLS,
   extractReadPaths,
   extractWritePaths,
@@ -26,7 +28,6 @@ const PTC_READ_HOT_TURNS = 12;
 const EVASION_WINDOW_MS = 90_000;
 const SINGLE_SHOT_EXEMPT = new Set(["maid_ask", "ask_user_question", "exit_plan_mode", "maid_session"]);
 const SEARCH_LEGIT_TOOLS = new Set(["dsh_find", "read_image", ...READ_TOOLS]);
-const REMOVE_TOOLS = new Set(["remove", "ops_remove", "delete_file", "ops_delete_file"]);
 
 /** 顶层 run_code 的内层读操作按 rootCallId 归组计次 */
 export function noteInnerReadRepeat(exec, normExec, state) {
@@ -60,11 +61,40 @@ export function noteSearchEvasion(normExec, sid, state, emit) {
 }
 
 /** 执行后收集读截断与删/移文件提醒 */
+/** 仅看读工具结果的结构化截断字段与content文本块,不再对任意工具输出全量JSON.stringify扫词(实测133次误报) */
+function readResultTruncated(res) {
+  if (!res) return false;
+  const seen = new Set();
+  const stack = [res];
+  let visited = 0;
+  while (stack.length && visited < 64) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== "object" || seen.has(cur)) continue;
+    seen.add(cur);
+    visited += 1;
+    if (cur.truncated === true || cur.complete === false) return true;
+    if (typeof cur.truncatedBy === "string") {
+      const tb = cur.truncatedBy.trim().toLowerCase();
+      if (tb && tb !== "none") return true;
+    }
+    for (const key of ["value", "structuredContent", "data", "result", "output", "meta"]) {
+      const v = cur[key];
+      if (v && typeof v === "object" && !Array.isArray(v)) stack.push(v);
+    }
+    if (Array.isArray(cur.content)) {
+      for (const b of cur.content) {
+        if (!b || typeof b.text !== "string") continue;
+        if (/complete=false/i.test(b.text) || /"truncated"\s*:\s*true/i.test(b.text) || /TruncatedBy:\s*(?!none\b)/i.test(b.text)) return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function collectPostExecHints(normExec, res, emit) {
   const hints = [];
   try {
-    const flat = typeof res === "string" ? res : JSON.stringify(res ?? "");
-    if (/complete=false/i.test(flat) || /"truncated":true/i.test(flat) || /TruncatedBy:\s*(?!none)/i.test(flat)) {
+    if (READ_TOOLS.has(normExec._tool) && readResultTruncated(res)) {
       emit({ source: "read-truncated", detail: "READ_TRUNCATED tool=" + normExec._tool });
       hints.push("[read-truncated] 当前读取已截断(仅返回部分行),请勿对未读内容下结论");
     }
@@ -119,9 +149,9 @@ export function trackInnerPostExecute(exec, rootKey, ownHints, state) {
 
 /** post-execute 顶层 run_code 收口:产出 batch:n、read:repeat 与 [ptc-hint] */
 export function finishRunCodePostExecute(exec, rootKey, postSid, state, emit) {
+  if (toolName(exec) !== "run_code") return null;
   const subCalls = rootKey ? (state.rootSubCalls.get(rootKey) || 0) : 0;
   if (rootKey) state.rootSubCalls.delete(rootKey);
-  if (String(exec?.name || "") !== "run_code") return null;
 
   emit({ source: "batch:n", detail: "run_code subCalls=" + subCalls });
   const rmap = rootKey ? state.readRepeat.get(rootKey) : null;

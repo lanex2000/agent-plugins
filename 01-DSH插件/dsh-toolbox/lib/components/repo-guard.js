@@ -6,13 +6,14 @@
  * ② shell/run_code/script_path命中6条危险git操作(push -f/+branch、reset --hard、clean -f、branch -D/--delete --force、checkout|restore .|./|:/、删.git) ⇒ 硬拦
  * 逃生口:env REPO_GUARD_OFF=1
  * 判据:node --check;node test/guards.cases.mjs全PASS;红=危险git漏拦或正常提交误拦
+ * 变更:2026-12-14: 删.git判定改用REMOVE_TOOLS,补拦宿主remove/delete_file/ops_delete_file
  * 变更:2026-12-12: normalizeGit循环剥离通用git全局开关;纳run_code与script_path文件内容检测;子命令忽略大小写并补./与:/;ops_remove经resolveAnyPath解析后再判.git
  * ⚠ 踩过:(暂无)
  */
 
 import { closeSync, openSync, readSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
-import { SHELL_TOOLS, commandSegments, resolveAnyPath, stripComments, stripSafeQuoted } from './shared.js';
+import { SHELL_TOOLS, REMOVE_TOOLS, commandSegments, resolveAnyPath, stripComments, stripSafeQuoted } from './shared.js';
 
 const WHOLE_TREE_TARGET = `(?:--\\s+)?["']?(?:\\.|\\.[\\\\/]|:\\/)["']?(?=\\s|$|;|&&|\\|\\|)`;
 
@@ -96,7 +97,7 @@ export function check(exec) {
   const args = exec.arguments;
   const key = exec._tool;
 
-  if (key === "ops_remove") {
+  if (REMOVE_TOOLS.has(key)) {
     const baseDir = String(args.cwd ?? args.workdir ?? exec.cwd ?? "").trim();
     const list = Array.isArray(args.paths) ? args.paths : [args.path ?? args.file_path ?? ""];
     for (const raw of list) {

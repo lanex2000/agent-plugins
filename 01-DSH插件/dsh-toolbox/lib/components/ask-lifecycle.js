@@ -4,6 +4,7 @@
  * 判据:node --check;test/guards.cases.mjs 与 test/gate-guard.cases.mjs 全绿
  * 变更:2026-12-12[Neon小姐] 自 lib/guards/index.js 拆出
  * 2026-12-12: maid_ask answer 白名单校验(命中 openedPanels 且跨轮)且禁信模型入参;中文否定词优先;多题任一拒绝即拒签;缺真实 sid fail-closed;按 scope 签票
+ * 变更:2026-12-14: 修P0-4——否定词补不开团/否/稍后/延后/defer等且先否后肯;多scope审批逐票全签不早退;顶层turn对齐division.getUserTurnSeq
  * ⚠ 踩过:ask_user_question 拒绝回答绝不可误发票;team 票仅由 maid_team 前缀签发;同轮或未登记面板的 maid_ask answer 严禁签票
  */
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -12,6 +13,7 @@ import { DSH_SCRATCH } from "../../../_shared/core/dsh-paths.mjs";
 import { bjTimestamp } from "../../../_shared/core/obs-writer.mjs";
 import * as gateGuard from "./gate-guard.js";
 import { trimMap } from "./shared.js";
+import { getUserTurnSeq } from "../../../maid-agent-team-dsh/lib/modules/division.js";
 
 const ASK_PARTIAL_DIR = () => process.env.DSH_ASK_PARTIAL_DIR || join(DSH_SCRATCH, "ask-partial");
 
@@ -23,9 +25,15 @@ export function reset() {
   openedPanels.clear();
 }
 
-function turnOf(normExec) {
-  const raw = normExec?._turnId || normExec?.turnId || normExec?.turn || normExec?.rootCallId || normExec?.agent?.turnId || normExec?.agent?.turn || "";
-  return String(raw).trim();
+function turnOf(normExec, sid) {
+  const raw = normExec?._turnId || normExec?.turnId || normExec?.turn || normExec?.agent?.turnId || normExec?.agent?.turn || "";
+  const explicit = String(raw).trim();
+  if (explicit) return explicit;
+  // 顶层rootCallId每次调用唯一,挡不住同轮两次顶层open+answer自答;无显式turnId时对齐maid内核记录的真实用户轮次序号(取不到则fail-closed返回空)
+  try {
+    const seq = Number(getUserTurnSeq(sid || normExec?._sessionId || "") || 0);
+    return seq > 0 ? ("user-turn-" + seq) : "";
+  } catch { return ""; }
 }
 
 /** 统一审批词正则:否定词始终优先于肯定词 */
@@ -33,7 +41,7 @@ const YES_WORD = "(?:y|yes|ok|approve|同意|开团|批准|确认)";
 const NO_WORD = "(?:n|no|deny|reject|d|defer|later|cancel|拒绝|不同意|取消|否|稍后|延后)";
 const YES_RE = new RegExp(`^${YES_WORD}(?:\\s*[\\/／,，]\\s*${YES_WORD})?$`, "i");
 const NO_RE = new RegExp(`^${NO_WORD}(?:\\s*[\\/／,，]\\s*${NO_WORD})?$`, "i");
-const CUSTOM_NO_RE = /(?:不同意|不要|不批准|不确认|别开团|拒绝|取消|\b(?:no|deny|reject|cancel|nope)\b)/i;
+const CUSTOM_NO_RE = /(?:不同意|不要|不批准|不确认|不通过|没同意|未同意|不开团|别开团|不想开团|暂不开团|拒绝|取消|否决|延后|稍后|暂缓|先缓|再等等|\b(?:no|deny|reject|cancel|nope|defer|later)\b|^\s*否(?:\s|[，,。.;；]|$)|[，,。.;；]\s*否(?:\s|[，,。.;；]|$))/i;
 const CUSTOM_YES_RE = /(?:同意|开团|批准|确认|^\s*(?:yes|y|ok|approve)\s*$)/i;
 
 function classifyText(v, allowCustom = false) {
@@ -136,7 +144,7 @@ export function noteAskApproval(normExec, res, sid, savedPartial = null, emit = 
 
   if (normExec._tool === "maid_ask") {
     const act = String(normExec.arguments.action || "open").toLowerCase();
-    const curTurn = turnOf(normExec);
+    const curTurn = turnOf(normExec, realSid);
 
     if (act === "open") {
       const panelId = String(payload?.panelId || payload?.id || normExec.arguments?.panelId || normExec.arguments?.id || "").trim();
@@ -189,13 +197,9 @@ export function noteAskApproval(normExec, res, sid, savedPartial = null, emit = 
     } else {
       for (const qid of opened.questionIds) scopes.add(scopeOfKey(qid));
     }
-    if (scopes.has("team")) {
-      gateGuard.markAskApproved?.(realSid, "team");
-      return;
-    }
-    const specific = [...scopes].filter((sc) => sc !== "gate");
-    if (specific.length) {
-      for (const sc of specific) gateGuard.markAskApproved?.(realSid, sc);
+    // 2026-12-14: 不再见team就提前return;一次审批涉及多个scope(team/period/gate等)时逐票全部签发
+    if (scopes.size) {
+      for (const sc of scopes) gateGuard.markAskApproved?.(realSid, sc);
     } else {
       gateGuard.markAskApproved?.(realSid, "gate");
     }

@@ -3,13 +3,14 @@
  * 入口:NAME、inTemp、targetsOf、trackCdBase、decide、check、mount
  * 判据:node --check;探针test/guards.cases.mjs(rm/Remove-Item/find -delete/xargs拦,回收站写法与临时区放行);红=拦截/放行与用例不符
  * 变更:2026-11-01 大人令新建(AGENTS第三条「删除一律走回收站」的机器化)
+ * 变更:2026-12-14: 删文件分支改用REMOVE_TOOLS,补拦宿主remove/delete_file/ops_delete_file
  * 2026-12-12: 复用SHELL_TOOLS纳run_code/code;RECYCLE_HINT仅在段内无直删动词时豁免;补find -delete/xargs与PS逗号多路径逐一校验inTemp;导出targetsOf/trackCdBase供approval-gate复用
  * ⚠ 踩过:不拦会静默直删;拦太死会挡住临时件清理,所以scratch与 %TEMP% 放行
  */
 
 import { isAbsolute, posix, resolve, win32 } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
-import { SHELL_TOOLS, resolveAnyPath, splitKeepingDelims, stripComments, stripSafeQuoted } from './shared.js';
+import { SHELL_TOOLS, REMOVE_TOOLS, resolveAnyPath, splitKeepingDelims, stripComments, stripSafeQuoted } from './shared.js';
 
 export const NAME = 'delete-guard';
 
@@ -176,13 +177,13 @@ export function decide(exec) {
   const tn = exec._tool;
   const args = exec.arguments;
   const baseDir = String(args.cwd ?? args.workdir ?? exec.cwd ?? '').trim();
-  if (tn === 'ops_remove') {
+  if (REMOVE_TOOLS.has(tn)) {
     const raw = args.paths ?? [args.path ?? args.file_path ?? ''];
     const targets = (Array.isArray(raw) ? raw : [raw]).map((x) => String(x || '').trim()).filter(Boolean);
     const badTarget = targets.find((t) => !inTemp(t, baseDir));
     if (!badTarget) return null;
     return {
-      reason: 'ops_remove ' + badTarget.slice(0, 70),
+      reason: tn + ' ' + badTarget.slice(0, 70),
       sample: 'PowerShell: [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p, \'OnlyErrorDialogs\', \'SendToRecycleBin\')',
     };
   }

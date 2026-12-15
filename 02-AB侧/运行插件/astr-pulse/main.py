@@ -28,10 +28,14 @@ from .pulse_drives import OVER_NEED
 from .pulse_engine import EngineMixin, TOUCH_GAIN, _damp_up
 from .pulse_remind import RemindMixin
 from .pulse_rules import (
+    AWAY_SILENT_HOURS,
     DATA_DIR,
+    MIN_QUIET_HOURS,
     TICK_SECONDS,
+    _AWAY_RE,
     _FILLER_ONLY_RE,
     _PRAISE_RE,
+    _RETURN_RE,
 )
 from .pulse_send import SendMixin
 from .pulse_store import StoreMixin, _close_conn, _parse_proactive_batch, parse_unknown_target
@@ -104,6 +108,9 @@ class AstrPulse(StoreMixin, RemindMixin, EngineMixin, SendMixin, ComposeMixin, s
 
     @filter.llm_tool(name="check_state")
     async def check_state(self, event: AstrMessageEvent, mode: str = "feel"):
+        """查自己此刻的状态。参数 mode：feel（默认）只答感受，full 给完整状态条；返回一段文本。
+Args:
+ mode(string): feel(默认只答感受) / full(完整状态条)"""
         return await _hooks.check_state(self, event, mode)
 
     @filter.on_llm_request(priority=-40)
@@ -281,9 +288,21 @@ class AstrPulse(StoreMixin, RemindMixin, EngineMixin, SendMixin, ComposeMixin, s
                     self._mark_proactive_replied_log(st.get("last_proactive_at"), _mins)
                 except Exception as _e:  # noqa: BLE001
                     exc("_on_msg.replied", _e)
+            _now_m = _now()
             _na = _parse(st.get("next_allowed") or "")
-            if _na and _na > _now() + timedelta(minutes=30):
-                fields["next_allowed"] = (_now() + timedelta(minutes=30)).isoformat(timespec="seconds")
+            _is_return = bool(_RETURN_RE.search(_t_strip))
+            _is_away = bool(_AWAY_RE.search(_t_strip)) and not _is_return
+            if _is_away:
+                _away_until = _now_m + timedelta(hours=AWAY_SILENT_HOURS)
+                if not _na or _na < _away_until:
+                    fields["next_allowed"] = _away_until.isoformat(timespec="seconds")
+                info("decide", what="away_quiet", why="她说了出门/去忙，静默 %.0f 小时不打扰" % AWAY_SILENT_HOURS)
+            elif _is_return:
+                fields["next_allowed"] = (_now_m + timedelta(hours=MIN_QUIET_HOURS)).isoformat(timespec="seconds")
+            else:
+                _min_until = _now_m + timedelta(hours=MIN_QUIET_HOURS)
+                if not _na or _na < _min_until:
+                    fields["next_allowed"] = _min_until.isoformat(timespec="seconds")
             if (bool(st.get("last_proactive_text")) or bool(_parse_proactive_batch(st.get("proactive_batch")))) and st.get("last_proactive_replied") in (0, -1):
                 fields["last_proactive_replied"] = 1
                 drives["joy"] = self._clamp(drives.get("joy", 0) + 6.0 * TOUCH_GAIN)

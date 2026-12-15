@@ -1,7 +1,8 @@
 # scripts/sync-persona-db.py —— 将 人格/*.md 安全回灌 data_v4.db 的 personas 表
-# 做什么:支持 --personas 或自动扫 *.md 更新 system_prompt 与 updated_at；支持 --dry-run；公开镜像缺 人格/ 时优雅退出 0
-# 变更:2026-12-04 去掉 .bak 副本；2026-12-12 支持 --personas/自动扫 *.md 与缺目录优雅退出 0
+# 做什么:支持 --personas 或自动扫 *.md 更新 system_prompt 与 updated_at；支持 --dry-run；人格目录按 显式参数 > 环境变量 > 私有正本 > 公开镜像兜底 解析，全缺时优雅退出 0
+# 变更:2026-12-04 去掉 .bak 副本；2026-12-12 支持 --personas/自动扫 *.md 与缺目录优雅退出 0；2026-12-14 默认人格目录优先取私有正本，支持 PERSONA_DIR/AB_PERSONA_DIR 覆写
 # 判据:--dry-run 只打印 old_len->new_len 末行 DRY_RUN_OK 不落盘；缺 人格/ 打印提示返 0；缺库/缺指定 md 返 2
+# 踩过:显式 --persona-dir 传空串视为未指定，回落到默认查找链；环境变量一旦设置即覆写默认链，不静默改读别的目录
 # 依赖:仅标准库
 import argparse
 from datetime import datetime, timedelta, timezone
@@ -11,7 +12,22 @@ import sys
 
 BJ_TZ = timezone(timedelta(hours=8))
 DEFAULT_DB = os.path.expanduser("~/.astrbot/data/data_v4.db")
-DEFAULT_PDIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "人格"))
+PUBLIC_PDIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "人格"))
+PRIVATE_PDIR = r"E:\Dev\文档\04-数据与媒体\AB存档\人格"
+
+
+def _resolve_persona_dir(explicit=""):
+    """显式参数最高优先；其次 PERSONA_DIR/AB_PERSONA_DIR 覆写；再次私有正本(存在才用)；最后旧公开镜像兜底"""
+    explicit = explicit.strip()
+    if explicit:
+        return explicit
+    for k in ("PERSONA_DIR", "AB_PERSONA_DIR"):
+        v = os.environ.get(k, "").strip()
+        if v:
+            return v
+    if os.path.isdir(PRIVATE_PDIR):
+        return PRIVATE_PDIR
+    return PUBLIC_PDIR
 
 
 def _resolve_db():
@@ -25,13 +41,14 @@ def _resolve_db():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default="")
-    ap.add_argument("--persona-dir", default=DEFAULT_PDIR)
+    ap.add_argument("--persona-dir", default="", help="人格 md 目录；省略时按 环境变量 > 私有正本 > 公开镜像 查找")
     ap.add_argument("--personas", default="", help="逗号分隔的人格名（不含 .md）；留空自动扫目录下 *.md")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
+    a.persona_dir = _resolve_persona_dir(a.persona_dir)
 
     if not os.path.isdir(a.persona_dir):
-        print("PERSONA_DIR_NOT_FOUND (公开镜像未包含私有 人格/ 目录，已跳过):", a.persona_dir)
+        print("PERSONA_DIR_NOT_FOUND (未找到可用的人格目录，已跳过):", a.persona_dir)
         return 0
 
     raw_pids = [x.strip() for x in a.personas.split(",") if x.strip()]

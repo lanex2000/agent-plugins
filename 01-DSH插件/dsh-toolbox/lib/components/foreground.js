@@ -9,6 +9,7 @@
  * 2026-12-01(Gemini 4 Neon): 终检P1收口——nodemon/uvicorn/gunicorn与vite/next/nuxt/astro限定命令位匹配,vite仅拦无子命令或dev/serve/preview,消除文件名与vite build误杀
  * 2026-12-02(Gemini 4 Neon): 改用shared.stripSafeQuoted不再全剥引号(堵住pwsh -Command "npm install"绕过),并补.cmd/.exe后缀匹配(DSH-P1-6)
  * 2026-12-12: 先过stripDocHeredoc、剥离段首KEY=VAL环境变量与壳包装器，并将全部规则收紧到命令位
+ * 变更:2026-12-14: ops_bash过期引导改指宿主pwsh的run_in_background/job_output
  * ⚠ 踩过:只读白名单会把node check.mjs、npm test、pytest、2>&1全拦死导致正常写码卡顿；裸词黑名单会误杀cat vite.config.js与cat nodemon.json
  *
  * 逃生口:env FG_BAN_OFF=1(与旧件同名同义)
@@ -37,7 +38,7 @@ export function isForegroundShell(name, args = {}) {
 const HINT = {
   pwsh: "长耗时命令禁前台执行[会卡会话]；走run_in_background:true，用job_output取结果",
   pwsh_local: "长耗时命令禁前台执行[会卡会话]；走run_in_background:true，用job_output取结果",
-  ops_bash: "长耗时命令禁前台执行[会卡会话]；0.4.x走ops_bash的run_in_background:true，job id形如bash-…，用job_output取结果；0.3.x走ops_run_background，job id形如j-…，用ops_job_output取结果",
+  ops_bash: "长耗时命令禁前台执行[会卡会话]；走宿主pwsh的run_in_background:true，用job_output取结果", // 旧工具名键保留兼容;提示统一指宿主pwsh
   bash: "长耗时命令禁前台执行；走run_in_background:true，用job_output取结果",
   terminal_send: "长耗时命令禁前台执行；走run_in_background:true，用job_output取结果",
 };

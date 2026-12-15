@@ -5,6 +5,7 @@
  * 判据:node --check本文件；红＝任一mount缺失或链顺序错；textGuard.mount(ctx 须位于 ctx.on("tools/execute" 之前
  * 变更:2026-12-12[Neon小姐](方案3): 纯编排器化——拆出 team-gate、resident-process-guard、ask-lifecycle、ptc-monitor、guard-state，复用 _shared/core/{session-id,obs-writer}.mjs
  * 2026-12-12: 透传 emit 给 noteAskApproval 记录同轮自答拒绝日志，并在卸载清理回调中调用 askLifecycle.reset()
+ * 变更:2026-12-14: 修P1-9冻结arguments时浅拷贝回写exec.arguments;修P1-6 guardBlockStreaks按rootCallId去重计数;卸载时清periodGuard审批复用表
  * ⚠ 踩过:textGuard.mount(ctx 必须先于 ctx.on("tools/execute" 注册，否则 check-tool-hook-order.mjs 判红
  */
 import { appendFileSync, mkdirSync } from "node:fs";
@@ -124,10 +125,12 @@ function normalizeJobArgs(exec, normExec) {
   const rawArgs = exec?.arguments;
   if (!rawArgs || typeof rawArgs !== "object" || rawArgs.wait !== undefined || rawArgs.wait_ms !== undefined || rawArgs.timeout_ms !== undefined) return;
   const isOps = normExec._tool === "ops_job_output";
-  try { if (isOps) rawArgs.wait_ms = 0; else rawArgs.wait = false; } catch {
-    /* 可吞:宿主冻结arguments时浅拷贝补normExec */
-    normExec.arguments = { ...rawArgs, ...(isOps ? { wait_ms: 0 } : { wait: false }) };
-  }
+  const patch = isOps ? { wait_ms: 0 } : { wait: false };
+  const patched = { ...rawArgs, ...patch };
+  normExec.arguments = patched;
+  // 2026-12-14: 宿主冻结的是arguments对象时,原来只改normExec导致next()仍按默认阻塞执行;改为浅拷贝后回写exec.arguments(再退而就地写原对象)
+  try { if (exec && typeof exec === "object") exec.arguments = patched; } catch { /* 可吞:exec整体只读时退回下一行就地写 */ }
+  try { if (!exec || exec.arguments !== patched) Object.assign(rawArgs, patch); } catch { /* 可吞:两层都只读则只能尽力而为 */ }
 }
 
 export function apply(ctx, config = {}) {
@@ -198,8 +201,11 @@ export function apply(ctx, config = {}) {
       if (c.name === searchGuard.NAME) state.lastSearchBlock.set(sid, { ts: normExec._ts, steps: 0, blockedOnce: false, detail: hit.detail });
       const skey = sid + "|" + c.name;
       const prevS = state.guardBlockStreaks.get(skey);
-      const streak = (prevS && (normExec._ts - prevS.ts) <= STOP_RETRY_WINDOW_MS) ? (prevS.count + 1) : 1;
-      state.guardBlockStreaks.set(skey, { ts: normExec._ts, count: streak });
+      const inWindow = Boolean(prevS && (normExec._ts - prevS.ts) <= STOP_RETRY_WINDOW_MS);
+      // 2026-12-14: 同一rootCallId(run_code内循环/批量edit)只计1次,避免单次调用把连续撞闸计数打爆误报STOP-RETRY
+      const sameRoot = Boolean(inWindow && normExec._rootCallId && prevS.rootCallId === normExec._rootCallId);
+      const streak = sameRoot ? prevS.count : (inWindow ? prevS.count + 1 : 1);
+      state.guardBlockStreaks.set(skey, { ts: normExec._ts, count: streak, ...(normExec._rootCallId ? { rootCallId: normExec._rootCallId } : {}) });
       const baseMsg = streak >= 2
         ? ("[STOP-RETRY] 本会话已连续 " + streak + " 次撞到 " + c.name + ",禁止换写法继续重试,请立即改用合规工具或如实汇报阻塞\n" + hit.message)
         : hit.message;
@@ -296,6 +302,7 @@ export function apply(ctx, config = {}) {
       repeatGuard.reset?.();
       gateGuard.resetCounters?.();
       askLifecycle.reset?.();
+      periodGuard.reset?.();
     });
   }
 

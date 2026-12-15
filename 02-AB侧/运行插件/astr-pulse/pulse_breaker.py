@@ -6,6 +6,8 @@
 # 变更:2026-11-22 建(空转诊断 §四:熔断＋探活＋开机通知去重)
 # 变更:2026-12-02(Gemini 4 Neon): breaker_active 对 naive 时间补 now.tzinfo 并捕获 (ValueError, TypeError)
 # 变更:2026-12-12[Neon小姐]: 承接 abshared.napcat_login_ok 下沉实现，仅依赖 abshared._napcat_post
+# 变更:2026-12-14: 修P1-4——异步探活retry_read=False不再放大成3次重试;探活失败日志状态跳变打首条+离线期30s/60s/300s/600s指数退避降频,恢复打INFO
+# 变更:2026-12-14(终审返工): warn_n封顶改为len(PROBE_WARN_BACKOFF_S)=4,修off-by-1使600s档可达(30,60,300,600,600...)
 # 踩过:原来用 TCP 连端口——端口开着不代表登录有效；现在只读 get_login_info，要求 status/retcode/user_id
 # 依赖:abshared._napcat_post；标准库 logging/time/datetime
 # 被谁用:pulse_beat(拍首闸)、pulse_send(发送成败记数)、pulse_engine(开机通知)
@@ -28,6 +30,42 @@ PROBE_TIMEOUT_S = 0.5   # 一次探活的耗时上限(秒)
 BOOT_MAX_ATTEMPTS = 1
 
 PROBE_CACHE_S = 30.0    # 2026-11-24:拍长 5 秒，探活结果缓存 30 秒，别每拍都请求一次
+# 2026-12-14: 探活失败日志节流——在线→离线跳变打首条WARNING,持续离线期按30s/60s/300s/600s指数退避再报汇总
+PROBE_WARN_BACKOFF_S = (30.0, 60.0, 300.0, 600.0)
+_probe_log_lock = threading.Lock()
+_probe_log_state = {"online": None, "last_warn_at": None, "offline_rounds": 0, "warn_n": 0}
+
+
+def _probe_note_result(ok: bool, detail: str = "") -> bool:
+    """记录探活结果并节流日志:状态跳变打首条,离线期按指数退避降频,恢复只打INFO。"""
+    now = time.monotonic()
+    with _probe_log_lock:
+        st = _probe_log_state
+        if ok:
+            if st["online"] is False:
+                _log.info("napcat_login_ok 已恢复(此前连续异常 %d 次)", st["offline_rounds"])
+            st["online"] = True
+            st["last_warn_at"] = None
+            st["offline_rounds"] = 0
+            st["warn_n"] = 0
+            return True
+        st["offline_rounds"] = int(st["offline_rounds"] or 0) + 1
+        first = st["online"] is not False
+        if first:
+            should_log = True
+        else:
+            idx = min(max(int(st["warn_n"] or 0) - 1, 0), len(PROBE_WARN_BACKOFF_S) - 1)
+            last = st["last_warn_at"]
+            should_log = last is None or (now - float(last)) >= PROBE_WARN_BACKOFF_S[idx]
+        if should_log:
+            if first:
+                _log.warning("napcat_login_ok 探活失败(进入离线) %s", detail or "unknown")
+            else:
+                _log.warning("napcat_login_ok 仍失败(连续异常 %d 次,已降频) %s", st["offline_rounds"], detail or "unknown")
+            st["last_warn_at"] = now
+            st["warn_n"] = min(int(st["warn_n"] or 0) + 1, len(PROBE_WARN_BACKOFF_S))
+        st["online"] = False
+        return False
 # 2026-12-06(Neon P0): 初值 at 从 0.0 改为 None——开机/新容器不满 30 秒时
 # monotonic() < 30 会命中这条初始假缓存, 直接判 NapCat 离线(CI test-s3 红即此因)
 _probe_lock = threading.Lock()
@@ -55,37 +93,31 @@ def _probe_cache_set(ok: bool) -> bool:
 def _check_login_payload(payload) -> bool:
     """校验 get_login_info 返回体：status=ok 且 retcode=0 且 data.user_id>0 才 True。"""
     if not isinstance(payload, dict):
-        _log.warning("napcat_login_ok 响应不是对象")
         return False
     try:
         retcode = int(payload.get("retcode"))
     except (TypeError, ValueError):
         retcode = -1
     if str(payload.get("status") or "").lower() != "ok" or retcode != 0:
-        _log.warning("napcat_login_ok 状态失败 status=%s retcode=%s",
-                     payload.get("status"), retcode)
         return False
     data = payload.get("data")
     if not isinstance(data, dict):
-        _log.warning("napcat_login_ok 响应缺 data")
         return False
     try:
         ok = int(data.get("user_id")) > 0
     except (TypeError, ValueError):
         ok = False
-    if not ok:
-        _log.warning("napcat_login_ok data.user_id 无效")
     return bool(ok)
 
 
 async def anapcat_login_ok(timeout: float = 2.0) -> bool:
-    """异步只读探活：经 abnet.anapcat_post(retry_read=True) 调 get_login_info。"""
+    """异步只读探活：经 abnet.anapcat_post(retry_read=False) 单次调 get_login_info(探活不走重试放大)。"""
     try:
-        payload = await anapcat_post("/get_login_info", None, timeout=float(timeout), retry_read=True)
+        payload = await anapcat_post("/get_login_info", None, timeout=float(timeout), retry_read=False)
     except Exception as e:  # noqa: BLE001
-        _log.warning("napcat_login_ok 请求失败 %s", type(e).__name__)
-        return False
-    return _check_login_payload(payload)
+        return _probe_note_result(False, "request:" + type(e).__name__)
+    ok = _check_login_payload(payload)
+    return _probe_note_result(ok, "" if ok else "login_payload_invalid")
 
 
 def napcat_login_ok(timeout=2) -> bool:
@@ -93,9 +125,9 @@ def napcat_login_ok(timeout=2) -> bool:
     try:
         payload = _napcat_post("/get_login_info", None, timeout=timeout)
     except Exception as e:  # noqa: BLE001
-        _log.warning("napcat_login_ok 请求失败 %s", type(e).__name__)
-        return False
-    return _check_login_payload(payload)
+        return _probe_note_result(False, "request:" + type(e).__name__)
+    ok = _check_login_payload(payload)
+    return _probe_note_result(ok, "" if ok else "login_payload_invalid")
 
 
 async def aprobe_transport(timeout: float = PROBE_TIMEOUT_S) -> bool:

@@ -6,6 +6,7 @@
 # 变更:2026-10-27 搬出；2026-10-28 迁入 OB_ALLOW；2026-11-27 S10 递归扫图与 realpath
 # 变更:2026-12-02(Gemini 4 Neon): 新增参数化safe_int统一三份整型解析，_int_arg收口为薄封装
 # 踩过:same_session 私聊分支曾引用未定义局部变量；图片路径 abspath 挡不住 junction
+# 变更:2026-12-14: 新增PRIVATE_OR_MASTER_ACTS(set_online_status/get_stranger_info),供_read_guard限私聊或主人
 # 依赖:tools_const.py、re、os、pluginlog(仅留痕)
 # 被谁用:main.py、tools_napcat.py、tools_recall.py、tools_search.py、tools_files.py、tools_probe.py
 # 不许做:不碰 req/event、不写库、不发网络、不 import main/napcat/search
@@ -349,6 +350,8 @@ def same_session(umo, act, payload=None) -> bool:
 READ_GROUP_ACTS = ("get_group_msg_history", "get_group_member_list", "get_group_member_info")
 READ_PRIVATE_ACTS = ("get_friend_msg_history",)
 GLOBAL_LIST_ACTS = ("get_group_list", "get_friend_list")
+# 2026-12-14: 白名单里这两项能改全局在线状态/查陌生人资料,只准私聊或主人触发,群聊非主人一律拒
+PRIVATE_OR_MASTER_ACTS = ("set_online_status", "get_stranger_info")
 
 
 def read_scope_param(act, payload, umo) -> bool:

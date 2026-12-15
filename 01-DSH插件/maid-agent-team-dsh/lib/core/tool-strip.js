@@ -11,6 +11,7 @@
  * 变更:2026-12-03(大人令): 撤掉「摘ask_user_question」这一刀，原生提问工具回到工具面(判据:node --check)
  * 变更:2026-12-03(大人令): 装配边界摘搜索类工具(glob/grep等),模型面只剩dsh_find;开关MAID_GATE_NOSEARCH=0(判据:node --check与装配桩测)
  * 变更:2026-12-02(Gemini 4 Neon): 接入一次性拉人票(spawnTickets>0才放行,归零自动回摘;保留MAID_NEW_SLOT=1应急逃生与n>=6硬封顶)
+ * 变更:2026-12-14: 修P0-2死码——ensureSearchRestricted不再等after<before,每次装配无条件幂等调用,成功才记完成;restrict dispose仍入ctx.effect
  * 变更:2026-12-12(小Neon DSH-C): restrictSearchTools 幂等单次调用并挂 dispose 入 ctx.effect；root 平面同步摘除通用子代理工具
  * ⚠ 2026-10-27 实测:两个strip都是**未命中即原样返回**(零行为分叉)，别改成总是拷贝——
  * 宿主会拿引用比对新旧，恒拷贝等于「装配每次都被改过」
@@ -148,14 +149,19 @@ export function wireDesktopStrips(ctx, opts = {}) {
   let restrictDispose = null;
   const ensureSearchRestricted = () => {
     if (searchRestricted || !noSearchGateEnabled()) return;
-    searchRestricted = true;
     try {
       const r = restrictSearchTools(ctx);
-      if (r && r.ok && typeof r.dispose === 'function') restrictDispose = r.dispose;
+      // 仅在restrict真成功后才记单次完成;失败留待下次装配重试(否则tools尚未就绪会永久静默失效)
+      if (r && r.ok) {
+        searchRestricted = true;
+        if (typeof r.dispose === 'function') restrictDispose = r.dispose;
+      }
     } catch { /* 可吞:宿主restrict不可用时不阻断装配 */ }
   };
   const dispose = ctx.on('system-prompt/assemble', async function (assembly, context, next) {
     const assembled = typeof next === 'function' ? await next() : assembly;
+    // 2026-12-14: 宿主工具不在assembly.tools内(实测无glob/grep),不能等after<before才restrict;无条件幂等调用一次
+    ensureSearchRestricted();
     const scope = context !== null && typeof context === 'object' ? context.scope : undefined;
     let out = assembled;
     const steps = [];

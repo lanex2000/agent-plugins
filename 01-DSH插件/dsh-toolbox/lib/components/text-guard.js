@@ -7,6 +7,7 @@
  * 2026-11-28(Gemini 4 Neon): 纳入ops_write_file/ops_edit_file/ops_replace,工具名去前缀,Windows锁键归一,实现warn-once并补拦.bak.<时间戳>(判据:node --check)
  * 2026-12-02(Gemini 4 Neon): 补ops_batch/apply_patch与filePath,全路径统一resolve消解..,pathWarn改目录边界并过滤空根,restore加try/catch(DSH-P0-6)
  * 2026-12-07(Gemini 4 Neon): 扩展targetsOf路径提取支持ops_batch(operations[])与apply_patch(patch文件头),避免批量写盘与补丁漏检
+ * 变更:2026-12-14: 修P0-5同文件双操作自死锁——allEntries按lockKey去重并合并needSyntax/needCmd,等待与释放纳入同一try/finally且保护getRelease;写日志改用bjTimestamp
  * ⚠ 踩过:批量脚本改注释把源码改坏过,写盘后必须验语法并回滚;两路并发写同文件须按归一路径串行加锁
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -15,6 +16,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 import { fileURLToPath } from 'node:url';
+import { bjTimestamp } from '../../../_shared/core/obs-writer.mjs';
 import { WRITE_INVALIDATE_TOOLS, extractWritePaths, resolveAnyPath } from './shared.js';
 
 export const NAME = 'text-guard';
@@ -127,7 +129,7 @@ function pathWarn(target) {
   try {
     const logPath = guardsLog();
     mkdirSync(dirname(logPath), { recursive: true });
-    appendFileSync(logPath, new Date().toISOString() + ' [path-warn] write outside约定目录: ' + target + '\n');
+    appendFileSync(logPath, bjTimestamp() + ' [path-warn] write outside约定目录: ' + target + '\n');
   } catch { /* 可吞:告警写不进去不影响写入本身 */ }
 }
 
@@ -149,7 +151,7 @@ export function mount(ctx, config = {}) {
     try {
       const logPath = guardsLog();
       mkdirSync(dirname(logPath), { recursive: true });
-      appendFileSync(logPath, new Date().toISOString() + ' [text-guard:warn] ' + msg + '\n');
+      appendFileSync(logPath, bjTimestamp() + ' [text-guard:warn] ' + msg + '\n');
     } catch { /* 可吞:记录失败不影响写入 */ }
   };
   const shouldWarnOnly = (exec, kind, target) => {
@@ -182,14 +184,22 @@ export function mount(ctx, config = {}) {
       }
       if (config.pathWarn !== false) pathWarn(target);
     }
-    const allEntries = targets
-      .map((target) => ({
-        target,
-        lockKey: normLockKey(target),
-        needSyntax: syntaxOn && guardTarget(target),
-        needCmd: CMD_EXT.test(target),
-      }))
-      .sort((a, b) => a.lockKey.localeCompare(b.lockKey));
+    // 2026-12-14: 按lockKey去重并合并needSyntax/needCmd;同一调用内同文件双操作(含大小写变体)不能各排一个锁等待自己造成永久死锁
+    const mergedEntries = new Map();
+    for (const target of targets) {
+      const lockKey = normLockKey(target);
+      if (!lockKey) continue;
+      const needSyntax = syntaxOn && guardTarget(target);
+      const needCmd = CMD_EXT.test(target);
+      const cur = mergedEntries.get(lockKey);
+      if (cur) {
+        cur.needSyntax = cur.needSyntax || needSyntax;
+        cur.needCmd = cur.needCmd || needCmd;
+      } else {
+        mergedEntries.set(lockKey, { target, lockKey, needSyntax, needCmd });
+      }
+    }
+    const allEntries = [...mergedEntries.values()].sort((a, b) => a.lockKey.localeCompare(b.lockKey));
     if (!allEntries.some((e) => e.needSyntax || e.needCmd)) return next();
 
     // 存在任一需验目标时，对全部 targets 串行加锁并快照，失败统一 restoreAll
@@ -201,8 +211,8 @@ export function mount(ctx, config = {}) {
       LOCKS.set(entry.lockKey, gate);
       acquired.push({ ...entry, prev, gate, getRelease: () => release });
     }
-    for (const a of acquired) await a.prev;
     try {
+      for (const a of acquired) await a.prev;
       const snaps = acquired.map((a) => ({
         ...a,
         before: existsSync(a.target) ? readFileSync(a.target) : null,
@@ -247,7 +257,10 @@ export function mount(ctx, config = {}) {
     } finally {
       for (let i = acquired.length - 1; i >= 0; i -= 1) {
         const a = acquired[i];
-        a.getRelease()();
+        try {
+          const release = a.getRelease();
+          if (typeof release === 'function') release();
+        } catch { /* 可吞:释放异常不能挡住后续锁归还 */ }
         if (LOCKS.get(a.lockKey) === a.gate) LOCKS.delete(a.lockKey);
       }
     }
