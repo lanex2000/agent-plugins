@@ -374,7 +374,7 @@ function foldToolPayload(val, toolName, minChars) {
     return {
       changed: true,
       savedChars: Math.max(0, rawLen - ph.length),
-      value: { type: val.type || 'text', value: ph }, // 2026-12-14: 保留原类型(含error-json/error-text),不再把非text类型一律压成text丢错误类别
+      value: { type: (val.type === 'error-text' || val.type === 'error-json') ? 'error-text' : 'text', value: ph }, // 2026-12-15: 仅error-text/error-json归error-text,其余(json/content等)统一归text满足AI SDK字符串schema
     }
   }
   if (val && typeof val === 'object') {

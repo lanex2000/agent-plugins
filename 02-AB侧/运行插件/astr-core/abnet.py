@@ -242,8 +242,17 @@ def get_http_session():
     return sess
 
 
+_ORIG_GET_HTTP_SESSION = get_http_session
+
+
 def acquire_http_session():
     """引用计数式借用进程级共享连接池，配对 release_http_session() 使用。"""
+    if get_http_session is not _ORIG_GET_HTTP_SESSION:
+        # 兼容离线单测/桩覆写 get_http_session：保持引用计数配平，未覆写时零开销走下方原子锁路径
+        box = _state()
+        with box.lock:
+            box.session_refs = int(getattr(box, "session_refs", 0)) + 1
+        return get_http_session()
     if aiohttp is None:
         raise RuntimeError("aiohttp 未安装，无法创建异步 HTTP 会话")
     loop = asyncio.get_running_loop()
