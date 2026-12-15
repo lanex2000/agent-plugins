@@ -1,0 +1,13 @@
+{
+  "name": "everything-search",
+  "displayName": "Everything 本机极速检索",
+  "description": "将 DSH 侧 dsh_find 的完整检索能力同源移植到 Antigravity:名字/路径/正则检索、内容检索(content,支持 literal/caseSensitive)、多目录 paths、扩展名过滤 ext、排序与翻页(offset/nextOffset)、受限扫描上限(maxFiles/maxBytesPerFile);只读,零第三方依赖",
+  "version": "2.0.0",
+  "author": "LANE & Neon",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "用 everything_find 查一下 E:/Dev 下最近修改的 markdown 文件",
+    "用 everything_find 在全盘搜一下所有带 vnext 的脚本",
+    "用 everything_find 列出 E:/Dev/DSH-Plugins 里大于 20KB 的 js 文件"
+  ]
+}

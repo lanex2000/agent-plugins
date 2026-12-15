@@ -31,10 +31,12 @@ jobs:
             echo "$out" | tail -2
             echo "$out" | grep -q 'CASES PASS'
           done
-      - name: maid-agent-team-dsh selftests
+      - name: maid-agent-team-dsh persona & selftests
         run: |
           set -e
           cd 01-DSH插件/maid-agent-team-dsh
+          node scripts/gen-persona.mjs --check
+          node scripts/verify-sister-persona.mjs
           node scripts/mode-gate-selftest.mjs
           node scripts/ask-selftest.mjs
           node scripts/review-selftest.mjs
@@ -52,9 +54,39 @@ jobs:
           python-version: '3.12'
       - name: syntax compileall
         run: python -m compileall -q 02-AB侧/运行插件
+      - name: flake8 undefined-names (F821)
+        run: |
+          python -m pip install --quiet flake8
+          python -m flake8 --config=02-AB侧/.flake8 02-AB侧/运行插件/astr-core 02-AB侧/运行插件/astr-memory 02-AB侧/运行插件/astr-pulse 02-AB侧/运行插件/astr-tools 02-AB侧/运行插件/astr-tts
+      - name: core_const boundary check
+        run: |
+          python3 - <<'PY'
+          import importlib.util, pathlib
+          spec = importlib.util.spec_from_file_location('cc', pathlib.Path('02-AB侧/运行插件/astr-core/core_const.py'))
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          rc, rg = mod.RULES_CORE, mod.RULES_GROUP
+          assert len(rc) <= mod._SYS_CAP_RULES and len(rg) <= mod._SYS_CAP_RULES
+          assert '。' not in rc and '。' not in rg
+          for kw in ('未成年色情', '真实人物非公开非自愿私密', '真实儿童色情', '账号口令', '本机路径', '密钥', '第二人称'):
+              assert kw in rc, kw
+          for kw in ('未成年色情', '真实人物非公开非自愿私密', '真实儿童色情', '账号口令', '本机路径', '密钥', '不提主仆'):
+              assert kw in rg, kw
+          print(f'CORE_CONST_OK RULES_CORE={len(rc)} RULES_GROUP={len(rg)}')
+          PY
       - name: abshared same-source
         run: python 02-AB侧/运行插件/scripts/shared-sync.py --check
       - name: prune-logs selftest
         run: python 02-AB侧/运行插件/scripts/prune-logs.py --selftest
       - name: ab-cli selftest
         run: python3 02-AB侧/运行插件/scripts/ab-cli.py selftest
+
+  agy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: antigravity plugins verify
+        run: node 04-Antigravity插件/verify-agy-plugins.mjs

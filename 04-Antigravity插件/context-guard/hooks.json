@@ -1,0 +1,53 @@
+{
+  "context-read-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "read_file|view_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"./hooks/read-guard.mjs\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "context-safety-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"./hooks/safety-guard.mjs\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "context-output-guard": {
+    "PostToolUse": [
+      {
+        "matcher": "run_command|call_mcp_tool",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"./hooks/output-guard.mjs\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "context-budget-watch": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node \"./hooks/budget-watch.mjs\"",
+        "timeout": 5
+      }
+    ]
+  }
+}

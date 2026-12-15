@@ -1,0 +1,11 @@
+{
+  "model-identity": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node \"./hooks/model-identity.mjs\"",
+        "timeout": 5
+      }
+    ]
+  }
+}

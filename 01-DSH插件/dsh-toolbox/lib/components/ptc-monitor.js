@@ -64,6 +64,9 @@ export function noteSearchEvasion(normExec, sid, state, emit) {
 /** 仅看读工具结果的结构化截断字段与content文本块,不再对任意工具输出全量JSON.stringify扫词(实测133次误报) */
 function readResultTruncated(res) {
   if (!res) return false;
+  if (typeof res === "string") {
+    return /complete=false/i.test(res) || /"truncated"\s*:\s*true/i.test(res) || /TruncatedBy:\s*(?!none\b)/i.test(res);
+  }
   const seen = new Set();
   const stack = [res];
   let visited = 0;

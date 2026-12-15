@@ -175,7 +175,7 @@ try {
   expect("INTEGRATION 内层子调用不截断", !innerText.includes(og.MARKER));
   // 12) fixHint: truncateText 与 guardResult.emit 均附带单行无全角句号的自愈提示
   const tWithSpill = og.truncateText(bigLines, { tool: "run_code", spillRoot });
-  expect("FIXHINT truncateText(落盘)含单行无句号fixHint", typeof tWithSpill.fixHint === "string" && tWithSpill.fixHint.includes("ops_read_file") && !/[\r\n。]/.test(tWithSpill.fixHint));
+  expect("FIXHINT truncateText(落盘)含单行无句号fixHint", typeof tWithSpill.fixHint === "string" && tWithSpill.fixHint.includes("read(") && !/[\r\n。]/.test(tWithSpill.fixHint));
   const tSkipSpill = og.truncateText(bigLines, { tool: "run_code", skipSpill: true });
   expect("FIXHINT truncateText(跳过落盘)含单行无句号fixHint", typeof tSkipSpill.fixHint === "string" && tSkipSpill.fixHint.includes("no_truncate") && !/[\r\n。]/.test(tSkipSpill.fixHint));
   const emittedOg = [];

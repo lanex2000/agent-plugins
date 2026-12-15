@@ -1,0 +1,412 @@
+#!/usr/bin/env node
+/**
+ * 做什么: 反重力自研三插件+token-analytics统一回归门禁(一条命令,目标<=5秒):全量node --check + everything-search/context-guard/chief-partner 离线探针与stdio JSON-RPC契约
+ * 入口: node verify-agy-plugins.mjs
+ * 判据: 全部PASS且exit 0;任一FAIL打印细节并exit 1;临时状态全隔离在系统tmp末尾清理
+ * 变更: 2026-12-14架构升级新建;2026-12-14复审补刀: everything批量行路径断言+formatFileLine导出校验, safety-guard补4条引号绕过与正常命令allow回归, budget-watch告警持久化断言
+ */
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import fs from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const B = (...parts) => parts.join("");
+const T0 = Date.now();
+const TMP = fs.mkdtempSync(path.join(tmpdir(), "agy-verify-"));
+const results = [];
+let pass = 0;
+let fail = 0;
+const JS_FILES = [
+  "chief-partner/hooks/model-identity.mjs",
+  "chuanban-token-analytics/sidecars/token_analytics/app.js",
+  "chuanban-token-analytics/sidecars/token_analytics/main.mjs",
+  "chuanban-token-analytics/sidecars/token_analytics/quota_cli.mjs",
+  "chuanban-token-analytics/sidecars/token_analytics/sqlite_reader.mjs",
+  "context-guard/hooks/budget-watch.mjs",
+  "context-guard/hooks/lib.mjs",
+  "context-guard/hooks/output-guard.mjs",
+  "context-guard/hooks/read-guard.mjs",
+  "context-guard/hooks/safety-guard.mjs",
+  "context-guard/scripts/audit.mjs",
+  "everything-search/scripts/sync-check-dsh.mjs",
+  "everything-search/server/content.mjs",
+  "everything-search/server/core.mjs",
+  "everything-search/server/everything-mcp.mjs",
+  "verify-agy-plugins.mjs"
+];
+
+function check(name, cond, detail = "") {
+  if (cond) { pass += 1; results.push(`PASS ${name}${detail ? " " + detail : ""}`); }
+  else { fail += 1; results.push(`FAIL ${name}${detail ? " " + detail : ""}`); }
+}
+
+async function runNode(args, { input = "", env = process.env } = {}) {
+  const cp = spawn(process.execPath, args, { env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+  let so = "", se = "";
+  cp.stdout.on("data", (d) => { so += d; });
+  cp.stderr.on("data", (d) => { se += d; });
+  cp.stdin.end(input);
+  const [code] = await once(cp, "close");
+  return { status: code, stdout: so, stderr: se };
+}
+
+function parseOut(res) {
+  const s = String(res?.stdout || "").trim();
+  if (!s) return null;
+  try { const arr = s.split(/\r?\n/).filter(Boolean); return JSON.parse(arr[arr.length - 1]); } catch { return null; }
+}
+
+function mkdirp(p) { fs.mkdirSync(p, { recursive: true }); }
+
+async function verifySyntax() {
+  const files = JS_FILES.map((rel) => path.join(HERE, rel));
+  const res = await Promise.all(files.map((file) => runNode(["--check", file])));
+  const bad = files.filter((_, i) => res[i].status !== 0);
+  check("syntax node --check", bad.length === 0, `${files.length - bad.length}/${files.length}` + (bad.length ? " bad=" + bad.map((p) => path.relative(HERE, p)).join(",") : ""));
+}
+
+async function verifyEverything() {
+  const root = path.join(HERE, "everything-search");
+  const server = path.join(root, "server");
+  const core = await import(pathToFileURL(path.join(server, "core.mjs")).href);
+  const content = await import(pathToFileURL(path.join(server, "content.mjs")).href);
+  check("everything core exports", core.apply === undefined && ["buildArgs", "decode", "renderRows", "formatRows", "formatFileLine", "normalizeQueries", "runEsWithRevive", "cacheGet", "cacheSet"].every((k) => typeof core[k] === "function"), Object.keys(core).sort().join(","));
+  const a1 = core.buildArgs({ query: "foo bar", path: "E:/Dev", ext: "ts, .MD" }).argv;
+  const a2 = core.buildArgs({ query: "a.*b", mode: "regex", ext: "js" }).argv;
+  const a3 = core.buildArgs({ query: "src", mode: "path", ext: "py" }).argv;
+  let badExt = false; try { core.buildArgs({ query: "x", ext: "ts) OR ext:exe" }); } catch { badExt = true; }
+  const ri = a2.indexOf("-regex");
+  check("everything buildArgs ext", a1.includes("ext:ts;md") && a3.includes("ext:py") && ri >= 0 && a2[ri + 1] === "a.*b", "name/regex/path");
+  check("everything ext injection", badExt, "bad ext rejected");
+  const rendered = core.renderRows(JSON.stringify([{ filename: "E:/a.js", size: 2048, date_modified: 133000000000000000 }]), 5);
+  check("everything renderRows files", rendered.count === 1 && rendered.files[0].path === "E:/a.js" && rendered.files[0].size === 2048, JSON.stringify(rendered.files[0]));
+  const ffItem = typeof core.formatFileLine === "function" ? core.formatFileLine({ path: "E:/notes.txt", size: 12, mtime: "2026-12-14 00:00" }) : "";
+  const ffLine = typeof core.formatFileLine === "function" ? core.formatFileLine({ path: "E:/a.js", line: 3, preview: "abc" }) : "";
+  check("everything formatFileLine export", ffItem.includes("E:/notes.txt") && ffItem.includes("12 B") && ffLine === "E:/a.js:3  abc", "item path+size/mtime and line branch");
+  const evDir = path.join(TMP, "ev"); mkdirp(evDir);
+  fs.writeFileSync(path.join(evDir, "a.txt"), "hello alpha\nsecond hello\n", "utf8");
+  fs.writeFileSync(path.join(evDir, "b.log"), "hello alpha\n", "utf8");
+  fs.writeFileSync(path.join(evDir, "long.txt"), "x".repeat(9000) + "\nhello after\n", "utf8");
+  const inv = content.searchContent({ content: "([", literal: false, path: evDir });
+  const unsafe = content.searchContent({ content: "(a+)+$", literal: false, path: evDir });
+  const rx = content.searchContent({ content: "hello.*alpha", literal: false, path: evDir });
+  const exOnly = content.searchContent({ content: "hello", literal: true, path: evDir, ext: "log" });
+  check("content invalid/unsafe regex", inv.ok === false && inv.reason === "invalid-regex" && unsafe.ok === false && unsafe.reason === "unsafe-regex");
+  check("content regex/longline/ext", rx.ok && rx.files.length === 2 && content.lineMatches("x".repeat(9000), "x+", false, false) === false && exOnly.files.length === 1 && exOnly.files[0].path.endsWith("b.log"));
+  const sync = await runNode([path.join(root, "scripts", "sync-check-dsh.mjs"), "--check"]);
+  check("everything sync-check-dsh", sync.status === 0 && /SYNC_CHECK: 6\/6 matched/.test(sync.stdout), String(sync.stdout || "").trim().split(/\r?\n/).pop());
+  const mcpDir = path.join(TMP, "mcp"); mkdirp(path.join(mcpDir, "sub", "deep"));
+  fs.writeFileSync(path.join(mcpDir, "a.txt"), "needle alpha\nsecond needle\n", "utf8");
+  fs.writeFileSync(path.join(mcpDir, "b.log"), "needle gamma\n", "utf8");
+  fs.writeFileSync(path.join(mcpDir, "sub", "deep", "c.txt"), "needle deep\n", "utf8");
+  const reqs = [
+    { jsonrpc: "2.0", id: 0, method: "initialize", params: {} },
+    { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "everything_find", arguments: { queries: ["content:needle", "content:alpha"], path: mcpDir, max: 10 } } },
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "everything_find", arguments: { query: "index", path: "E:/Dev/DSH-Plugins/dsh-toolbox/lib/everything", ext: "js", max: 5 } } },
+    { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "everything_find", arguments: { content: "needle", path: mcpDir, depth: 1, max: 10 } } },
+    { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "everything_find", arguments: { content: "needle", path: mcpDir, depth: 5, max: 10 } } },
+    { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "everything_find", arguments: { queries: ["a.txt", "b.log"], path: mcpDir, max: 10 } } }
+  ];
+  const mcp = await runNode([path.join(server, "everything-mcp.mjs")], { input: reqs.map((r) => JSON.stringify(r)).join("\n") + "\n" });
+  const msgs = new Map();
+  String(mcp.stdout || "").trim().split(/\r?\n/).forEach((line) => { try { const m = JSON.parse(line); if (m && m.id !== undefined) msgs.set(m.id, m); } catch { /* ignore */ } });
+  const tool = msgs.get(1)?.result?.tools?.[0];
+  const props = tool?.inputSchema?.properties || {};
+  check("mcp tools/list depth+queries", props.depth?.type === "integer" && props.queries?.type === "array" && props.queries?.items?.type === "string" && !/闸|拆分调用/.test(tool?.description || ""));
+  const toolData = (id) => { try { return JSON.parse(msgs.get(id)?.result?.content?.[0]?.text || "null"); } catch { return null; } };
+  const qres = toolData(2);
+  const qpaths = Array.isArray(qres?.files) ? qres.files.map((x) => x.path) : [];
+  check("mcp queries batch dedupe", qres?.ok === true && Array.isArray(qres.batch) && qres.batch.length === 2 && qpaths.length === 3 && new Set(qpaths).size === 3, `files=${qpaths.length} batch=${qres?.batch?.length}`);
+  const isWin = process.platform === "win32";
+  const qname = toolData(6);
+  const qnameLines = String(qname?.lines || "");
+  const qnameFiles = Array.isArray(qname?.files) ? qname.files.map((x) => x.path) : [];
+  const qnameBody = qnameLines.split(/\r?\n/).filter((l) => l.trim() && !/^\[\d+\/\d+\]/.test(l));
+  const qnameOnlySize = qnameBody.length > 0 && qnameBody.every((l) => /^\s*\([^)]*\)\s*$/.test(l));
+  const qnameHasPaths = qnameFiles.length === 2 && qnameFiles.every((p) => qnameLines.includes(p)) && qnameBody.some((l) => l.includes("a.txt")) && qnameBody.some((l) => l.includes("b.log"));
+  check("mcp queries batch lines keep paths", isWin ? (qname?.ok === true && qname?.count === 2 && qnameHasPaths && !qnameOnlySize) : true, isWin ? ("files=" + qnameFiles.length + " body=" + qnameBody.length) : "skip on non-win32 (no es.exe)");
+  const eres = toolData(3);
+  const efiles = Array.isArray(eres?.files) ? eres.files.map((x) => x.path) : [];
+  check("mcp ext real-es", isWin ? (eres?.ok === true && eres.count >= 1 && efiles.length >= 1 && efiles.every((p) => /\.js$/i.test(p)) && efiles.some((p) => /index\.js$/i.test(p))) : true, isWin ? `count=${eres?.count} files=${efiles.length}` : "skip on non-win32 (no es.exe)");
+  const d1 = toolData(4); const d5 = toolData(5);
+  const dp1 = Array.isArray(d1?.files) ? d1.files.map((x) => x.path) : [];
+  const dp5 = Array.isArray(d5?.files) ? d5.files.map((x) => x.path) : [];
+  const depthOk = d1?.ok === true && dp1.length === 2 && !dp1.some((p) => String(p).endsWith("c.txt")) && d5?.ok === true && dp5.some((p) => String(p).endsWith("c.txt"));
+  check("mcp content depth", Boolean(depthOk), `depth1=${dp1.length} depth5=${dp5.length}`);
+}
+
+async function verifyContextGuard() {
+  const root = path.join(HERE, "context-guard");
+  const hooks = path.join(root, "hooks");
+  const dataDir = path.join(TMP, "cg-data"); mkdirp(dataDir);
+  const stateDir = path.join(dataDir, "state");
+  const env = () => ({ ...process.env, PLUGIN_DATA: dataDir });
+  const call = async (hook, payload) => parseOut(await runNode([path.join(hooks, hook)], { input: JSON.stringify(payload), env: env() }));
+  const stateOf = (cid) => JSON.parse(fs.readFileSync(path.join(stateDir, cid + ".json"), "utf8"));
+  const small = path.join(TMP, "cg-small.txt"); fs.writeFileSync(small, "hello\n", "utf8");
+  const cpLine = JSON.stringify({ type: "CHECKPOINT" }) + "\n";
+  const txFlow = async () => {
+    const tx = path.join(TMP, "cg-tx.jsonl");
+    fs.writeFileSync(tx, cpLine + JSON.stringify({ type: "GENERIC", content: "a" }) + "\n", "utf8");
+    await call("read-guard.mjs", { conversationId: "c-tx", transcriptPath: tx, toolCall: { args: { Path: small } } });
+    const ts1 = stateOf("c-tx");
+    const initialSize = fs.statSync(tx).size;
+    const rawTx = fs.readFileSync(tx, "utf8");
+    fs.writeFileSync(tx, rawTx.replace("CHECKPOINT", "CHECKPOINX"), "utf8");
+    const stM = fs.statSync(tx); fs.utimesSync(tx, stM.atime, new Date(ts1.txMtimeMs));
+    await call("read-guard.mjs", { conversationId: "c-tx", transcriptPath: tx, toolCall: { args: { Path: small } } });
+    const zero = stateOf("c-tx");
+    fs.writeFileSync(tx, rawTx, "utf8");
+    fs.appendFileSync(tx, cpLine, "utf8");
+    await call("read-guard.mjs", { conversationId: "c-tx", transcriptPath: tx, toolCall: { args: { Path: small } } });
+    const ts2 = stateOf("c-tx");
+    fs.appendFileSync(tx, cpLine.slice(0, 10), "utf8");
+    await call("read-guard.mjs", { conversationId: "c-tx", transcriptPath: tx, toolCall: { args: { Path: small } } });
+    const ts3 = stateOf("c-tx");
+    fs.appendFileSync(tx, cpLine.slice(10), "utf8");
+    await call("read-guard.mjs", { conversationId: "c-tx", transcriptPath: tx, toolCall: { args: { Path: small } } });
+    const ts4 = stateOf("c-tx");
+    return { ts1, initialSize, zero, ts2, ts3, ts4, tx };
+  };
+  const sliceFlow = async () => {
+    const big = path.join(TMP, "cg-big.txt");
+    fs.writeFileSync(big, Array.from({ length: 2000 }, (_, i) => "line " + i).join("\n") + "\n", "utf8");
+    const s801 = await call("read-guard.mjs", { conversationId: "c-slice", toolCall: { args: { Path: big, StartLine: 801 } } });
+    const sparse = path.join(TMP, "cg-sparse.txt");
+    fs.writeFileSync(sparse, Array.from({ length: 25 }, (_, i) => "S" + i + " " + "x".repeat(2000)).join("\n") + "\n", "utf8");
+    const sp = await call("read-guard.mjs", { conversationId: "c-sparse", toolCall: { args: { Path: sparse } } });
+    return { s801, sp };
+  };
+  const singleFlow = async () => {
+    const huge = path.join(TMP, "cg-huge.json"); fs.writeFileSync(huge, "x".repeat(30000), "utf8");
+    const hd = await call("read-guard.mjs", { conversationId: "c-one", toolCall: { args: { Path: huge } } });
+    const hb = await call("read-guard.mjs", { conversationId: "c-one", toolCall: { args: { Path: huge, ByteOffset: 0 } } });
+    return { hd, hb };
+  };
+  const parallelFlow = async () => {
+    const parFiles = Array.from({ length: 8 }, (_, i) => { const p = path.join(TMP, `cg-par${i}.txt`); fs.writeFileSync(p, "file " + i + "\n", "utf8"); return p; });
+    await Promise.all(parFiles.map((p) => call("read-guard.mjs", { conversationId: "c-merge", toolCall: { args: { Path: p } } })));
+    return { ms: stateOf("c-merge"), lockLeft: fs.existsSync(path.join(stateDir, "c-merge.json.lock")) };
+  };
+  const budgetFlow = async () => {
+    const bwTx = path.join(TMP, "cg-bw.jsonl");
+    fs.writeFileSync(bwTx, JSON.stringify({ type: "PLANNER_RESPONSE", model: "m", input_tokens: 340000, cache_read_tokens: 0 }) + "\n" + JSON.stringify({ type: "GENERIC", content: "y".repeat(200000) }) + "\n", "utf8");
+    const bw1 = await call("budget-watch.mjs", { conversationId: "c-bw", transcriptPath: bwTx });
+    const bw2 = await call("budget-watch.mjs", { conversationId: "c-bw", transcriptPath: bwTx });
+    // 压缩后尚无新PLANNER_RESPONSE时,必须被CHECKPOINT拦住返回{}并清零alerted,严禁读旧用量毒化
+    fs.appendFileSync(bwTx, cpLine, "utf8");
+    const bwPostCp = await call("budget-watch.mjs", { conversationId: "c-bw", transcriptPath: bwTx });
+    const bwsPostCp = stateOf("c-bw");
+    // 压缩后再次涨到65%应正常重新告警
+    fs.appendFileSync(bwTx, JSON.stringify({ type: "PLANNER_RESPONSE", model: "m", input_tokens: 340000, cache_read_tokens: 0 }) + "\n", "utf8");
+    const bw3 = await call("budget-watch.mjs", { conversationId: "c-bw", transcriptPath: bwTx });
+    const bws = stateOf("c-bw");
+    // 低水位自愈迟滞: 回落至<50%时自动清空残留alerted
+    fs.appendFileSync(bwTx, JSON.stringify({ type: "PLANNER_RESPONSE", model: "m", input_tokens: 50000, cache_read_tokens: 0 }) + "\n", "utf8");
+    const bwLow = await call("budget-watch.mjs", { conversationId: "c-bw", transcriptPath: bwTx });
+    const bwsLow = stateOf("c-bw");
+    return { bw1, bw2, bwPostCp, bwsPostCp, bw3, bws, bwLow, bwsLow, bwTx };
+  };
+  const outputFlow = async () => {
+    const art = path.join(TMP, "cg-art"); const stepDir = path.join(art, ".system_generated", "steps", "7"); mkdirp(stepDir);
+    const bigText = Array.from({ length: 200 }, (_, i) => "LINE" + i + " " + "z".repeat(100)).join("\n") + "\n";
+    fs.writeFileSync(path.join(stepDir, "output.txt"), bigText, "utf8");
+    const ogPayload = { toolCall: { id: "t1", name: "run_command", args: { CommandLine: "node x" } }, stepIdx: 7, artifactDirectoryPath: art, conversationId: "c12345678-aaaa-bbbb-cccc-ddddeeeeffff" };
+    const og = await call("output-guard.mjs", ogPayload);
+    const spill = path.join(art, "scratch", "tool-outputs", "c1234567-step7.txt");
+    const ov = og?.overwriteResult || "";
+    fs.writeFileSync(path.join(stepDir, "output.txt"), ov, "utf8");
+    const ogIdem = await call("output-guard.mjs", ogPayload);
+    fs.writeFileSync(path.join(stepDir, "output.txt"), "short\n", "utf8");
+    const ogShort = await call("output-guard.mjs", ogPayload);
+    fs.rmSync(path.join(stepDir, "output.txt"));
+    const ogMissing = await call("output-guard.mjs", ogPayload);
+    return { ov, spill, bigText, ogIdem, ogShort, ogMissing };
+  };
+  const safetyFlow = async () => {
+    const forcePush = B("git", " push ", "--", "force origin main");
+    const sgCases = [
+      ["deny", forcePush],
+      ["deny", B("git", " push ", "-f")],
+      ["deny", B("git", " push origin ", "+", "main")],
+      ["deny", B("git ", "re", "set ", "--", "hard")],
+      ["deny", B("git ", "cle", "an -fd")],
+      ["deny", B("git bra", "nch -", "D old")],
+      ["deny", B("r", "m", " -rf ", ".git")],
+      ["deny", B("r", "m", " -rf ", "\"", ".g", "it\"")],
+      ["deny", B("Remo", "ve-Item", " -Recurse -Force ", "\"E:\\Dev\\DSH-Plugins\\.g", "it\"")],
+      ["deny", B("g", "it re", "set ", "\"--ha", "rd\"")],
+      ["deny", B("pwsh -Com", "mand ", "\"g", "it push ", "--fo", "rce\"")],
+      ["ask", B("git", " push origin main")],
+      ["allow", "echo \"" + forcePush + "\""],
+      ["allow", "echo '" + B("git ", "re", "set ", "--", "hard") + "'"],
+      ["allow", B("Write-Output ", "\"", "g", "it push ", "--fo", "rce origin main\"")],
+      ["allow", B("git ", "commit -m ", "\"fix: keep quoted args\"")],
+      ["allow", "git status # " + forcePush],
+      ["allow", "ls -la"]
+    ];
+    const pathCases = [
+      ["write_file", "E:/Dev/DSH-Plugins/bmpt-preset/cordis.patch.yml", "deny"],
+      ["write_file", "E:/Dev/DSH-Plugins/dsh-ops/lib/x.js", "deny"],
+      ["write_file", "E:/Dev/DSH-Plugins/docs/归档/a.md", "deny"],
+      ["write_file", "C:/Users/LANE/.astrbot/data/astrbot.db", "deny"],
+      ["edit_file", "C:/Users/LANE/.astrbot/data/plugins/x/a.sqlite3-wal", "deny"],
+      ["write_file", "E:/Dev/DSH-Plugins/foo/../docs/归档/x.md", "deny"],
+      ["write_file", "C:/Users/LANE/.astrbot/data/plugins/astr-core/core_guard.py", "allow"],
+      ["edit_file", "E:/Dev/work/a.txt", "allow"]
+    ];
+    const cmdRes = await Promise.all(sgCases.map(([, cmd]) => runNode([path.join(hooks, "safety-guard.mjs")], { input: JSON.stringify({ toolCall: { name: "run_command", args: { CommandLine: cmd } } }) })));
+    const pathRes = await Promise.all(pathCases.map(([name, p]) => runNode([path.join(hooks, "safety-guard.mjs")], { input: JSON.stringify({ toolCall: { name, args: { Path: p } } }) })));
+    const sgBad = sgCases.map(([want], i) => ({ want, got: parseOut(cmdRes[i])?.decision })).filter((x) => x.want !== x.got);
+    const pathBad = pathCases.map(([name, p, want], i) => ({ p, want, got: parseOut(pathRes[i])?.decision })).filter((x) => x.want !== x.got);
+    return { sgTotal: sgCases.length, sgBad, pathTotal: pathCases.length, pathBad };
+  };
+  const auditFlow = async () => {
+    const brain = path.join(TMP, "cg-brain"); const logs = path.join(brain, "sess-test", ".system_generated", "logs"); mkdirp(logs);
+    const auditCalls = [
+      { name: "read_file", args: { Path: "E:\\Dev\\Data\\Foo.TXT", StartLine: 1, EndLine: 10 } },
+      { name: "read_file", args: { Path: "E:/Dev/Data/Foo.TXT" } },
+      { name: "read_file", args: { Path: "E:\\dev\\data\\foo.txt" } },
+      { name: "read_file", args: { Path: "E:\\Dev\\Data\\Bar.txt", StartLine: 1, EndLine: 50 } },
+      { name: "read_file", args: { Path: "E:/Dev/Data/Bar.txt" } },
+      { name: "read_file", args: { Path: "E:\\Dev\\Data\\Bar.txt" } }
+    ];
+    fs.writeFileSync(path.join(logs, "transcript.jsonl"), JSON.stringify({ type: "PLANNER_RESPONSE", model: "m", input_tokens: 1000, cache_read_tokens: 0, tool_calls: auditCalls }) + "\n", "utf8");
+    const ar = await runNode([path.join(root, "scripts", "audit.mjs"), "--brain", brain, "--id", "sess-test"]);
+    const row = String(ar.stdout || "").split(/\r?\n/).find((l) => l.includes("sess-tes"));
+    return { status: ar.status, dup: row ? Number(row.split("|")[6].trim()) : NaN };
+  };
+  const [txR, sliceR, singleR, parR, budgetR, outR, safeR, auditR] = await Promise.all([txFlow(), sliceFlow(), singleFlow(), parallelFlow(), budgetFlow(), outputFlow(), safetyFlow(), auditFlow()]);
+  const ts1 = txR.ts1;
+  check("read-guard tx persist", ts1.txPath === txR.tx && ts1.txSize === txR.initialSize && typeof ts1.txMtimeMs === "number" && ts1.compactions === 1 && ts1.txCarry === "", `compactions=${ts1.compactions} size=${ts1.txSize}`);
+  check("read-guard tx zero-io reuse", txR.zero.compactions === 1 && txR.zero.txSize === ts1.txSize, "size+mtime unchanged reuses persisted count");
+  check("read-guard tx incremental", txR.ts2.compactions === 2 && txR.ts3.txCarry === cpLine.slice(0, 10) && txR.ts3.compactions === 2 && txR.ts4.txCarry === "" && txR.ts4.compactions === 3 && txR.ts4.txSize === fs.statSync(txR.tx).size, `counts=${ts1.compactions},${txR.ts2.compactions},${txR.ts4.compactions}`);
+  const s801 = sliceR.s801;
+  check("read-guard StartLine801", s801?.decision === "allow" && s801?.overwrite?.StartLine === 801 && s801?.overwrite?.EndLine === 1000 && stateOf("c-slice").reads.slice(-1)[0].e === 1000, JSON.stringify(s801?.overwrite));
+  const sp = sliceR.sp;
+  check("read-guard sparse25", sp?.decision === "allow" && sp?.overwrite?.StartLine === 1 && sp?.overwrite?.EndLine === 25 && !/1-200/.test(sp?.reason || "") && /25 行/.test(sp?.reason || ""), JSON.stringify(sp?.overwrite));
+  check("read-guard single-line 30KB", singleR.hd?.decision === "deny" && /ByteOffset/.test(singleR.hd?.reason || "") && singleR.hb?.decision === "allow", `${singleR.hd?.decision}/${singleR.hb?.decision}`);
+  check("read-guard parallel state lock", parR.ms.reads.length === 8 && new Set(parR.ms.reads.map((r) => r.p)).size === 8 && !parR.lockLeft, `reads=${parR.ms.reads.length} lockLeft=${parR.lockLeft}`);
+  const bw1m = budgetR.bw1?.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+  const bw3m = budgetR.bw3?.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+  const bwAlerted = Array.isArray(budgetR.bws.alerted) ? budgetR.bws.alerted : [];
+  const bwPostCpAlerted = Array.isArray(budgetR.bwsPostCp.alerted) ? budgetR.bwsPostCp.alerted : [];
+  const bwLowAlerted = Array.isArray(budgetR.bwsLow.alerted) ? budgetR.bwsLow.alerted : [];
+  check("budget-watch >128KB tail + CHECKPOINT barrier + self-heal", /65% 水位/.test(bw1m) && Object.keys(budgetR.bw2 || {}).length === 0 && Object.keys(budgetR.bwPostCp || {}).length === 0 && bwPostCpAlerted.length === 0 && /65% 水位/.test(bw3m) && budgetR.bws.compactions === 1 && budgetR.bws.txPath === budgetR.bwTx && bwAlerted.length === 1 && bwAlerted[0] === 65 && Object.keys(budgetR.bwLow || {}).length === 0 && bwLowAlerted.length === 0 && budgetR.bwsLow.txSize === fs.statSync(budgetR.bwTx).size, "compact=" + budgetR.bws.compactions + " postCp=" + JSON.stringify(bwPostCpAlerted) + " alerted=" + JSON.stringify(bwAlerted) + " low=" + JSON.stringify(bwLowAlerted));
+  const ov = outR.ov;
+  check("output-guard >10KB spill", typeof ov === "string" && ov.includes(outR.spill) && ov.includes(Buffer.byteLength(outR.bigText, "utf8") + "B") && ov.includes("行数:200") && ov.includes("LINE0") && ov.includes("LINE199") && fs.existsSync(outR.spill) && fs.readFileSync(outR.spill, "utf8") === outR.bigText, `len=${ov.length}`);
+  check("output-guard fail-open {}, idempotent", Object.keys(outR.ogIdem || {}).length === 0 && Object.keys(outR.ogShort || {}).length === 0 && Object.keys(outR.ogMissing || {}).length === 0, "missing/short/banner=>{}");
+  check("safety-guard run_command deny/ask/allow", safeR.sgBad.length === 0, `${safeR.sgTotal - safeR.sgBad.length}/${safeR.sgTotal}` + (safeR.sgBad.length ? " bad=" + JSON.stringify(safeR.sgBad) : ""));
+  check("safety-guard paths deny/allow", safeR.pathBad.length === 0, `${safeR.pathTotal - safeR.pathBad.length}/${safeR.pathTotal}` + (safeR.pathBad.length ? " bad=" + JSON.stringify(safeR.pathBad) : ""));
+  check("audit path-normalize + DupFullRead", auditR.status === 0 && auditR.dup === 2, `dup=${auditR.dup}`);
+}
+
+
+async function verifyChiefPartner() {
+  const root = path.join(HERE, "chief-partner");
+  const hook = path.join(root, "hooks", "model-identity.mjs");
+  const dirOf = (name) => { const d = path.join(TMP, name); mkdirp(d); return d; };
+  const call = async (payload, dir) => parseOut(await runNode([hook], { input: JSON.stringify(payload), env: { ...process.env, PLUGIN_DATA: dir } })) || {};
+  const msgOf = (res) => res?.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+  const mapFlow = async () => {
+    const dir = dirOf("cp-map");
+    const maps = [["opus", "Claude Opus"], ["sonnet", "Claude Sonnet"], ["neon", "Gemini 4 Neon"], ["carbon", "Gemini 4 Carbon"], ["hydrogen", "Gemini 4 Hydrogen"]];
+    const mapRes = await Promise.all(maps.map(([code], i) => call({ conversationId: "m-" + i, modelName: "Orchestrator (" + code + ")" }, dir)));
+    const mapBad = maps.filter(([, want], i) => !msgOf(mapRes[i]).includes("当前会话激活模型为 " + want)).map(([c]) => c);
+    return { mapBad, total: maps.length };
+  };
+  const txFlow = async () => {
+    const dir = dirOf("cp-tx-data");
+    const stateFile = path.join(dir, "session-models.json");
+    const state = () => JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    const tx = path.join(TMP, "cp-tx.jsonl");
+    const cpLine = JSON.stringify({ type: "CHECKPOINT" }) + "\n";
+    const modelLine = (m) => JSON.stringify({ type: "PLANNER_RESPONSE", model: m, input_tokens: 10, cache_read_tokens: 0 }) + "\n";
+    fs.writeFileSync(tx, modelLine("Orchestrator (carbon)"), "utf8");
+    const initialSize = fs.statSync(tx).size;
+    const r1 = await call({ conversationId: "c-inc", modelName: "auto", transcriptPath: tx, invocationNum: 0 }, dir);
+    const e1 = state()["c-inc"];
+    const r2 = await call({ conversationId: "c-inc", modelName: "auto", transcriptPath: tx, invocationNum: 1 }, dir);
+    const e2 = state()["c-inc"];
+    fs.appendFileSync(tx, cpLine, "utf8");
+    const r3 = await call({ conversationId: "c-inc", modelName: "auto", transcriptPath: tx, invocationNum: 1 }, dir);
+    fs.appendFileSync(tx, modelLine("Orchestrator (opus)"), "utf8");
+    const r4 = await call({ conversationId: "c-inc", modelName: "auto", transcriptPath: tx, invocationNum: 1 }, dir);
+    fs.appendFileSync(tx, cpLine.slice(0, 10), "utf8");
+    await call({ conversationId: "c-inc", modelName: "auto", transcriptPath: tx, invocationNum: 1 }, dir);
+    const e5 = state()["c-inc"];
+    fs.appendFileSync(tx, cpLine.slice(10), "utf8");
+    const r6 = await call({ conversationId: "c-inc", modelName: "auto", transcriptPath: tx, invocationNum: 1 }, dir);
+    const e6 = state()["c-inc"];
+    return { r1, r2, r3, r4, r6, e1, e2, e5, e6, initialSize, tx, cpLine };
+  };
+  const gateFlow = async () => {
+    const dir = dirOf("cp-gate");
+    const stateFile = path.join(dir, "session-models.json");
+    const gateIds = ["g-step1", "g-step0", "g-fence", "g-path", "g-file", "g-stack", "g-manyline", "g-ok"];
+    const st = {};
+    for (const cid of gateIds) st[cid] = { model: "Gemini 4 Neon", ver: "v4", l2: false, compactions: 0, txPath: "", txSize: 0, txMtimeMs: 0, txCarry: "", txModel: "" };
+    fs.writeFileSync(stateFile, JSON.stringify(st), "utf8");
+    const base = (cid, input, n) => ({ conversationId: cid, modelName: "Orchestrator (neon)", lastUserInput: input, invocationNum: n });
+    const gateInputs = [
+      ["g-step1", "晚安", 1],
+      ["g-step0", "晚安", 0],
+      ["g-fence", "```js\nconsole.log(1)\n```\n晚安", 0],
+      ["g-path", "看 E:\\Dev\\foo.js 里这个晚安", 0],
+      ["g-file", "file:///E:/Dev/a.js 晚安", 0],
+      ["g-stack", "TypeError: x is not a function\n    at foo (a.js:1:2)\n晚安", 0],
+      ["g-manyline", ["一", "二", "三", "四", "五", "六", "七", "晚安"].join("\n"), 0],
+      ["g-ok", "晚安", 0]
+    ];
+    const gateRes = await Promise.all(gateInputs.map(([cid, input, n]) => call(base(cid, input, n), dir)));
+    return gateRes.map((r) => msgOf(r));
+  };
+  const lruFlow = async () => {
+    const dir = dirOf("cp-lru");
+    const sp = path.join(dir, "session-models.json");
+    const seed = {};
+    for (let i = 0; i < 200; i += 1) seed["p" + String(i).padStart(3, "0")] = { model: "Gemini 4 Neon", ver: "v4", l2: true, compactions: 0, txPath: "", txSize: 0, txMtimeMs: 0, txCarry: "", txModel: "" };
+    fs.writeFileSync(sp, JSON.stringify(seed), "utf8");
+    const hit = await call({ conversationId: "p000", modelName: "Orchestrator (neon)", lastUserInput: "hi", invocationNum: 1 }, dir);
+    const afterHit = JSON.parse(fs.readFileSync(sp, "utf8"));
+    await call({ conversationId: "p200", modelName: "Orchestrator (neon)", lastUserInput: "hi", invocationNum: 1 }, dir);
+    const afterAdd = JSON.parse(fs.readFileSync(sp, "utf8"));
+    return { hit, afterHit, afterAdd };
+  };
+  const parFlow = async () => {
+    const dir = dirOf("cp-par");
+    await Promise.all(Array.from({ length: 8 }, (_, i) => call({ conversationId: "par" + i, modelName: "Orchestrator (neon)", lastUserInput: "hi", invocationNum: 1 }, dir)));
+    const parState = JSON.parse(fs.readFileSync(path.join(dir, "session-models.json"), "utf8"));
+    return { parState, lockLeft: fs.existsSync(path.join(dir, "session-models.json.lock")) };
+  };
+  const [mapR, txR, gateMsg, lruR, parR] = await Promise.all([mapFlow(), txFlow(), gateFlow(), lruFlow(), parFlow()]);
+  check("chief orchestrator mapping", mapR.mapBad.length === 0, mapR.mapBad.length ? "bad=" + mapR.mapBad.join(",") : "opus/sonnet/neon/carbon/hydrogen");
+  const e1 = txR.e1;
+  check("chief tx persist", /Gemini 4 Carbon/.test(msgOf(txR.r1)) && e1.txPath === txR.tx && e1.txSize === txR.initialSize && e1.txModel === "Orchestrator (carbon)" && e1.compactions === 0 && typeof e1.txMtimeMs === "number" && "txCarry" in e1, `size=${e1.txSize}`);
+  check("chief tx zero-io", Object.keys(txR.r2).length === 0 && txR.e2.txSize === e1.txSize, "unchanged transcript reuses txModel/compactions");
+  check("chief tx append/compact/model/carry", /压缩后复锚/.test(msgOf(txR.r3)) && /Claude Opus/.test(msgOf(txR.r4)) && txR.e5.txCarry === txR.cpLine.slice(0, 10) && txR.e5.compactions === 1 && txR.e6.txCarry === "" && txR.e6.compactions === 2 && /压缩后复锚/.test(msgOf(txR.r6)) && txR.e6.txModel === "Orchestrator (opus)", `compactions=${txR.e6.compactions}`);
+  const gateOk = gateMsg[0] === "" && /L2 情境细则/.test(gateMsg[1]) && gateMsg[2] === "" && gateMsg[3] === "" && gateMsg[4] === "" && gateMsg[5] === "" && gateMsg[6] === "" && /L2 情境细则/.test(gateMsg[7]);
+  check("chief L2 invocationNum gate + engineering guard", gateOk, JSON.stringify(gateMsg.map((m) => (m ? (m.includes("L2 情境细则") ? "L2" : "L1/other") : "{}"))));
+  const keys = Object.keys(lruR.afterAdd);
+  check("chief LRU 200", Object.keys(lruR.hit).length === 0 && Object.keys(lruR.afterHit).length === 200 && Object.keys(lruR.afterHit).slice(-1)[0] === "p000" && keys.length === 200 && keys.includes("p000") && !keys.includes("p001") && keys.includes("p200"), "hit refreshed then evicted oldest");
+  check("chief parallel state lock", Object.keys(parR.parState).length === 8 && Array.from({ length: 8 }, (_, i) => parR.parState["par" + i]).every(Boolean) && !parR.lockLeft, `keys=${Object.keys(parR.parState).length} lockLeft=${parR.lockLeft}`);
+}
+
+
+try {
+  await verifySyntax();
+  await verifyEverything();
+  await verifyContextGuard();
+  await verifyChiefPartner();
+} catch (e) {
+  check("verifier-no-crash", false, String(e?.stack || e).slice(0, 400));
+}
+try { fs.rmSync(TMP, { recursive: true, force: true }); } catch { /* ignore */ }
+const ms = Date.now() - T0;
+for (const line of results) console.log(line);
+console.log(`AGY_VERIFY: ${pass}/${pass + fail} PASS (${ms}ms)`);
+process.exit(fail === 0 ? 0 : 1);

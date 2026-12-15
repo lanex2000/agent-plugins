@@ -1,0 +1,6 @@
+chuanban-token-analytics/
+**/node_modules/
+*.tmp
+*.lock
+**/state/
+*.log

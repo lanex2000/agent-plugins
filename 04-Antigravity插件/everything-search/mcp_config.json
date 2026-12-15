@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "everything-search": {
+      "command": "node",
+      "args": [
+        "C:\\Users\\LANE\\.gemini\\config\\plugins\\everything-search\\server\\everything-mcp.mjs"
+      ]
+    }
+  }
+}
