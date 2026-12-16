@@ -83,6 +83,19 @@ function isNoBackupCopy(seg, inThreeRepo) {
   return false;
 }
 
+/** 禁止跨目录/无索引全量对比或逐文件对比(no-dumb-diff,无任何逃生口) */
+const GIT_DIFF_NO_INDEX_RE = /^\s*(?:[^\s;&|]*[\\/])?git(?:\.exe)?\s+(?:(?:(?:-C|-c|--git-dir|--work-tree)(?:=(?:"[^"]*"|'[^']*'|\S+)|\s+(?:"[^"]*"|'[^']*'|\S+))|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks)\s+)*diff\b[^\n;&|]*\s--no-index\b/i;
+const COMPARE_OBJ_RE = /^\s*Compare-Object\b/i;
+const DIFF_RECURSIVE_RE = /^\s*(?:[^\s;&|]*[\\/])?diff(?:\.exe)?\s+(?:[^\n;&|]*\s)?(?:-[a-zA-Z]*r[a-zA-Z]*(?=\s|$)|--recursive\b)/i;
+const FC_CMD_RE = /^\s*(?:[^\s;&|]*[\\/])?fc(?:\.exe)?\s+(?:\/[blucnw]|[^\n;&|]*\S+\s+\S+)/i;
+const FC_EXE_RE = /^\s*(?:[^\s;&|]*[\\/])?fc\.exe\b/i;
+
+function isDumbDiff(seg) {
+  const s = stripLeadingEnv(seg);
+  if (!s) return false;
+  return GIT_DIFF_NO_INDEX_RE.test(s) || COMPARE_OBJ_RE.test(s) || DIFF_RECURSIVE_RE.test(s) || FC_CMD_RE.test(s) || FC_EXE_RE.test(s);
+}
+
 /** 远端CI手动触发命令(禁止GATE_OK/GATE_RUN_OK绕过,必须持真实审批票一次性核销) */
 const CI_DISPATCH_RE = [
   /(?:^|[\s"'`\\/])gh(?:\.exe)?\s+workflow\s+run\b/i,
@@ -198,6 +211,43 @@ export function isWhitelisted(seg) {
   return WHITELIST_RE.some((re) => re.test(s));
 }
 
+/** 从 run_code/code 的 spawnSync/execFileSync/execSync 调用中还原虚拟命令段,使子进程与 shell 同等受控 */
+function extractChildProcSegments(code) {
+  const out = [];
+  const src = String(code || '');
+  const re = /\b(?:spawnSync|execFileSync|execSync|spawn|execFile|exec)\s*\(/g;
+  let m;
+  while ((m = re.exec(src))) {
+    let i = m.index + m[0].length;
+    let depth = 1;
+    let q = '';
+    while (i < src.length && depth > 0) {
+      const c = src[i];
+      if (q) {
+        if (c === '\\') { i += 2; continue; }
+        if (c === q) q = '';
+        i += 1;
+        continue;
+      }
+      if (c === '"' || c === "'" || c === '`') { q = c; i += 1; continue; }
+      if (c === '(') depth += 1;
+      else if (c === ')') depth -= 1;
+      i += 1;
+    }
+    const callBody = src.slice(m.index + m[0].length, depth === 0 ? i - 1 : i);
+    const lits = [...callBody.matchAll(/"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'/g)]
+      .map((x) => x[1] ?? x[2] ?? '')
+      .filter(Boolean);
+    if (!lits.length) continue;
+    if (/exec(?:Sync)?\s*\($/i.test(m[0])) {
+      for (const seg of commandSegments(lits[0])) out.push(seg);
+    } else {
+      out.push(lits.join(' '));
+    }
+  }
+  return out;
+}
+
 /** 纯判定(无副作用):返回null或{tool,matched,kind,noBypass,subagent,okToken,envOk,requireTicket,sid} */
 export function decide(exec) {
   const tn = exec._tool;
@@ -212,7 +262,10 @@ export function decide(exec) {
 
   let kind = '';
   let matched = '';
-  for (const seg of commandSegments(scan)) {
+  const segs = (tn === 'run_code' || tn === 'code')
+    ? [...commandSegments(scan), ...extractChildProcSegments(uncommented)]
+    : commandSegments(scan);
+  for (const seg of segs) {
     if (isWhitelisted(seg)) continue;
     const isSafeGit = !/\$\(|`/.test(seg) && SAFE_GIT_SUBCMD_RE.test(stripLeadingEnv(seg));
     if (!isSafeGit) {
@@ -229,7 +282,12 @@ export function decide(exec) {
         matched = seg.replace(/\s+/g, ' ').slice(0, 140);
         continue;
       }
-      if (kind !== 'no-backup-copy' && kind !== 'ci-dispatch' && CI_DISPATCH_RE.some((re) => re.test(seg))) {
+      if (isDumbDiff(seg)) {
+        kind = 'no-dumb-diff';
+        matched = seg.replace(/\s+/g, ' ').slice(0, 140);
+        continue;
+      }
+      if (kind !== 'no-backup-copy' && kind !== 'no-dumb-diff' && kind !== 'ci-dispatch' && CI_DISPATCH_RE.some((re) => re.test(seg))) {
         kind = 'ci-dispatch';
         matched = seg.replace(/\s+/g, ' ').slice(0, 140);
       } else if (!kind && isHeavy) {
@@ -241,6 +299,9 @@ export function decide(exec) {
     if (isNoBackupCopy(seg, inThreeRepo)) {
       kind = 'no-backup-copy';
       matched = seg.replace(/\s+/g, ' ').slice(0, 140);
+    } else if (isDumbDiff(seg)) {
+      kind = 'no-dumb-diff';
+      matched = seg.replace(/\s+/g, ' ').slice(0, 140);
     }
   }
   if (!matched) return null;
@@ -248,7 +309,7 @@ export function decide(exec) {
   const sub = isSubagent(exec);
   const sid = resolveSessionId(exec);
 
-  if (kind === 'three-repo-test' || kind === 'no-backup-copy') {
+  if (kind === 'three-repo-test' || kind === 'no-backup-copy' || kind === 'no-dumb-diff') {
     return { tool: tn, matched, kind, noBypass: true, subagent: sub, okToken: false, envOk: false, requireTicket: true, sid };
   }
   if (kind === 'ci-dispatch') {
@@ -282,7 +343,7 @@ export function check(exec, mode = defaultMode) {
   const hit = decide(exec);
   if (!hit) return null;
 
-  if (hit.kind === 'three-repo-test' || hit.kind === 'no-backup-copy') {
+  if (hit.kind === 'three-repo-test' || hit.kind === 'no-backup-copy' || hit.kind === 'no-dumb-diff') {
     let count;
     if (hit.subagent) {
       count = (subagentCounts.get(hit.sid) || 0) + 1;
@@ -299,13 +360,15 @@ export function check(exec, mode = defaultMode) {
       ...(count !== undefined ? { count } : {}),
       decision: hit.subagent ? 'subagent-block' : 'hard-block',
     });
-    const isBackup = hit.kind === 'no-backup-copy';
+    const msg = hit.kind === 'no-backup-copy'
+      ? '[重门禁闸]Git 仓库内禁止物理备份、before/ 目录或工作克隆(' + hit.matched + ');原始版本已在 git HEAD,对比请用 git diff,暂存用 git stash,回退用 git restore(无任何逃生口)'
+      : hit.kind === 'no-dumb-diff'
+        ? '[重门禁闸]禁止跨目录/无索引全量对比或逐文件对比(' + hit.matched + ');Git 仓内请用标准 git diff,补丁包读完说明后直接覆盖(无任何逃生口)'
+        : '[重门禁闸]严禁在本地运行 AB/DSH/反重力 仓库测试与门禁(' + hit.matched + '),无任何逃生口(GATE_OK/GATE_RUN_OK/GATE_GUARD_OFF/审批票均不可绕过);请推送仓库走 GitHub Actions CI';
     return {
       source: NAME,
       detail: 'HARD_BLOCK ' + hit.kind + ' :: ' + hit.matched,
-      message: isBackup
-        ? '[重门禁闸]Git 仓库内禁止物理备份、before/ 目录或工作克隆(' + hit.matched + ');原始版本已在 git HEAD,对比请用 git diff,暂存用 git stash,回退用 git restore(无任何逃生口)'
-        : '[重门禁闸]严禁在本地运行 AB/DSH/反重力 仓库测试与门禁(' + hit.matched + '),无任何逃生口(GATE_OK/GATE_RUN_OK/GATE_GUARD_OFF/审批票均不可绕过);请推送仓库走 GitHub Actions CI',
+      message: msg,
     };
   }
 

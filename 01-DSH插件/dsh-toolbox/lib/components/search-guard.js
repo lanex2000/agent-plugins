@@ -24,8 +24,11 @@ const API_CALL = apiCallPattern();
 const TRAVERSAL = traversalPatterns();
 const EXEC_WORD_RE = new RegExp("\\b" + EXEC_WORD + "\\b");
 const SPAWN_SEARCH_RE = new RegExp(
-  "\\b(?:" + EXEC_WORD + "|exec|execFile|execFileSync|spawnSync|spawn)\\s*\\([^)]{0,240}?(?<!git\\s)\\b(?:grep|egrep|fgrep|rg|find|findstr|forfiles|ls|dir|tree|du|fd|fdfind|ag|ack)\\b",
+  "\\b(?:" + EXEC_WORD + "|exec|execFile|execFileSync|spawnSync|spawn)\\s*\\([^)]{0,240}?(?<!git\\s)\\b(?:grep|egrep|fgrep|rg|find|findstr|forfiles|ls|dir|tree|du|fd|fdfind|ag|ack|es(?:\\.exe)?|everything\\s*es(?:\\.exe)?)\\b",
+  "i",
 );
+const ES_BIN_RE = /(?:everything\s*es(?:\.exe)?|\bes\.exe)\b/i;
+const ES_SPAWN_CTX_RE = /\b(?:exec(?:File)?(?:Sync)?|spawn(?:Sync)?|Popen|subprocess|Start-Process|run|call)\b/i;
 const SHELL_WRAPPERS = new Set(["sh", "bash", "zsh", "dash", "pwsh", "powershell", "iex", "eval"]);
 const SKIP_OPTS = new Set(["sudo", "doas", "nohup", "nice", "command", "watch", "env", "timeout", "xargs"]);
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
@@ -206,7 +209,8 @@ export function scanInlineCode(text) {
   for (const [re, label] of TRAVERSAL) {
     if (re.test(clean)) return { reason: label };
   }
-  if (SPAWN_SEARCH_RE.test(clean)) return { reason: "代码内调起搜索命令" };
+  if (SPAWN_SEARCH_RE.test(clean)) return { reason: "代码内调起搜索命令(禁调Everything ES.exe/es.exe或全盘content:检索,请走dsh_find并限定path)" };
+  if (ES_BIN_RE.test(clean) && ES_SPAWN_CTX_RE.test(clean)) return { reason: "代码内调起Everything ES.exe/es.exe(禁全盘检索,请走dsh_find并限定path)" };
   return null;
 }
 
@@ -425,7 +429,7 @@ export function check(exec) {
   return {
     source: NAME,
     detail: "BLOCK " + hit.kind + " " + JSON.stringify(hit.reason).slice(0, 140),
-    message: "[搜索闸]拦" + hit.reason + ";找文件/搜内容走dsh_find,读已知路径走read;严禁换语言或写临时脚本绕闸(禁python/node/pwsh遍历),模板:dsh_find({path:\"目录\",content:\"词1|词2\",literal:false}) 示例:" + hit.sample,
+    message: "[搜索闸]拦" + hit.reason + ";找文件/搜内容走dsh_find,读已知路径走read;严禁换语言或写临时脚本绕闸(禁python/node/pwsh遍历或调Everything ES.exe/es.exe,禁无超时全盘content:检索,必须限定path/paths),模板:dsh_find({path:\"目录\",content:\"词1|词2\",literal:false}) 示例:" + hit.sample,
   };
 }
 

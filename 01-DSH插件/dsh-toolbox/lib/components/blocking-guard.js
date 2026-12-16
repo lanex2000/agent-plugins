@@ -154,6 +154,34 @@ function forLoopHasDownload(t) {
   return false;
 }
 
+/** 2026-12-16: run_code内同步子进程(spawnSync/execFileSync/execSync)必须显式设置timeout<=30000 */
+const SYNC_PROC_MAX_MS = 30000;
+function checkSyncChildProcessTimeout(t) {
+  const re = /\b(?:spawnSync|execFileSync|execSync)\s*\(/g;
+  let m;
+  while ((m = re.exec(t))) {
+    let i = m.index + m[0].length;
+    let depth = 1;
+    while (i < t.length && depth > 0) {
+      const c = t[i];
+      if (c === '"' || c === "'" || c === '`') { i = skipQuotedLiteral(t, i); continue; }
+      if (c === '(') depth += 1;
+      else if (c === ')') depth -= 1;
+      i += 1;
+    }
+    const argsText = t.slice(m.index + m[0].length, depth === 0 ? i - 1 : i);
+    const tm = /\btimeout\s*:\s*(\d+)\b/.exec(argsText);
+    const ms = tm ? Number(tm[1]) : NaN;
+    if (!Number.isFinite(ms) || ms <= 0 || ms > SYNC_PROC_MAX_MS) {
+      return {
+        why: tm ? ('同步子进程timeout=' + ms + 'ms超限(>30000ms)') : '同步子进程未设置timeout',
+        syncProc: true,
+      };
+    }
+  }
+  return null;
+}
+
 function timedHit(t, isShell = true) {
   const sleepRe = /(?:(?:^|[\s;&|('"])(sleep|Start-Sleep)\b|\.\s*(sleep)\s*(?=\())([^|;&\n]*)/gi;
   let m;
@@ -202,6 +230,10 @@ function findHit(exec) {
   const text = exec._cmd;
   if (!text) return null;
   const clean = stripSafeQuoted(stripComments(text));
+  if (name === 'run_code' || name === 'code') {
+    const syncHit = checkSyncChildProcessTimeout(clean);
+    if (syncHit) return { reason: syncHit.why, syncProc: true, sample: text.replace(/\s+/g, ' ').slice(0, 90) };
+  }
   const hit = timedHit(clean, SHELL_ONLY.has(name));
   return hit ? { reason: hit.why, sample: text.replace(/\s+/g, ' ').slice(0, 90) } : null;
 }
@@ -222,7 +254,9 @@ export function check(exec) {
   return {
     source: NAME,
     detail: 'BLOCK wait ' + hit.reason + ' :: ' + hit.sample,
-    message: '[长等待闸]拦下:' + hit.reason + ';长任务走宿主后台作业(pwsh 带 run_in_background:true 或 terminal_send run_in_background),确需同步等请先调ask_user_question(GUI点选)或maid_ask(纯文本落盘贴正文)获批后一次性放行(自填BLOCKING_OK=1无效)',
+    message: hit.syncProc
+      ? '[长等待闸]run_code 内同步子进程必须显式设置 timeout <= 30000（如 { timeout: 15000 }），严禁无限阻塞干等，或改用 tools.pwsh'
+      : '[长等待闸]拦下:' + hit.reason + ';长任务走宿主后台作业(pwsh 带 run_in_background:true 或 terminal_send run_in_background),确需同步等请先调ask_user_question(GUI点选)或maid_ask(纯文本落盘贴正文)获批后一次性放行(自填BLOCKING_OK=1无效)',
   };
 }
 

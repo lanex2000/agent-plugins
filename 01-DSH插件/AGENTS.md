@@ -19,7 +19,7 @@
 ## 合并调用与卫生
 
 - **合并工具调用（PTC 优先）**: 读取 2+ 文件、目录探测、哈希/差异比对等只读与批处理动作，必须合并进同 1 个 `run_code`（`Promise.all` 或单脚本）一次返回摘要，禁止一文件一轮；补丁/压缩包限两步收工（第 1 步解压+读说明+全量比对，第 2 步覆盖+`node --check`+`git commit/push`+清理），禁止先 `7z l` 再分步；同文件多处修改优先 `apply_patch`
-- **零物理备份**: Git 仓内禁止建 `before/`、`backup/`、`.bak` 或工作克隆副本；留痕用 `git diff`/`git commit`，回退用 `git restore`
+- **零物理备份与禁跨目录对比**: Git 仓内禁止建 `before/`、`backup/`、`.bak` 或工作克隆副本（留痕用 `git diff`/`git commit`，回退用 `git restore`）；禁止 `git diff --no-index`/`Compare-Object`/`diff -r`/`fc` 跨目录或逐文件对比（补丁包读完说明直接覆盖）；禁止直接调用 `Everything ES.exe`/`es.exe` 做无超时全盘 `content:` 检索（统一走 `dsh_find` 并限定 `path`/`paths`）；`run_code` 内 `spawnSync`/`execFileSync`/`execSync` 必须显式设置 `timeout <= 30000`
 - `_logs/`、`data/`、`node_modules/` 不入库；归档/临时件放 `E:\Dev\Cache\dsh-scratch\<日期>-<任务>`
 - 文档中文命名；文本口径按全局 AGENTS（正文不用全角句号、中英之间不留空格等）
 - 改文档或结构后同步更新 `00-索引.md`、`结构说明.md`、`现状卡.md` 相关条目

@@ -372,6 +372,8 @@ expect('SG 管道尾Select-String -Lit:缩写仍拦', Boolean(sg.check(cmd('git 
 expect('SG 管道尾Select-String -PSPath:仍拦', Boolean(sg.check(cmd('git log | Select-String -PSPath:a.txt -Pattern foo'))), true);
 expect('SG 管道尾Select-String -PSPath仍拦', Boolean(sg.check(cmd('git log | Select-String -PSPath a.txt -Pattern foo'))), true);
 expect('SG 管道尾findstr /s递归仍拦', Boolean(sg.check(cmd('git log | findstr /s foo'))), true);
+expect('SG run_code变量路径调Everything ES.exe spawnSync拦', Boolean(sg.check(code('const es = "D:\\\\Everything\\\\Everything ES.exe"; cp.spawnSync(es, ["content:foo"])'))), true);
+expect('SG run_code直接spawnSync es.exe拦', Boolean(sg.check(code('spawnSync("es.exe", ["content:bar"])'))), true);
 // 2026-12-08(Gemini 4 Neon): 回归测试——team-gate(confirm=true/standby)、ask_user_question签发gate票、read-truncated温和文案、standby只读锁
 {
   let teamNoConfirmBlocked = false;
@@ -825,6 +827,11 @@ expect('SG 管道尾findstr /s递归仍拦', Boolean(sg.check(cmd('git log | fin
   expect('BLK Python while True+sleep(5)拦', Boolean(blk.decide(code('while True:\n  time.sleep(5)'))), true);
   expect('BLK Python while True+短轮询0.2s放行', Boolean(blk.decide(code('while True:\n  time.sleep(0.2)'))), false);
   expect('BLK Python while True无sleep放行', Boolean(blk.decide(code('while True:\n  break'))), false);
+  expect('BLK run_code无timeout spawnSync拦', Boolean(blk.check(code('cp.spawnSync("git", ["status"])'))), true);
+  expect('BLK run_code无timeout execSync拦', Boolean(blk.check(code('execSync("7z l a.zip")'))), true);
+  expect('BLK run_code timeout>30000 execFileSync拦', Boolean(blk.check(code('execFileSync("node", ["-v"], { timeout: 60000 })'))), true);
+  expect('BLK run_code timeout<=30000 spawnSync放行', Boolean(blk.check(code('cp.spawnSync("git", ["status"], { timeout: 15000 })'))), false);
+  expect('BLK run_code timeout<=30000 execSync放行', Boolean(blk.check(code('execSync("7z l a.zip", { timeout: 10000 })'))), false);
 }
 
 console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);

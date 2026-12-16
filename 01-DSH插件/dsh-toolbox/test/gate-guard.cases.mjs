@@ -144,6 +144,28 @@ try {
   expect('BAK 带GATE_OK=1+审批票仍硬拦且提示git diff/stash/restore', Boolean(bakHard && bakHard.message.includes('git diff') && bakHard.message.includes('git stash') && bakHard.message.includes('git restore')), true);
   gate.resetCounters();
 
+  // 2.56 no-dumb-diff:禁止git diff --no-index/Compare-Object/diff -rq/fc /b(无逃生口),标准git diff全放行
+  expect('DIFF git diff --no-index硬拦', Boolean(gate.check(leadCmd('git diff --no-index dirA dirB'))), true);
+  expect('DIFF Compare-Object硬拦', Boolean(gate.check(leadCmd('Compare-Object (Get-Content a.js) (Get-Content b.js)'))), true);
+  expect('DIFF diff -rq硬拦', Boolean(gate.check(leadCmd('diff -rq dirA dirB'))), true);
+  expect('DIFF diff -ru硬拦', Boolean(gate.check(leadCmd('diff -ru a/ b/'))), true);
+  expect('DIFF fc /b硬拦', Boolean(gate.check(leadCmd('fc /b a.bin b.bin'))), true);
+  expect('DIFF fc.exe硬拦', Boolean(gate.check(leadCmd('fc.exe /l a.txt b.txt'))), true);
+  gate.markAskApproved('lead-s1', 'gate');
+  expect('DIFF 带GATE_OK=1+审批票仍硬拦git diff --no-index', Boolean(gate.check(leadCmd('GATE_OK=1 git diff --no-index dirA dirB', 'ops_bash', { _requireAskTicket: false }))), true);
+  gate.resetCounters();
+  expect('DIFF 标准git diff放行', gate.check(leadCmd('git diff')), null);
+  expect('DIFF 标准git diff HEAD放行', gate.check(leadCmd('git diff HEAD')), null);
+  expect('DIFF 标准git diff --stat放行', gate.check(leadCmd('git diff --stat')), null);
+  expect('DIFF 标准git diff > patch.diff放行', gate.check(leadCmd('git diff > patch.diff')), null);
+
+  // 2.57 run_code 内 spawnSync/execFileSync/execSync 与 shell 同等受控
+  expect('RC spawnSync git diff --no-index硬拦', Boolean(gate.check(nx({ name: 'run_code', sessionId: 'lead-s1', arguments: { code: 'cp.spawnSync("git", ["diff", "--no-index", "dirA", "dirB"], { timeout: 5000 })' } }))), true);
+  expect('RC execSync cp .bak硬拦', Boolean(gate.check(nx({ name: 'run_code', sessionId: 'lead-s1', arguments: { code: 'cp.execSync("cp a.js a.js.bak", { timeout: 5000 })' } }))), true);
+  expect('RC spawnSync node check.mjs硬拦', Boolean(gate.check(nx({ name: 'run_code', sessionId: 'lead-s1', arguments: { code: 'cp.spawnSync("node", ["dsh-toolbox/check.mjs"], { timeout: 5000 })' } }))), true);
+  expect('RC spawnSync node --check单文件放行', gate.check(nx({ name: 'run_code', sessionId: 'lead-s1', arguments: { code: 'cp.spawnSync("node", ["--check", "dsh-toolbox/lib/guards/index.js"], { timeout: 5000 })' } })), null);
+  expect('RC spawnSync git diff --stat放行', gate.check(nx({ name: 'run_code', sessionId: 'lead-s1', arguments: { code: 'cp.spawnSync("git", ["diff", "--stat"], { timeout: 5000 })' } })), null);
+
   // 2.6 CI触发拦截:gh workflow run 与 gh api .../actions/workflows/.../dispatches 不可用GATE_OK=1绕过,须持真审批票
   expect('CI gh workflow run无票硬拦', Boolean(gate.check(leadCmd('gh workflow run checks.yml -R lanex2000/dsh-ab-plugins'))), true);
   expect('CI gh workflow run带GATE_OK=1仍拦', Boolean(gate.check(leadCmd('GATE_OK=1 gh workflow run checks.yml'))), true);
