@@ -359,6 +359,8 @@ async def _read_guard(act, payload, umo, event, prefetched=None):
         warn("gate", rule="S4-read", action="bad_ctx", umo=umo, act=a, err=str(e)[:80])
         return "已拒绝（S4 读接口绑会话）：无法识别当前会话（%s）。" % e
     if a in ("get_msg", "set_msg_emoji_like"):
+        if a == "set_msg_emoji_like" and kind == "friend":
+            return ""
         mid = payload.get("message_id")
         try:
             mid_i = int(mid)
@@ -413,8 +415,9 @@ async def recall_messages(self, event: AstrMessageEvent,
         warn("tool", name="recall.parse", ok=0, err="bad_ids", detail="、".join(_bad[:6]))
     _bad_note = ("（另有 %d 个非法项不认：%s）" % (len(_bad), "、".join(_bad[:6]))) if _bad else ""
 
+    _pull_cnt = min(HIST_COUNT, 20) if (want and len(want) == 1) else HIST_COUNT
     try:
-        r = await apull(kind, target, HIST_COUNT)
+        r = await apull(kind, target, _pull_cnt)
     except Exception as e:
         exc("recall_messages.pull", e, kind=kind)
         return "撤回失败：拉不到消息历史（%s）" % e
@@ -489,12 +492,15 @@ async def recall_messages(self, event: AstrMessageEvent,
                 expired += 1
         todo.sort()
     else:
-        cands, _skip = collect_recall_candidates(msgs, cmd_mid, now, win, bot_id, RECALL_CAND_MAX)
-        if not cands:
-            return "这条我撤不掉：" + _why_no_target(_skip, win)
         _scope = classify_recall_scope(_cmd_text(event))
         if _scope == "not_recall":
             return "这句不算撤回令（带否定词），我没动。要撤请说「这几条都撤」或给 id。"
+        cands, _skip = collect_recall_candidates(
+            msgs, cmd_mid, now, win, bot_id, RECALL_CAND_MAX,
+            skip_concl=(_scope == "single"),
+        )
+        if not cands:
+            return "这条我撤不掉：" + _why_no_target(_skip, win)
         if _scope == "single":
             _newest = cands[-1]
             info("tool", name="recall.judge", scope=_scope, ids=[_newest["id"]],
@@ -565,7 +571,7 @@ async def recall_messages(self, event: AstrMessageEvent,
             bits.append("最近 %d 条里没有符合条件的消息" % len(msgs))
         return "没有可撤的：" + "；".join(bits)
 
-    if self._gate("recall_scope") and not confirm:
+    if self._gate("recall_scope") and not confirm and not (kind == "friend" and len(todo) == 1):
         info("gate", rule="S11", hits=len(todo), action="dry_run", umo=umo)
         shown = "、".join("id=%s(龄%ss)" % (x[1], x[0]) for x in todo[:8])
         return ("dry-run（S11）：将撤 %d 条 —— %s%s。确认无误再调一次 confirm=true。"

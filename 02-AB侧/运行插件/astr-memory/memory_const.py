@@ -65,7 +65,8 @@ MIN_BLOB = 200          # chars：对话太短不抽
 
 _DURABLE_RE = re.compile(
     r"项目|工作|上班|公司|软件|工具|脚本|插件|型号|牌子|喜欢|讨厌|爱吃|习惯|每天|作息|"
-    r"打算|计划|安排|期限|截止|名字|称呼|住|租|买|修|学|考|身体|过敏|忌口"
+    r"打算|计划|安排|期限|截止|名字|称呼|住在|搬家|租房|买了|下单|在修|在学|备考|"
+    r"身体|过敏|忌口|感冒|发烧|吃药|生病|不舒服|胃疼|头疼|约定|答应|待办|方案|施工图|开会|出差"
 )
 _SCENE_RE = re.compile(r"舔|插入|高潮|夹紧|小穴|乳头|射精|做爱|脱光|床上做|插进")
 # 捕获敏感词后跟随值（置前优先匹配），防止 _scrub_upstream 只遮蔽标签而漏掉值本身
@@ -178,10 +179,14 @@ def count_key(body: str) -> str:
     return hashlib.sha1(squeeze_punct(pub_stripped(body)).encode("utf-8", "replace")).hexdigest()[:12]
 
 
+_SUBJ_LEAD_RE = re.compile(r"^(?:她最近|他最近|我最近|我们最近|最近|大人|她|他|我|我们)")
+
+
 def topic_key(body: str) -> str:
-    """主题键：先剥 [[公]] 再剥 ^〔MM-DD〕 日期戳，取前 8 个归一化字符。"""
+    """主题键：先剥 [[公]] 与日期戳及常见起首主语，再取前 14 个归一化字符防撞车。"""
     s = _DATE_STAMP_RE.sub("", pub_stripped(body)).strip()
-    return squeeze_punct(s)[:8]
+    s = _SUBJ_LEAD_RE.sub("", s).strip()
+    return squeeze_punct(s)[:14]
 
 
 def similar(a: str, b: str) -> bool:

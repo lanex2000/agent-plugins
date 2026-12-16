@@ -17,7 +17,7 @@ SEARCH_URL = BASE_URL + "/v1/tools/search"
 FETCH_URL = BASE_URL + "/v1/tools/fetch"
 HTTP_TIMEOUT = 25          # seconds：单次 HTTP 请求超时
 
-NUM_DEFAULT, NUM_MIN, NUM_MAX = 20, 1, 50   # count：搜索结果条数默认/下限/上限
+NUM_DEFAULT, NUM_MIN, NUM_MAX = 8, 1, 50    # count：搜索结果条数默认/下限/上限
 CHARS_DEFAULT, CHARS_MIN, CHARS_MAX = 4000, 500, 20000   # chars：抓正文长度默认/下限/上限
 OUT_MAX = 7000             # chars：单次工具输出上限(超了截断)
 
@@ -58,7 +58,7 @@ RECALL_JUDGE_SYS = (
     "只输出 id，逗号分隔，不要解释。"
 )
 RECALL_CAND_MAX = 12       # count：交给模型判读的候选上限(越近越先)
-RECALL_BOOT_MARKS = ("刚上线", "上线了", "重启完成", "我回来了", "开机了")
+RECALL_BOOT_MARKS = ("刚上线", "上线了", "重启完成", "开机了")
 RECALL_CONCL_MARKS = ("结论", "综上", "总结", "以下三点", "如下：")
 
 # ======================================================================

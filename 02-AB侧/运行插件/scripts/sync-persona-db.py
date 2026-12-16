@@ -35,6 +35,10 @@ def _resolve_db():
         v = os.environ.get(k, "").strip()
         if v:
             return v
+    for dk in ("AB_DATA_DIR", "ASTRBOT_DATA_DIR"):
+        dv = os.environ.get(dk, "").strip()
+        if dv:
+            return os.path.join(dv, "data_v4.db")
     return DEFAULT_DB
 
 

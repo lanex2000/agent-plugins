@@ -117,12 +117,13 @@ def _prepare_known(blob: str) -> list:
 
 
 async def run_extract(pairs, umo="", chat_fn=None) -> None:
-    """一次抽取的完整流水：闸门校验 → 调模型抽事实 → 过滤 → commit_facts 单一写事务落盘。"""
+    """一次抽取的完整流水：用户侧门控校验 → 调模型抽事实 → 过滤 → commit_facts 单一写事务落盘。"""
+    user_blob = "\n".join(str(u or "") for u, _a in (pairs or ()) if u)
+    ok, why = await asyncio.to_thread(_worth_recording, user_blob, 36)
     blob = "\n".join("用户：%s\n助手：%s" % (u, a) for u, a in pairs)
-    ok, why = await asyncio.to_thread(_worth_recording, blob)
     if not ok:
         debug(f"[astr-memory] 跳过提取：{why}")
-        info("extract_skip", branch="not_worth", umo=umo_hash(umo), len=len(blob), why=why)
+        info("extract_skip", branch="not_worth", umo=umo_hash(umo), len=len(user_blob), why=why)
         return
     _known = await asyncio.to_thread(_prepare_known, blob)
     facts = await _gen_facts(blob, _known, umo, chat_fn=chat_fn)

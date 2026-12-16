@@ -195,8 +195,6 @@ def beat_gate(st, now, probe, context_ok=False):
     if not probe and not context_ok:
         return "skip", "transport_down"
     if not probe and context_ok:
-        if st.get("send_pause_until"):
-            note_ok(st)
         return "go", "context_only"
     if st.get("send_pause_until"):
         note_ok(st)

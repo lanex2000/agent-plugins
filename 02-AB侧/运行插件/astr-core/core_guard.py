@@ -838,20 +838,28 @@ class OutputGuard:
             exc("OutputGuard.empty_reply_fallback", e)
 
     async def polish_response(self, event, response) -> None:
-        """priority=0：剥泄漏的思考块/XML标签/系统块标记，严禁在此调用 normalize()。"""
+        """priority=0：剥泄漏的思考块/XML标签/系统块标记，并做轻量围栏外标点归一，严禁在此调用 normalize()。"""
+        def _light_punct(text: str) -> str:
+            masked, fences = _mask_fences(text)
+            work = masked.replace("（", "(").replace("）", ")")
+            work = re.sub(r"。(?=\s*(?:\n|$))", "", work)
+            return _unmask_fences(work, fences)
+
         try:
             chain = getattr(getattr(response, "result_chain", None), "chain", None)
             for comp in chain or ():
                 txt = getattr(comp, "text", None)
                 if isinstance(txt, str) and txt:
                     new, changed = _strip_leak(event, txt, "dict repr")
-                    if changed:
-                        comp.text = new
+                    clean = _light_punct(new)
+                    if changed or clean != txt:
+                        comp.text = clean
             ct = getattr(response, "completion_text", None)
             if isinstance(ct, str) and ct:
                 new_ct, changed = _strip_leak(event, ct, "completion_text")
-                if changed:
-                    response.completion_text = new_ct
+                clean_ct = _light_punct(new_ct)
+                if changed or clean_ct != ct:
+                    response.completion_text = clean_ct
         except Exception as e:  # noqa: BLE001
             exc("OutputGuard.polish_response", e)
 

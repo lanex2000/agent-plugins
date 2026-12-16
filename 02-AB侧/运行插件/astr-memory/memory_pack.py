@@ -14,7 +14,7 @@ from .pluginlog import exc
 from .memory_const import (
     PUB_MARK, SECTIONS, _DATE_STAMP_RE, _INJECT_RE, _MECH_RE, _SENSITIVE_RE, mid, pub_stripped,
 )
-from .memory_store import _load_sections, commit_facts, superseded_ids
+from .memory_store import _load_sections, commit_facts, superseded_ids, write_lock
 from .memory_select import seed_block
 
 
@@ -30,8 +30,9 @@ def seed_text() -> str:
 def near_lines(n: int = 5) -> list:
     """最近 n 条「近况」正文（剔除已作废旧条，先剥 PUB_MARK 再去 〔MM-DD〕 日期戳）。"""
     try:
-        dead = superseded_ids()
-        rows = [b for b in ((_load_sections() or {}).get("近况") or []) if mid(b) not in dead]
+        with write_lock():
+            dead = superseded_ids()
+            rows = [b for b in ((_load_sections() or {}).get("近况") or []) if mid(b) not in dead]
         out = []
         for body in rows[-max(1, int(n or 5)):]:
             s = _DATE_STAMP_RE.sub("", pub_stripped(str(body or "").strip())).strip()

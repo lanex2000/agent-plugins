@@ -125,7 +125,7 @@ def proactive_recall_note(st, hours=PROACTIVE_BATCH_HOURS):
     if not snippets:
         return ""
     joined = "；".join(snippets)
-    return _lead + joined + "（如果她这句是简短应声或反问如「嗯？」「怎么了」「？」「在呢」，就是在接你最近主动发的那一条，必须顺着上面最新那句自然接话、别答非所问；只有当她明确开启新话题或只报近况时，才当没发过）"
+    return _lead + joined + "(如果她这句是简短应声或顺着追问如「嗯？」「怎么了」「比如什么」「为什么」「什么意思」「展开说说」「？」「在呢」，就是在接你最近主动发的那一条，必须顺着上面最新那句自然接话、不答非所问；只有当她明确开启新话题或只报近况时，才当没发过)"
 
 
 class ComposeMixin:
@@ -400,6 +400,12 @@ class ComposeMixin:
             parts.extend(pulse_memory.near_lines())
         except Exception as e:  # noqa: BLE001
             warn("gate", rule="invented_context", where="memory_near", etype=type(e).__name__)
+        try:
+            _sd = pulse_memory.seed_text()
+            if _sd:
+                parts.append(_sd)
+        except Exception as e:  # noqa: BLE001
+            warn("gate", rule="invented_context", where="memory_seed", etype=type(e).__name__)
         return prior_corpus_set(" ".join(parts))
 
     async def _check_draft(self, text, hist10, corpus_cache):

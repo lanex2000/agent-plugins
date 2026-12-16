@@ -20,6 +20,16 @@ def is_sqlite(path):
         return fh.read(16) == b"SQLite format 3\x00"
 
 
+def archive_target():
+    p = (os.environ.get("AB_ARCHIVE_DB") or "").strip()
+    if not p:
+        adir = (os.environ.get("AB_ARCHIVE_DIR") or "").strip() or os.path.join(
+            os.path.expanduser("~"), "Documents", "AB存档"
+        )
+        p = os.path.join(adir, "聊天记录.db")
+    return p if os.path.exists(p) and is_sqlite(p) else ""
+
+
 def targets():
     out = [os.path.join(DATA, "data_v4.db")]
     for base, dirs, files in os.walk(PLUG):
@@ -27,7 +37,11 @@ def targets():
         for f in files:
             if f.endswith(".db"):
                 out.append(os.path.join(base, f))
-    return [x for x in out if os.path.exists(x) and is_sqlite(x)]
+    res = [x for x in out if os.path.exists(x) and is_sqlite(x)]
+    arch = archive_target()
+    if arch and os.path.abspath(arch) not in {os.path.abspath(x) for x in res}:
+        res.append(arch)
+    return res
 
 
 def main():
@@ -36,9 +50,14 @@ def main():
         return 2
     stage = sys.argv[1]
     bad = 0
+    data_abs = os.path.normcase(os.path.abspath(DATA))
     for src in targets():
-        rel = os.path.relpath(src, DATA)
-        dst = os.path.join(stage, rel)
+        src_abs = os.path.abspath(src)
+        if os.path.normcase(src_abs).startswith(data_abs + os.sep):
+            rel = os.path.relpath(src_abs, DATA)
+            dst = os.path.join(stage, rel)
+        else:
+            dst = os.path.join(stage, "archive", os.path.basename(src_abs))
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         s = d = None
         try:

@@ -151,7 +151,7 @@ async def _post(url: str, payload: dict):
             json_body=payload,
             headers=headers,
             timeout=float(HTTP_TIMEOUT),
-            retry_read=False,
+            retry_read=True,
             max_bytes=MAX_BYTES,
             breaker_key="deepseek_tools",
         )
@@ -314,16 +314,16 @@ async def web_fetch(self, event: AstrMessageEvent, url: str,
         return "错误：url 不能为空"
     if len(u) > SEARCH_URL_MAX:
         return "错误：url 超过 %d 字符" % SEARCH_URL_MAX
-    _blocked = await asyncio.to_thread(_host_blocked, u)
-    if _blocked:
-        warn("tool", name="web_fetch", ok=0, err=_blocked[:120])
-        return "错误：" + _blocked
     cap = safe_int(max_chars, CHARS_DEFAULT, lo=CHARS_MIN, hi=CHARS_MAX)
     ck = ("fetch", u, cap)
     cached = _FETCH_CACHE.get(ck)
     if cached is not None:
         info("tool", name="web_fetch", ok=1, cache="hit", chars=len(cached))
         return cached
+    _blocked = await asyncio.to_thread(_host_blocked, u)
+    if _blocked:
+        warn("tool", name="web_fetch", ok=0, err=_blocked[:120])
+        return "错误：" + _blocked
     body, err = await _post(FETCH_URL, {"url": u})
     if err:
         warn("tool", name="web_fetch", ok=0, err=err[:120])

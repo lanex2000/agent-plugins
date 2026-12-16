@@ -143,6 +143,9 @@ _STATE_EXTRA_COLS = (
     ("last_proactive_replied", "INTEGER DEFAULT 0"), ("last_soliloquy_at", "TEXT"),
     ("first_seen", "TEXT"), ("veto_streak", "INTEGER DEFAULT 0"),
     ("last_clock_at", "TEXT"), ("proactive_batch", "TEXT"),
+    ("away_until", "TEXT"), ("away_chat_n", "INTEGER DEFAULT 0"),
+    ("cold_streak", "INTEGER DEFAULT 0"), ("cold_at", "TEXT"),
+    ("empathy_until", "TEXT"),
 )
 _UNKNOWN_EXTRA_COLS = (("quota_day", "TEXT"), ("quota_win", "TEXT"))
 _REMINDER_EXTRA_COLS = (

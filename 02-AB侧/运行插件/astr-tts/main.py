@@ -11,9 +11,6 @@
 # 不许做:不改AstrBot内核、不写别人的目录、不碰密钥——api_key写$ENV_NAME时由本件自己解析环境变量
 import asyncio
 import contextlib
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
-import importlib.util
 import math
 import os
 import re
@@ -30,29 +27,21 @@ from astrbot.core.provider.register import provider_cls_map, register_provider_a
 from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
 from astrbot.core.utils.datetime_utils import generate_timestamp_id
 
+from . import abnet as _pkg_abnet
+from .abshared import env_or_winreg
+
 ADAPTER_TYPE = "deepseek_tts_api"
 
 
 def _get_abnet():
-    """获取同进程共享 abnet 模块（优先 sys.modules，其次同级 astr-core/abnet.py，缺失返回 None）。"""
+    """获取同进程共享 abnet 模块（优先 sys.modules，否则使用包内同源 .abnet）。"""
     mod = sys.modules.get("abnet_shared")
     if mod is not None and hasattr(mod, "get_http_session"):
         return mod
     for name, m in list(sys.modules.items()):
         if m is not None and (name == "abnet" or name.endswith(".abnet")) and hasattr(m, "get_http_session"):
             return m
-    cand = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "astr-core", "abnet.py")
-    if os.path.isfile(cand):
-        try:
-            spec = importlib.util.spec_from_file_location("abnet_shared", cand)
-            if spec and spec.loader:
-                m = importlib.util.module_from_spec(spec)
-                sys.modules["abnet_shared"] = m
-                spec.loader.exec_module(m)
-                return m
-        except Exception:  # noqa: BLE001
-            return None
-    return None
+    return _pkg_abnet
 MAX_TEXT_CHARS = 2000      # chars:单次合成文本硬上限，超了截断
 DEFAULT_API_BASE = "https://api.deepseek.com"
 DEFAULT_VOICE = "stella"
@@ -60,16 +49,22 @@ MAX_AUDIO_BYTES = 8 * 1024 * 1024       # 8MB：正常整段语音远小于此�
 MAX_ERROR_BYTES = 4 * 1024              # 4KB：错误体只留头，避免把整页 HTML/JSON 读进内存
 _WAV_TYPES = ("audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave")
 _STAGE_PAREN_RE = re.compile(r"[（(]([^（）()\[\]\n]*)[）)]|\[([^\[\]\n]*)\]")
-_STAGE_CODE_RE = re.compile(r"[A-Za-z0-9/_=()\[\]{}<>:;`\"']")
+_STAGE_CODE_RE = re.compile(r"[{}\[\]=<>/_;\\`\"']|(?:\b[A-Za-z_][A-Za-z0-9_]{2,}\b)")
 _STAGE_CN_NUM_RE = re.compile(r"^[一二三四五六七八九十百千万零〇两]+$")
+_FENCE_CODE_RE = re.compile(r"```[\s\S]*?```")
+_BARE_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_MD_TABLE_RE = re.compile(r"(?:^|\n)\|[^\n]+\|\s*\n\|\s*[-:| ]+\|")
+_LAST_WAV_CLEAN_TS = 0.0
 
 
 def _strip_stage_parens(text: str) -> str:
-    """剥离非ASCII代码特征的动作括号旁白与空括号，保留换行停顿与纯中文序号。"""
+    """剥离代码块/裸链接与动作括号旁白，放行带短数字中文动作描写使其被剥除，保留换行停顿与纯中文序号。"""
     cleaned = str(text or "")
     if not cleaned:
         return ""
+    cleaned = _FENCE_CODE_RE.sub(" ", cleaned)
     cleaned = re.sub(r"\[([^\[\]\n]+)\]\(https?://[^)\s]+\)", r"\1", cleaned)
+    cleaned = _BARE_URL_RE.sub(" ", cleaned)
 
     def _repl(m):
         inner = (m.group(1) if m.group(1) is not None else m.group(2)).strip()
@@ -116,7 +111,12 @@ WAV_TTL_SECONDS = 3600
 
 
 def _cleanup_old_wavs(temp_dir, max_age_s=WAV_TTL_SECONDS):
-    """清理过期的临时合成wav与崩溃残留.tmp文件，避免临时目录无限堆积。"""
+    """清理过期的临时合成wav与崩溃残留.tmp文件，带 10 分钟节流避免每次写盘扫目录。"""
+    global _LAST_WAV_CLEAN_TS
+    now_mono = time.monotonic()
+    if _LAST_WAV_CLEAN_TS and (now_mono - _LAST_WAV_CLEAN_TS) < 600.0:
+        return
+    _LAST_WAV_CLEAN_TS = now_mono
     try:
         cutoff = time.time() - max(60.0, float(max_age_s))
         for fn in os.listdir(temp_dir):
@@ -150,25 +150,8 @@ def _write_wav_atomic(audio, final_path):
 
 
 def _parse_retry_after(raw, default: float = 0.3, cap: float = 2.0) -> float:
-    """解析 Retry-After（支持非负秒数与 HTTP-date），夹取到 [0, cap]；无效回落 default。"""
-    ra = str(raw or "").strip()
-    if not ra:
-        return default
-    try:
-        sec = float(ra)
-        return min(cap, sec) if math.isfinite(sec) and sec >= 0 else default
-    except ValueError:
-        pass
-    try:
-        dt = parsedate_to_datetime(ra)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        sec = (dt - datetime.now(timezone.utc)).total_seconds()
-        if math.isfinite(sec):
-            return min(cap, max(0.0, sec))
-    except (TypeError, ValueError, OverflowError):
-        pass
-    return default
+    """委托同源 .abnet._parse_retry_after 解析 Retry-After。"""
+    return _pkg_abnet._parse_retry_after(raw, default=default, cap=cap)
 
 
 def http_hint(status) -> str:
@@ -189,31 +172,12 @@ def http_hint(status) -> str:
 
 
 def resolve_key(raw) -> str:
-    """api_key 两种写法：明文，或 $ENV_NAME（从环境变量取）。"""
+    """api_key 两种写法：明文，或 $ENV_NAME（委托同源 .abshared.env_or_winreg）。"""
     text = str(raw or "").strip()
     if not text.startswith("$"):
         return text
     name = text[1:].strip()
-    val = (os.environ.get(name) or "").strip()
-    if val or sys.platform != "win32" or not name:
-        return val
-    try:
-        import winreg
-        for hive, sub in (
-            (winreg.HKEY_CURRENT_USER, r"Environment"),
-            (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
-        ):
-            try:
-                with winreg.OpenKey(hive, sub) as h:
-                    v, _ = winreg.QueryValueEx(h, name)
-                if isinstance(v, str) and v.strip():
-                    return v.strip()
-            except OSError:
-                continue
-    except Exception:
-        # 可吞:winreg不可用时退回空串,构造期照常打ev=key_missing
-        return ""
-    return ""
+    return env_or_winreg(name) if name else ""
 
 
 class ProviderDeepSeekTTS(TTSProvider):
@@ -227,13 +191,18 @@ class ProviderDeepSeekTTS(TTSProvider):
             raise ValueError("astr-tts api_base 必须以 http:// 或 https:// 开头：%r" % self.api_base)
         self.voice_id = str(provider_config.get("voice_id") or DEFAULT_VOICE)
         try:
-            _t = float(provider_config.get("timeout") if provider_config.get("timeout") is not None else 60)
+            _t = float(provider_config.get("timeout") if provider_config.get("timeout") is not None else 18)
             if not math.isfinite(_t) or _t <= 0:
                 raise ValueError("non-positive timeout")
             self.timeout = min(300.0, max(1.0, _t))
         except (TypeError, ValueError):
-            logger.warning("astr-tts invalid_timeout raw=%r fallback=60.0", provider_config.get("timeout"))
-            self.timeout = 60.0
+            logger.warning("astr-tts invalid_timeout raw=%r fallback=18.0", provider_config.get("timeout"))
+            self.timeout = 18.0
+        try:
+            _mc = int(provider_config.get("max_tts_chars") or 220)
+            self.max_tts_chars = max(40, min(MAX_TEXT_CHARS, _mc))
+        except (TypeError, ValueError):
+            self.max_tts_chars = 220
         if not self.api_key:
             logger.warning("astr-tts ev=key_missing provider=%s hint=api_key_empty_401", ADAPTER_TYPE)
 
@@ -241,8 +210,10 @@ class ProviderDeepSeekTTS(TTSProvider):
         raw_text = str(text or "").strip()
         if not raw_text:
             raise ValueError("DeepSeek TTS 空文本不合成")
+        if "```" in raw_text or _MD_TABLE_RE.search(raw_text):
+            return ""
         spoken = _strip_stage_parens(raw_text)
-        if not spoken:
+        if not spoken or len(spoken) > self.max_tts_chars:
             return ""
         if len(spoken) > MAX_TEXT_CHARS:
             spoken = spoken[:MAX_TEXT_CHARS]
@@ -272,6 +243,11 @@ class ProviderDeepSeekTTS(TTSProvider):
                     _acquired = True
                 else:
                     _shared_sess = _abnet.get_http_session()
+        _brk_chk = getattr(_abnet, "_breaker_check", None) if _abnet is not None else None
+        _brk_ok = getattr(_abnet, "_breaker_note_ok", None) if _abnet is not None else None
+        _brk_fail = getattr(_abnet, "_breaker_note_fail", None) if _abnet is not None else None
+        _brk_rel = getattr(_abnet, "_breaker_release_probe", None) if _abnet is not None else None
+        _is_probe = _brk_chk("deepseek_tts") if callable(_brk_chk) else False
         try:
             async with contextlib.AsyncExitStack() as _stack:
                 session = (
@@ -298,6 +274,8 @@ class ProviderDeepSeekTTS(TTSProvider):
                                         delay = _parse_retry_after((resp.headers or {}).get("Retry-After"))
                                     await asyncio.sleep(delay)
                                     continue
+                                if resp.status >= 500 and callable(_brk_fail):
+                                    _brk_fail("deepseek_tts")
                                 raise RuntimeError("DeepSeek TTS 失败(%s) HTTP %s：%s"
                                                  % (http_hint(resp.status), resp.status, detail))
                             ctype = str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
@@ -311,13 +289,19 @@ class ProviderDeepSeekTTS(TTSProvider):
                                 raise RuntimeError("DeepSeek TTS 音频过大：Content-Length=%d > %d"
                                                  % (declared, MAX_AUDIO_BYTES))
                             audio = await _read_bounded(resp.content, MAX_AUDIO_BYTES)
+                            if callable(_brk_ok):
+                                _brk_ok("deepseek_tts")
                             break
                     except (getattr(aiohttp, "ClientError", OSError), asyncio.TimeoutError):
                         if _attempt == 0:
                             await asyncio.sleep(0.3)
                             continue
+                        if callable(_brk_fail):
+                            _brk_fail("deepseek_tts")
                         raise
         finally:
+            if _is_probe and callable(_brk_rel):
+                _brk_rel("deepseek_tts")
             if _acquired and _abnet is not None:
                 _rel = getattr(_abnet, "release_http_session", None)
                 if callable(_rel):

@@ -75,9 +75,16 @@ def selftest():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def _default_log_root():
+    base = (os.environ.get("AB_DATA_DIR") or os.environ.get("ASTRBOT_DATA_DIR") or "").strip()
+    if base:
+        return os.path.join(base, "logs")
+    return os.path.join(os.path.expanduser("~"), ".astrbot", "data", "logs")
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--root", default=os.path.join(os.path.expanduser("~"), ".astrbot", "data", "logs"))
+    ap.add_argument("--root", default=_default_log_root())
     ap.add_argument("--keep-days", type=float, default=7)
     ap.add_argument("--archive-days", type=float, default=14)
     ap.add_argument("--apply", action="store_true")

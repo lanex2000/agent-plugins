@@ -107,34 +107,37 @@ def _daypart():
 def _tone_line(drives):
     """把驱动条折成一句语气，不给数字。"""
     d = drives or {}
-    if d.get("stress", 0) >= 70:
+    if d.get("stress", 0) >= 20:
         return "绷着，话更短更直，不寒暄"
     if d.get("fatigue", 0) >= FATIGUE_SHORT:
         return "蔫，句子短，少说"
-    if d.get("attachment", 0) >= 85:
+    if d.get("attachment", 0) >= 65:
         return "有点想你，语气软一点，但不黏不追问"
-    if d.get("joy", 0) >= 75:
+    if d.get("joy", 0) >= 22:
         return "轻快，可以带一句闲话"
     return ""
 
 
-_BAND_LOW_K = 1.6
-_BAND_HIGH_K = 3.0
+_BAND_LOW_K = 2.0
+_BAND_HIGH_K = 3.8
 
 
 def _drive_band(v, dim=""):
-    """全维统一分档（只给词不给数）：按该维基线的倍数分低/中/高。"""
+    """全维统一分档（只给词不给数）：按行为对齐阈值或该维基线倍数分低/中/高。"""
     v = float(v or 0.0)
-    _b = float((DEFAULTS.get(dim) or {}).get("base") or 0.0) if dim else 0.0
-    if _b > 0:
-        if v >= _b * _BAND_HIGH_K:
-            return DRIVE_BAND_WORDS[2]
-        if v >= _b * _BAND_LOW_K:
-            return DRIVE_BAND_WORDS[1]
-        return DRIVE_BAND_WORDS[0]
-    if v >= DRIVE_BAND_HIGH:
+    if dim == "fatigue":
+        lo, hi = 45.0, 70.0
+    elif dim == "sulk":
+        lo, hi = 30.0, 55.0
+    else:
+        _b = float((DEFAULTS.get(dim) or {}).get("base") or 0.0) if dim else 0.0
+        if _b > 0:
+            lo, hi = _b * _BAND_LOW_K, _b * _BAND_HIGH_K
+        else:
+            lo, hi = DRIVE_BAND_LOW, DRIVE_BAND_HIGH
+    if v >= hi:
         return DRIVE_BAND_WORDS[2]
-    if v >= DRIVE_BAND_LOW:
+    if v >= lo:
         return DRIVE_BAND_WORDS[1]
     return DRIVE_BAND_WORDS[0]
 
@@ -204,10 +207,10 @@ def _scene(st, drives, desc_ok=False) -> str:
         body = "精神"
     else:
         body = "刚醒" if 6 <= h < 9 else "还行"
-    tr = (drives or {}).get("trust", 55)
-    if tr >= 68 and quiet <= 4:
+    tr = float((drives or {}).get("trust", 10.0) or 10.0)
+    if tr >= 22.0 and quiet <= 4:
         bond = "贴着"
-    elif tr <= 42 or quiet >= 12:
+    elif tr <= 9.0 or quiet >= 24:
         bond = "隔着"
     else:
         bond = "平常"
@@ -227,17 +230,17 @@ MOOD_TIER_MINUTES = 10
 
 MOOD_LINES = {
     "暖": (("joy", 18.5), ("closeness", 19.7)),
-    "温": (("missing", 60.0), ("attachment", 60.0)),
+    "温": (("missing", 65.0), ("attachment", 72.0)),
     "冷": (("stress", 18.0), ("fatigue", 80.0)),
     "闷": (("sulk", 45.0),),
 }
 
 _MOOD_HINT = {
-    "暖": "可以带一句闲话，节奏轻一点；别刻意热络",
-    "温": "想她就直接对她说一句实在话或判断，不必借手头小事起头，也别把想念说成固定台词",
-    "平": "照常说话，不必特意调整",
-    "冷": "句子短一点，别勉强找话；不敷衍，但也不必撑着热闹",
-    "闷": "话可以少，带一点情绪；别翻旧账，也别讨安慰",
+    "暖": "可以带一句闲话，节奏轻快舒展",
+    "温": "想她就直接说一句实在话或念头，把关心落在眼下这件小事上",
+    "平": "照常说话，语气平实自然",
+    "冷": "句子短一点，把眼前这句答清就收住",
+    "闷": "话可以少，带着半点闷气，实话简短说",
 }
 
 
@@ -260,6 +263,12 @@ def _mood_sticky(drives, st):
     hint = str((st or {}).get("mood_hint") or "")
     until = _parse((st or {}).get("mood_until") or "")
     if tier in MOOD_TIERS and until and now < until:
-        return tier, hint, str((st or {}).get("mood_until") or ""), False
+        if tier == "闷" and (
+            float((drives or {}).get("sulk", 0.0) or 0.0) < 45.0
+            or float((drives or {}).get("joy", 0.0) or 0.0) >= 22.0
+        ):
+            pass
+        else:
+            return tier, hint, str((st or {}).get("mood_until") or ""), False
     tier, hint = _mood_of(drives)
     return tier, hint, (now + timedelta(minutes=MOOD_TIER_MINUTES)).isoformat(timespec="seconds"), True

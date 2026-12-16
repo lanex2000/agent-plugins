@@ -27,6 +27,7 @@ from .pulse_drives import (
     FATIGUE_NO_TOUCH,
     INERTIA_KEEP,
     NOBODY_CAP,
+    NOBODY_CAPS,
     NOBODY_QUIET_HOURS,
     OVERFLOW_AT,
     OVERFLOW_MAP,
@@ -97,15 +98,19 @@ _WHEN = {
     "always": lambda d, c: True,
     "attach_gt94": lambda d, c: d["attachment"] > 94,
     "missing_gt94": lambda d, c: d["missing"] > 94,
-    "stress_ge55": lambda d, c: d["stress"] >= 55,
-    "joy_pen": lambda d, c: d["stress"] >= 60 and d["joy"] > DEFAULTS["joy"]["base"],
+    "stress_ge55": lambda d, c: d["stress"] >= 18,
+    "joy_pen": lambda d, c: d["stress"] >= 20 and d["joy"] > DEFAULTS["joy"]["base"],
     "quiet_ge2": lambda d, c: c["quiet"] >= 2.0,
     "quiet_ge3": lambda d, c: c["quiet"] >= 3.0,
     "quiet_ge6": lambda d, c: c["quiet"] >= 6.0,
-    "joy_ge75": lambda d, c: d["joy"] >= 75,
-    "glow_ge40": lambda d, c: d["afterglow"] >= 40,
-    "attach_ge65_night": lambda d, c: d["attachment"] >= 65 and c["night"],
-    "close_ge55": lambda d, c: d["closeness"] >= 55,
+    "joy_ge75": lambda d, c: d["joy"] >= 24,
+    "glow_ge40": lambda d, c: d["afterglow"] >= 22,
+    "attach_ge65_night": lambda d, c: d["attachment"] >= 45 and c["night"],
+    "close_ge55": lambda d, c: d["closeness"] >= 33.3,
+    "fat_day_active": lambda d, c: (c["quiet"] < 2.0 and 7 <= c["hour"] < 23) or (c["quiet"] < 1.5 and 6 <= c["hour"] < 7),
+    "fat_night_owl": lambda d, c: c["quiet"] < 1.5 and (c["hour"] >= 23 or c["hour"] < 6),
+    "fat_day_rest": lambda d, c: c["quiet"] >= 2.0 and 8 <= c["hour"] < 24,
+    "fat_night_sleep": lambda d, c: c["quiet"] >= 1.5 and 0 <= c["hour"] < 8,
     # 2026-10-28(P3 批 1):烦躁的触发条件——「累了，而且她还在场」才谈得上烦
     #   ⚠ 工单原写 `stress>=55 and fatigue>=55 and quiet<2`：标定实测 stress 的 max 只有 31.59，
     #   55 永远打不到 ⇒ 装上就是死维(p95 11.13＝base+1)。故 stress 从「门」降为「增益」
@@ -205,10 +210,10 @@ DRIVE_TABLE = {
     #   加了会让长静默二次放大——12/h 实测 p95 冲到 52，整维过热)
     "stress": {"sources": [_src("per_hour", 1.0, "quiet_ge6", None, True, unit="per_hour")]},
     "fatigue": {
-        "sources": [_src("per_hour", 1.6, "always", None, True, unit="per_hour"),
-                    _src("per_hour", 0.06, "always", "stress", True, unit="per_hour"),
-                    _src("per_hour", 0.16, "always", "q_fat", True, unit="per_hour"),
-                    _src("per_hour", 1.8, "stress_ge55", None, True, unit="per_hour")],
+        "sources": [_src("per_hour", 1.2, "fat_day_active", None, True, unit="per_hour"),
+                    _src("per_hour", 5.5, "fat_night_owl", None, True, unit="per_hour"),
+                    _src("per_hour", -2.5, "fat_day_rest", None, True, unit="per_hour"),
+                    _src("per_hour", -6.0, "fat_night_sleep", None, True, unit="per_hour")],
     },
     "missing": {
         "sources": [_src("per_hour", 0.28, "always", "quiet_hab", True, unit="per_hour")],
@@ -542,14 +547,19 @@ def tick_table(drives, quiet_hours, dt_hours=BASE_DT_HOURS,
                     total *= SAT_DAMP["mul"]
                     if trace is not None:
                         trace.append((dim, "sat_damp", "gt94", total, SAT_DAMP["mul"]))
-                d[dim] = _q(d[dim] + total)
+                if dim == "fatigue" and total < 0:
+                    _floor = min(float(d[dim]), float(row["base"]))
+                    d[dim] = _q(max(_floor, float(d[dim]) + total))
+                else:
+                    d[dim] = _q(d[dim] + total)
     # 2026-11-22(v2 §二 B5/B6):值层面的两条规则——长期无人封顶、到顶溢出
     #   无人时优先封顶(80 低于溢出线 96)；有人时才轮到溢出，多出来的转给承接维
     for dim in list(d):
         _tgt, _ratio = OVERFLOW_MAP.get(dim, ("", 0.0))
         _nobody = quiet_hours >= NOBODY_QUIET_HOURS and dim in ("missing", "sulk")
-        _top = min(NOBODY_CAP, OVERFLOW_AT) if (_nobody and _tgt) else (
-            NOBODY_CAP if _nobody else (OVERFLOW_AT if _tgt else 100.0))
+        _ncap = NOBODY_CAPS.get(dim, NOBODY_CAP)
+        _top = min(_ncap, OVERFLOW_AT) if (_nobody and _tgt) else (
+            _ncap if _nobody else (OVERFLOW_AT if _tgt else 100.0))
         if d[dim] <= _top:
             continue
         _over = d[dim] - _top
@@ -604,14 +614,14 @@ def balance_table(d, dt_hours=None):
            "missing": _snap.get("missing", 0.0), "stress": _snap.get("stress", 0.0),
            "fatigue": _snap.get("fatigue", 0.0), "desire": _snap.get("desire", 0.0),
            "closeness": _snap.get("closeness", 0.0),
-           "afterglow": _snap.get("afterglow", 0.0), "trust": _snap.get("trust", 55.0)}
+           "afterglow": _snap.get("afterglow", 0.0), "trust": _snap.get("trust", DEFAULTS["trust"]["base"])}
     _BAL_WHEN = {
-        "joy_ge75": ctx["joy"] >= 75,
-        "stress_ge75": ctx["stress"] >= 75,
+        "joy_ge75": ctx["joy"] >= 24,
+        "stress_ge75": ctx["stress"] >= 22,
         "fatigue_ge88": ctx["fatigue"] >= FATIGUE_NO_TOUCH,
         "sulk_ge58": ctx["sulk"] >= 58,
-        "glow_ge40": ctx["afterglow"] >= 40,
-        "trust_le40": ctx["trust"] <= 40,
+        "glow_ge40": ctx["afterglow"] >= 22,
+        "trust_le40": ctx["trust"] <= 9.0,
     }
     if _BAL_WHEN["joy_ge75"]:
         cap("sulk", 40.0)

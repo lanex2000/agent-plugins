@@ -22,7 +22,7 @@ from datetime import datetime
 
 
 from .abshared import BJ_TZ, now_bj
-from .pluginlog import exc, info
+from .pluginlog import exc, info, warn
 from .memory_const import (
     CAP_ADULT, CAP_SELF, DAILY_CAP, JINKUANG_TTL, MAX_ENTRIES, MIN_BLOB, PUB_MARK, SECTIONS, STALE_DAYS, WRITE_OFF,
     _COUNTS_MAX_KEYS, _COUNTS_WRITE_MIN_GAP, _DATE_STAMP_RE, _DURABLE_RE, _PUT_STOP_BIGRAM, _SCENE_RE,
@@ -156,14 +156,27 @@ def health_report(now=None):
     }
 
 
+_WARNED_BAD_USAGE: set[str] = set()
+
+
 def _trim_usage_if_needed() -> None:
-    """usage.jsonl 超过体积阈值时截断保留尾部 _USAGE_KEEP_LINES 行（并在单行过大时继续控体积）。"""
+    """usage.jsonl 超过体积阈值时截断保留尾部 _USAGE_KEEP_LINES 行，并剔除历史损坏 JSON 行。"""
     try:
         if os.path.getsize(USAGE) <= _USAGE_MAX_BYTES:
             return
         with io.open(USAGE, encoding="utf-8") as f:
             lines = f.readlines()
-        kept = lines[-_USAGE_KEEP_LINES:]
+        valid = []
+        for ln in lines[-_USAGE_KEEP_LINES:]:
+            s = ln.strip()
+            if not s:
+                continue
+            try:
+                if isinstance(json.loads(s), dict):
+                    valid.append(s + "\n")
+            except (ValueError, TypeError):
+                continue
+        kept = valid
         while len(kept) > 1 and sum(len(x.encode("utf-8", "replace")) for x in kept) > _USAGE_MAX_BYTES:
             kept = kept[max(1, len(kept) // 4):]
         _atomic_write(USAGE, "".join(kept))
@@ -258,6 +271,8 @@ def _replay_assertion(dead: set, rec: dict) -> None:
             dead.discard(str(rec["id"]))
     elif ev == "add" and rec.get("id"):
         dead.discard(str(rec["id"]))
+    elif ev == "del" and rec.get("id"):
+        dead.add(str(rec["id"]))
 
 
 def superseded_ids() -> set:
@@ -348,7 +363,12 @@ def _scan_today() -> int:
                     continue
                 n += int(rec.get("added") or 0)
             except Exception as e:  # noqa: BLE001
-                exc("_scan_today.line", e)
+                _sig = s[:64]
+                if _sig not in _WARNED_BAD_USAGE:
+                    if len(_WARNED_BAD_USAGE) >= 256:
+                        _WARNED_BAD_USAGE.clear()
+                    _WARNED_BAD_USAGE.add(_sig)
+                    warn("usage.bad_line", etype=type(e).__name__, preview=s[:40])
                 continue
     return n
 
@@ -363,10 +383,10 @@ def _today_written() -> int:
         return _TODAY["n"]
 
 
-def _worth_recording(blob: str) -> tuple[bool, str]:
+def _worth_recording(blob: str, min_chars: int = MIN_BLOB) -> tuple[bool, str]:
     """按需记的闸门：太短不记、场景不记、无耐久词不记、配额满不记、总条数满不记。"""
     s = str(blob or "")
-    if len(s) < MIN_BLOB:
+    if len(s.strip()) < int(min_chars):
         return False, "对话太短"
     if _SCENE_RE.search(s):
         return False, "亲密场景不入长期记忆"
@@ -799,6 +819,8 @@ def mem_cmd_text(arg: str) -> str:
         if not picked:
             return "「%s」还没有条目." % a
         body = "\n".join("%2d. %s" % (i, b) for i, b in picked[:30])
+        if len(picked) > 30:
+            body += "\n…（仅显示前 30 条，共 %d 条）" % len(picked)
         return "【%s】%d 条\n%s" % (a, len(picked), body)
     if a == "compact":
         if WRITE_OFF:
@@ -881,5 +903,15 @@ def mem_cmd_text(arg: str) -> str:
                         continue
                 out.append(_line)
             _atomic_write(MEM, "\n".join(out) + "\n")
+            _append_assertions([{
+                "ev": "del",
+                "id": str(mid(target)),
+                "ts": now_bj().isoformat(timespec="seconds"),
+            }])
+            with _counts_sc.lock:
+                _cd = _counts_sc._raw_locked()
+                if _cd.pop(count_key(target), None) is not None:
+                    _counts_sc.mark_dirty()
+                    _flush_counts()
         return "删掉了：%s" % target[:40]
     return "用法：/mem | /mem add 正文 | /mem del 序号"

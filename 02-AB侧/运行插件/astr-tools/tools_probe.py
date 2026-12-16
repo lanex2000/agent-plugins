@@ -284,6 +284,11 @@ def event_probe(umo: str, minutes: int = PROBE_DEFAULT_MIN) -> str:
     return out
 
 
+def session_probe(umo: str, n: int = TAIL_DEFAULT, minutes: int = PROBE_DEFAULT_MIN) -> str:
+    """合并本会话最近收发与窗口内事件统计，一次看全。"""
+    return event_probe(umo, minutes) + "\n" + session_tail(umo, n)
+
+
 def _check() -> None:
     """自检：用真实归档库（只读）跑一遍，打印最近 5 条与窗口统计。"""
     con = _ro(archive_db_path())

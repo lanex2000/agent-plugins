@@ -24,6 +24,7 @@ from .abshared import cut_injected_suffix, now_bj, purge_marks as _purge_ctx
 from .core_const import (
     _DB_PATH,
     _HOST_DATETIME_SR_RE,
+    _HOST_DATETIME_TAIL_RE,
     _INJ_BUFFER,
     _INJ_CAPS,
     _INJ_TOTAL_BUDGET,
@@ -101,6 +102,10 @@ def _map_msg_texts(msg: dict, fn, text_types=("text",)) -> bool:
     return False
 
 
+_CLEAN_CONV_HASHES: dict[str, int] = {}
+_CLEAN_CONV_MAX = 2048
+
+
 def _sweep_db(live_head: str = "") -> tuple[int, int]:
     """清会话库里的推理残渣，按原 content CAS 写回；返回 (剥掉段数, 回收字符数)。"""
     if not os.path.exists(_DB_PATH):
@@ -123,6 +128,10 @@ def _sweep_db(live_head: str = "") -> tuple[int, int]:
         updates = []
         skipped_think = 0
         for cid, raw in rows:
+            _cid_k = str(cid)
+            _raw_h = hash(raw) if isinstance(raw, str) else None
+            if _raw_h is not None and _CLEAN_CONV_HASHES.get(_cid_k) == _raw_h:
+                continue
             try:
                 hist = json.loads(raw)
             except Exception as e:
@@ -156,6 +165,12 @@ def _sweep_db(live_head: str = "") -> tuple[int, int]:
                 new = json.dumps(hist, ensure_ascii=False)
                 d_freed = max(0, len(raw) - len(new))
                 updates.append((new, cid, raw, d_stripped, d_freed))
+                _CLEAN_CONV_HASHES.pop(_cid_k, None)
+            elif _raw_h is not None:
+                if len(_CLEAN_CONV_HASHES) >= _CLEAN_CONV_MAX:
+                    for _old_k in list(_CLEAN_CONV_HASHES)[:_CLEAN_CONV_MAX // 2]:
+                        _CLEAN_CONV_HASHES.pop(_old_k, None)
+                _CLEAN_CONV_HASHES[_cid_k] = _raw_h
         if skipped_think:
             info("purge", detail="扫库跳过：只有思考块（think-only）的消息保持原样 %d 条" % skipped_think)
         if updates:
@@ -170,6 +185,8 @@ def _sweep_db(live_head: str = "") -> tuple[int, int]:
                     else:
                         stripped += d_stripped
                         freed += d_freed
+                        if isinstance(new, str):
+                            _CLEAN_CONV_HASHES[str(cid)] = hash(new)
             if conflict:
                 info("purge", detail="扫库放弃 %d 段：SELECT 之后已被改过（CAS 未命中）" % conflict)
     except Exception as e:  # noqa: BLE001
@@ -181,7 +198,7 @@ def _sweep_db(live_head: str = "") -> tuple[int, int]:
 
 _INJ_MARKS = ("【此刻】", "【场景】", "【你还记得】", "〔你刚主动跟她说过〕", "〔你早些时候主动跟她说过〕", "【此刻状态】", "【本轮节奏避让】")
 _BLOCK_STOP_MARKS = _INJ_MARKS + (_SYS_MARK_RULES, _SYS_MARK_SCENE, _SYS_MARK_COND, _SYS_MARK_INTIMATE, "【衔接】")
-_KEEP_LIVE = 2
+_KEEP_LIVE = 4
 _REASON_MAX_BYTES = 512 * 1024
 _REASON_KEEP_BYTES = 384 * 1024
 
@@ -210,7 +227,7 @@ def _budget_check(req):
     mem = sum(_block_len(t, "【你还记得】") for t in (sp, pr))
     pulse = 0
     for t in (sp, pr):
-        for m in ("【此刻】", "【此刻状态】", "【本轮节奏避让】"):
+        for m in ("【此刻】", "【此刻状态】", "【本轮节奏避让】", "〔你刚主动跟她说过〕", "〔你早些时候主动跟她说过〕"):
             pulse += _block_len(t, m)
     persona = sum(
         _block_len(t, m)
@@ -272,17 +289,13 @@ def _strip_inject_tails(contexts, keep=0, umo=""):
     return saved, touched, uncleared
 
 
-def _clean_msg_images(msg: dict, near: bool, private: bool = True) -> tuple[int, int]:
-    """将单条消息中的图片块替换为占位文本，返回 (省下字符, 张数)。"""
+def _clean_msg_images(msg: dict, near: bool = False, private: bool = True) -> tuple[int, int]:
+    """将单条消息中的图片块替换为单一稳定占位文本（避免二次 KV 失效），返回 (省下字符, 张数)。"""
     c = msg.get("content")
     if not isinstance(c, list):
         return 0, 0
     if private:
-        ph = (
-            "[图：刚才那张原图已从上下文移出，需要看就让大人重发]"
-            if near else
-            "[图：早先的一张图，原图已从上下文移出，需要看时让大人重发]"
-        )
+        ph = "[图：早先的一张图，原图已从上下文移出，需要看时让大人重发]"
     else:
         ph = "[图：早先的一张图，原图已从上下文移出，需要看请对方重发]"
     new = []
@@ -328,6 +341,12 @@ def _clean_user_msg(msg: dict, live_head: str) -> tuple[int, int]:
     def _strip_one(t: str) -> tuple[str, bool]:
         nonlocal saved, touched
         nt, n = _strip_block(t, live_head)
+        m_sr = _HOST_DATETIME_TAIL_RE.search(nt) if nt else None
+        if m_sr:
+            nt2 = nt[:m_sr.start()]
+            saved += n + (len(nt) - len(nt2))
+            touched += 1
+            return nt2, True
         if n > 0:
             saved += n
             touched += 1

@@ -66,7 +66,8 @@ OVERFLOW_MAP = {"sulk": ("stress", 0.6), "missing": ("attachment", 0.5)}
 DAILY_BIAS_MAX = 5.0
 
 # B6 长期无人:想念/委屈封顶(无人＝静默超过 NOBODY_QUIET_HOURS 小时)
-NOBODY_CAP = 80.0
+NOBODY_CAP = 75.0
+NOBODY_CAPS = {"missing": 75.0, "sulk": 55.0}
 
 NOBODY_QUIET_HOURS = 6.0
 

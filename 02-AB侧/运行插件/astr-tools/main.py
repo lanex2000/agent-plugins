@@ -67,12 +67,12 @@ class AstrToolsPlugin(star.Star):
 
     @filter.llm_tool(name="web_search")
     async def web_search(self, event: AstrMessageEvent, query: str,
-                         num_results: int = 20, time_range: str = "all",
+                         num_results: int = 8, time_range: str = "all",
                          site: str = "") -> str:
-        """联网搜索，返回链接与摘要
+        """联网搜索，返回链接与摘要。
 Args:
- query(string): 关键词
- num_results(number): 20
+ query(string): 搜索词
+ num_results(number): 条数（默认 8）
  time_range(string): day/week/month/all
  site(string): 域名"""
         return await se.web_search(self, event, query, num_results, time_range, site)
@@ -80,10 +80,10 @@ Args:
     @filter.llm_tool(name="web_fetch")
     async def web_fetch(self, event: AstrMessageEvent, url: str,
                         max_chars: int = 4000) -> str:
-        """抓取网页正文，返回 Markdown（按次计费）。
+        """抓取网页正文并返回紧凑 Markdown。
 Args:
- url(string): http/https 完整链接≤8192字
- max_chars(number): 正文上限，默认4000，500~20000"""
+ url(string): http/https 链接
+ max_chars(number): 正文上限，500~20000"""
         return await se.web_fetch(self, event, url, max_chars)
 
     @filter.llm_tool(name="recall_messages")
@@ -91,83 +91,54 @@ Args:
                               group_id: str = "",
                               confirm: bool = False, by_id: str = "",
                               before_id: str = "", after_id: str = "") -> str:
-        """撤本会话我发的消息，默认 dry-run。
-
+        """撤本会话我方消息（私聊单条直撤，批量或群聊先 dry-run）。
 Args:
  group_id(string): 当前群
- confirm(boolean): true才撤
+ confirm(boolean): 批量确认
  by_id(string): 指定id
- before_id(string): 比它旧
- after_id(string): 比它新"""
+ before_id(string): 锚点前
+ after_id(string): 锚点后"""
         return await nc.recall_messages(self, event, group_id, confirm, by_id, before_id, after_id)
-
-    @filter.llm_tool(name="onebot_action")
-    async def onebot_action(self, event: AstrMessageEvent,
-                            action: str, params: str = "{}") -> str:
-        """直调 NapCat 的 OneBot 动作（白名单内），返回 JSON。
-Args:
- action(string): 动作名，不带斜杠，如 get_group_list
- params(string): 参数 JSON 串，默认 {}"""
-        return await nc.onebot_action(self, event, action, params)
-
-    @filter.llm_tool(name="qq_get_msg")
-    async def qq_get_msg(self, event: AstrMessageEvent, message_id: str) -> str:
-        """查询当前会话内的单条 QQ 消息摘要
-Args:
- message_id(string): 整数消息 ID"""
-        return await nc.qq_get_msg(self, event, message_id)
 
     @filter.llm_tool(name="qq_get_history")
     async def qq_get_history(self, event: AstrMessageEvent, count: int = 15) -> str:
-        """获取当前会话最近 count 条消息历史（自动绑定当前会话，防跨群越权）
+        """获取当前会话最近 count 条消息历史。
 Args:
- count(number): 拉取条数，默认 15，上限 50"""
+ count(number): 条数，默认 15，上限 50"""
         return await nc.qq_get_history(self, event, count)
-
-    @filter.llm_tool(name="qq_list_groups")
-    async def qq_list_groups(self, event: AstrMessageEvent) -> str:
-        """列出当前 QQ 号已加入的群摘要（id/name/count）"""
-        return await nc.qq_list_groups(self, event)
 
     @filter.llm_tool(name="qq_react")
     async def qq_react(self, event: AstrMessageEvent, message_id: str, emoji_id: str) -> str:
-        """给当前会话内的指定消息贴表情回应
+        """给当前会话内的指定消息贴 QQ 表情回应。
 Args:
- message_id(string): 整数消息 ID
+ message_id(string): 消息 ID
  emoji_id(string): QQ 表情 ID"""
         return await nc.qq_react(self, event, message_id, emoji_id)
 
     @filter.llm_tool(name="find_files")
-    async def find_files(self, event: AstrMessageEvent, query: str, path: str,
+    async def find_files(self, event: AstrMessageEvent, query: str, path: str = "",
                          max_results: int = 20, mode: str = "name",
                          dirs: str = "no", sort: str = "path",
                          newest_first: bool = False) -> str:
-        """按名字或正则在本机找文件（Everything 索引，只读）。
-不在索引里的盘查不到；查不到就回「没找到」，别反复换词重试。
+        """按名字或正则在本机找文件（Everything 只读索引）。
 Args:
- query(string): 搜索词，支持 Everything 语法（ext:py、空格=与、| = 或、! = 非、path:）
- path(string): 必填，限定在白名单根目录内（例如 E:/Dev），不许留空
- max_results(number): 返回条数，默认 20，上限 100
- mode(string): name=按名字（默认）／path=匹配全路径／regex=正则
- dirs(string): no=只要文件（默认）／only=只要文件夹／both=都要
- sort(string): path=按路径（默认）／date=按修改时间／size=按大小
- newest_first(boolean): sort 用 date 或 size 时是否倒序"""
+ query(string): 搜索词（支持 Everything 语法）
+ path(string): 可选根目录，留空默认搜工作根目录
+ max_results(number): 返回条数，上限 100
+ mode(string): name/path/regex
+ dirs(string): no/only/both
+ sort(string): path/date/size
+ newest_first(boolean): 倒序"""
         return await fi.find_files(self, event, query, path, max_results,
                                    mode, dirs, sort, newest_first)
 
-    @filter.llm_tool(name="session_tail")
-    async def session_tail(self, event: AstrMessageEvent, n: int = 10) -> str:
-        """本会话最近 n 条收发（时间｜谁｜前 80 字），一次看全。
+    @filter.llm_tool(name="session_probe")
+    async def session_probe(self, event: AstrMessageEvent, n: int = 10, minutes: int = 15) -> str:
+        """合并回看本会话最近收发与窗口内事件统计，一次看全。
 Args:
- n(number): 回看条数，默认 10，上限 50"""
-        return await asyncio.to_thread(pb.session_tail, str(getattr(event, "unified_msg_origin", "") or ""), n)
-
-    @filter.llm_tool(name="event_probe")
-    async def event_probe(self, event: AstrMessageEvent, minutes: int = 15) -> str:
-        """统计最近 minutes 分钟的收发条数与重复发送拦截次数。
-Args:
- minutes(number): 窗口分钟数，默认 15，上限 720"""
-        return await asyncio.to_thread(pb.event_probe, str(getattr(event, "unified_msg_origin", "") or ""), minutes)
+ n(number): 回看条数，默认 10，上限 50
+ minutes(number): 统计窗口分钟数，默认 15，上限 720"""
+        return await asyncio.to_thread(pb.session_probe, str(getattr(event, "unified_msg_origin", "") or ""), n, minutes)
 
     async def terminate(self) -> None:
         return None

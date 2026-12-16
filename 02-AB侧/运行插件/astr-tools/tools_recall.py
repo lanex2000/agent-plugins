@@ -204,7 +204,7 @@ def classify_recall_scope(text):
     return "unknown"
 
 
-def collect_recall_candidates(msgs, cmd_mid, now, win, bot_id, cap=None):
+def collect_recall_candidates(msgs, cmd_mid, now, win, bot_id, cap=None, skip_concl=False):
     """候选集合：**令之前**、窗口内、我方发的、带原文；令之后永不进候选。"""
     idx = None
     for k, m in enumerate(msgs):
@@ -246,7 +246,7 @@ def collect_recall_candidates(msgs, cmd_mid, now, win, bot_id, cap=None):
         if _src == "boot_notice" or any(w in text for w in RECALL_BOOT_MARKS):
             skip["boot"] += 1
             continue
-        if any(w in text for w in RECALL_CONCL_MARKS):
+        if not skip_concl and any(w in text for w in RECALL_CONCL_MARKS):
             skip["concl"] += 1
             continue
         if j + 1 < idx:

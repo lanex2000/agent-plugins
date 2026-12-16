@@ -10,7 +10,6 @@
 # 不许做:不注册装饰器(注册在main)
 
 
-import hashlib
 import json
 import os
 import re
@@ -28,6 +27,7 @@ from .pulse_rules import (
 )
 from .pulse_text import (
     _drive_band,
+    _mood_of,
     _now,
     _parse,
     _scene,
@@ -43,11 +43,15 @@ from .pulse_compose import proactive_recall_note as _proactive_recall_note
 
 
 _SELF_DRIVE_TABLE = (
-    ("fatigue", FATIGUE_SHORT, "只回一句"),            # 疲劳档：最短
-    ("sulk", 58.0, "句子短，一到两句，这轮不提问"),      # 委屈档：短且不追问
-    ("joy", 80.0, "多说两句，节奏轻一点"),              # 高情绪档：可以多说
+    ("fatigue", FATIGUE_SHORT, "有点犯懒，拣重点说短点"),
+    ("sulk", 58.0, "话少点，这轮不追问"),
+    ("joy", 26.0, "可以多说两句，顺着话题展开，节奏轻快"),
 )
-_SELF_SHAPE_DEFAULT = "句子短，一到两句"
+_SELF_SHAPE_DEFAULT = "随她话长自然答，日常两三句，短问短答"
+_LIGHT_WORK_RE = re.compile(
+    r"报错|异常|Traceback|Error|Exception|KeyError|ValueError|帮我算|算一下|算下|怎么配|改一下代码|看下这段|翻译一下",
+    re.I,
+)
 
 
 _LEAD_BRACKET_RE = re.compile(r"^(?:\s*(?:[（(][^（）()\n]{1,60}[）)]|\[[^\[\]\n]{1,60}\]))+")
@@ -120,8 +124,14 @@ def _rhythm_nudges(recent_hist, *, intimate=False):
     if not intimate:
         l1_a, l1_b = str(a.get("lead1") or ""), str(b.get("lead1") or "")
         if l1_a and l1_a == l1_b:
-            nudge.append("换个起手词，别再用「%s」开头" % l1_b)
-    return nudge
+            nudge.append("换个起手词，避免再用「%s」开头" % l1_b)
+        if a.get("has_bie") and b.get("has_bie"):
+            nudge.append("前两轮都带叮嘱口吻，这轮换陈述或轻打趣，不用祈使句")
+        if a.get("has_jiu") and b.get("has_jiu"):
+            nudge.append("这轮换个句式起头，不用复读动词加「就」的结构")
+        if a.get("sit_tired") and b.get("sit_tired"):
+            nudge.append("前两轮已提过坐着或犯乏，这轮换别的神态或反应，不再提坐着与乏")
+    return nudge[:2]
 
 
 async def check_state(self, event: AstrMessageEvent, mode: str = "feel"):
@@ -230,17 +240,26 @@ async def inject_mood(self, event: AstrMessageEvent, req) -> None:
         return
 
     g = lambda k, d=0.0: float(drives.get(k, d) or 0.0)
-    lines = []
-    for group, items in DRIVE_GROUPS:
-        seg = " ".join("%s%s" % (name, _drive_band(g(k), k)) for k, name in items)
-        lines.append("%s：%s" % (group, seg))
+    _hi_items, _mid_items = [], []
+    for _grp, items in DRIVE_GROUPS:
+        for k, name in items:
+            _bd = _drive_band(g(k), k)
+            if _bd == "高":
+                _hi_items.append("明显" + name)
+            elif _bd == "中":
+                _mid_items.append("略带" + name)
+    _feel_line = ("体感：" + "，".join((_hi_items + _mid_items)[:5])) if (_hi_items or _mid_items) else ""
+    _usr_raw = str(getattr(event, "message_str", "") or "")
+    _is_task = ("【条件口径】" in _sys_p) or ("【条件口径】" in _usr_p) or bool(_LIGHT_WORK_RE.search(_usr_raw))
     try:
-        mood, hints = await self._run_db(self._mood_now, drives, st)
-        publish_mood(mood, hints, str(st.get("mood_until") or ""), drives)
+        if _is_task:
+            mood, hints = _mood_of(drives)
+        else:
+            mood, hints = await self._run_db(self._mood_now, drives, st)
+            publish_mood(mood, hints, str(st.get("mood_until") or ""), drives)
     except Exception as e:  # noqa: BLE001
         exc("inject_mood.mood", e)
         return
-    _is_task = "【条件口径】" in _sys_p
     _now_dt = _now()
     _late_night = (0 <= _now_dt.hour < 5)
 
@@ -248,20 +267,32 @@ async def inject_mood(self, event: AstrMessageEvent, req) -> None:
         style = "先给清晰结论或必要确认，语气自然克制"
         shape = "按【条件口径】完整答清，不被疲劳或委屈档截短"
     else:
-        shape = _shape_of(drives, late_night=_late_night)
-        _safe_styles = [
-            str(x).replace("\n", "，").strip()
-            for x in (MOOD_STYLES.get(mood) or ["照常说话"])
-            if str(x).strip()
-        ] or ["顺着她的话自然接，带半句自己的看法或判断"]
-        _slot_key = "%s|%d|%s" % (_now_dt.strftime("%Y-%m-%d"), _now_dt.hour // 3, mood)
-        _jitter = int(hashlib.sha1(_slot_key.encode("utf-8")).hexdigest()[:8], 16)
-        style = _safe_styles[_jitter % len(_safe_styles)]
-        _nudge = _rhythm_nudges(_recent_hist, intimate=False)
-        if _nudge:
-            shape = shape + "；" + "；".join(_nudge)
-        if _late_night:
-            shape = shape + "；深夜安静，声线放轻放慢，不端白天精神头"
+        _emp_until = _parse(st.get("empathy_until") or "")
+        if _emp_until and _now_dt < _emp_until:
+            style = "先共情接住她的情绪，语气放软放沉"
+            shape = "二到三句，顺着她的难处宽慰，不提自己累或闷"
+        else:
+            shape = _shape_of(drives, late_night=_late_night)
+            _safe_styles = [
+                str(x).replace("\n", "，").strip()
+                for x in (MOOD_STYLES.get(mood) or ["照常说话"])
+                if str(x).strip()
+            ] or ["顺着她的话自然接，带半句自己的看法或判断"]
+            _idx_map = getattr(self, "_style_turn_idx", None)
+            if not isinstance(_idx_map, dict):
+                _idx_map = {}
+                self._style_turn_idx = _idx_map
+            _sidx = int(_idx_map.get(_umo_cur, -1)) + 1
+            _idx_map.pop(_umo_cur, None)
+            _idx_map[_umo_cur] = _sidx
+            if len(_idx_map) > 64:
+                _idx_map.pop(next(iter(_idx_map)), None)
+            style = _safe_styles[_sidx % len(_safe_styles)]
+            _nudge = _rhythm_nudges(_recent_hist, intimate=False)
+            if _nudge:
+                shape = shape + "；" + "；".join(_nudge)
+            if _late_night:
+                shape = shape + "；深夜安静，声线放轻放慢，不端白天精神头"
 
     _lc = _parse(st.get("last_clock_at") or "")
     _lc_ts = _lc.timestamp() if _lc else 0.0
@@ -269,11 +300,42 @@ async def inject_mood(self, event: AstrMessageEvent, req) -> None:
     _last_clock_ts = max(_lc_ts, _sh_ts)
     _gap_min = max(0.0, (_now_dt.timestamp() - _last_clock_ts) / 60.0) if _last_clock_ts > 0 else 9999.0
     if _gap_min < CLOCK_GAP_MIN:
-        _clock_rule = "时间：刚提过（约 %.0f 分钟前），这轮**不许再提任何时间点**——不说几点、不说天亮天黑、不说该睡该起。" % (max(30, int(_gap_min // 30) * 30))
+        _clock_rule = "时间：刚提过(约 %.0f 分钟前)，这轮不提任何时间点、不说几点或天亮天黑" % (max(30, int(_gap_min // 30) * 30))
     else:
         _clock_rule = ""
 
-    _talk_rule = "接话：只引本轮上下文里有的原话；字面短或含糊时先顺情绪接，不脑补剧情"
+    _rcl = ""
+    if not _is_task:
+        _pro_at = str(st.get("last_proactive_at") or "")
+        _replied = int(st.get("last_proactive_replied") or 0)
+        _cmap = self._recall_consumed_map
+        _rec = _cmap.get(_umo_cur)
+        if isinstance(_rec, str):
+            _rec = (_rec, 0)
+        if _pro_at:
+            if not isinstance(_rec, tuple) or len(_rec) < 2 or _rec[0] != _pro_at:
+                _left = 2
+                _cmap.pop(_umo_cur, None)
+                _cmap[_umo_cur] = (_pro_at, _left)
+                if len(_cmap) > 64:
+                    _cmap.pop(next(iter(_cmap)), None)
+            else:
+                _left = int(_rec[1])
+            if _replied != 1 or _left > 0:
+                _rcl = _proactive_recall_note(st)
+                if _rcl:
+                    _act_map = getattr(self, "_recall_active_turn", None)
+                    if not isinstance(_act_map, dict):
+                        _act_map = {}
+                        self._recall_active_turn = _act_map
+                    _act_map.pop(_umo_cur, None)
+                    _act_map[_umo_cur] = _pro_at
+                    if len(_act_map) > 64:
+                        _act_map.pop(next(iter(_act_map)), None)
+
+    _talk_rule = "接话：接住她的意思或情绪往前顺半步，不复读她刚用过的动词当起手，字面短时先顺感觉搭话不硬编剧情"
+    if _rcl:
+        _talk_rule += "(下方〔你…主动跟她说过〕即你亲口发出的上文，她若追问或应声直接顺着接)"
     try:
         _off_hint = _refresh_offline_hint()
     except Exception as e:  # noqa: BLE001
@@ -281,30 +343,21 @@ async def inject_mood(self, event: AstrMessageEvent, req) -> None:
         _off_hint = ""
     _parts = [
         "【此刻】" + _scene(st, drives, desc_ok=(bool(self._umo_private) and not _is_task)),
-        "\n".join(lines),
-        "心情：%s。%s" % (mood, hints),
-        "这一句：%s；%s。" % (style, shape),
     ]
+    if _feel_line:
+        _parts.append(_feel_line)
+    _parts.extend([
+        "底色：%s，%s" % (mood, str(hints).rstrip("。")),
+        "这一句：%s；%s" % (style, shape),
+    ])
     if _clock_rule:
         _parts.append(_clock_rule)
     _parts.append(_talk_rule)
     if _off_hint:
         _parts.append(_off_hint)
+    if _rcl:
+        _parts.append(_rcl)
     _mood_block = "\n".join(_parts)
-
-    if not _is_task:
-        _pro_at = str(st.get("last_proactive_at") or "")
-        _replied = int(st.get("last_proactive_replied") or 0)
-        _cmap = self._recall_consumed_map
-        if not (_replied == 1 and _pro_at and _cmap.get(_umo_cur) == _pro_at):
-            _rcl = _proactive_recall_note(st)
-            if _rcl:
-                _mood_block = _mood_block + "\n" + _rcl
-                if _replied == 1 and _pro_at:
-                    _cmap.pop(_umo_cur, None)
-                    _cmap[_umo_cur] = _pro_at
-                    if len(_cmap) > 64:
-                        _cmap.pop(next(iter(_cmap)), None)
     try:
         push_turn(req, _mood_block, umo=_umo_cur)
     except Exception as e:  # noqa: BLE001
@@ -319,6 +372,14 @@ async def scene_shape_on_reply(self, event: AstrMessageEvent, response) -> None:
     if not is_master_private(event):
         return
     _umo_r = str(getattr(event, "unified_msg_origin", "") or "")
+    _act_map = getattr(self, "_recall_active_turn", None)
+    if isinstance(_act_map, dict) and _umo_r in _act_map:
+        _act_at = _act_map.pop(_umo_r, "")
+        _cmap_r = getattr(self, "_recall_consumed_map", None)
+        if isinstance(_cmap_r, dict) and _act_at:
+            _rec_r = _cmap_r.get(_umo_r)
+            if isinstance(_rec_r, tuple) and len(_rec_r) >= 2 and _rec_r[0] == _act_at:
+                _cmap_r[_umo_r] = (_act_at, max(0, int(_rec_r[1]) - 1))
     _ph_r = intimate_phase(_umo_r)
     self._last_reply_asked = ("？" in text or "?" in text)
     _shapes = self._reply_shapes
@@ -344,6 +405,9 @@ async def scene_shape_on_reply(self, event: AstrMessageEvent, response) -> None:
         "act_pos": _act_pos,
         "ask_end": _ts.endswith(("？", "?")),
         "lead1": _lead_char(_ts),
+        "has_bie": bool(re.search(r"别[\u4e00-\u9fff]{1,4}", _ts)),
+        "has_jiu": bool(re.search(r"([\u4e00-\u9fff]{1,2})[^\n，。！？]{0,2}就\1", _ts)),
+        "sit_tired": bool(re.search(r"坐着|坐下来|乏|没劲|提不起劲", _ts)),
     }
     _hist = list(_shapes.get(_umo_r) or [])
     _hist.append(_rec)

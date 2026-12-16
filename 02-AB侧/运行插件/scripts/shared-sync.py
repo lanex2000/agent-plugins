@@ -11,7 +11,7 @@ import shutil
 import sys
 import tempfile
 
-PLUGINS = ('astr-core', 'astr-memory', 'astr-pulse', 'astr-tools')
+PLUGINS = ('astr-core', 'astr-memory', 'astr-pulse', 'astr-tools', 'astr-tts')
 SHARED = ('abshared.py', 'pluginlog.py', 'abnet.py')
 SOURCE = 'astr-core'
 

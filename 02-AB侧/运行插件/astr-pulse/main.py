@@ -32,10 +32,16 @@ from .pulse_rules import (
     DATA_DIR,
     MIN_QUIET_HOURS,
     TICK_SECONDS,
+    _AWAY_PAST_RE,
     _AWAY_RE,
-    _FILLER_ONLY_RE,
+    _COAX_RE,
+    _COLD_FILLER_RE,
+    _COLD_REJECT_RE,
+    _JOKE_MARK_RE,
     _PRAISE_RE,
     _RETURN_RE,
+    _SHORT_ACK_RE,
+    _USER_DISTRESS_RE,
 )
 from .pulse_send import SendMixin
 from .pulse_store import StoreMixin, _close_conn, _parse_proactive_batch, parse_unknown_target
@@ -245,32 +251,65 @@ Args:
             warm = _is_warm(_txt)
             _st_d0 = json.loads(st["drives"])
             _pre_msg = {k: float(_st_d0.get(k, 0.0) or 0.0) for k in ("joy", "closeness")}
-            drives = self._touch(_st_d0, gap, warm=warm)
+            _joke = bool(_JOKE_MARK_RE.search(_t_strip))
+            _cold_rej = (not _joke) and len(_t_strip) <= 16 and bool(_COLD_REJECT_RE.search(_t_strip))
+            _coax_now = (not _cold_rej) and bool(_COAX_RE.search(_t_strip))
+            if _cold_rej:
+                drives = dict(_st_d0)
+                drives["sulk"] = self._clamp(float(drives.get("sulk", 5.9091) or 0.0) + 4.0)
+                drives["joy"] = self._clamp(float(drives.get("joy", 9.5455) or 0.0) - 2.0)
+                _t_scale = 0.0
+            else:
+                drives = self._touch(
+                    _st_d0, gap, warm=warm, coax=_coax_now,
+                    text_len=len(_t_strip), is_intimate=_is_intimate_now,
+                )
+                _t_scale = 1.0 if gap >= 120 else (0.55 if gap >= 30 else 0.25)
             _praised_now = bool(_PRAISE_RE.search(_t_strip))
             _answering = bool(self._last_reply_asked) or bool(st.get("awaiting_aq"))
             self._last_reply_asked = False
-            _low = (bool(_FILLER_ONLY_RE.fullmatch(_t_strip))
-                    and not warm and not _praised_now and not _answering
-                    and not _is_intimate_now)
-            fields_low = {"low_effort": 1 if _low else 0}
+            _is_short_ack = bool(_SHORT_ACK_RE.fullmatch(_t_strip))
+            _is_cold_filler = (not _is_short_ack) and bool(_COLD_FILLER_RE.fullmatch(_t_strip))
+            _low = False
             _pen = {}
-            if _low:
-                _, _pen = self._joy_pen(st, drives, 3.0, "敷衍（%s）" % (_t_strip[:8] or "空消息"))
-                drives["sulk"] = self._clamp(drives.get("sulk", 0) + 2.5)
+            if (
+                _is_cold_filler
+                and not warm and not _coax_now and not _praised_now
+                and not _answering and not _is_intimate_now
+            ):
+                _ca = _parse(st.get("cold_at") or "")
+                _in_10m = bool(_ca and (_now() - _ca).total_seconds() <= 600.0)
+                _cs = (int(st.get("cold_streak") or 0) + 1) if _in_10m else 1
+                fields_low = {
+                    "low_effort": 1 if _cs >= 2 else 0,
+                    "cold_streak": _cs,
+                    "cold_at": _now().isoformat(timespec="seconds"),
+                }
+                if _cs >= 2:
+                    _low = True
+                    _, _pen = self._joy_pen(st, drives, 3.0, "敷衍（%s）" % (_t_strip[:8] or "空消息"))
+                    drives["sulk"] = self._clamp(drives.get("sulk", 0) + 2.5 * min(_cs - 1, 3))
             else:
-                _t_scale = 1.0 if gap >= 180 else (0.4 if gap >= 45 else 0.15)
+                fields_low = {"low_effort": 0, "cold_streak": 0, "cold_at": ""}
+            if not _low and not _cold_rej:
                 _inc = _t_scale * TOUCH_GAIN if _t_strip else 0.0
                 drives["joy"] = self._clamp(drives.get("joy", 0) + 2.0 * _inc)
                 drives["closeness"] = self._clamp(drives.get("closeness", 0) + 2.0 * _inc)
-                drives["trust"] = self._clamp(drives.get("trust", 55.0) + 0.6 * _inc)
-            if _praised_now:
-                _pr0 = float(drives.get("pride", 28.0) or 0.0)
-                _sh0 = float(drives.get("shy", 14.0) or 0.0)
+                drives["trust"] = self._clamp(drives.get("trust", 10.0) + 0.6 * _inc)
+            if _praised_now and not _cold_rej:
+                _p_mul = max(0.5, _t_scale if _t_scale > 0 else 0.5)
+                _pr0 = float(drives.get("pride", 7.5) or 0.0)
+                _sh0 = float(drives.get("shy", 6.3636) or 0.0)
                 _jy0 = float(drives.get("joy", 0.0) or 0.0)
-                drives["pride"] = self._clamp(_pr0 + _damp_up(_pr0, 14.0))
-                drives["shy"] = self._clamp(_sh0 + _damp_up(_sh0, 5.0))
-                drives["joy"] = self._clamp(_jy0 + _damp_up(_jy0, 3.0))
+                _gr0 = float(drives.get("gratitude", 6.1364) or 0.0)
+                drives["pride"] = self._clamp(_pr0 + _damp_up(_pr0, 14.0 * _p_mul))
+                drives["shy"] = self._clamp(_sh0 + _damp_up(_sh0, 5.0 * _p_mul))
+                drives["joy"] = self._clamp(_jy0 + _damp_up(_jy0, 3.0 * _p_mul))
+                drives["gratitude"] = self._clamp(_gr0 + _damp_up(_gr0, 8.0 * _p_mul))
                 self._pos_pending = {"at": time.monotonic(), "baseline": _pre_msg, "tag": "praise", "slot": "-"}
+            _distress = (not _cold_rej) and bool(_USER_DISTRESS_RE.search(_t_strip))
+            if _distress:
+                drives["sulk"] = self._clamp(float(drives.get("sulk", 0.0) or 0.0) - 6.0)
             drives = self._balance(drives)
             fields = dict(
                 drives=json.dumps(drives),
@@ -279,6 +318,8 @@ Args:
                 awaiting_aq=0,
             )
             fields.update(_pen)
+            if _distress:
+                fields["empathy_until"] = (_now() + timedelta(minutes=5)).isoformat(timespec="seconds")
             if int(st.get("noreply") or 0):
                 fields["noreply"] = 0
             _at = _parse(st.get("last_proactive_at") or "")
@@ -291,25 +332,37 @@ Args:
             _now_m = _now()
             _na = _parse(st.get("next_allowed") or "")
             _is_return = bool(_RETURN_RE.search(_t_strip))
-            _is_away = bool(_AWAY_RE.search(_t_strip)) and not _is_return
+            _is_away = bool(_AWAY_RE.search(_t_strip)) and not _is_return and not bool(_AWAY_PAST_RE.search(_t_strip))
             if _is_away:
                 _away_until = _now_m + timedelta(hours=AWAY_SILENT_HOURS)
                 if not _na or _na < _away_until:
                     fields["next_allowed"] = _away_until.isoformat(timespec="seconds")
+                fields["away_until"] = _away_until.isoformat(timespec="seconds")
+                fields["away_chat_n"] = 0
                 info("decide", what="away_quiet", why="她说了出门/去忙，静默 %.0f 小时不打扰" % AWAY_SILENT_HOURS)
             elif _is_return:
                 fields["next_allowed"] = (_now_m + timedelta(hours=MIN_QUIET_HOURS)).isoformat(timespec="seconds")
+                fields["away_until"] = ""
+                fields["away_chat_n"] = 0
             else:
                 _min_until = _now_m + timedelta(hours=MIN_QUIET_HOURS)
                 if not _na or _na < _min_until:
                     fields["next_allowed"] = _min_until.isoformat(timespec="seconds")
+                _aw_cur = _parse(st.get("away_until") or "")
+                if _aw_cur and _aw_cur > _now_m:
+                    _acn = int(st.get("away_chat_n") or 0) + 1
+                    if _acn >= 3:
+                        fields["away_until"] = ""
+                        fields["away_chat_n"] = 0
+                    else:
+                        fields["away_chat_n"] = _acn
             if (bool(st.get("last_proactive_text")) or bool(_parse_proactive_batch(st.get("proactive_batch")))) and st.get("last_proactive_replied") in (0, -1):
                 fields["last_proactive_replied"] = 1
                 drives["joy"] = self._clamp(drives.get("joy", 0) + 6.0 * TOUCH_GAIN)
                 drives["stress"] = self._clamp(drives.get("stress", 0) - 4.0)
                 drives["attachment"] = self._clamp(drives.get("attachment", 0) + 3.0 * TOUCH_GAIN)
-                drives["trust"] = self._clamp(drives.get("trust", 55.0) + 1.0 * TOUCH_GAIN)
-                drives["sulk"] = self._clamp(drives.get("sulk", 10.0) - 4.0)
+                drives["trust"] = self._clamp(drives.get("trust", 10.0) + 1.5 * TOUCH_GAIN)
+                drives["sulk"] = self._clamp(drives.get("sulk", 5.9091) - 8.0)
                 fields["noreply"] = 0
                 drives = self._balance(drives)
                 fields["drives"] = json.dumps(drives)

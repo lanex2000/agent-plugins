@@ -647,6 +647,21 @@ class SendMixin:
                     warn("send", via="napcat_unknown", why=_why, umo=target_umo)
                 else:
                     warn("send", via="napcat", why=_why, umo=target_umo)
+                    _same_onebot = any(k in str(target_umo) for k in ("FriendMessage", "GroupMessage", "aiocqhttp"))
+                    _conn_dead = any(k in str(_why) for k in ("Cannot connect", "ConnectionRefused", "ClientConnectorError", "CircuitOpenError"))
+                    if _same_onebot and _conn_dead:
+                        _brk = dict(st)
+                        if note_fail(_brk, _now()):
+                            warn("breaker", action="open", fails=FAIL_LIMIT, hours=PAUSE_HOURS)
+                        def _on_nap_dead():
+                            self.save_fields(
+                                st,
+                                send_fail_n=int(_brk.get("send_fail_n") or 0),
+                                send_pause_until=str(_brk.get("send_pause_until") or ""),
+                            )
+                            self._release_quota(_reserved)
+                        await self._run_db(_on_nap_dead)
+                        return SEND_FAIL
                     _ctx_in_flight = False
                     try:
                         _fb_text = outgoing_text(str(text), umo_kind=_kind, umo=target_umo)

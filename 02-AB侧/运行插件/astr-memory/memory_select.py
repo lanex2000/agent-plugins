@@ -37,7 +37,7 @@ _MECH_WORDS = (
 )
 _META_ASK_WORDS = ("程序", "这台机器", "你是谁", "插件", "人设", "提示词", "人工智能", "真实存在")
 _META_AI_RE = re.compile(r"(?<![A-Za-z])ai(?![A-Za-z])", re.I)
-_MEM_BLOCK_HDR = f"{MEM_MARK}（心里有数即可，与眼前话题真搭上才顺口带出，无关就不提、别照念）"
+_MEM_BLOCK_HDR = f"{MEM_MARK}(心里有数即可，与眼前话题真搭上才顺口带出，无关就不提、不照念)"
 
 
 class MemoCache:
@@ -84,9 +84,15 @@ _memo_cache = MemoCache(64)
 _READ_ERR_LOG_GAP = 300.0
 _READ_ERR_LOGGED = {"ts": 0.0}
 _HEALTH_DONE = {"done": False}
-# _LAST_KEYS 复用 MemoCache(64) 实现真 LRU；值存 (ts, set[str])，超 600s 过期不借词
+# _LAST_KEYS 复用 MemoCache(64) 实现真 LRU；值存 (ts, set[str])，超 150s 过期不借词
 _LAST_KEYS = MemoCache(64)
-_LAST_KEYS_TTL = 600.0
+_LAST_KEYS_TTL = 150.0
+_LAST_INJECTED_MIDS = MemoCache(64)
+_MEDIA_PH_RE = re.compile(r"\[(?:图片|表情|语音|视频|文件|非文本)\]")
+_PURE_SHORT_ACK_RE = re.compile(
+    r"^(?:嗯+|好+|好吧|好的|哦+|噢+|行+|知道了?|我知道啊?|回来了?|在呢|[!！~～，,。\s])+$",
+    re.IGNORECASE,
+)
 _KEYS_STOP_BASE = {
     "什么", "怎么", "这个", "那个", "我们", "你们", "他们", "可以", "现在",
     "时候", "一个", "没有", "就是", "还是", "因为", "所以", "但是", "如果",
@@ -152,7 +158,7 @@ def _memo_sig(keys) -> str:
     return _sha12("\x00".join(sorted(keys)))
 
 
-def pick_memo_block(keys, private, allow_meta=False, is_task=False):
+def pick_memo_block(keys, private, allow_meta=False, is_task=False, *, umo: str = ""):
     """按关键词选记忆并拼块；返回 (块文本, 条数)。空串＝本轮不注入。"""
     with write_lock():
         items = _entries(_load())
@@ -160,10 +166,6 @@ def pick_memo_block(keys, private, allow_meta=False, is_task=False):
     if not items:
         return "", 0
     items = [x for x in items if str(mid(x[1])) not in _dead]
-    # 统计 2 字词在全库文档频次(DF)，非虚词且 DF<=3 的高区分度实体计 2 分
-    _keys_2 = [k for k in keys if len(k) == 2 and k not in _KEYS_STOP]
-    _low_all = [b.lower() for _, b in items]
-    _df_2 = {k: sum(1 for lb in _low_all if k in lb) for k in _keys_2}
     scored = []
     for group, body in items:
         if not private and not body.startswith(PUB_MARK):
@@ -172,10 +174,7 @@ def pick_memo_block(keys, private, allow_meta=False, is_task=False):
             continue
         low = body.lower()
         hit_keys = [k for k in keys if k in low]
-        score = sum(
-            2 if (len(k) >= 3 or (len(k) == 2 and k not in _KEYS_STOP and 0 < _df_2.get(k, 0) <= 3)) else 1
-            for k in hit_keys
-        )
+        score = sum(2 if len(k) >= 3 else 1 for k in hit_keys)
         if score >= 2:
             scored.append((score, group, body))
     if not scored:
@@ -221,9 +220,18 @@ def pick_memo_block(keys, private, allow_meta=False, is_task=False):
             break
     if not picked:
         return "", 0
-    for _b in picked_bodies:
+    umo_k = str(umo or "").strip()
+    if umo_k:
+        prev_mids = _LAST_INJECTED_MIDS.get(umo_k) or frozenset()
+        cur_mids = frozenset(mid(b) for b in picked_bodies)
+        fresh_bodies = [b for b in picked_bodies if mid(b) not in prev_mids]
+        _LAST_INJECTED_MIDS.set(umo_k, cur_mids)
+    else:
+        fresh_bodies = picked_bodies
+    for _b in fresh_bodies:
         _bump_count(_b)
-    _stale_touch(picked_bodies)
+    if fresh_bodies:
+        _stale_touch(fresh_bodies)
     debug("[astr-memory] 候选 %d 条、进注入 %d 条（只有后者记提及）" % (_cand_n, len(picked)))
     return _MEM_BLOCK_HDR + "\n" + "\n".join("- " + x for x in picked), len(picked)
 
@@ -270,7 +278,11 @@ def seed_block() -> str:
             if got >= limit or len(picked) >= 3:
                 break
 
-    _take("近况", 2, fresh_only=True)
+    _take("近况", 1, fresh_only=True)
+    if len(picked) < 3:
+        _take("事务", 1, fresh_only=True)
+    if len(picked) < 3:
+        _take("我们", 1)
     if len(picked) < 3:
         _take("大人", 1)
     if len(picked) < 3:
@@ -299,15 +311,16 @@ def _memo_block(keys, private, umo, now, allow_meta=False, is_task=False):
         return hit["text"], hit["n"]
     with write_lock():
         stamp = file_stamp()
-        block, n = pick_memo_block(keys, private, allow_meta=allow_meta, is_task=is_task)
+        block, n = pick_memo_block(keys, private, allow_meta=allow_meta, is_task=is_task, umo=umo_k)
     _memo_cache.set(umo_k, {"win": win, "sig": sig, "text": block, "n": n, "stamp": stamp, "scene": scene_tag})
     debug(f"[cache] 记忆 重算 窗口={win} 条={n} 字符={len(block)}")
     return block, n
 
 
 def _keys(msg):
-    """从消息里取关键词：中文按连续片段 2 字＋3 字滑窗，英文数字按词。"""
-    return extract_terms(msg, en_min=3, max_n=3, by_run=True, stop=_KEYS_STOP)
+    """从消息里取关键词：先剥媒体占位符，再按连续片段 2 字＋3 字滑窗取词。"""
+    clean = _MEDIA_PH_RE.sub(" ", str(msg or ""))
+    return extract_terms(clean, en_min=3, max_n=3, by_run=True, stop=_KEYS_STOP)
 
 
 def _health_once():
@@ -348,8 +361,14 @@ async def apply_inject(event, req) -> None:
         raw_keys = _keys(msg)
         keys = set(raw_keys)
         now_ts = time.time()
-        # 短追问借词加 600s TTL 防跨时段串台；长句(>=10字)借完仍用新词刷新
-        is_followup = len(text) < 8 or any(w in text for w in ("那个", "上次", "后来", "然后呢", "结果呢", "怎么了"))
+        # 短追问借词缩至 150s TTL 并剔除纯应答，仅对问句或明确指代追问借词
+        _has_q = ("?" in text or "？" in text)
+        if _PURE_SHORT_ACK_RE.fullmatch(text) and not _has_q:
+            is_followup = False
+        else:
+            is_followup = _has_q or any(
+                w in text for w in ("那个", "上次", "后来", "然后", "结果", "怎么了", "为什么", "比如", "哪件", "啥意思")
+            )
         if is_followup and umo:
             prev = _LAST_KEYS.get(umo)
             if isinstance(prev, tuple) and len(prev) == 2:

@@ -13,6 +13,7 @@
 # 被谁用:astr-core / astr-memory / astr-pulse / astr-tools(各一份逐字节相同的副本)
 # 不许做:不碰 req 以外的外部业务状态、不 import 插件模块、不做业务编排
 
+import atexit
 import hashlib
 import json
 import logging
@@ -97,6 +98,9 @@ def push_turn(req, block, cap=0, umo=""):
 
 # ── 四要素注入来源证明（进程级 + 轻量原子落盘）────────────────────────
 _TURN_MAX = 256
+_SR_DATETIME_TAIL_RE = re.compile(
+    r"\s*<system_reminder>Current datetime:\s*\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s*\([^)]+\),\s*Weekday:\s*[^\s<]+</system_reminder>\s*$"
+)
 
 
 def _turn_injects_path() -> str:
@@ -150,8 +154,7 @@ def _ensure_turn_injects_loaded(box):
     return reg
 
 
-def _save_turn_injects_locked(reg) -> None:
-    path = _turn_injects_path()
+def _write_turn_injects_atomic(path: str, snap: list) -> None:
     if not path:
         return
     tmp = ""
@@ -161,7 +164,7 @@ def _save_turn_injects_locked(reg) -> None:
             os.makedirs(d, exist_ok=True)
         tmp = "%s.%s.tmp" % (path, uuid.uuid4().hex[:8])
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(reg[-48:], f, ensure_ascii=False)
+            json.dump(snap, f, ensure_ascii=False)
         os.replace(tmp, path)
     except OSError:
         swallow("note_turn_injected.save")
@@ -170,6 +173,38 @@ def _save_turn_injects_locked(reg) -> None:
                 os.remove(tmp)
             except OSError:
                 swallow("note_turn_injected.cleanup")
+
+
+def _flush_turn_injects_bg() -> None:
+    """后台防抖落盘（及退出兜底 flush）：锁内浅拷贝快照，锁外原子写盘。"""
+    box = _pack_box()
+    with _turn_injects_lock(box):
+        box.turn_injects_timer = None
+        if not getattr(box, "turn_injects_dirty", False):
+            return
+        box.turn_injects_dirty = False
+        path = _turn_injects_path()
+        snap = list((getattr(box, "turn_injects", None) or ())[-128:])
+    _write_turn_injects_atomic(path, snap)
+
+
+def _save_turn_injects_locked(reg, box=None) -> None:
+    path = _turn_injects_path()
+    if not path:
+        return
+    if "AB_TURN_INJECTS_FILE" in os.environ or box is None:
+        _write_turn_injects_atomic(path, list(reg[-128:]))
+        return
+    box.turn_injects_dirty = True
+    if not getattr(box, "turn_injects_atexit", False):
+        box.turn_injects_atexit = True
+        atexit.register(_flush_turn_injects_bg)
+    t = getattr(box, "turn_injects_timer", None)
+    if t is None or not t.is_alive():
+        nt = threading.Timer(1.0, _flush_turn_injects_bg)
+        nt.daemon = True
+        box.turn_injects_timer = nt
+        nt.start()
 
 
 def _sha256_full(text):
@@ -192,7 +227,7 @@ def note_turn_injected(umo, prompt, block, final_text):
         })
         while len(reg) > _TURN_MAX:
             reg.pop(0)
-        _save_turn_injects_locked(reg)
+        _save_turn_injects_locked(reg, box=box)
 
 
 def _proved_head(text, rec, umo):
@@ -208,7 +243,12 @@ def _proved_head(text, rec, umo):
         return None
     if not prompt.strip():
         return None
-    for cand in (text, text.rstrip()):
+    _no_sr = _SR_DATETIME_TAIL_RE.sub("", text)
+    _cands = []
+    for _c in (text, text.rstrip(), _no_sr, _no_sr.rstrip()):
+        if _c and _c not in _cands:
+            _cands.append(_c)
+    for cand in _cands:
         if not cand.endswith(block):
             continue
         if _sha256_full(cand) != rec.get("final_sha"):

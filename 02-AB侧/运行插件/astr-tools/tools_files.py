@@ -139,11 +139,14 @@ def _under(real_fp: str, real_root: str) -> bool:
 
 
 def _filter_rows(rows: list, real_p: str, fetch: int, limit: int):
-    """在线程内对 Everything 结果做 realpath 越界与敏感黑名单过滤，避免 stat 阻塞事件循环。"""
+    """在线程内先做纯内存黑名单过滤，再按需 realpath 越界校验，避免无谓 stat 阻塞。"""
     lines = []
     dropped = 0
     for r in rows[:fetch]:
         fp = r.get("filename") or ""
+        if not fp or _hits_deny(os.path.normcase(os.path.abspath(fp))):
+            dropped += 1
+            continue
         real_fp = os.path.realpath(fp)
         if not _under(real_fp, real_p) or _hits_deny(real_fp):
             dropped += 1
@@ -171,7 +174,7 @@ async def find_files(self, event: AstrMessageEvent, query: str, path: str = "",
         return "搜索词为空。"
 
     n = safe_int(max_results, NUM_DEFAULT, lo=1, hi=NUM_MAX)
-    _fetch = min(max(n * 5, 100), 300)
+    _fetch = min(max(n * 2, 30), 100)
     args = ["-json", "-n", str(_fetch), "-size", "-dm"]
 
     m = (mode or "name").strip().lower()
@@ -191,18 +194,14 @@ async def find_files(self, event: AstrMessageEvent, query: str, path: str = "",
     else:
         args += ["/a-d"]
 
-    if q.startswith(("-", "/")):
-        return "搜索词不能以 - 或 / 开头（防止命令行选项注入）。"
-    p = (path or "").strip()
-    if not p:
-        return "请给出检索范围的根目录（例如 E:/Dev）。"
-    if p.startswith(("-", "/")):
-        return "检索路径不能以 - 或 / 开头。"
     _raw_roots = (os.environ.get("AB_FIND_FILES_ROOTS") or "").strip()
     if _raw_roots:
         _roots = [r.strip() for r in _raw_roots.split(os.pathsep) if r.strip()]
     else:
         _roots = [r"E:\Dev", os.path.expanduser("~")]
+    p = (path or "").strip() or _roots[0]
+    if p.startswith(("-", "/")):
+        return "检索路径不能以 - 或 / 开头。"
     _real_p = os.path.realpath(p)
     if not any(_under(_real_p, os.path.realpath(_r)) for _r in _roots):
         return "检索路径不在允许的根目录白名单内（可通过 AB_FIND_FILES_ROOTS 配置）。"

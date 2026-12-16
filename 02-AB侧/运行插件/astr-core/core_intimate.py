@@ -30,11 +30,20 @@ _PERSIST_FIELDS = (
     ("afterglow", float),
     ("abandoned", float),
     ("role", str),
+    ("quiet_turns", int),
+    ("glow_turns", int),
 )
 # 单状态 dict: 会话键 -> {"state": exp, "start": ts, "afterglow": exp, "abandoned": exp, "role": "dom"|"default"}
 _sessions: dict[str, dict] = {}
 _warm: dict[str, list] = {}        # 会话键 -> [(ts, word), ...] 弱信号记录(纯内存滑窗)
 _warm_prune_ts = 0.0
+_HARD_OPS_EXIT_RE = re.compile(
+    r"(?:查|看|排查)(?:个|一?下|这个|这段)?(?:报错|日志|数据库)"
+    r"|这个报错|改(?:个|一?下)?代码|跑(?:个|一?下)?脚本|重启(?:一?下)?后端"
+    r"|traceback|exception|keyerror",
+    re.IGNORECASE,
+)
+_DAILY_SHIFT_RE = re.compile(r"吃什么|买菜|点外卖|去上班|开会了|拿快递|做饭|写方案|开始干活")
 _SLEEP_ROUTINE_RE = re.compile(
     r"(?:(?:关灯|回房|回房间|进卧室|进房间|上床|关上门)[^。！？；]{0,12}(?:准备睡|要睡|去睡|先睡|睡了|睡觉|歇了|休息|躺着刷|看手机|晚安|困了))"
     r"|(?:(?:准备睡|要睡|去睡|先睡|睡了|睡觉|歇了|休息|躺着刷|看手机|晚安|困了)[^。！？；]{0,12}(?:关灯|回房|回房间|进卧室|进房间|上床|关上门))"
@@ -92,6 +101,9 @@ def _prune_locked(now: float) -> None:
         if "state" not in rec:
             rec.pop("start", None)
             rec.pop("role", None)
+            rec.pop("quiet_turns", None)
+        if "afterglow" not in rec:
+            rec.pop("glow_turns", None)
         if not rec:
             _sessions.pop(k, None)
     _prune_warm_locked(now)
@@ -217,6 +229,8 @@ def _enter(key: str, now: float, text: str) -> None:
     rec.pop("afterglow", None)
     rec.pop("abandoned", None)
     rec.pop("role", None)
+    rec.pop("quiet_turns", None)
+    rec.pop("glow_turns", None)
     _warm.pop(key, None)
     _update_role_locked(rec, text)
     _save()
@@ -262,19 +276,35 @@ def mark(event) -> bool:
             _warm_prune_ts = now
             _prune_warm_locked(now)
         rec = _sessions.get(key)
+        if (
+            rec is not None
+            and (rec.get("state", 0) > now or rec.get("afterglow", 0) > now)
+            and _HARD_OPS_EXIT_RE.search(text) is not None
+            and not _hit(text, INTIMATE_HINTS)
+        ):
+            for _fld in ("state", "afterglow", "start", "role", "abandoned", "quiet_turns", "glow_turns"):
+                rec.pop(_fld, None)
+            if not rec:
+                _sessions.pop(key, None)
+            _warm.pop(key, None)
+            _save()
+            return False
         if _hit_exit(text):
             changed = False
             if rec is not None:
                 exp = rec.pop("state", None)
                 if exp is not None and exp > now:
                     rec["afterglow"] = now + _AFTERGLOW_WIN
+                    rec["glow_turns"] = 0
                     changed = True
-                elif exp is not None or any(f in rec for f in ("afterglow", "start", "role", "abandoned")):
+                elif exp is not None or any(f in rec for f in ("afterglow", "start", "role", "abandoned", "quiet_turns", "glow_turns")):
                     rec.pop("afterglow", None)
+                    rec.pop("glow_turns", None)
                     changed = True
                 rec.pop("start", None)
                 rec.pop("role", None)
                 rec.pop("abandoned", None)
+                rec.pop("quiet_turns", None)
                 if not rec:
                     _sessions.pop(key, None)
             _warm.pop(key, None)
@@ -282,6 +312,23 @@ def mark(event) -> bool:
                 _save()
             return False
         if rec is not None and rec.get("state", 0) > now:
+            if _hit(text, INTIMATE_HINTS) or _hit(text, INTIMATE_WARM_HINTS):
+                rec["quiet_turns"] = 0
+                rec["state"] = now + _WIN
+                _update_role_locked(rec, text)
+                _save()
+                return True
+            _qt = int(rec.get("quiet_turns") or 0) + (1 if len(text.strip()) >= 4 else 0)
+            if _DAILY_SHIFT_RE.search(text) or _qt >= 3:
+                rec.pop("state", None)
+                rec.pop("start", None)
+                rec.pop("role", None)
+                rec.pop("quiet_turns", None)
+                rec["afterglow"] = now + _AFTERGLOW_WIN
+                rec["glow_turns"] = 0
+                _save()
+                return False
+            rec["quiet_turns"] = _qt
             rec["state"] = now + _WIN
             _update_role_locked(rec, text)
             _save()
@@ -299,6 +346,16 @@ def mark(event) -> bool:
                 if len(uniq) >= 2 and any(w not in _WARM_SPACE_WORDS for w in uniq):
                     _enter(key, now, text)
                     return True
+        if rec is not None and rec.get("afterglow", 0) > now:
+            _gt = int(rec.get("glow_turns") or 0) + 1
+            if _gt > 2:
+                rec.pop("afterglow", None)
+                rec.pop("glow_turns", None)
+                if not rec:
+                    _sessions.pop(key, None)
+            else:
+                rec["glow_turns"] = _gt
+            _save()
         return False
 
 

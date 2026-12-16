@@ -131,7 +131,6 @@ class AstrMemory(star.Star):
             if intimate_phase(_umo_key) != "off":
                 if self._pairs.get(_umo_key) or _turn % EXTRACT_EVERY == 0:
                     _info("skip", reason="intimate_active", where="memory.extract")
-                _set_bounded(self._pairs, _umo_key, [])
                 return
             _bucket = list(self._pairs.get(_umo_key) or ())
             if um:
@@ -140,6 +139,7 @@ class AstrMemory(star.Star):
             if self._turns[_umo_key] % EXTRACT_EVERY or not self._pairs[_umo_key]:
                 return
             _snap_pairs = list(self._pairs[_umo_key])
+            _set_bounded(self._pairs, _umo_key, _snap_pairs[-1:])
 
             async def _run_bg(pairs, umo_k):
                 try:

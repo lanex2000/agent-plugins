@@ -16,7 +16,7 @@
 
 ## 改完怎么验
 1. 语法：`python3 -m compileall -q 运行插件`
-2. 共享件同源：`python3 运行插件/scripts/shared-sync.py --check`（改`astr-core/abshared.py`、`pluginlog.py`或`abnet.py`后先跑`--write`同步四端，禁手拷副本）
+2. 共享件同源：`python3 运行插件/scripts/shared-sync.py --check`（改`astr-core/abshared.py`、`pluginlog.py`或`abnet.py`后先跑`--write`同步五端，禁手拷副本）
 3. 日志清理自检：`python3 运行插件/scripts/prune-logs.py --selftest`（末行`PRUNE_LOGS: OK`）
 4. 统一CI：快照仓库`lanex2000/dsh-ab-plugins`的`.github/workflows/checks.yml`（手动触发`workflow_dispatch`，`ab`作业跑上述六项；原`02-AB侧/.github/`与仓内`_gates/`、`spec/`已退役删除）
 5. 上线：只走`pwsh -File D:\AstrBot\ab-service.ps1 -Stop`再`-Start`(**禁热重载**，watcher跨盘已死)；重启后核对`astrbot_debug.log`五件载入 0 ERROR.

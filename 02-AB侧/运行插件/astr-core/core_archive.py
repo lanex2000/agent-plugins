@@ -16,6 +16,8 @@ import json
 import os
 import socket
 import sqlite3
+import tempfile
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,6 +30,8 @@ from .core_const import ARCHIVE_DIR, _ARCH_DDL
 from .pluginlog import exc, warn
 
 _ARCH_READY_PATHS: set[str] = set()
+_ARCH_CONNS: dict[str, sqlite3.Connection] = {}
+_MEDIA_DL_SEM = threading.BoundedSemaphore(2)
 _IMG_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 _IMG_MAX_BYTES = 10 * 1024 * 1024
 _ARCH_SCHEMA: dict[str, bool] = {}
@@ -53,16 +57,40 @@ def _arch_migrate(con) -> bool:
         return False
 
 
+def _is_temp_db(db_path: str) -> bool:
+    try:
+        tdir = os.path.normcase(os.path.abspath(tempfile.gettempdir()))
+        p = os.path.normcase(os.path.abspath(db_path))
+        return p == tdir or p.startswith(tdir + os.sep)
+    except OSError:
+        return False
+
+
+def _arch_close_all() -> None:
+    """回收全部缓存的归档 SQLite 长连接。"""
+    lock, _ = _archive_state()
+    with lock:
+        for con in list(_ARCH_CONNS.values()):
+            with contextlib.suppress(Exception):
+                con.close()
+        _ARCH_CONNS.clear()
+
+
 def _arch_connect():
-    """打开统一归档库（对齐 PULSE_ARCHIVE_DB → AB_ARCHIVE_DB → 默认路径，WAL 模式）。"""
+    """打开统一归档库（正式路径复用 WAL 长连接，临时目录用完即关）。"""
     db_path = archive_db_path()
-    parent = os.path.dirname(os.path.abspath(db_path)) or ARCHIVE_DIR
+    key = os.path.abspath(db_path)
+    is_tmp = _is_temp_db(db_path)
+    if not is_tmp:
+        cached = _ARCH_CONNS.get(key)
+        if cached is not None:
+            return cached
+    parent = os.path.dirname(key) or ARCHIVE_DIR
     try:
         os.makedirs(parent, exist_ok=True)
     except Exception as e:  # noqa: BLE001
         exc("_arch_connect", e)
-    con = sqlite3.connect(db_path, timeout=5)
-    key = os.path.abspath(db_path)
+    con = sqlite3.connect(db_path, timeout=5, check_same_thread=False)
     if key not in _ARCH_READY_PATHS:
         try:
             con.executescript(_ARCH_DDL)
@@ -85,7 +113,20 @@ def _arch_connect():
             exc("_arch_connect", e)
         con.commit()
         _ARCH_READY_PATHS.add(key)
+    if not is_tmp:
+        _ARCH_CONNS[key] = con
     return con
+
+
+def _arch_release(con, *, force_close: bool = False) -> None:
+    if con is None:
+        return
+    key = os.path.abspath(archive_db_path())
+    if force_close or _is_temp_db(key) or _ARCH_CONNS.get(key) is not con:
+        if _ARCH_CONNS.get(key) is con:
+            _ARCH_CONNS.pop(key, None)
+        with contextlib.suppress(Exception):
+            con.close()
 
 
 def _arch_media_dir() -> str:
@@ -144,16 +185,17 @@ def _arch_media_save(url: str, fname: str) -> str:
         opener = urllib.request.build_opener(_SafeRedirectHandler())
         chunks = []
         total = 0
-        with opener.open(req, timeout=20) as f:
-            while True:
-                buf = f.read(65536)
-                if not buf:
-                    break
-                total += len(buf)
-                if total > _IMG_MAX_BYTES:
-                    warn("archive", where="media_save", reason="too_large", limit=_IMG_MAX_BYTES)
-                    return ""
-                chunks.append(buf)
+        with _MEDIA_DL_SEM:
+            with opener.open(req, timeout=10) as f:
+                while True:
+                    buf = f.read(65536)
+                    if not buf:
+                        break
+                    total += len(buf)
+                    if total > _IMG_MAX_BYTES:
+                        warn("archive", where="media_save", reason="too_large", limit=_IMG_MAX_BYTES)
+                        return ""
+                    chunks.append(buf)
         data = b"".join(chunks)
         if not data:
             return ""
@@ -185,6 +227,7 @@ def _arch_backfill_media_local(
     lock, _ready = _archive_state()
     con = None
     with lock:
+        _bad = False
         try:
             con = _arch_connect()
             if row_id is not None:
@@ -218,11 +261,10 @@ def _arch_backfill_media_local(
                 )
                 con.commit()
         except Exception as e:  # noqa: BLE001
+            _bad = isinstance(e, sqlite3.Error)
             exc("_arch_backfill_media_local", e)
         finally:
-            if con is not None:
-                with contextlib.suppress(Exception):
-                    con.close()
+            _arch_release(con, force_close=_bad)
 
 
 def _arch_media_save_and_backfill(
@@ -280,6 +322,7 @@ def _arch_write(umo: str, role: str, text: str, msg_id: str = "", sender: str = 
     con = None
     row_id: int | None = None
     with lock:
+        _bad_w = False
         try:
             db_key = os.path.abspath(archive_db_path())
             con = _arch_connect()
@@ -310,13 +353,10 @@ def _arch_write(umo: str, role: str, text: str, msg_id: str = "", sender: str = 
                 row_id = cur.lastrowid
             con.commit()
         except Exception as e:  # noqa: BLE001
+            _bad_w = isinstance(e, sqlite3.Error)
             exc("_arch_write", e)
         finally:
-            if con is not None:
-                try:
-                    con.close()
-                except Exception as e:  # noqa: BLE001
-                    exc("_arch_write", e)
+            _arch_release(con, force_close=_bad_w)
     return row_id
 
 
@@ -364,6 +404,7 @@ class ChatArchive:
                 t.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        _arch_close_all()
 
     async def archive_in(self, event: AstrMessageEvent) -> None:
         """入站归档：文本 + 图片异步落盘并回填 media.local。"""

@@ -131,6 +131,8 @@ def parse_reminder_time(text: str, now: datetime):
         return None
     m_hm = _HM_RE.search(s)
     m_pt = next((m for m in _PT_RE.finditer(s) if not _is_quantifier_yidian(s, m)), None)
+    m_wk = re.search(r"(下)?(?:周|星期|礼拜)([一二三四五六日天])", s)
+    _has_day_kw = bool(m_wk or any(k in s for k in ("大后天", "后天", "明早", "明天", "明晚")))
     if m_hm and (not m_pt or m_hm.start() <= m_pt.start()):
         hour = int(m_hm.group(1))
         minute = int(m_hm.group(2))
@@ -158,6 +160,10 @@ def parse_reminder_time(text: str, now: datetime):
         if minute is None:
             return None
         t_pos = m_pt.start()
+    elif _has_day_kw:
+        hour = 8 if "明早" in s else (20 if "明晚" in s else 9)
+        minute = 30 if "明早" in s else 0
+        t_pos = 0
     else:
         return None
     _is_24 = (hour == 24 and minute == 0)
@@ -170,6 +176,15 @@ def parse_reminder_time(text: str, now: datetime):
         _day_off = 2
     elif "明早" in s or "明天" in s or "明晚" in s:
         _day_off = 1
+    elif m_wk:
+        _wk_map = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
+        _tgt_wd = _wk_map[m_wk.group(2)]
+        _cur_wd = now.weekday()
+        _diff = (_tgt_wd - _cur_wd) % 7
+        if m_wk.group(1):
+            _day_off = _diff if _tgt_wd < _cur_wd else (_diff + 7)
+        else:
+            _day_off = _diff
     base = now + timedelta(days=_day_off)
     if _is_24:
         hour = 0
@@ -196,7 +211,7 @@ def parse_reminder_time(text: str, now: datetime):
             base = base + timedelta(days=1)
     due = base.replace(hour=hour, minute=minute, second=0, microsecond=0)
     if due <= now:
-        due = due + timedelta(days=1)
+        due = due + timedelta(days=7 if m_wk else 1)
     return due
 
 

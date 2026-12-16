@@ -128,13 +128,13 @@ _ACT_WHEN = {
     # 2026-10-28(P5 ① ②)：动作门槛改成 `字面量 × c["k_act"]`——k_act = k_stage / k_hour，
     #   乘在**比较字面量**上，不乘 c["trust"] 本身；熟档且不接时段时 k_act == 1.0(恒等)
     #   时段不乘 FATIGUE_NO_TOUCH(硬门，跟时段无关)、不乘 CLOSE_CLEAR(亲近档归关系阶段管)
-    "peak_trust_hi": lambda c: c["lv"] == "peak" and c["trust"] >= 60 * c["k_act"],
-    "peak_trust_lo": lambda c: c["lv"] == "peak" and c["trust"] < 60 * c["k_act"],
-    "peak_joy_ge75": lambda c: c["lv"] == "peak" and c["joy"] >= 75.0 * c["k_act"],
-    "tired_no_touch": lambda c: c["fatigue"] >= FATIGUE_NO_TOUCH and c["closeness"] < 55.0,
-    "close_tired": lambda c: c["fatigue"] >= FATIGUE_SHORT or c["stress"] >= 75.0 * c["k_act"],
-    "close_clear": lambda c: c["closeness"] >= CLOSE_CLEAR or c["afterglow"] >= 40.0 * c["k_act"],
-    "taste_tired": lambda c: c["fatigue"] >= FATIGUE_SHORT or c["stress"] >= 75.0 * c["k_act"],
+    "peak_trust_hi": lambda c: c["lv"] == "peak" and c["trust"] >= DEEP_NEED_TRUST * c["k_act"],
+    "peak_trust_lo": lambda c: c["lv"] == "peak" and c["trust"] < DEEP_NEED_TRUST * c["k_act"],
+    "peak_joy_ge75": lambda c: c["lv"] == "peak" and c["joy"] >= 24.0 * c["k_act"],
+    "tired_no_touch": lambda c: c["fatigue"] >= FATIGUE_NO_TOUCH and c["closeness"] < CLOSE_CLEAR,
+    "close_tired": lambda c: c["fatigue"] >= FATIGUE_SHORT or c["stress"] >= 22.0 * c["k_act"],
+    "close_clear": lambda c: c["closeness"] >= CLOSE_CLEAR or c["afterglow"] >= 22.0 * c["k_act"],
+    "taste_tired": lambda c: c["fatigue"] >= FATIGUE_SHORT or c["stress"] >= 22.0 * c["k_act"],
 }
 
 _ACT_SEL = {
@@ -142,5 +142,5 @@ _ACT_SEL = {
     "touch_or_lean": lambda c: "ask_touch" if c["window"] in ("night", "dawn") else "lean_in",
     "taste_degrade": lambda c: (
         ("hold_me" if c["window"] in ("night", "dawn") else "come_here")
-        if (c["closeness"] >= CLOSE_CLEAR or c["afterglow"] >= 40.0) else "want_held"),
+        if (c["closeness"] >= CLOSE_CLEAR or c["afterglow"] >= 22.0) else "want_held"),
 }

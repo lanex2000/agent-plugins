@@ -115,7 +115,12 @@ class BeatMixin:
 
     def _context_ok(self):
         ctx = self.context
-        return ctx is not None and callable(getattr(ctx, "send_message", None))
+        if ctx is None or not callable(getattr(ctx, "send_message", None)):
+            return False
+        umo_s = str(self._umo or "")
+        if any(k in umo_s for k in ("FriendMessage", "GroupMessage", "aiocqhttp")):
+            return False
+        return True
 
     def _step_drives(self, st, drives, *, min_dt_s=0.0, update_stage=False):
         """统一驱动演化步进（供 _beat_impl 与 _evolve_offline 共用）。"""
@@ -132,6 +137,10 @@ class BeatMixin:
             self._tick_drives(drives, min(quiet_hours, 24), dt_hours, quiet_hours,
                               boost=_boost, bias=_bias),
             st, dt_hours), dt_hours)
+        if int((st or {}).get("noreply") or 0) >= 2 and quiet_hours >= 12.0:
+            drives["sulk"] = min(float(drives.get("sulk", 0.0)), 38.0)
+            drives["fatigue"] = min(float(drives.get("fatigue", 0.0)), 55.0)
+            drives["stress"] = min(float(drives.get("stress", 0.0)), 25.0)
         return drives, quiet_hours, dt_hours
 
     async def _beat_impl(self, force=False):
@@ -160,9 +169,11 @@ class BeatMixin:
         _had_pause = bool(st.get("send_pause_until"))
         _gate, _why = beat_gate(dict(st), _now(), _probe_ok, context_ok=_ctx_ok)
         if _why == "context_only":
-            info("probe", action="context_fallback", napcat="down", context="ok")
-            if _had_pause:
-                await self._run_db(self.save_fields, st, send_fail_n=0, send_pause_until="")
+            _ts_ctx = time.monotonic()
+            _last_ctx = getattr(self, "_ctx_fb_log_ts", 0.0)
+            if (_ts_ctx - _last_ctx) >= 600.0:
+                self._ctx_fb_log_ts = _ts_ctx
+                info("probe", action="context_fallback", napcat="down", context="ok")
         if _gate == "skip" and not (force and (_probe_ok or _ctx_ok)):
             _why_gate = "breaker" if breaker_active(st, _now()) else "probe"
             _ts = time.monotonic()
@@ -865,22 +876,18 @@ class BeatMixin:
 
     def _noreply(self, st):
         try:
-            at = _parse(st.get("last_proactive_at") or "")
-            if not at:
-                return 0
-            age_s = (_now() - at).total_seconds()
-            if age_s < 0.0 or age_s >= 24 * 3600:
-                return 0
-            return max(0, int(st.get("noreply") or 0))
+            return max(0, int((st or {}).get("noreply") or 0))
         except (TypeError, ValueError, AttributeError):
             return 0
 
     def _quota_limits(self, st, win):
-        """本时段配额上下限（含被晾降频）；hi <= 0 时直接返回 (0, 0)。"""
+        """本时段配额上下限（含被晾降频）；nr>=2 或 hi<=0 时直接返回 (0, 0)。"""
         lo, hi = WINDOW_QUOTA.get(win, (0, 0))
         if int(hi) <= 0:
             return 0, 0
         nr = self._noreply(st)
+        if nr >= 2:
+            return 0, 0
         if nr:
             lvl = min(int(nr), 3)
             cap = 1 if win == "dawn" else 3
@@ -896,11 +903,14 @@ class BeatMixin:
                      else PRESENCE_MINUTES)
         if quiet_hours * 3600 < _need_min * 60:
             return False, "大人刚说过话，不打扰"
+        _now_dt = _now()
+        _aw = _parse(st.get("away_until") or "")
+        if _deadline_active(_aw, _now_dt, 12 * 3600):
+            return False, "大人交代在忙，离开静默中"
         win = _window()
         q = self._quota(st)
         lo, hi = self._quota_limits(st, win)
         self._quota_floor = int(q.get(win, 0)) < int(lo)
-        _now_dt = _now()
         _last_send_ts = _parse(st.get("last_send") or "")
         if _last_send_ts:
             try:

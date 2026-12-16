@@ -2,6 +2,10 @@
 
 > 只收feat/fix/perf/refactor/chore
 
+## [未发布]（2026-12-16 全量优化落地与 14 场景闭环：Neon / Carbon / Hydrogen）
+
+- 2026-12-16 `fix(core,pulse,memory,tools,tts,scripts)`: AB 侧全量优化方案落地与增量收口——`astr-core` 修 `_HOST_DATETIME_TAIL_RE` 剥离 `<system_reminder>` 并扩 `ab_turn_injects` 至 128 条 + 1s 异步防抖落盘，`core_hygiene` `_KEEP_LIVE=4`/单一图片占位/`_sweep_db` 增量跳过未变会话，`core_archive` 复用 WAL 连接与多图下载限流(2/10s)，`core_guard.polish_response` 围栏外轻量归一 `()` 与句末 `。`，`core_intimate` 补齐三层词表、口语运维硬切正则与日常 3 轮软切 `afterglow`；`astr-pulse` 修复 `fatigue` 4 段互斥恢复、校准 9 处旧 100 分制阈值(`trust` 9.0/22.0、`joy` 22/24/26、`TOUCH_SAT_START=35`)、复活 `gratitude`、`away_until` 置于 `_quota_floor` 之前、潜水 `nr>=2` 停发与温和封顶、修 `_context_ok` OneBot 离线探活闸，并解除 `1-2 句` 硬锁、破 3h 风格锁、落地强化版主动接茬与共情/哄人/结构复读纠偏；`astr-memory` 改用户侧抽取门控、150s 短句借词停用表与双字词计 1 分、`/mem del` 墓碑及 `usage.jsonl` 坏行去重告警；`astr-tools` 静态收敛暴露工具至 7 件(保留底层函数兼容自检)、私聊单条撤回直达与 `NUM_DEFAULT=8`/缓存前置；`astr-tts` 接入 `abnet` 连接池、18s 超时熔断、220 字/代码门控与带短数字中文动作剥离；`scripts/shared-sync.py` 扩展至五端、`ab-snapshot-db.py` 增备永久聊天归档库
+
 ## [未发布]（2026-12-12 全量重构、工具层三大优化与复核：Neon小姐）
 
 - 2026-12-12 `feat(abnet,tools,scripts)`: AB 工具层三大优化与二次审查修补（Neon小姐）——新增四件共享异步外部通道层`abnet.py`（进程级`aiohttp.ClientSession`连接池、并发限流、短窗熔断半开单探测占位`probing`、大小写无关`Retry-After`、2MB有界流读、写不重试红线、Token mtime缓存与跨loop安全关闭）；`astr-tools`新增`tools_cache.py`投影缓存与4个强类型OneBot轻工具（`qq_get_msg`/`qq_get_history`/`qq_list_groups`/`qq_react`），`get_msg`/`qq_get_msg`命中0 RPC且未命中复用`_read_guard`响应消除双RPC，`tools_search`无`aiohttp`环境优雅回落`urllib`；新增`scripts/ab-cli.py`统一运维CLI与CI常驻离线`selftest`
