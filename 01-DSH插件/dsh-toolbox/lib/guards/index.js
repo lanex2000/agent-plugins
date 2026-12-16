@@ -44,8 +44,8 @@ const LOG = () => process.env.DSH_GUARDS_LOG || join(REPO_ROOT, "_logs", "dsh-gu
 const STOP_RETRY_WINDOW_MS = 90_000;
 
 export const name = "dsh-guards";
-/** 不声明inject:拿不到tools服务时静默不挂，绝不拖垮启动。 */
-export const inject = [];
+/** 声明inject:['tools']与everything对齐:宿主热重载重构tools服务时自动随tools重挂,避免guards静默失活 */
+export const inject = ["tools"];
 
 export { saveAskPartial, noteAskApproval };
 

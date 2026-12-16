@@ -360,6 +360,18 @@ for (const name of SEARCH_PROGRAMS.keys()) expect('COV ' + name, SRC.includes(na
 expect('SG 管道尾纯过滤7z|grep放行', Boolean(sg.check(nx({ name: 'ops_bash', arguments: { command: '7z l a.zip | grep foo' } }))), false);
 expect('SG 管道cat|grep内容检索后门仍拦', Boolean(sg.check(nx({ name: 'ops_bash', arguments: { command: 'cat a.txt | grep foo' } }))), true);
 expect('SG 管道尾带-r递归仍拦', Boolean(sg.check(nx({ name: 'ops_bash', arguments: { command: '7z l a.zip | grep -r foo' } }))), true);
+expect('SG 管道尾Select-String -Pattern纯过滤放行', Boolean(sg.check(cmd("pnpm config list 2>&1 | Select-String -Pattern 'minimum|release' -SimpleMatch"))), false);
+expect('SG 管道尾sls -Pattern纯过滤放行', Boolean(sg.check(cmd("pnpm config list 2>&1 | sls -Pattern 'minimum|release' -CaseSensitive"))), false);
+expect('SG 管道尾Select-String -Path文件定位仍拦', Boolean(sg.check(cmd("pnpm config list 2>&1 | Select-String -Path *.md -Pattern 'minimum'"))), true);
+expect('SG 管道尾Select-String -LiteralPath仍拦', Boolean(sg.check(cmd("pnpm config list 2>&1 | Select-String -LiteralPath a.txt -Pattern 'minimum'"))), true);
+expect('SG 管道尾Select-String -Recurse仍拦', Boolean(sg.check(cmd("pnpm config list 2>&1 | Select-String -Recurse -Pattern 'minimum'"))), true);
+expect('SG 管道尾Select-String -Pattern带额外文件路径位置参数仍拦', Boolean(sg.check(cmd("pnpm config list 2>&1 | Select-String -Pattern 'minimum' a.txt"))), true);
+expect('SG 管道尾cat|Select-String内容检索后门仍拦', Boolean(sg.check(cmd("cat a.txt | Select-String -Pattern 'minimum'"))), true);
+expect('SG 管道尾sls位置参数前置后置-Pattern仍拦', Boolean(sg.check(cmd('git log | sls *.js -Pattern foo'))), true);
+expect('SG 管道尾Select-String -Lit:缩写仍拦', Boolean(sg.check(cmd('git log | Select-String -Lit:a.txt -Pattern foo'))), true);
+expect('SG 管道尾Select-String -PSPath:仍拦', Boolean(sg.check(cmd('git log | Select-String -PSPath:a.txt -Pattern foo'))), true);
+expect('SG 管道尾Select-String -PSPath仍拦', Boolean(sg.check(cmd('git log | Select-String -PSPath a.txt -Pattern foo'))), true);
+expect('SG 管道尾findstr /s递归仍拦', Boolean(sg.check(cmd('git log | findstr /s foo'))), true);
 // 2026-12-08(Gemini 4 Neon): 回归测试——team-gate(confirm=true/standby)、ask_user_question签发gate票、read-truncated温和文案、standby只读锁
 {
   let teamNoConfirmBlocked = false;

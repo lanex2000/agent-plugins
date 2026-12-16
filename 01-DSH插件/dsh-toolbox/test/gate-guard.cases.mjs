@@ -1,9 +1,10 @@
 /**
- * 做什么:test/gate-guard.cases.mjs —— 重门禁硬闸探针:重门禁拦截、白名单放行、女仆子格一律硬拦、主格一次性审批票放行与jsonl留痕
+ * 做什么:test/gate-guard.cases.mjs —— 重门禁硬闸探针:三仓(AB/DSH/反重力)本地测试与门禁无逃生口硬拦、CI触发须真审批票、白名单放行、女仆子格一律硬拦、主格一次性审批票放行与jsonl留痕
  * 入口:node test/gate-guard.cases.mjs
- * 判据:末行CASES PASS且退出码0;红=漏拦/误杀/子格逃生/裸填暗号放行/留痕缺失
+ * 判据:末行CASES PASS且退出码0;红=三仓本地测试漏拦/可绕过/CI无票放行/误杀/子格逃生/裸填暗号放行/留痕缺失
  * 变更:2026-12-03(Gemini 4 Neon): 新建重门禁硬闸全量单测
  * 2026-12-12: 同步一次性票据契约、默认强制提问票、移除子格超限fail-open、补命令替换/yarn/bun/全局sid/heredoc回归
+ * 2026-12-16: 同步三仓(AB/DSH/反重力/dsh-scratch)本地测试与门禁无逃生口硬拦、gh workflow run/dispatches审批票与py_compile白名单用例
  * ⚠ 踩过:DSH_GATE_MODES与GATE_GUARD_LOG_DIR须在动态import guards/index.js前设定
  */
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -29,18 +30,18 @@ function expect(label, got, want) {
   else console.log('PASS ' + label);
 }
 
-const leadCmd = (s, tool = 'ops_bash', extra = {}) => nx({ name: tool, arguments: { command: s }, sessionId: 'lead-s1', ...extra });
-const subCmd = (s, extra = {}) => nx({ name: 'ops_bash', arguments: { command: s }, sessionId: 'sub-s1', agent: { isSubagent: true, preset: 'maid1', ...extra } });
+const leadCmd = (s, tool = 'ops_bash', extra = {}) => nx({ name: tool, arguments: { command: s, ...(extra.args || {}) }, sessionId: 'lead-s1', ...extra });
+const subCmd = (s, extra = {}) => nx({ name: 'ops_bash', arguments: { command: s, ...(extra.args || {}) }, sessionId: 'sub-s1', agent: { isSubagent: true, preset: 'maid1', ...extra } });
 
 try {
   gate.resetCounters();
 
-  // 1.重门禁命令命中正例(主格无票必拦)
+  // 1.重门禁命令命中正例(非三仓重门禁,主格无票必拦)
   expect('HEAVY run-gates.mjs拦', Boolean(gate.check(leadCmd('node _gates/run-gates.mjs --full'))), true);
   expect('HEAVY run-gates.py拦', Boolean(gate.check(leadCmd('python -X utf8 _gates/run-gates.py'))), true);
   expect('HEAVY run-all-gates.py拦', Boolean(gate.check(leadCmd('python scripts/run-all-gates.py'))), true);
   expect('HEAVY plugin-lint.mjs拦', Boolean(gate.check(leadCmd('node _gates/plugin-lint.mjs .'))), true);
-  expect('HEAVY textlint.mjs拦', Boolean(gate.check(leadCmd('node _gates/textlint.mjs dsh-toolbox'))), true);
+  expect('HEAVY textlint.mjs拦', Boolean(gate.check(leadCmd('node _gates/textlint.mjs other-pkg'))), true);
   expect('HEAVY npm run check拦', Boolean(gate.check(leadCmd('npm run check'))), true);
   expect('HEAVY yarn run check拦', Boolean(gate.check(leadCmd('yarn run check'))), true);
   expect('HEAVY bun run check拦', Boolean(gate.check(leadCmd('bun run check'))), true);
@@ -53,15 +54,113 @@ try {
 
   // 2.白名单与非门禁放行(白名单拒绝含$(或反引号的命令替换)
   expect('ALLOW node --check单文件放行', gate.check(leadCmd('node --check dsh-toolbox/lib/components/gate-guard.js')), null);
+  expect('ALLOW node --check检查cases文件放行', gate.check(leadCmd('node --check dsh-toolbox/test/gate-guard.cases.mjs')), null);
   expect('ALLOW node --check检查run-gates本身放行', gate.check(leadCmd('node --check _gates/run-gates.mjs')), null);
+  expect('ALLOW python -m py_compile单文件放行', gate.check(leadCmd('python -m py_compile 02-AB侧/astrbot_plugin_foo/main.py')), null);
+  expect('ALLOW python3 -X utf8 -m py_compile单文件放行', gate.check(leadCmd('python3 -X utf8 -m py_compile astrbot_plugin_bar/app.py')), null);
   expect('ALLOW gen-persona --write放行', gate.check(leadCmd('node maid-agent-team-dsh/scripts/gen-persona.mjs --write')), null);
-  expect('ALLOW 单条定向用例放行', gate.check(leadCmd('node dsh-toolbox/test/output-guard.cases.mjs')), null);
   expect('ALLOW git commit消息含run-gates放行', gate.check(leadCmd('git commit -m "update run-gates.mjs"')), null);
+  expect('ALLOW gh workflow list只读查询放行', gate.check(leadCmd('gh workflow list -R lanex2000/dsh-ab-plugins')), null);
+  expect('ALLOW git add cases文件放行', gate.check(leadCmd('git add dsh-toolbox/test/gate-guard.cases.mjs')), null);
+  expect('ALLOW git diff cases文件放行', gate.check(leadCmd('git diff dsh-toolbox/test/guards.cases.mjs')), null);
+  expect('ALLOW git log check.mjs放行', gate.check(leadCmd('git log -n 5 -- dsh-toolbox/check.mjs')), null);
+  expect('ALLOW git add pytest.ini放行', gate.check(leadCmd('git add 02-AB侧/astrbot_plugin_foo/pytest.ini')), null);
+  expect('ALLOW git diff eslint.config.js放行', gate.check(leadCmd('git diff 01-DSH插件/eslint.config.js')), null);
+  expect('ALLOW git diff vitest.config.ts放行', gate.check(leadCmd('git diff 04-Antigravity插件/vitest.config.ts')), null);
   expect('COMBO 白名单拼接重门禁仍拦', Boolean(gate.check(leadCmd('node --check a.js && node _gates/run-gates.mjs'))), true);
   expect('WL 含$()命令替换拒绝白名单并拦截', Boolean(gate.check(leadCmd('node --check $(node _gates/run-gates.mjs)'))), true);
   expect('WL 含反引号命令替换拒绝白名单并拦截', Boolean(gate.check(leadCmd('node --check `node _gates/run-gates.mjs`'))), true);
 
+  // 2.5 三仓(AB / DSH / 反重力 / dsh-scratch)本地测试与门禁全硬拦,无任何逃生口
+  expect('3REPO 单条cases.mjs硬拦', Boolean(gate.check(leadCmd('node dsh-toolbox/test/output-guard.cases.mjs'))), true);
+  expect('3REPO selftest.mjs硬拦', Boolean(gate.check(leadCmd('node maid-agent-team-dsh/scripts/foo-selftest.mjs'))), true);
+  expect('3REPO check.mjs硬拦', Boolean(gate.check(leadCmd('node dsh-toolbox/check.mjs'))), true);
+  expect('3REPO check-surface.mjs硬拦', Boolean(gate.check(leadCmd('node maid-agent-team-dsh/scripts/check-surface.mjs --strict'))), true);
+  expect('3REPO check-chain-pointer.mjs硬拦', Boolean(gate.check(leadCmd('node scripts/check-chain-pointer.mjs'))), true);
+  expect('3REPO check-section-owners.mjs硬拦', Boolean(gate.check(leadCmd('node scripts/check-section-owners.mjs'))), true);
+  expect('3REPO check-tool-hook-order.mjs硬拦', Boolean(gate.check(leadCmd('node maid-agent-team-dsh/scripts/check-tool-hook-order.mjs'))), true);
+  expect('3REPO verify-sister-persona.mjs硬拦', Boolean(gate.check(leadCmd('node scripts/verify-sister-persona.mjs'))), true);
+  expect('3REPO maid-check.mjs硬拦', Boolean(gate.check(leadCmd('node scripts/maid-check.mjs'))), true);
+  expect('3REPO 反重力audit.mjs硬拦', Boolean(gate.check(leadCmd('node C:\\Users\\LANE\\.gemini\\config\\plugins\\context-guard\\scripts\\audit.mjs'))), true);
+  expect('3REPO AB侧pytest路径硬拦', Boolean(gate.check(leadCmd('pytest -q 02-AB侧/astrbot_plugin_demo/tests'))), true);
+  expect('3REPO AB侧pytest经cwd硬拦', Boolean(gate.check(leadCmd('pytest -q', 'ops_bash', { args: { cwd: 'C:\\Users\\LANE\\astrbot\\data\\plugins\\astrbot_plugin_foo' } }))), true);
+  expect('3REPO AB侧unittest经cwd硬拦', Boolean(gate.check(leadCmd('python -m unittest discover', 'ops_bash', { args: { cwd: 'E:/Dev/02-AB侧/astrbot_plugin_foo' } }))), true);
+  expect('3REPO DSH npm test经cwd硬拦', Boolean(gate.check(leadCmd('npm test', 'ops_bash', { args: { cwd: 'E:/Dev/DSH-Plugins/dsh-toolbox' } }))), true);
+  expect('3REPO DSH pnpm test硬拦', Boolean(gate.check(leadCmd('pnpm --dir 01-DSH插件/dsh-toolbox test'))), true);
+  expect('3REPO DSH pnpm check硬拦', Boolean(gate.check(leadCmd('pnpm -C dsh-toolbox check'))), true);
+  expect('3REPO 反重力vitest经cwd硬拦', Boolean(gate.check(leadCmd('npx vitest run', 'ops_bash', { args: { cwd: 'E:/Dev/04-Antigravity插件/chief-partner' } }))), true);
+  expect('3REPO 反重力jest硬拦', Boolean(gate.check(leadCmd('npx jest everything-search/test'))), true);
+  expect('3REPO 反重力node --test硬拦', Boolean(gate.check(leadCmd('node --test Antigravity/context-guard/test.mjs'))), true);
+  expect('3REPO DSH eslint硬拦', Boolean(gate.check(leadCmd('npx eslint dsh-ab-plugins/01-DSH插件'))), true);
+  expect('3REPO dsh-scratch临时副本跑pytest硬拦', Boolean(gate.check(leadCmd('pytest -q E:/Dev/Cache/dsh-scratch/tmp-ab/tests'))), true);
+  expect('3REPO dsh-scratch临时副本经cwd跑npm test硬拦', Boolean(gate.check(leadCmd('npm test', 'ops_bash', { args: { cwd: 'E:/Dev/Cache/dsh-scratch/20261216-copy' } }))), true);
+  expect('3REPO for循环批量跑cases.mjs硬拦', Boolean(gate.check(leadCmd('for f in dsh-toolbox/test/*.cases.mjs; do node "$f"; done'))), true);
+  expect('3REPO 带空格引号路径pnpm --dir test硬拦', Boolean(gate.check(leadCmd('pnpm --dir "E:/My Repo/01-DSH插件/dsh-toolbox" test'))), true);
+  expect('3REPO npm t简写经cwd硬拦', Boolean(gate.check(leadCmd('npm t', 'ops_bash', { args: { cwd: 'E:/Dev/DSH-Plugins/dsh-toolbox' } }))), true);
+  expect('3REPO pnpm t简写硬拦', Boolean(gate.check(leadCmd('pnpm --dir 01-DSH插件/dsh-toolbox t'))), true);
+  expect('3REPO npm --prefix带空格引号t硬拦', Boolean(gate.check(leadCmd('npm --prefix "E:/My Repo/dsh-toolbox" t'))), true);
+
+  // 三仓无任何逃生口:GATE_OK=1 / GATE_RUN_OK=1 / GATE_GUARD_OFF=1 / 审批票均不可绕过
+  gate.markAskApproved('lead-s1', 'gate');
+  const prevGateOk = process.env.GATE_OK;
+  const prevGateRunOk = process.env.GATE_RUN_OK;
+  const prevGateOff = process.env.GATE_GUARD_OFF;
+  process.env.GATE_OK = '1';
+  process.env.GATE_RUN_OK = '1';
+  process.env.GATE_GUARD_OFF = '1';
+  try {
+    const hardHit1 = gate.check(leadCmd('GATE_OK=1 node dsh-toolbox/test/guards.cases.mjs'));
+    const hardHit2 = gate.check(leadCmd('GATE_RUN_OK=1 node dsh-toolbox/check.mjs', 'ops_bash', { _requireAskTicket: false }));
+    const hardHit3 = gate.check(leadCmd('GATE_GUARD_OFF=1 pytest -q astrbot_plugin_foo/tests'));
+    const hardHit4 = gate.check(leadCmd('node .gemini/config/plugins/context-guard/scripts/audit.mjs'));
+    expect('3REPO 带GATE_OK=1+审批票仍硬拦', Boolean(hardHit1 && hardHit1.message.includes('GitHub Actions CI')), true);
+    expect('3REPO 带GATE_RUN_OK=1+_requireAskTicket:false仍硬拦', Boolean(hardHit2), true);
+    expect('3REPO 带GATE_GUARD_OFF=1仍硬拦', Boolean(hardHit3), true);
+    expect('3REPO 持审批票跑反重力audit.mjs仍硬拦', Boolean(hardHit4), true);
+    const chainWithOff = idx.buildChain({}).find((c) => c.name === gate.NAME);
+    expect('3REPO GATE_GUARD_OFF=1无法关闭gate-guard链挂载', Boolean(chainWithOff && chainWithOff.enabled === true), true);
+  } finally {
+    if (prevGateOk === undefined) delete process.env.GATE_OK; else process.env.GATE_OK = prevGateOk;
+    if (prevGateRunOk === undefined) delete process.env.GATE_RUN_OK; else process.env.GATE_RUN_OK = prevGateRunOk;
+    if (prevGateOff === undefined) delete process.env.GATE_GUARD_OFF; else process.env.GATE_GUARD_OFF = prevGateOff;
+    gate.resetCounters();
+  }
+
+  // 2.55 no-backup-copy:禁止物理备份、before/目录与工作克隆(无逃生口),放行清理旧备份与git diff/stash/restore
+  expect('BAK Copy-Item到before目录硬拦', Boolean(gate.check(leadCmd('Copy-Item E:\\Dev\\DSH-Plugins\\a.js E:\\Dev\\Cache\\before\\a.js'))), true);
+  expect('BAK mkdir建before目录硬拦', Boolean(gate.check(leadCmd('mkdir E:\\Dev\\Cache\\before'))), true);
+  expect('BAK cp .bak副本硬拦', Boolean(gate.check(leadCmd('cp a.js a.js.bak'))), true);
+  expect('BAK Copy-Item -Recurse到dsh-scratch硬拦', Boolean(gate.check(leadCmd('Copy-Item -Recurse E:\\Dev\\DSH-Plugins E:\\Dev\\Cache\\dsh-scratch\\copy'))), true);
+  expect('BAK git show HEAD导出到before硬拦', Boolean(gate.check(leadCmd('git show HEAD:README.md > E:\\Dev\\Cache\\before\\README.md'))), true);
+  expect('BAK git clone本地工作克隆硬拦', Boolean(gate.check(leadCmd('git clone E:\\Dev\\DSH-Plugins E:\\Dev\\Cache\\dsh-scratch\\clone'))), true);
+  expect('BAK 远程git clone https放行', gate.check(leadCmd('git clone https://github.com/lanex2000/dsh-ab-plugins.git')), null);
+  expect('BAK 清理Remove-Item before目录放行', gate.check(leadCmd('Remove-Item E:\\Dev\\Cache\\before -Recurse -Force')), null);
+  expect('BAK 清理rm -rf dsh-scratch放行', gate.check(leadCmd('rm -rf E:/Dev/Cache/dsh-scratch/old-backup')), null);
+  expect('BAK git diff重定向patch/diff放行', gate.check(leadCmd('git diff > fix.diff')), null);
+  expect('BAK git stash放行', gate.check(leadCmd('git stash')), null);
+  expect('BAK git restore放行', gate.check(leadCmd('git restore a.js')), null);
+  gate.markAskApproved('lead-s1', 'gate');
+  const bakHard = gate.check(leadCmd('GATE_OK=1 cp a.js a.js.bak', 'ops_bash', { _requireAskTicket: false }));
+  expect('BAK 带GATE_OK=1+审批票仍硬拦且提示git diff/stash/restore', Boolean(bakHard && bakHard.message.includes('git diff') && bakHard.message.includes('git stash') && bakHard.message.includes('git restore')), true);
+  gate.resetCounters();
+
+  // 2.6 CI触发拦截:gh workflow run 与 gh api .../actions/workflows/.../dispatches 不可用GATE_OK=1绕过,须持真审批票
+  expect('CI gh workflow run无票硬拦', Boolean(gate.check(leadCmd('gh workflow run checks.yml -R lanex2000/dsh-ab-plugins'))), true);
+  expect('CI gh workflow run带GATE_OK=1仍拦', Boolean(gate.check(leadCmd('GATE_OK=1 gh workflow run checks.yml'))), true);
+  expect('CI gh workflow run带GATE_RUN_OK=1仍拦', Boolean(gate.check(leadCmd('GATE_RUN_OK=1 gh workflow run checks.yml', 'ops_bash', { _requireAskTicket: false }))), true);
+  expect('CI 复合命令前段heavy-gate不遮蔽后段gh workflow run', Boolean(gate.check(leadCmd('GATE_RUN_OK=1 node _gates/run-gates.mjs && gh workflow run checks.yml', 'ops_bash', { _requireAskTicket: false }))), true);
+  expect('CI gh api dispatches无票硬拦', Boolean(gate.check(leadCmd('gh api -X POST repos/lanex2000/dsh-ab-plugins/actions/workflows/checks.yml/dispatches -f ref=main'))), true);
+  expect('CI gh api dispatches带GATE_OK=1仍拦', Boolean(gate.check(leadCmd('GATE_OK=1 gh api -X POST repos/lanex2000/dsh-ab-plugins/actions/workflows/checks.yml/dispatches -f ref=main'))), true);
+  gate.markAskApproved('lead-s1', 'gate');
+  expect('CI gh workflow run持审批票首次放行', gate.check(leadCmd('gh workflow run checks.yml -R lanex2000/dsh-ab-plugins')), null);
+  expect('CI gh workflow run审批票一次性消费后二次硬拦', Boolean(gate.check(leadCmd('gh workflow run checks.yml -R lanex2000/dsh-ab-plugins'))), true);
+  gate.markAskApproved('lead-s1', 'gate');
+  expect('CI gh api dispatches持审批票首次放行', gate.check(leadCmd('gh api -X POST repos/lanex2000/dsh-ab-plugins/actions/workflows/checks.yml/dispatches -f ref=main')), null);
+  gate.markAskApproved('sub-s1', 'gate');
+  expect('CI 子格即使持票也硬拦gh workflow run', Boolean(gate.check(subCmd('gh workflow run checks.yml'))), true);
+
   // 3.主格:默认强制提问票,裸填GATE_RUN_OK=1拒放行;获批后一次性消费;decide无副作用
+  gate.resetCounters();
   expect('LEAD 裸填GATE_RUN_OK=1无票硬拦', Boolean(gate.check(leadCmd('GATE_RUN_OK=1 node _gates/run-gates.mjs --full'))), true);
   gate.markAskApproved('lead-s1', 'gate');
   expect('LEAD decide多次纯判定不消耗票', gate.decide(leadCmd('GATE_RUN_OK=1 node _gates/run-gates.mjs --full'))?.okToken === true && gate.hasRecentAsk('lead-s1', 'gate'), true);
@@ -93,6 +192,7 @@ try {
   const rows = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   expect('LOG 含主格allow行', rows.some((r) => r.role === 'lead' && r.decision === 'allow' && r.okToken === true), true);
   expect('LOG 含主格block行', rows.some((r) => r.role === 'lead' && r.decision === 'block'), true);
+  expect('LOG 含三仓hard-block行', rows.some((r) => r.kind === 'three-repo-test' && r.decision === 'hard-block'), true);
   expect('LOG 含子格block且无subagent-allow', rows.some((r) => r.role === 'subagent' && r.decision === 'subagent-block') && !rows.some((r) => r.decision === 'subagent-allow'), true);
 
   // 6.链挂载检查

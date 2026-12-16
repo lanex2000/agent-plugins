@@ -1,9 +1,10 @@
 /**
- * 做什么:components/gate-guard.js —— 重门禁硬闸与一次性提问审批票据库:拦截重门禁命令(子格一律硬拦,主格须经提问获批一次性核销),并写jsonl留痕
+ * 做什么:components/gate-guard.js —— 重门禁硬闸与一次性提问审批票据库:禁绝AB/DSH/反重力本地测试与门禁(无逃生口)、CI手动触发须真审批票、重门禁主格审批核销并写jsonl留痕
  * 入口:NAME、defaultMode、SUBAGENT_BLOCK_LIMIT、markAskApproved、hasRecentAsk、consumeAskApproved、isSubagent、isWhitelisted、decide、check、mount、logDir、resetCounters、getSubagentCount
- * 判据:node --check;node test/gate-guard.cases.mjs末行CASES PASS;红=重门禁漏拦、白名单误杀、子格逃生、裸填暗号放行或未留痕
+ * 判据:node --check;node test/gate-guard.cases.mjs末行CASES PASS;红=三仓本地测试漏拦/可绕过、CI无票放行、白名单误杀、子格逃生、裸填暗号放行或未留痕
  * 变更:2026-12-03(Gemini 4 Neon): 新建DSH重Gate硬闸
  * 2026-12-12: 票据缺失真实sid fail-closed;gate票一次性消费;isWhitelisted拒命令替换;_requireAskTicket默认true;移除子格超限fail-open;补yarn/bun
+ * 2026-12-16: 彻底禁止AB/DSH/反重力三仓本地测试与门禁(无任何逃生口,忽略GATE_OK/GATE_RUN_OK/GATE_GUARD_OFF/审批票);新增no-backup-copy禁物理备份与工作克隆(无逃生口);新增gh workflow run/dispatches真审批票拦截;白名单保留node --check、python -m py_compile与gen-persona --write
  * ⚠ 踩过:主人开着完全权限时绝不可依赖宿主弹窗,必须由本闸在工具层硬拦并强制经提问工具确认
  */
 import { appendFileSync, mkdirSync } from 'node:fs';
@@ -20,6 +21,74 @@ export const SUBAGENT_BLOCK_LIMIT = 999;
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PLUGINS_ROOT = join(HERE, '..', '..', '..');
 
+/** 三仓及临时副本特征:AB / DSH / 反重力 / dsh-scratch 临时副本 */
+const THREE_REPO_RE = /(?:astrbot(?:_plugin_[a-z0-9_-]*)?|02-AB侧|DSH-Plugins|01-DSH插件|dsh-toolbox|maid-agent-team-dsh|dsh-ab-plugins|\.gemini|Antigravity|04-Antigravity插件|chief-partner|context-guard|everything-search|dsh-scratch)/i;
+
+/** 三仓专属测试与门禁脚本(无条件硬拦,无逃生口,含通配符与循环批跑) */
+const REPO_TEST_SCRIPT_RE = [
+  /(?:^|[\s"'`\\/*])[^\s"'`;&|]*\.cases\.mjs\b/i,
+  /(?:^|[\s"'`\\/*])[^\s"'`;&|]*-selftest\.mjs\b/i,
+  /(?:^|[\s"'`\\/])check\.mjs\b/i,
+  /(?:^|[\s"'`\\/])check-surface\.mjs\b/i,
+  /(?:^|[\s"'`\\/])check-chain-pointer\.mjs\b/i,
+  /(?:^|[\s"'`\\/])check-section-owners\.mjs\b/i,
+  /(?:^|[\s"'`\\/])check-tool-hook-order\.mjs\b/i,
+  /(?:^|[\s"'`\\/])verify-sister-persona\.mjs\b/i,
+  /(?:^|[\s"'`\\/])maid-check\.mjs\b/i,
+  /(?:^|[\s"'`\\/])audit\.mjs\b/i,
+];
+
+/** 通用测试/检查/lint运行器(命中三仓路径、cwd或dsh-scratch时硬拦且无逃生口) */
+const GENERIC_TEST_RUNNER_RE = [
+  /(?:^|[\s"'`\\/])pytest(?:\.exe)?\b(?!\.(?:config\.)?(?:ini|cfg|toml|json|js|cjs|mjs|ts|yml|yaml)\b)|\b(?:python(?:3)?|py)(?:\.exe)?\s+(?:-\S+\s+)*-m\s+pytest\b/i,
+  /(?:^|[\s"'`\\/])unittest\b|\b(?:python(?:3)?|py)(?:\.exe)?\s+(?:-\S+\s+)*-m\s+unittest\b/i,
+  /\b(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?(?:\s+--?[a-zA-Z0-9_-]+(?:=(?:"[^"]*"|'[^']*'|\S+)|\s+(?:"[^"]*"|'[^']*'|[^\s;&|]+))?)*\s+(?:run\s+)?(?:test|tst|t|check)\b/i,
+  /(?:^|[\s"'`\\/])vitest(?:\.cmd|\.exe)?\b(?!\.(?:config\.)?(?:ini|cfg|toml|json|js|cjs|mjs|ts|yml|yaml)\b)/i,
+  /(?:^|[\s"'`\\/])jest(?:\.cmd|\.exe)?\b(?!\.(?:config\.)?(?:ini|cfg|toml|json|js|cjs|mjs|ts|yml|yaml)\b)/i,
+  /\bnode(?:\.exe)?\s+(?:[^\n;&|]*\s)?--test\b/i,
+  /(?:^|[\s"'`\\/])eslint(?:\.cmd|\.exe)?\b(?!\.(?:config\.)?(?:ini|cfg|toml|json|js|cjs|mjs|ts|yml|yaml)\b)/i,
+];
+
+/** 纯 git 版本控制/只读子命令段(不含命令替换时跳过测试与门禁规则,防 git add/diff/log 自锁) */
+const SAFE_GIT_SUBCMD_RE = /^\s*(?:[^\s;&|]*[\\/])?git(?:\.exe)?\s+(?:(?:(?:-C|-c|--git-dir|--work-tree)(?:=(?:"[^"]*"|'[^']*'|\S+)|\s+(?:"[^"]*"|'[^']*'|\S+))|--no-pager|--paginate|-p|--bare|--literal-pathspecs|--no-optional-locks)\s+)*(?:add|diff|log|show|status|restore|rm|mv|blame|checkout|reset|stage)\b/i;
+
+/** 禁止非 diff 的物理备份与工作克隆(no-backup-copy,无任何逃生口) */
+const BACKUP_WRITE_CMD_RE = /^\s*(?:[^\s;&|]*[\\/])?(?:Copy-Item|cpi|cp|Move-Item|mv|robocopy|xcopy|New-Item|ni|mkdir|md|Out-File|Set-Content|sc)\b/i;
+const BACKUP_COPY_CMD_RE = /^\s*(?:[^\s;&|]*[\\/])?(?:Copy-Item|cpi|cp|robocopy|xcopy)\b/i;
+const BACKUP_DEL_CMD_RE = /^\s*(?:[^\s;&|]*[\\/])?(?:Remove-Item|ri|rm|rmdir|rd|del|erase)\b/i;
+const BACKUP_DIR_RE = /(?:^|[\\/\s"'])(?:before|backup|backups|bak|orig|工作克隆)(?:[\\/\s"']|$)/i;
+const BACKUP_EXT_RE = /(?:\.bak|\.backup|\.orig|\.old|_bak|-backup)(?:["'\s]|$)/i;
+const RECURSIVE_COPY_FLAG_RE = /(?:^|\s)(?:-Recurse|-[a-zA-Z]*[rRa][a-zA-Z]*|\/E|\/MIR|\/S)(?=\s|$)/i;
+const GIT_SHOW_BACKUP_RE = /^\s*(?:[^\s;&|]*[\\/])?git(?:\.exe)?\s+(?:(?:(?:-C|-c|--git-dir|--work-tree)(?:=(?:"[^"]*"|'[^']*'|\S+)|\s+(?:"[^"]*"|'[^']*'|\S+))|--no-pager)\s+)*show\b[^\n;&|]*>>?\s*(?:"[^"]*(?:before|backup|backups|bak|orig|工作克隆|dsh-scratch|\.bak|\.backup|\.orig|\.old|_bak|-backup)[^"]*"|'[^']*(?:before|backup|backups|bak|orig|工作克隆|dsh-scratch|\.bak|\.backup|\.orig|\.old|_bak|-backup)[^']*'|[^\s;&|]*(?:before|backup|backups|bak|orig|工作克隆|dsh-scratch|\.bak|\.backup|\.orig|\.old|_bak|-backup)[^\s;&|]*)/i;
+const GIT_CLONE_RE = /^\s*(?:[^\s;&|]*[\\/])?git(?:\.exe)?\s+(?:(?:(?:-C|-c|--git-dir|--work-tree)(?:=(?:"[^"]*"|'[^']*'|\S+)|\s+(?:"[^"]*"|'[^']*'|\S+))|--no-pager)\s+)*clone\b/i;
+const REMOTE_CLONE_URL_RE = /(?:https?:\/\/|ssh:\/\/|git:\/\/|git@)/i;
+
+function stripLeadingEnv(seg) {
+  return String(seg || '').trim().replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)+/, '');
+}
+
+function isNoBackupCopy(seg, inThreeRepo) {
+  const s = stripLeadingEnv(seg);
+  if (!s) return false;
+  if (GIT_SHOW_BACKUP_RE.test(s)) return true;
+  if (GIT_CLONE_RE.test(s) && !REMOTE_CLONE_URL_RE.test(s)) return true;
+  const hasRedir = /(?:^|[^>])>>?\s*(?:"[^"]+"|'[^']+'|\S+)/.test(s);
+  if (BACKUP_DEL_CMD_RE.test(s) && !hasRedir) return false;
+  if (BACKUP_WRITE_CMD_RE.test(s) || hasRedir) {
+    if (BACKUP_DIR_RE.test(s) || BACKUP_EXT_RE.test(s)) return true;
+  }
+  if (BACKUP_COPY_CMD_RE.test(s) && RECURSIVE_COPY_FLAG_RE.test(s)) {
+    if (inThreeRepo || /(?:dsh-scratch|before|backup|backups|bak|orig|工作克隆)/i.test(s)) return true;
+  }
+  return false;
+}
+
+/** 远端CI手动触发命令(禁止GATE_OK/GATE_RUN_OK绕过,必须持真实审批票一次性核销) */
+const CI_DISPATCH_RE = [
+  /(?:^|[\s"'`\\/])gh(?:\.exe)?\s+workflow\s+run\b/i,
+  /(?:^|[\s"'`\\/])gh(?:\.exe)?\s+api\b[^\n;&|]*\/actions\/workflows\/[^\s"'`;&|]+\/dispatches\b/i,
+];
+
 /** 重门禁命中正则:命中总门禁/plugin-lint/textlint/包管理器check即归重门禁 */
 const HEAVY_GATE_RE = [
   /(?:^|[\s"'`\\/])(?:_gates[\\/])?run-gates\.(?:mjs|py)\b/i,
@@ -29,11 +98,11 @@ const HEAVY_GATE_RE = [
   /\b(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?(?:\s+--\S+(?:\s+\S+)?)*\s+(?:run\s+)?check\b/i,
 ];
 
-/** 放行白名单:单文件node --check、gen-persona.mjs --write、单条定向.cases.mjs用例 */
+/** 放行白名单:单文件node --check、python -m py_compile、gen-persona.mjs --write */
 const WHITELIST_RE = [
   /^\s*(?:[^\s;&|]*[\\/])?node(?:\.exe)?\s+--check\s+(?:"[^"]+"|'[^']+'|\S+)\s*$/i,
+  /^\s*(?:[^\s;&|]*[\\/])?(?:python(?:3)?|py)(?:\.exe)?(?:\s+-(?:X\s+utf8|u|B|E|I|O|s|3))*\s+-m\s+py_compile\s+(?:"[^"]+"|'[^']+'|\S+)\s*$/i,
   /^\s*(?:[^\s;&|]*[\\/])?node(?:\.exe)?\s+(?:"[^"]*gen-persona\.mjs"|'[^']*gen-persona\.mjs'|[^\s;&|]*gen-persona\.mjs)\s+--write\s*$/i,
-  /^\s*(?:[^\s;&|]*[\\/])?node(?:\.exe)?\s+(?:"[^"]*\.cases\.mjs"|'[^']*\.cases\.mjs'|[^\s;&|]*\.cases\.mjs)(?:\s+[^\n;&|]*)?$/i,
 ];
 
 /** 女仆子格特征:命中preset/name/role关键词或isSubagent标志 */
@@ -129,30 +198,69 @@ export function isWhitelisted(seg) {
   return WHITELIST_RE.some((re) => re.test(s));
 }
 
-/** 纯判定(无副作用):返回null或{tool,matched,subagent,okToken,envOk,requireTicket,sid} */
+/** 纯判定(无副作用):返回null或{tool,matched,kind,noBypass,subagent,okToken,envOk,requireTicket,sid} */
 export function decide(exec) {
   const tn = exec._tool;
   if (!SHELL_TOOLS.has(tn)) return null;
   const cmd = exec._cmd;
   if (!cmd) return null;
+  const args = exec?.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
+  const cwd = String(args.cwd || args.workdir || args.working_directory || exec?.cwd || exec?.workdir || '');
   const uncommented = stripDocHeredoc(stripComments(cmd));
   const scan = stripSafeQuoted(uncommented);
+  const inThreeRepo = THREE_REPO_RE.test(uncommented) || THREE_REPO_RE.test(cwd);
+
+  let kind = '';
   let matched = '';
   for (const seg of commandSegments(scan)) {
     if (isWhitelisted(seg)) continue;
-    if (HEAVY_GATE_RE.some((re) => re.test(seg))) {
+    const isSafeGit = !/\$\(|`/.test(seg) && SAFE_GIT_SUBCMD_RE.test(stripLeadingEnv(seg));
+    if (!isSafeGit) {
+      const isRepoScript = REPO_TEST_SCRIPT_RE.some((re) => re.test(seg));
+      const isGenericTest = GENERIC_TEST_RUNNER_RE.some((re) => re.test(seg));
+      const isHeavy = HEAVY_GATE_RE.some((re) => re.test(seg));
+      if (isRepoScript || (inThreeRepo && (isGenericTest || isHeavy))) {
+        kind = 'three-repo-test';
+        matched = seg.replace(/\s+/g, ' ').slice(0, 140);
+        break;
+      }
+      if (isNoBackupCopy(seg, inThreeRepo)) {
+        kind = 'no-backup-copy';
+        matched = seg.replace(/\s+/g, ' ').slice(0, 140);
+        continue;
+      }
+      if (kind !== 'no-backup-copy' && kind !== 'ci-dispatch' && CI_DISPATCH_RE.some((re) => re.test(seg))) {
+        kind = 'ci-dispatch';
+        matched = seg.replace(/\s+/g, ' ').slice(0, 140);
+      } else if (!kind && isHeavy) {
+        kind = 'heavy-gate';
+        matched = seg.replace(/\s+/g, ' ').slice(0, 140);
+      }
+      continue;
+    }
+    if (isNoBackupCopy(seg, inThreeRepo)) {
+      kind = 'no-backup-copy';
       matched = seg.replace(/\s+/g, ' ').slice(0, 140);
-      break;
     }
   }
   if (!matched) return null;
+
   const sub = isSubagent(exec);
+  const sid = resolveSessionId(exec);
+
+  if (kind === 'three-repo-test' || kind === 'no-backup-copy') {
+    return { tool: tn, matched, kind, noBypass: true, subagent: sub, okToken: false, envOk: false, requireTicket: true, sid };
+  }
+  if (kind === 'ci-dispatch') {
+    const okToken = !sub && hasRecentAsk(sid, 'gate');
+    return { tool: tn, matched, kind, noBypass: false, subagent: sub, okToken, envOk: false, requireTicket: true, sid };
+  }
+
   const envOk = process.env.GATE_RUN_OK === '1';
   const inlineOk = /(?:^|[\s;&|(])(?:\$env:)?GATE_RUN_OK\s*=\s*["']?1["']?(?=$|[\s;&|)])/.test(uncommented);
-  const sid = resolveSessionId(exec);
   const requireTicket = exec?._requireAskTicket !== false;
   const okToken = envOk || (inlineOk && (!requireTicket || hasRecentAsk(sid, 'gate')));
-  return { tool: tn, matched, subagent: sub, okToken, envOk, requireTicket, sid };
+  return { tool: tn, matched, kind, noBypass: false, subagent: sub, okToken, envOk, requireTicket, sid };
 }
 
 /** 日志根:env优先,否则<插件根>/_logs/maid-agent-team-dsh/gate-guard */
@@ -174,23 +282,63 @@ export function check(exec, mode = defaultMode) {
   const hit = decide(exec);
   if (!hit) return null;
 
+  if (hit.kind === 'three-repo-test' || hit.kind === 'no-backup-copy') {
+    let count;
+    if (hit.subagent) {
+      count = (subagentCounts.get(hit.sid) || 0) + 1;
+      subagentCounts.set(hit.sid, count);
+      trimMap(subagentCounts, 256);
+    }
+    record({
+      tool: hit.tool,
+      role: hit.subagent ? 'subagent' : 'lead',
+      sid: hit.sid,
+      kind: hit.kind,
+      matched: hit.matched,
+      okToken: false,
+      ...(count !== undefined ? { count } : {}),
+      decision: hit.subagent ? 'subagent-block' : 'hard-block',
+    });
+    const isBackup = hit.kind === 'no-backup-copy';
+    return {
+      source: NAME,
+      detail: 'HARD_BLOCK ' + hit.kind + ' :: ' + hit.matched,
+      message: isBackup
+        ? '[重门禁闸]Git 仓库内禁止物理备份、before/ 目录或工作克隆(' + hit.matched + ');原始版本已在 git HEAD,对比请用 git diff,暂存用 git stash,回退用 git restore(无任何逃生口)'
+        : '[重门禁闸]严禁在本地运行 AB/DSH/反重力 仓库测试与门禁(' + hit.matched + '),无任何逃生口(GATE_OK/GATE_RUN_OK/GATE_GUARD_OFF/审批票均不可绕过);请推送仓库走 GitHub Actions CI',
+    };
+  }
+
   if (hit.subagent) {
     const count = (subagentCounts.get(hit.sid) || 0) + 1;
     subagentCounts.set(hit.sid, count);
     trimMap(subagentCounts, 256);
-    record({ tool: hit.tool, role: 'subagent', sid: hit.sid, matched: hit.matched, okToken: false, count, decision: 'subagent-block' });
+    record({ tool: hit.tool, role: 'subagent', sid: hit.sid, kind: hit.kind, matched: hit.matched, okToken: false, count, decision: 'subagent-block' });
     return {
       source: NAME,
-      detail: 'BLOCK subagent heavy-gate count=' + count + ' :: ' + hit.matched,
-      message: '[重门禁闸]女仆子格禁自跑重门禁,请报女仆长经提问工具向大人确认(已拦截' + count + '次,子格不认GATE_RUN_OK=1)',
+      detail: 'BLOCK subagent ' + hit.kind + ' count=' + count + ' :: ' + hit.matched,
+      message: '[重门禁闸]女仆子格禁自跑重门禁或触发CI,请报女仆长经提问工具向大人确认(已拦截' + count + '次,子格不认GATE_RUN_OK=1)',
+    };
+  }
+
+  if (hit.kind === 'ci-dispatch') {
+    if (consumeAskApproved(hit.sid, 'gate', Date.now(), resolveRootCallId(exec))) {
+      record({ tool: hit.tool, role: 'lead', sid: hit.sid, kind: hit.kind, matched: hit.matched, okToken: true, decision: 'allow' });
+      return null;
+    }
+    record({ tool: hit.tool, role: 'lead', sid: hit.sid, kind: hit.kind, matched: hit.matched, okToken: false, decision: mode === 'block' ? 'block' : 'warn' });
+    return {
+      source: NAME,
+      detail: 'BLOCK lead ci-dispatch :: ' + hit.matched,
+      message: '[重门禁闸]拦下CI手动触发命令:' + hit.matched + ';不得以GATE_OK=1/GATE_RUN_OK=1绕过,请先调ask_user_question或maid_ask请大人确认Y/N,持真实审批票后再执行',
     };
   }
 
   if (hit.okToken && (hit.envOk || !hit.requireTicket || consumeAskApproved(hit.sid, 'gate', Date.now(), resolveRootCallId(exec)))) {
-    record({ tool: hit.tool, role: 'lead', sid: hit.sid, matched: hit.matched, okToken: true, decision: 'allow' });
+    record({ tool: hit.tool, role: 'lead', sid: hit.sid, kind: hit.kind, matched: hit.matched, okToken: true, decision: 'allow' });
     return null;
   }
-  record({ tool: hit.tool, role: 'lead', sid: hit.sid, matched: hit.matched, okToken: false, decision: mode === 'block' ? 'block' : 'warn' });
+  record({ tool: hit.tool, role: 'lead', sid: hit.sid, kind: hit.kind, matched: hit.matched, okToken: false, decision: mode === 'block' ? 'block' : 'warn' });
   return {
     source: NAME,
     detail: 'BLOCK lead heavy-gate :: ' + hit.matched,
@@ -202,7 +350,7 @@ export function mount(chain, config = {}) {
   chain.push({
     name: NAME,
     defaultMode,
-    enabled: config.enabled !== false && process.env.GATE_GUARD_OFF !== '1',
+    enabled: config.enabled !== false,
     check,
   });
   return chain;

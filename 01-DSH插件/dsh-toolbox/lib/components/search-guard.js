@@ -89,7 +89,26 @@ function isPurePipeFilter(program, tokens, prevSeg = "") {
   const prevTok = tokenize(prevSeg);
   if (prevTok.length && FILE_DUMP_CMDS.has(progName(prevTok[0]))) return false;
   const rest = tokens.slice(1);
-  if (rest.some((t) => /^-[A-Za-z]*[rR][A-Za-z]*$/.test(t) || /^-d$/i.test(t) || /^--(?:recursive|directories)(?:=|$)/i.test(t))) return false;
+  if (program === "select-string" || program === "sls") {
+    // PowerShell Select-String/sls: 跳过 Unix 合并短参正则(避免 -Pattern 含 r 被误判为 -r),仅拦截显式文件定位/递归参数(含别名缩写)或多余文件路径位置参数
+    if (rest.some((t) => /^-(?:path|pspath|lp|lit[a-z]*|rec[a-z]*|exc[a-z]*|inc[a-z]*)(?::|$)/i.test(t))) return false;
+    let hasPattern = false;
+    let positional = 0;
+    for (let i = 0; i < rest.length; i += 1) {
+      const t = rest[i];
+      if (/^-(?:pattern|patt|patte|patter)(?::|$)/i.test(t)) {
+        hasPattern = true;
+        if (!t.includes(":")) i += 1;
+        continue;
+      }
+      if (/^-(?:context|encoding|culture|inputobject)$/i.test(t)) { i += 1; continue; }
+      if (t.startsWith("-")) continue;
+      positional += 1;
+      if (positional > (hasPattern ? 0 : 1)) return false;
+    }
+    return positional <= (hasPattern ? 0 : 1);
+  }
+  if (rest.some((t) => /^-[A-Za-z]*[rR][A-Za-z]*$/.test(t) || /^-d$/i.test(t) || /^--(?:recursive|directories)(?:=|$)/i.test(t) || (program === "findstr" && /^\/s$/i.test(t)))) return false;
   let positional = 0;
   for (let i = 0; i < rest.length; i += 1) {
     const t = rest[i];
