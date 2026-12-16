@@ -10,14 +10,16 @@
 
 ## 判据与常用命令
 
-- 全量门禁: GitHub Actions `lanex2000/dsh-ab-plugins` 的 `.github/workflows/checks.yml`（手动触发）
-- 本地不留旧测试用例与结构核脚本（2026-12-12 令）；改代码至少做目标文件语法检查
-- 人设: `node maid-agent-team-dsh/scripts/gen-persona.mjs --write` 生成，`node maid-agent-team-dsh/scripts/verify-sister-persona.mjs` 复核
+- 全量门禁: GitHub Actions `lanex2000/dsh-ab-plugins` 的 `.github/workflows/checks.yml`（需审批触发）
+- 严禁在本地跑 AB / DSH / 反重力的任何测试、用例或门禁脚本（无任何逃生口，推送走 CI）；改代码后仅做目标文件 `node --check` 单文件语法检查
+- 人设: `node maid-agent-team-dsh/scripts/gen-persona.mjs --write` 生成
 - 纪律真源: `_shared/core/rules/*.md`（6 件）；改后由云端 CI 校验，不另抄一份
-- 源码四件走 profile `link:` 直连，改源码即改运行态，需重启桌面端生效；`dsh-ops` 0.5.7 已从 bundles 摘除停用（2026-12-13）
+- 源码四件走 profile `link:` 直连，改源码即改运行态，需重启桌面端生效；完成定义包含同步回灌本机现役目录（未回灌禁报完成）
 
-## 存放与卫生
+## 合并调用与卫生
 
-- `_logs/`、`data/`、`node_modules/` 不入库；不写 `.bak` 副本；归档/临时件放 `E:\Dev\Cache\dsh-scratch\<日期>-<任务>`
+- **合并工具调用（PTC 优先）**: 读取 2+ 文件、目录探测、哈希/差异比对等只读与批处理动作，必须合并进同 1 个 `run_code`（`Promise.all` 或单脚本）一次返回摘要，禁止一文件一轮；补丁/压缩包限两步收工（第 1 步解压+读说明+全量比对，第 2 步覆盖+`node --check`+`git commit/push`+清理），禁止先 `7z l` 再分步；同文件多处修改优先 `apply_patch`
+- **零物理备份**: Git 仓内禁止建 `before/`、`backup/`、`.bak` 或工作克隆副本；留痕用 `git diff`/`git commit`，回退用 `git restore`
+- `_logs/`、`data/`、`node_modules/` 不入库；归档/临时件放 `E:\Dev\Cache\dsh-scratch\<日期>-<任务>`
 - 文档中文命名；文本口径按全局 AGENTS（正文不用全角句号、中英之间不留空格等）
 - 改文档或结构后同步更新 `00-索引.md`、`结构说明.md`、`现状卡.md` 相关条目

@@ -186,7 +186,7 @@ export function finishRunCodePostExecute(exec, rootKey, postSid, state, emit) {
     state.shellStreaks.set(postSid, n);
     if (n >= 2) {
       state.shellStreaks.set(postSid, 0);
-      if (usedHints < MAX_PTC_HINTS_PER_SESSION) ptcHints.push("连续2次run_code仅1个子调用,关联只读请合并");
+      if (usedHints < MAX_PTC_HINTS_PER_SESSION) ptcHints.push("连续2次run_code仅1个子调用,只读探测/解压比对/多步检查请用Promise.all或单脚本合并");
     }
   }
   if (ptcHints.length && usedHints < MAX_PTC_HINTS_PER_SESSION) {
