@@ -1,13 +1,13 @@
 # _shared —— 共享层边界与维护口径
 
 > 更新:2026-12-12
-> 判据:①真源只改`core/rules/*.md`(6件),改后跑`node maid-agent-team-dsh/scripts/check-section-owners.mjs`确认13段一致;②工具依赖在`_shared/node_modules`(不入git,`cd _shared && npm i`重装);③元数据时态真源唯一认`_registry/注册表.json`
+> 判据:①真源只改`core/rules/*.md`(6件),改后由云端 GitHub Actions `checks.yml` 校验13段一致(本地 `check-section-owners.mjs` 已于 2026-12-12 删除);②工具依赖在`_shared/node_modules`(不入git,`cd _shared && npm i`重装);③元数据时态真源唯一认`_registry/注册表.json`
 
 ## 一、目录构成与边界
 
 | 处 | 路径 | 寿命 | 维护方式 |
 | --- | --- | --- | --- |
-| **规则真源** | `core/rules/*.md`(6件,行数以文件实读为准) | 长期(影响全部会话档) | 仅大人令级改动,改完跑`check-section-owners.mjs`与CI |
+| **规则真源** | `core/rules/*.md`(6件,行数以文件实读为准) | 长期(影响全部会话档) | 仅大人令级改动,改完由云端 `checks.yml` 校验 |
 | **共享原语与注入器** | `core/{atomic-fs,session-id,obs-writer,dsh-paths,inject-sections}.mjs`、`fold-fallback.mjs`、`gate-modes.{json,mjs}` | 长期 | 跨插件单一真源,只加不删,改后全仓`node --check`与单测复核 |
 | **工具依赖** | `node_modules/`(devDeps见`package.json`:`eslint`/`globals`) | 可再生(不入git) | 禁手改;升级改`package.json`+`npm i`,`package-lock.json`入git |
 | **生成物** | 唯一现役生成物为`_registry/注册表.json` | 随生成刷新 | 禁另造第二套状态快照(旧`core/adapters/current-state.json`已删) |

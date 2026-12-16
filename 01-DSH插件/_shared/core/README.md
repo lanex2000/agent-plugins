@@ -8,7 +8,7 @@
 | 文件/目录 | 职责 | 主要消费者 |
 | --- | --- | --- |
 | `rules/*.md`(6件) | 六段工程与代码纪律真源 | `maid-agent-team-dsh/lib/core/kernel.js` |
-| `inject-sections.mjs` | 六段纪律的段名/文件/order 偏移单一真源 | `maid-agent-team-dsh/lib/core/kernel.js`、`scripts/check-section-owners.mjs` |
+| `inject-sections.mjs` | 六段纪律的段名/文件/order 偏移单一真源 | `maid-agent-team-dsh/lib/core/kernel.js`、云端 `checks.yml` |
 | `dsh-paths.mjs` | `DSH_HOME` 与 `DSH_SCRATCH` 路径推导单一真源 | `dsh-toolbox/lib/components/{output-guard,ask-lifecycle}.js`、`maid-agent-team-dsh/lib/persona/{index,naming}.js` |
 | `obs-writer.mjs` | JSONL 观测写入器(`bjTimestamp`/`dayStamp`/`makeJsonlWriter`) | `dsh-toolbox/lib/{obs/components/obs-log,stream/components/dedupe,guards/index,components/ask-lifecycle}.js`、`maid-agent-team-dsh/lib/{modules/budget,persona/index}.js` |
 | `session-id.mjs` | 跨插件统一会话 ID 解析(`resolveSessionId`,2026-12-12 自 `maid-agent-team-dsh/lib/core/session-id.js` 上浮) | `dsh-toolbox/lib/{guards/index,components/team-gate,components/ptc-monitor}.js`、`maid-agent-team-dsh/lib/{index,core/call-gate,modules/session-bridge}.js` |
@@ -17,7 +17,7 @@
 
 ## 二、已清理的旧文件(2026-12-12)
 
-原 `core/` 下 6 个已退役死文件已删除:`check.mjs`、`eslint.config.mjs`、`desktop-abs-baseline.txt`、`gen-doc-index.mjs`、`post-restart-check.mjs`、`scan-exclude.json`;更早退役的 `check-rules.mjs` 与 `fixed-checks.*` 已迁至 GitHub Actions(`checks.yml`)与各包自检脚本
+原 `core/` 下 6 个已退役死文件已删除:`check.mjs`、`eslint.config.mjs`、`desktop-abs-baseline.txt`、`gen-doc-index.mjs`、`post-restart-check.mjs`、`scan-exclude.json`;更早退役的 `check-rules.mjs` 与 `fixed-checks.*` 已迁至 GitHub Actions(`checks.yml`);本地检查脚本已按 2026-12-12 令删净
 
 ## 三、工具位与配置
 
@@ -34,4 +34,4 @@
 
 - 各插件直接相对路径 `import` `_shared/core/*.mjs` 属正常且受 `maid-agent-team-dsh/lib/core/readiness.js` 启动前校验保护
 - **只加不删铁律**:共享原语导出名与 `inject-sections.mjs` 段表只许增量扩展,不许破坏既有消费者调用签名
-- 改纪律段只改 `rules/*.md`,改后跑 `node maid-agent-team-dsh/scripts/check-section-owners.mjs` 与全仓 `node --check` 验证
+- 改纪律段只改 `rules/*.md`,改后由云端 `checks.yml` 校验(本地检查脚本已删)

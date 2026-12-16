@@ -3,6 +3,7 @@ _logs/
 */_logs/
 logs/
 data/
+*.log
 __pycache__/
 dist/
 node_modules/
