@@ -116,12 +116,20 @@ function isQuantifierAt(src, idx) {
   if (idx >= src.length) return false;
   const ch = src[idx];
   if (ch === '+' || ch === '*') return true;
-  if (ch === '{') return /^\{\d+(?:,\d*)?\}/.test(src.slice(idx));
+  if (ch === '{') {
+    const q = /^\{\d+(?:,\d*)?\}/.exec(src.slice(idx));
+    return Boolean(q) && q[0] !== '{1}';
+  }
   return false;
 }
 
 export function isUnsafeRegex(pattern) {
   const s = String(pattern || '');
+  // 拦截反向引用(如 (a+)\1+)及相邻无界重叠量词(如 .*.* / .+.+ / \w+\w+ / a+a+a+)，不误杀 \d+-\d+-\d+ 等线性正则
+  if (/\\[1-9]/.test(s)) return true;
+  if (/(?:\.\*|\.\+)(?:\.\*|\.\+)/.test(s)) return true;
+  if (/(\\[wdsS])[+*]\1[+*]/.test(s)) return true;
+  if (/([A-Za-z0-9_])\+\1\+\1\+/.test(s)) return true;
   const stack = [];
   let inClass = false;
   for (let i = 0; i < s.length; i += 1) {
@@ -145,7 +153,7 @@ export function isUnsafeRegex(pattern) {
       stack[stack.length - 1].hasAlt = true;
       continue;
     }
-    if ((ch === '+' || ch === '*' || (ch === '{' && /^\{\d+(?:,\d*)?\}/.test(s.slice(i)))) && stack.length) {
+    if ((ch === '+' || ch === '*' || (ch === '{' && isQuantifierAt(s, i))) && stack.length) {
       stack[stack.length - 1].hasQuant = true;
     }
   }
@@ -217,7 +225,14 @@ export function searchContent(args = {}) {
     const { dir, depth } = stack.pop();
     if (depth > depthMax) { truncated = true; continue; }
     let ents;
-    try { ents = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    try {
+      const dst = statSync(dir);
+      if (dst.isFile()) {
+        ents = [{ name: '', isDirectory: () => false, isFile: () => true, _directPath: dir }];
+      } else {
+        ents = readdirSync(dir, { withFileTypes: true });
+      }
+    } catch { continue; }
     for (const e of ents) {
       if (Date.now() >= deadline) { truncated = true; timedOut = true; break; }
       if (e.isDirectory()) {
@@ -226,8 +241,8 @@ export function searchContent(args = {}) {
       }
       if (!e.isFile()) continue;
       if (scanned >= maxFiles) { truncated = true; break; }
-      if (extSet && !extSet.has(extname(e.name).slice(1).toLowerCase())) continue;
-      const fp = join(dir, e.name);
+      const fp = e._directPath || join(dir, e.name);
+      if (extSet && !extSet.has(extname(fp).slice(1).toLowerCase())) continue;
       const resolvedFp = resolve(fp);
       const fpKey = (/^\\\\[^\\]/.test(resolvedFp) || process.platform === 'win32')
         ? resolvedFp.toLowerCase()

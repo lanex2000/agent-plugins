@@ -10,8 +10,8 @@
 
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { getDshHome } from '../../../_shared/core/dsh-paths.mjs'
 
 /**
  * 取token:环境变量INBOX_TOKEN → ~/.dsh/inbox-token第一行 → 空(不启用鉴权)。
@@ -24,7 +24,7 @@ export function resolveToken() {
   const fromEnv = (process.env.INBOX_TOKEN || '').trim()
   if (fromEnv) return { token: fromEnv, source: 'env' }
   // 路径每次现算:homedir在模块加载期取会把「进程起时的家目录」冻住(也会挡住探针改USERPROFILE)
-  const tokenFile = join(homedir(), '.dsh', 'inbox-token')
+  const tokenFile = join(getDshHome(), 'inbox-token')
   let text
   try {
     text = readFileSync(tokenFile, 'utf8')

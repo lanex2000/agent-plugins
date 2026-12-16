@@ -317,7 +317,14 @@ function classifySegment(seg, depth = 0, writtenScripts = null, piped = false, p
     const args = tokens.slice(1);
     if (program === "sqlite3") return SQLITE_QUERY.test(args.join(" ")) ? { reason: "sqlite3查询" } : null;
     if (piped && hops === 1 && isPurePipeFilter(program, tokens, prevSeg)) return null;
-    if (SEARCH_PROGRAMS.has(program)) return { reason: SEARCH_PROGRAMS.get(program) + "(" + program + ")" };
+    if (SEARCH_PROGRAMS.has(program)) {
+      if (["get-childitem", "gci", "ls", "dir"].includes(program)) {
+        const nonFlagArgs = args.filter((a) => a && !a.startsWith("-"));
+        const isPsProviderOnly = nonFlagArgs.length > 0 && nonFlagArgs.every((a) => /^(?:env|alias|function|variable|cert|hklm|hkcu|wsman):/i.test(a.replace(/^['"]|['"]$/g, "")));
+        if (isPsProviderOnly) return null;
+      }
+      return { reason: SEARCH_PROGRAMS.get(program) + "(" + program + ")" };
+    }
     if (INTERPRETERS.has(program)) {
       const scriptHit = inspectTempScript(tokens, writtenScripts);
       if (scriptHit) return scriptHit;

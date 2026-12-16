@@ -128,7 +128,8 @@ function writeSpillFile(text, tool, ext, opts) {
     writeCount += 1;
     const now = Date.now();
     if (writeCount % CLEANUP_EVERY_WRITES === 0 || now - lastCleanupAt >= CLEANUP_INTERVAL_MS) {
-      cleanupSpills(opts);
+      const t = setTimeout(() => { cleanupSpills(opts); }, 0);
+      if (typeof t.unref === "function") t.unref();
     }
     return full.replace(/\\/g, "/");
   } catch {
@@ -219,7 +220,8 @@ export function truncateText(text, meta = {}) {
   const check = exceedsThreshold(text, isCmd);
   if (!check.over && !(forceTrunc && text.length > cap)) return { changed: false, text };
   const validJson = isValidJsonString(text);
-  if (!isCmd && validJson) return { changed: false, text };
+  // 非命令工具中小 JSON 原样放行(<=64KB),超大 JSON(>64KB)照常落盘截断防撑爆上下文
+  if (!isCmd && validJson && text.length <= 65536) return { changed: false, text };
 
   const ext = validJson ? "json" : "txt";
   const spillPath = meta.skipSpill ? null : writeSpillFile(text, tool, ext, meta);
@@ -235,6 +237,19 @@ export function truncateText(text, meta = {}) {
   let tail = check.lines.length <= 2
     ? safeSliceTail(text, TAIL_MAX_CHARS)
     : safeSliceTail(check.lines.slice(-TAIL_LINES).join("\n"), TAIL_MAX_CHARS);
+  // 若被省略中段含 FAIL/Error/Traceback 等关键错误行，摘出至多 8 行独立保留，防被尾部切片裁掉
+  let midErrBlock = '';
+  if (check.lines.length > HEAD_LINES + TAIL_LINES) {
+    const ERR_LINE_RE = /(?:^|[\s\[(])(?:FAIL|FAILED|ERROR|Error:|TypeError:|ReferenceError:|SyntaxError:|AssertionError|Traceback|Exception|FATAL|panic:|ENOENT|EACCES|EPERM)/;
+    const mid = check.lines.slice(HEAD_LINES, check.lines.length - TAIL_LINES);
+    const errHits = [];
+    for (let i = 0; i < mid.length && errHits.length < 8; i += 1) {
+      if (ERR_LINE_RE.test(mid[i])) errHits.push('L' + (HEAD_LINES + i + 1) + ': ' + mid[i].slice(0, 160));
+    }
+    if (errHits.length > 0) {
+      midErrBlock = '[中段关键错误行摘录]\n' + errHits.join('\n') + '\n---\n';
+    }
+  }
 
   const preserveHeadTail = Boolean(meta.preserveHeadTail);
   const effectiveCap = Math.min(cap, text.length);
@@ -245,14 +260,17 @@ export function truncateText(text, meta = {}) {
     usedBanner = compactSep;
     avail = Math.min(text.length, Math.max(ERROR_SLOT_MIN_BODY, effectiveCap - usedBanner.length));
   }
-  if (head.length + tail.length > avail) {
-    const hMax = Math.floor(avail * 0.65);
-    const tMax = Math.max(0, avail - hMax);
+  const errBudget = midErrBlock ? Math.min(midErrBlock.length, Math.floor(avail * 0.35)) : 0;
+  const usedErr = errBudget > 0 ? safeSliceHead(midErrBlock, errBudget) : '';
+  const bodyAvail = Math.max(0, avail - usedErr.length);
+  if (head.length + tail.length > bodyAvail) {
+    const hMax = Math.floor(bodyAvail * 0.65);
+    const tMax = Math.max(0, bodyAvail - hMax);
     head = safeSliceHead(head, hMax);
     tail = safeSliceTail(tail, tMax);
   }
   // 2026-12-02(Gemini 4 Neon):删除死分支maxBody,极窄预算(avail===0)保留完整极简标记保障幂等;error/stack绝不塌缩为SHORT_MARKER
-  const out = (avail > 0 || preserveHeadTail) ? (head + usedBanner + tail) : SHORT_MARKER;
+  const out = (avail > 0 || preserveHeadTail) ? (head + usedBanner + usedErr + tail) : SHORT_MARKER;
   const fixHint = spillPath
     ? '用 read(file_path:"' + spillPath + '",offset:1,limit:120) 分片读落盘全文,或传 no_truncate:true 重跑'
     : '缩小输出范围或传 no_truncate:true / 首行加 FULL_OUTPUT_OK 重跑';

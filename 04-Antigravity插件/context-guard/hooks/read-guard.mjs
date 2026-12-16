@@ -176,12 +176,15 @@ function main() {
       }
     }
 
-    // Record this read (under state lock so parallel read_file processes merge rather than last-write-wins)
-    state.reads.push({ p: normPath, m: info.mtimeMs, s: effStart, e: effEnd });
-    if (state.reads.length > MAX_TRACKED_READS) {
-      state.reads = state.reads.slice(-MAX_TRACKED_READS);
+    // 只记录会进入重复读拦截判据的读取(≥DUP_GUARD_MIN_LINES 或稀疏大文件整读),避免小切片挤掉大文件记录
+    const recordRead = spanLines >= DUP_GUARD_MIN_LINES || sparseFullRead;
+    if (recordRead) {
+      state.reads.push({ p: normPath, m: info.mtimeMs, s: effStart, e: effEnd });
+      if (state.reads.length > MAX_TRACKED_READS) {
+        state.reads = state.reads.slice(-MAX_TRACKED_READS);
+      }
     }
-    saveState(convId, state);
+    if (stateDirty || recordRead) saveState(convId, state);
 
     if (overwrite) {
       return out({

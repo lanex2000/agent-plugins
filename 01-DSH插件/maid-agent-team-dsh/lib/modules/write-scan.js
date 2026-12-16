@@ -215,7 +215,8 @@ function codeHits(code) {
   return [...new Set(out)];
 }
 
-export function classifyWrite(tool, args = {}) {
+export function classifyWrite(tool, rawArgs = {}) {
+  const args = (rawArgs && typeof rawArgs === 'object') ? rawArgs : {};
   const tn = String(tool ?? '');
   // 工具名按 [:/.] 统一取末段再小写比对
   const shortTn = tn.split(/[:/.]/).pop().toLowerCase();

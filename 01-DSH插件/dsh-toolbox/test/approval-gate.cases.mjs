@@ -35,7 +35,7 @@ function expect(label, got, want) {
   else console.log('PASS ' + label);
 }
 
-const cmd = (s) => idx.normalizeExec({ name: 'pwsh', arguments: { command: s } });
+const cmd = (s) => idx.normalizeExec({ name: 'pwsh', arguments: { command: s, cwd: '/workspace/app' } });
 const cls = (s) => { const h = gate.decide(cmd(s)); return h ? h.cls : 'none'; };
 
 try {

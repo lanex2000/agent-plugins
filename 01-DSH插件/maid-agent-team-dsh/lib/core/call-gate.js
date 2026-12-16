@@ -278,7 +278,9 @@ export function mountCallGate(ctx, config, deps) {
             const curModeForSpawn = division.readMode(DATA_ROOT, modeSid);
             const isStandbySpawn = Boolean(curModeForSpawn && curModeForSpawn.mode !== 'solo' && curModeForSpawn.standby === true);
             const standbyPrompt = tag + '\n[待命只读锁] 你刚被唤入团队，当前处于待命阶段(standby=true)，大人尚未下开工令;严禁调用任何工具、严禁开始分析或干活，请只用一句话简短报到「已到位待命」，等大人下开工令并由女仆长解锁后再接收任务';
-            const promptFields = ['prompt', 'description', 'task', 'instructions', 'message'].filter((k) => typeof args[k] === 'string');
+            const promptFields = ['prompt', 'task', 'instructions', 'message', 'description'].filter((k) => typeof args[k] === 'string');
+            const standbyFields = ['prompt', 'task', 'instructions', 'message'].filter((k) => typeof args[k] === 'string');
+            const standbyTargets = standbyFields.length > 0 ? standbyFields : (promptFields.length > 0 ? promptFields : ['prompt']);
             const field = promptFields[0] || (isStandbySpawn ? 'prompt' : null);
             const needName = pendingSlot.slug !== rawName;
             const needTag = Boolean(!isStandbySpawn && field && !args[field].includes('[本窗名号]'));
@@ -286,33 +288,36 @@ export function mountCallGate(ctx, config, deps) {
               const patched = { ...args };
               if (needName) patched.name = pendingSlot.slug;
               if (isStandbySpawn) {
-                if (promptFields.length > 0) {
-                  for (const k of promptFields) patched[k] = standbyPrompt;
-                } else {
-                  patched.prompt = standbyPrompt;
-                }
+                for (const k of standbyTargets) patched[k] = standbyPrompt;
               } else if (needTag) {
                 patched[field] = tag + '\n' + args[field];
               }
+              let applied = false;
+              let patchError = null;
               try {
                 if (exec && typeof exec === 'object' && !Object.isFrozen(exec)) {
                   exec.arguments = patched;
+                  applied = true;
                 } else if (!Object.isFrozen(args)) {
                   if (needName) args.name = patched.name;
                   if (isStandbySpawn) {
-                    if (promptFields.length > 0) {
-                      for (const k of promptFields) args[k] = standbyPrompt;
-                    } else {
-                      args.prompt = standbyPrompt;
-                    }
+                    for (const k of standbyTargets) args[k] = standbyPrompt;
                   } else if (needTag) {
                     args[field] = patched[field];
                   }
-                } else {
-                  LOGGER?.warn?.('spawn_teammate 参数对象只读，跳过名号前缀注入（不阻断拉人）');
+                  applied = true;
                 }
               } catch (patchErr) {
-                LOGGER?.warn?.('spawn_teammate 参数注签跳过（只读对象）：' + String(patchErr?.message ?? patchErr));
+                patchError = patchErr;
+              }
+              if (!applied) {
+                if (isStandbySpawn) {
+                  const why = '[待命只读锁] spawn_teammate 参数对象只读，无法剥离任务词并覆写待命指令，拒绝放行' + (patchError ? '：' + String(patchError?.message ?? patchError) : '');
+                  safeNote(`工序闸｜block｜standby-frozen-spawn｜${why}`);
+                  CALLS?.tool(tn, '拦下', 'standby-frozen-spawn ' + summarizeArgs(args));
+                  throw new Error('[工序闸·拦] ' + why);
+                }
+                LOGGER?.warn?.('spawn_teammate 参数注签跳过（只读对象）：' + String(patchError?.message ?? 'frozen'));
               }
             }
           }

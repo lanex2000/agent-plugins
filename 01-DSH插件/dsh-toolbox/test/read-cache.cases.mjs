@@ -398,12 +398,14 @@ await test('PTC内层重复读在tools/execute短路保留宿主value结构契�
   const r2 = await runExecute(exec2, async () => fullEnvelope);
   assert.equal(r2.isError, false);
   assert.equal(typeof r2.value, 'object');
-  assert.equal(r2.value.cached, true);
-  assert.equal(r2.value.unchanged, true);
-  assert.equal(r2.value.revision, 'rev-in-1');
-  assert.equal(r2.value.path, '/repo/inner.js');
-  assert.equal(typeof r2.value.hint, 'string');
-  assert.ok(!/[\r\n。]/.test(r2.value.hint));
+  assert.equal(r2[readCache.READ_CACHE_META]?.cached, true);
+  assert.equal(r2[readCache.READ_CACHE_META]?.unchanged, true);
+  assert.equal(Object.hasOwn(r2.value, 'cached'), false);
+  const meta2 = r2[readCache.READ_CACHE_META];
+  assert.equal(meta2?.revision, 'rev-in-1');
+  assert.equal(meta2?.path, '/repo/inner.js');
+  assert.equal(typeof meta2?.hint, 'string');
+  assert.ok(!/[\r\n。]/.test(meta2.hint));
   assert.equal(JSON.parse(r2.content[0].text).cached, true);
   assert.equal(exec2.rootCallId, 'ptc-root-1');
 
@@ -447,8 +449,9 @@ await test('外层run_code通过AsyncLocalStorage向内层透传rootCallId,且ob
       async () => {
         await runExecute(innerExec1, async () => innerRes);
         const hitRes = await runExecute(innerExec2, async () => innerRes);
-        assert.equal(hitRes.value.cached, true);
-        assert.equal(hitRes.value.unchanged, true);
+        assert.equal(hitRes[readCache.READ_CACHE_META]?.cached, true);
+        assert.equal(hitRes[readCache.READ_CACHE_META]?.unchanged, true);
+        assert.equal(Object.hasOwn(hitRes.value, 'cached'), false);
         return { isError: false, value: { ok: true }, content: [{ type: 'text', text: 'done' }] };
       },
     );
@@ -497,8 +500,9 @@ await test('PTC内层ops_read_files命中保留data.items[].content完整正文(
 
   await runExecute({ ...innerExec }, async () => batchEnv);
   const r2 = await runExecute({ ...innerExec, callId: 'ptc-items-2' }, async () => batchEnv);
-  assert.equal(r2.value.cached, true);
-  assert.equal(r2.value.unchanged, true);
+  assert.equal(r2[readCache.READ_CACHE_META]?.cached, true);
+  assert.equal(r2[readCache.READ_CACHE_META]?.unchanged, true);
+  assert.equal(Object.hasOwn(r2.value, 'cached'), false);
   assert.deepEqual(r2.value.data.items[0].content.split('\n'), ['alpha', 'beta']);
   assert.deepEqual(r2.value.data.items[1].content.split('\n'), ['gamma', 'delta']);
   disposeAll();

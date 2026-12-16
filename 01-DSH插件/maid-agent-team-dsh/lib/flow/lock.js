@@ -5,10 +5,10 @@
  * ⚠ 踩过:同进程Map与跨进程wx文件锁必须双层互斥,进程异常退出留下的陈旧锁按PID存活+超时回收
  * 变更:2026-11-27新建;2026-12-12 补齐基于 openSync('wx') 的跨进程文件锁、进程存活探测与陈旧锁回收
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { getDshHome } from '../../../_shared/core/dsh-paths.mjs';
 
 const held = new Map();
 const STALE_MS = 30_000;
@@ -16,7 +16,7 @@ const WAIT_MS = 5_000;
 const SLEEP_ARR = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
 
 function lockPathOf(key) {
-  const dir = join(process.env.MAID_FLOW_DIR || join(homedir(), '.dsh', 'flow'), '.locks');
+  const dir = join(process.env.MAID_FLOW_DIR || join(getDshHome(), 'flow'), '.locks');
   return join(dir, createHash('sha1').update(key).digest('hex') + '.lock');
 }
 
@@ -60,15 +60,16 @@ function pauseSync(ms) {
 
 function acquireFileLock(lockPath, key) {
   const deadline = Date.now() + WAIT_MS;
+  const token = randomUUID();
   while (true) {
     try {
       const fd = openSync(lockPath, 'wx');
       try {
-        writeSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }) + '\n');
+        writeSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now(), token }) + '\n');
       } finally {
         closeSync(fd);
       }
-      return;
+      return token;
     } catch (e) {
       if (e && e.code === 'ENOENT') {
         mkdirSync(dirname(lockPath), { recursive: true });
@@ -86,11 +87,21 @@ function acquireFileLock(lockPath, key) {
 }
 
 /** 同步临界区:同进程防重入＋跨进程 wx 文件锁互斥,退出必释放。 */
+function releaseFileLock(lockPath, token) {
+  try {
+    const raw = readFileSync(lockPath, 'utf8').trim();
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.token !== token) return;
+    unlinkSync(lockPath);
+  } catch { /* 可吞:释放锁忽略 ENOENT 或已被回收 */ }
+}
+
 export function withLock(key, fn) {
   const k = String(key);
   if (held.has(k)) throw new Error('同进程锁重入: ' + k);
   const lp = lockPathOf(k);
-  acquireFileLock(lp, k);
+  const token = acquireFileLock(lp, k);
   held.set(k, process.pid);
   try {
     const out = fn();
@@ -98,7 +109,7 @@ export function withLock(key, fn) {
     return out;
   } finally {
     held.delete(k);
-    try { unlinkSync(lp); } catch { /* 可吞:释放锁忽略 ENOENT */ }
+    releaseFileLock(lp, token);
   }
 }
 

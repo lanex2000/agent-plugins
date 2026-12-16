@@ -1,9 +1,10 @@
 /**
  * 做什么：obs-writer.mjs —— JSONL 观测写入器与统一遥测原语(单一真源，2026-10-27 抽件)
  * 入口：bjTimestamp、dayStamp、makeJsonlWriter、runWithRootCallId、getCurrentRootCallId、resolveRootCallId、sanitizeFixHint、normalizeObsFields
- * 判据：node --check 过；固定 UTC+8 北京时间不受宿主时区影响；memoFile 同时校验日期与目录；支持 rootCallId/shortCircuit/fixHint 统一字段
+ * 判据：node --check 过；固定 UTC+8 北京时间不受宿主时区影响；memoFile 同时校验日期与目录且目录被删可自愈；支持 rootCallId/shortCircuit/fixHint 统一字段
  * 变更：2026-10-28 样式梳理(task-28)：补五段头与「可吞：」注释；行为未改
  * 2026-12-12：新增统一遥测字段规范化(rootCallId/shortCircuit/fixHint)与 AsyncLocalStorage 级 rootCallId 透传原语；固定 UTC+8 北京时间；memoFile 补 filedDir === d 校验
+ * 2026-12-16(Gemini 4 Neon): memoFile 写盘遇 ENOENT 时自动重建目录并重试一次,防止日志目录被清理后全天静默丢记录
  * ⚠ 踩过：见文内带 ⚠ 的段落(逐条都在注释里)
  *
  * 边界：IO 失败一律吞掉——观测层不许反过来搞坏宿主；吞掉是**有意**的(系统边界)
@@ -95,17 +96,37 @@ export function makeJsonlWriter({ dir, prefix, memoFile = false }) {
   let filedDay = null
   let filedDir = null
   return function record(fields) {
+    let line = ''
+    let d = ''
     try {
+      line = JSON.stringify({ ts: bjTimestamp(), ...normalizeObsFields(fields) }) + '\n'
       // ⚠ 缓存路径时同时校验日期与目录，跨零点或动态 dir 变更时立即重算
       const day = dayStamp()
-      const d = typeof dir === 'function' ? dir() : dir
+      d = typeof dir === 'function' ? dir() : dir
       if (!(memoFile && file !== null && filedDay === day && filedDir === d)) {
         if (!existsSync(d)) mkdirSync(d, { recursive: true })
         file = join(d, `${prefix}-${day}.jsonl`)
         filedDay = day
         filedDir = d
       }
-      appendFileSync(file, JSON.stringify({ ts: bjTimestamp(), ...normalizeObsFields(fields) }) + '\n')
-    } catch { /* 可吞：观测层边界：目录不可写/磁盘满都不许影响宿主；吞掉是有意的，不补日志(会造成递归) */ }
+      appendFileSync(file, line)
+    } catch (e) {
+      if (e && e.code === 'ENOENT' && d) {
+        try {
+          mkdirSync(d, { recursive: true })
+          const day = dayStamp()
+          file = join(d, `${prefix}-${day}.jsonl`)
+          filedDay = day
+          filedDir = d
+          appendFileSync(file, line)
+          return
+        } catch {
+          file = null
+          filedDay = null
+          filedDir = null
+        }
+      }
+      /* 可吞：观测层边界：目录不可写/磁盘满都不许影响宿主；吞掉是有意的，不补日志(会造成递归) */
+    }
   }
 }

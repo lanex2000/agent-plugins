@@ -123,8 +123,12 @@ function main() {
     .filter((d) => d.isDirectory())
     .map((d) => {
       const full = join(BRAIN_DIR, d.name);
-      const logFile = join(full, ".system_generated", "logs", "transcript.jsonl");
-      const mtime = existsSync(logFile) ? statSync(logFile).mtimeMs : 0;
+      const logsDir = join(full, ".system_generated", "logs");
+      let mtime = 0;
+      for (const name of ["transcript_full.jsonl", "transcript.jsonl"]) {
+        const p = join(logsDir, name);
+        if (existsSync(p)) mtime = Math.max(mtime, statSync(p).mtimeMs);
+      }
       return { id: d.name, path: full, mtime };
     })
     .filter((x) => x.mtime > 0);
@@ -148,7 +152,7 @@ function main() {
   }
 
   console.log(`Context Audit (window=${fmtK(WINDOW)}, bigBlock>${Math.round(BIG_BLOCK / 1000)}K, sessions=${rows.length})`);
-  console.log("ID       | Turns | PeakCtx (%512K) | ToolOut | >12K | MaxBlk | DupFullRead | Ckpt");
+  console.log(`ID       | Turns | PeakCtx (%${fmtK(WINDOW)}) | ToolOut | >${Math.round(BIG_BLOCK / 1000)}K | MaxBlk | DupFullRead | Ckpt`);
   console.log("---------+-------+-----------------+---------+------+--------+-------------+-----");
   for (const r of rows) {
     const peakStr = `${fmtK(r.peakTokens).padStart(5)} (${r.peakPct.toFixed(0).padStart(3)}%)`;

@@ -376,6 +376,7 @@ export function answerAsk(id, answers, by = { kind: 'user', name: '大人' }, op
     if (state.closed) throw new Error('面板已收口关闭,禁止继续写入:' + id);
     assertTurnAndSession(state, opts, '自答');
     if (!answers || typeof answers !== 'object' || Array.isArray(answers)) throw new Error('answers必须是对象');
+    if (Object.keys(answers).length === 0) throw new Error('answers不能为空对象');
 
     const next = {};
     for (const [k, v] of Object.entries(answers)) {
@@ -386,6 +387,11 @@ export function answerAsk(id, answers, by = { kind: 'user', name: '大人' }, op
 
     state.answers = { ...state.answers, ...next };
     state.rev = Number(state.rev || 0) + 1;
+    let newlyTeamApproved = false;
+    if (!state.teamGrantConsumed && isTeamPanel(state) && summarizeApproval(state) === 'approve') {
+      state.teamGrantConsumed = true;
+      newlyTeamApproved = true;
+    }
 
     const ansFile = join(DIR(), state.id + '.rev' + state.rev + '.answer.json');
     const payload = JSON.stringify({ panelId: state.id, rev: state.rev, answeredBy: by, answeredAt: new Date().toISOString(), answers: next }, null, 1);
@@ -407,6 +413,9 @@ export function answerAsk(id, answers, by = { kind: 'user', name: '大人' }, op
       throw e;
     }
     emit('answer', state, Object.keys(next));
+    if (newlyTeamApproved) {
+      Object.defineProperty(state, 'newlyTeamApproved', { value: true, enumerable: false, configurable: true });
+    }
     return state;
   });
 }

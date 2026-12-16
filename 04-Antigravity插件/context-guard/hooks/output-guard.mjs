@@ -37,8 +37,8 @@ function main() {
   const payload = readStdinJson();
   const artifactDir = typeof payload?.artifactDirectoryPath === "string" ? payload.artifactDirectoryPath.trim() : "";
   const rawStep = payload?.stepIdx;
-  const stepIdx = Number(rawStep);
-  if (!artifactDir || rawStep === undefined || rawStep === null || !Number.isInteger(stepIdx) || stepIdx < 0) return out({});
+  const stepIdx = typeof rawStep === "number" ? rawStep : (/^\d+$/.test(String(rawStep ?? "")) ? Number(rawStep) : NaN);
+  if (!artifactDir || !Number.isInteger(stepIdx) || stepIdx < 0) return out({});
   const convRaw = String(payload?.conversationId || "default");
   const convSafe = convRaw.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 8) || "default";
   // 优先(且按契约仅)从Antigravity落盘的步骤输出文件读原文;读不到一律fail-open
@@ -52,7 +52,7 @@ function main() {
   } catch {
     return out({});
   }
-  if (!text || text.includes(TRUNC_MARK) || text.includes("[output-guard 已截断")) return out({});
+  if (!text || text.startsWith(TRUNC_MARK) || text.startsWith("[output-guard 已截断")) return out({});
   const limit = maxBytes();
   const bytes = Buffer.byteLength(text, "utf8");
   const chars = text.length;

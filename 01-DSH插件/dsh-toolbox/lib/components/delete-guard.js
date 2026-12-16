@@ -10,6 +10,7 @@
 
 import { isAbsolute, posix, resolve, win32 } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
+import { DSH_SCRATCH, getDshScratch } from '../../../_shared/core/dsh-paths.mjs';
 import { SHELL_TOOLS, REMOVE_TOOLS, resolveAnyPath, splitKeepingDelims, stripComments, stripSafeQuoted } from './shared.js';
 
 export const NAME = 'delete-guard';
@@ -35,6 +36,7 @@ const TEMP_ROOTS = [
   resolve(tmpdir()),
   resolve(homedir(), 'AppData', 'Local', 'Temp'),
   win32.resolve('E:/Dev/Cache/dsh-scratch'),
+  resolve(DSH_SCRATCH),
 ].map((p) => normPath(p));
 
 function normPath(p) {
@@ -61,6 +63,8 @@ export function inTemp(p, baseDir = '') {
   const abs = resolveAnyPath(raw, base);
   const n = normPath(abs);
   if (!n) return false;
+  const dynScratch = normPath(resolve(getDshScratch()));
+  if (dynScratch && (n === dynScratch || n.startsWith(dynScratch + '/'))) return true;
   return TEMP_ROOTS.some((r) => n === r || n.startsWith(r + '/'));
 }
 

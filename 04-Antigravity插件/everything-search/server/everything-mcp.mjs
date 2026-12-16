@@ -7,6 +7,7 @@
  * 变更:2026-12-14 终审返工: 同步DSH正本core/content(ext/结构化files/预编译正则等);补depth声明;描述删过时闸口径;多目录逐目录分页修offset>=128断页;path的desc在单/多目录统一忽略;OUT_MAX截断同步置truncated
  * 变更:2026-12-14 架构升级: 新增queries[]批量检索(normalizeQueries/BATCH_TIME_BUDGET_MS/按归一化路径去重/batch统计/OUT_MAX与truncated统一);2026-12-14复审补刀: 批量行改用core.formatFileLine直接渲染结构化item(修非内容批量只余尺寸丢路径)
  */
+import { existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { buildArgs, renderRows, formatRows, formatFileLine, runEsWithRevive, decode, esPath, cacheGet, cacheSet, normalizeQueries, BATCH_TIME_BUDGET_MS, FATAL_BATCH_REASONS } from './core.mjs';
 import { searchContent } from './content.mjs';
@@ -47,7 +48,7 @@ const TOOL_DEF = {
 
 function resolveEs() {
   const agy = String(process.env.AGY_EVERYTHING_ES || '').trim();
-  if (agy) return agy;
+  if (agy) return existsSync(agy) ? agy : '';
   return esPath({});
 }
 
@@ -203,8 +204,9 @@ async function find(args) {
         if (dirRows.length >= want) multiSubCapped = true;
         for (const row of dirRows) {
           const fn = String(row?.filename || '');
-          if (fn && seenFile.has(fn)) continue;
-          if (fn) seenFile.add(fn);
+          const fnKey = fn ? pathKey(fn) : '';
+          if (fnKey && seenFile.has(fnKey)) continue;
+          if (fnKey) seenFile.add(fnKey);
           merged.push(row);
         }
       }

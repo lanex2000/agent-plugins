@@ -10,6 +10,7 @@
  * 2026-12-09(Gemini 4 Neon): stepToolTurns温和调至120,并在水位线推进时折叠热区外assistant中超长run_code的code入参(>1200字)保留description
  * 2026-12-12: 抽统一工具块迭代器iterAssistantToolCalls与toolIdsOf;修hotThinkStart边界防热区首条run_code误折;foldRunCodeArgs统一兼容字符串与对象型入参;清理step/minWatermarkStep同为120的死分支
  * 2026-12-14: 修P1-9——foldToolPayload对象型折旧保留原type(含error-json);会话状态lastStrippedUserIdx改存末条user消息指纹lastStrippedUserFp,宿主前裁历史不再错位
+ * 2026-12-16(Gemini 4 Neon): 修混合tool_result+<time-context>/text块误推进lastUserIdx打穿KV缓存;修stripLeakedDsml误毁thinking/image/OpenAI tool_calls;修stripThinkingFromAssistant残留空text块或空content:[];收窄foldToolPayload AI SDK判定;防sessionKeyOf 120字撞车与锚点劫持;fp:锚点就近逆序防倒退;卸载清sessionStates并复用getDshHome
  * ⚠ 踩过:见文内带 ⚠ 的段落(逐条都在注释里)
  *
  * 依赖:../stream-hook.js(只此一份)
@@ -17,13 +18,13 @@
  * 不许做:不动输出流文本；不改原会话存储；不删tool消息本体；占位符严禁带时间戳或随机数(防打穿KV缓存)
  * 挂点:`llm/stream` waterfall(宿主plane)，只改**本次请求**的`options.messages`
  * 关掉整件:config `enabled:false` / env `CTX_DEDUPE_DISABLED=1`；仅关折旧:config `compact:false` / env `CTX_COMPACT_DISABLED=1`
- * 观测:`%DSH_OBS_LOG_DIR%`(默认`~/.dsh/ctx-dedupe-logs/ctx-dedupe-<yyyymmdd>.jsonl`)
+ * 观测:`%DSH_OBS_LOG_DIR%`(默认`<DSH_HOME>/ctx-dedupe-logs/ctx-dedupe-<yyyymmdd>.jsonl`)
  */
 
 import { installStreamHook, registerStream } from '../stream-hook.js'
+import { getDshHome } from '../../../../_shared/core/dsh-paths.mjs'
 import { makeJsonlWriter } from '../../../../_shared/core/obs-writer.mjs'
 import { resolveSessionId } from '../../../../_shared/core/session-id.mjs'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 /** 组件名只用于日志前缀(沿用旧件名，读数与旧件逐字可比) */
@@ -43,11 +44,22 @@ const COMPACT_EXEMPT_EXACT = new Set([
   'skill',
 ])
 
+const AI_SDK_OUTPUT_TYPES = /^(?:text|json|error-text|error-json|content|execution-denied)$/
+
 function isCompactExemptTool(name) {
   const n = String(name || '').toLowerCase()
   if (!n) return false
   if (COMPACT_EXEMPT_EXACT.has(n)) return true
   return /^maid_/i.test(n) || /^todo_/i.test(n)
+}
+
+function fnv1a32(str) {
+  let h = 2166136261
+  for (let i = 0; i < str.length; i += 1) {
+    h ^= str.charCodeAt(i)
+    h = Math.imul(h, 16777619) >>> 0
+  }
+  return h.toString(36)
 }
 
 export function fpOf(msg) {
@@ -84,7 +96,7 @@ export function dedupeMessages(messages) {
   return drop.length
 }
 
-const logDir = () => process.env.DSH_OBS_LOG_DIR ?? join(homedir(), '.dsh', 'ctx-dedupe-logs')
+const logDir = () => process.env.DSH_OBS_LOG_DIR ?? join(getDshHome(), 'ctx-dedupe-logs')
 
 /** 一行JSONL:走 _shared/core/obs-writer.mjs 的单一真源(日片名＋北京时间戳)，IO失败由写入器吞掉 */
 const record = makeJsonlWriter({ dir: logDir, prefix: 'ctx-dedupe' })
@@ -134,7 +146,7 @@ export function stripLeakedDsml(messages) {
       if (!r.touched) { out.push(msg); continue }
       changed = true
       stats.blocks += 1
-      if (r.text === '') {
+      if (r.text === '' && !hasAssistantToolCalls(msg)) {
         stats.messages += 1
         out.push({ ...msg, content: '〔工具调用标记被当正文发出，未执行〕' })
         continue
@@ -157,10 +169,16 @@ export function stripLeakedDsml(messages) {
     if (hit === 0) { out.push(msg); continue }
     changed = true
     stats.blocks += hit
-    const visible = nextContent.some((b) => b?.type === 'tool-call' || b?.type === 'tool_use' || (b?.type === 'text' && String(b.text || '').trim() !== ''))
+    const hasTools = hasAssistantToolCalls({ ...msg, content: nextContent })
+    const visible = hasTools || hasVisibleBlock(nextContent)
     if (!visible) {
       stats.messages += 1
-      out.push({ ...msg, content: [{ type: 'text', text: '〔工具调用标记被当正文发出，未执行〕' }] })
+      // 保留原有 thinking/reasoning 等非可见块，追加占位文本而非整块覆写
+      out.push({ ...msg, content: [...nextContent, { type: 'text', text: '〔工具调用标记被当正文发出，未执行〕' }] })
+      continue
+    }
+    if (nextContent.length === 0 && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+      out.push({ ...msg, content: '' })
       continue
     }
     out.push({ ...msg, content: nextContent })
@@ -185,15 +203,39 @@ function estimateTextLen(val) {
   return String(val).length
 }
 
-function isPureToolResultUser(msg) {
+function hasToolResultBlock(msg) {
   if (msg?.role !== 'user' || !Array.isArray(msg.content) || msg.content.length === 0) return false
-  return msg.content.every((b) => b && typeof b === 'object' && (b.type === 'tool_result' || b.type === 'tool-result'))
+  return msg.content.some((b) => b && typeof b === 'object' && (b.type === 'tool_result' || b.type === 'tool-result'))
+}
+
+function isAmbientUserMessage(msg) {
+  if (!msg || msg.role !== 'user') return false
+  const kind = msg?.source?.kind
+  if (typeof kind === 'string' && kind && kind !== 'user') return true
+  if (Array.isArray(msg.content) && msg.content.some((b) => b && typeof b === 'object' && b.type && b.type !== 'text')) return false
+  const raw = typeof msg.content === 'string'
+    ? msg.content
+    : (Array.isArray(msg.content)
+      ? msg.content.map((b) => (b && b.type === 'text' && typeof b.text === 'string' ? b.text : '')).join('\n')
+      : '')
+  const stripped = raw
+    .replace(/<time-context>[\s\S]*?<\/time-context>/gi, '')
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '')
+    .trim()
+  return raw.trim() !== '' && stripped === ''
+}
+
+function isRealUserTurn(msg) {
+  if (!msg || msg.role !== 'user') return false
+  if (hasToolResultBlock(msg)) return false
+  if (isAmbientUserMessage(msg)) return false
+  return true
 }
 
 function isToolResultMessage(msg) {
   if (!msg || typeof msg !== 'object') return false
   if (msg.role === 'tool') return true
-  return isPureToolResultUser(msg)
+  return hasToolResultBlock(msg)
 }
 
 /** 统一提取单块工具结果ID(toolCallId/tool_use_id/tool_call_id) */
@@ -262,8 +304,19 @@ function toolAnchorOf(msg) {
   return 'fp:' + String(msg.role || '') + ':' + String(msg.name || '') + ':' + head
 }
 
-function findAnchorIndex(messages, anchor) {
+function findAnchorIndex(messages, anchor, hintIdx = -1) {
   if (!anchor) return -1
+  // 对 fp: 无 ID 锚点，从旧水位线附近逆序就近查找，防早期相同前缀把水位线倒退
+  if (anchor.startsWith('fp:') && Number.isInteger(hintIdx) && hintIdx >= 0 && messages.length > 0) {
+    const start = Math.min(hintIdx, messages.length - 1)
+    for (let i = start; i >= 0; i -= 1) {
+      if (isToolResultMessage(messages[i]) && toolAnchorOf(messages[i]) === anchor) return i
+    }
+    for (let i = start + 1; i < messages.length; i += 1) {
+      if (isToolResultMessage(messages[i]) && toolAnchorOf(messages[i]) === anchor) return i
+    }
+    return -1
+  }
   for (let i = 0; i < messages.length; i += 1) {
     if (isToolResultMessage(messages[i]) && toolAnchorOf(messages[i]) === anchor) return i
   }
@@ -326,19 +379,30 @@ function stripThinkingFromAssistant(msg) {
       }
       kept.push(b)
     }
-    if (removedBlock) {
+    // 剔除与其他可见块/工具调用并存的空字符串 text 块，防 Anthropic 等接口报 400
+    const hasOtherVisible = hasAssistantToolCalls({ ...next, content: kept }) || hasVisibleBlock(kept)
+    const filtered = hasOtherVisible
+      ? kept.filter((b) => !(b && typeof b === 'object' && b.type === 'text' && b.text === ''))
+      : kept
+    if (removedBlock || filtered.length !== next.content.length) {
       changed = true
-      next.content = kept
+      next.content = filtered
     }
   }
-  // 字符串/null/空数组/纯空白text块剥离后若无可见内容或工具调用,统一补非空占位防上游400
-  if (changed && !hasAssistantToolCalls(next)) {
-    if (Array.isArray(next.content)) {
-      if (!hasVisibleBlock(next.content)) {
-        next.content = [{ type: 'text', text: '〔思考已折旧〕' }]
+  if (changed) {
+    const hasTools = hasAssistantToolCalls(next)
+    if (!hasTools) {
+      // 字符串/null/空数组/纯空白text块剥离后若无可见内容或工具调用,统一补非空占位防上游400
+      if (Array.isArray(next.content)) {
+        if (!hasVisibleBlock(next.content)) {
+          next.content = [{ type: 'text', text: '〔思考已折旧〕' }]
+        }
+      } else if (next.content == null || (typeof next.content === 'string' && next.content.trim() === '')) {
+        next.content = '〔思考已折旧〕'
       }
-    } else if (next.content == null || (typeof next.content === 'string' && next.content.trim() === '')) {
-      next.content = '〔思考已折旧〕'
+    } else if (Array.isArray(next.content) && next.content.length === 0) {
+      // OpenAI 形态 tool_calls 伴随空 content 数组会触发 400，归一为空串
+      next.content = ''
     }
   }
   return { changed, savedChars, msg: changed ? next : msg }
@@ -360,7 +424,13 @@ function foldToolPayload(val, toolName, minChars) {
     const ph = foldPlaceholder(toolName, rawLen)
     return { changed: true, savedChars: Math.max(0, rawLen - ph.length), value: [{ type: 'text', text: ph }] }
   }
-  if (val && typeof val === 'object' && typeof val.type === 'string') {
+  // 单块 { type: 'text', text: '...' } 保留 .text 结构而非改写为 .value
+  if (val && typeof val === 'object' && val.type === 'text' && typeof val.text === 'string' && !('value' in val)) {
+    if (val.text.length <= minChars || val.text.startsWith('[ctx-compact已折旧|')) return { changed: false, savedChars: 0, value: val }
+    const ph = foldPlaceholder(toolName, val.text.length)
+    return { changed: true, savedChars: Math.max(0, val.text.length - ph.length), value: { ...val, text: ph } }
+  }
+  if (val && typeof val === 'object' && typeof val.type === 'string' && 'value' in val && AI_SDK_OUTPUT_TYPES.test(val.type)) {
     // AI SDK对象型tool-result.output(text/json/error-text/content等)折旧后保留对象形态,不再压成裸字符串
     if ((val.type === 'text' || val.type === 'error-text') && typeof val.value === 'string') {
       if (val.value.length <= minChars || val.value.startsWith('[ctx-compact已折旧|')) return { changed: false, savedChars: 0, value: val }
@@ -374,7 +444,7 @@ function foldToolPayload(val, toolName, minChars) {
     return {
       changed: true,
       savedChars: Math.max(0, rawLen - ph.length),
-      value: { type: (val.type === 'error-text' || val.type === 'error-json') ? 'error-text' : 'text', value: ph }, // 2026-12-15: 仅error-text/error-json归error-text,其余(json/content等)统一归text满足AI SDK字符串schema
+      value: { type: (val.type === 'error-text' || val.type === 'error-json') ? 'error-text' : 'text', value: ph },
     }
   }
   if (val && typeof val === 'object') {
@@ -399,6 +469,7 @@ function foldToolMessage(msg, nameMap, minChars) {
   }
 
   if (!Array.isArray(msg.content)) return { changed: false, savedChars: 0, msg }
+  const isMixedUser = msg.role === 'user'
   const nextContent = []
   for (const b of msg.content) {
     if (!b || typeof b !== 'object') { nextContent.push(b); continue }
@@ -415,7 +486,8 @@ function foldToolMessage(msg, nameMap, minChars) {
       nextContent.push({ ...b, [field]: r.value })
       continue
     }
-    if (b.type === 'text' && typeof b.text === 'string') {
+    // 混合 user 消息中的正文 text 块原样保留，仅对 role==='tool' 的 text 块折旧
+    if (!isMixedUser && b.type === 'text' && typeof b.text === 'string') {
       if (isCompactExemptTool(fallbackName)) { nextContent.push(b); continue }
       const r = foldToolPayload(b.text, fallbackName, minChars)
       if (!r.changed) { nextContent.push(b); continue }
@@ -528,28 +600,18 @@ function foldRunCodeArgs(msg, minChars = 1200) {
   }
 }
 
-/**
- * 阶梯式整块折旧(纯函数,不修改原messages与元素对象):
- * 1.跨user回合:最后一条真实user消息之前的assistant思考链整块清空
- * 2.单回合连调:仅当未折旧工具数>=stepToolTurns时,一次性把水位线锚点推进到热区(最近hotToolTurns次工具调用)首条消息之前,
- *   折旧早期思考链、超长run_code入参(严格在hotThinkStart之前)与长工具结果
- * 3.锚点定位:优先按热区首条tool的tool_call_id定位边界,宿主前裁历史时不发生下标漂移或多折
- * @param {any[]} messages
- * @param {{foldedBefore:number, foldedAnchor?:string, epochs:number}} [state]
- * @param {Partial<typeof DEFAULT_COMPACT>} [cfg]
- */
 function userTurnFp(msg) {
   if (!msg || typeof msg !== 'object') return ''
   const id = String(msg.id ?? msg.messageId ?? msg.uuid ?? '').trim()
   if (id) return 'id:' + id
   let raw = ''
   try { raw = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content ?? '') } catch { raw = '' }
-  // FNV-1a 32位:只作跨回合指纹,不要求密码学强度;避免存裸下标在宿主前裁历史后错位
-  let h = 2166136261
-  for (let i = 0; i < raw.length; i += 1) { h ^= raw.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0 }
-  return 'h:' + raw.length.toString(36) + ':' + h.toString(36)
+  return 'h:' + raw.length.toString(36) + ':' + fnv1a32(raw)
 }
 
+/**
+ * 阶梯式整块折旧(纯函数,不修改原messages与元素对象)
+ */
 export function compactHistory(messages, state = { foldedBefore: 0, foldedAnchor: '', epochs: 0 }, cfg = {}) {
   const stats = {
     thinkingStripped: 0,
@@ -570,11 +632,10 @@ export function compactHistory(messages, state = { foldedBefore: 0, foldedAnchor
 
   // 优先用锚点反查当前下标(防宿主滑动前裁造成裸下标错位)
   if (state.foldedAnchor) {
-    const anchored = findAnchorIndex(messages, state.foldedAnchor)
+    const anchored = findAnchorIndex(messages, state.foldedAnchor, state.foldedBefore)
     if (anchored >= 0) {
       state.foldedBefore = anchored
     } else {
-      // 锚点已被宿主裁掉或会话重置:历史前段已不存在,安全归零等待下次推进
       state.foldedBefore = 0
       state.foldedAnchor = ''
     }
@@ -587,7 +648,7 @@ export function compactHistory(messages, state = { foldedBefore: 0, foldedAnchor
   const toolIdxs = []
   for (let i = 0; i < messages.length; i += 1) {
     const m = messages[i]
-    if (m?.role === 'user' && !isPureToolResultUser(m)) { lastUserIdx = i; lastUserFp = userTurnFp(m) }
+    if (isRealUserTurn(m)) { lastUserIdx = i; lastUserFp = userTurnFp(m) }
     if (isToolResultMessage(m)) toolIdxs.push(i)
   }
   stats.lastUserIdx = lastUserIdx
@@ -664,15 +725,20 @@ export function compactHistory(messages, state = { foldedBefore: 0, foldedAnchor
 function sessionKeyOf(options, msgs) {
   const direct = resolveSessionId(options, { fallback: '' }) || options?.conversationId || options?.threadId
   if (direct) return String(direct)
+  let sysTag = ''
   for (const m of msgs) {
-    if (m?.role === 'user' && !isPureToolResultUser(m)) {
+    if (!sysTag && m?.role === 'system') {
+      const fp = fpOf(m)
+      if (fp) sysTag = fp.length.toString(36) + ':' + fnv1a32(fp)
+    }
+    if (isRealUserTurn(m)) {
       let raw = ''
       if (typeof m.content === 'string') {
         raw = m.content
       } else {
         try { raw = JSON.stringify(m.content || '') || '' } catch { raw = '' }
       }
-      if (raw) return 'u:' + raw.slice(0, 120)
+      if (raw) return 'u:' + raw.length.toString(36) + ':' + fnv1a32(raw) + (sysTag ? '|' + sysTag : '')
     }
   }
   return 'default'
@@ -702,19 +768,27 @@ export function mountDedupe(ctx, config = {}) {
 
   function getSessionState(options, msgs) {
     const key = sessionKeyOf(options, msgs)
+    // 无任何身份与首条用户消息的兜底键不跨请求持久化，防跨会话串态
+    if (key === 'default') {
+      return { foldedBefore: 0, foldedAnchor: '', epochs: 0, lastStrippedUserFp: '' }
+    }
     let st = sessionStates.get(key)
     if (st) {
       sessionStates.delete(key)
       sessionStates.set(key, st)
       return st
     }
-    // 无显式sessionId且首条user被宿主裁掉时,按存活锚点续接原会话状态,防整段解冻
+    // 无显式sessionId且首条user被宿主裁掉时,按存活锚点浅拷贝续接原会话状态,防劫持原会话
     if (key.startsWith('u:')) {
-      for (const [oldKey, candidate] of sessionStates.entries()) {
-        if (candidate.foldedAnchor && findAnchorIndex(msgs, candidate.foldedAnchor) >= 0) {
-          sessionStates.delete(oldKey)
-          sessionStates.set(key, candidate)
-          return candidate
+      for (const [, candidate] of sessionStates.entries()) {
+        if (candidate.foldedAnchor && findAnchorIndex(msgs, candidate.foldedAnchor, candidate.foldedBefore) >= 0) {
+          const cloned = { ...candidate }
+          sessionStates.set(key, cloned)
+          while (sessionStates.size > maxSessions) {
+            const oldest = sessionStates.keys().next().value
+            sessionStates.delete(oldest)
+          }
+          return cloned
         }
       }
     }
@@ -799,7 +873,10 @@ export function mountDedupe(ctx, config = {}) {
 
   const offStream = registerStream(ctx, wrap)
   if (typeof ctx?.effect === 'function') {
-    ctx.effect(() => () => { if (typeof offStream === 'function') offStream() })
+    ctx.effect(() => () => {
+      sessionStates.clear()
+      if (typeof offStream === 'function') offStream()
+    })
   }
   logger.info?.(
     '[ctx-dedupe-dsh] 已挂：system去重＋装配边界清泄漏标记＋阶梯折旧(' + (compactOff ? 'off' : 'on') + ')',

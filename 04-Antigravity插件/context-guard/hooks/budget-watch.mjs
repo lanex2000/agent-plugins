@@ -52,6 +52,7 @@ function getLatestTokenUsage(transcriptPath) {
         // skip partial first line or malformed entry
       }
     }
+    if (Buffer.byteLength(tail) < win) break;
   }
   return null;
 }
@@ -144,7 +145,7 @@ function main() {
           {
             systemMessage: {
               systemMessage:
-                `[Context Guard · 80% 高水位] 当前上下文已占用 ${ratioStr}，逼近 512K 上限。` +
+                `[Context Guard · 80% 高水位] 当前上下文已占用 ${ratioStr}，逼近 ${fmtK(WINDOW_TOKENS)} 上限。` +
                 `请勿再输出或读取大段原文，尽快收口当前子任务并在回复末尾提示用户可执行 /compact。`,
               metadata: {
                 user_markdown: `> **Context Guard**：当前会话上下文已达 **${ratioStr}**（80% 警戒线），建议在当前节点收口后使用 \`/compact\` 释放窗口。`,

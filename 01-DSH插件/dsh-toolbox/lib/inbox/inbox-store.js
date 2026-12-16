@@ -34,11 +34,18 @@ const KEEP_BYTES = 1536 * 1024;   // 裁到 1.5MB 以内，留半兆余量给下
  */
 function tailWithinBudget(text, budget) {
   const lines = text.split(/\r?\n/).filter(Boolean);
+  if (lines.length === 0) return [];
   const kept = [];
   let used = 0;
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const cost = Buffer.byteLength(lines[i], 'utf8') + 1;
-    if (used + cost > budget) break;
+    if (used + cost > budget) {
+      if (kept.length === 0) {
+        // 单条超预算时至少截断保留末条，防止整库被清空
+        kept.push(lines[i].slice(0, Math.max(256, Math.floor(budget / 4))));
+      }
+      break;
+    }
     kept.push(lines[i]);
     used += cost;
   }
@@ -68,9 +75,16 @@ export function appendJsonl(file, row) {
 /** 读JSONL:坏行计数上报,不静默吞(返回{rows,bad}) */
 export function readJsonl(file) {
   if (!existsSync(file)) return { rows: [], bad: 0 };
+  let raw = '';
+  try {
+    raw = readFileSync(file, 'utf8');
+  } catch (e) {
+    console.warn('[dsh-inbox] 读取失败 ' + file + ': ' + String(e?.message ?? e));
+    return { rows: [], bad: 0, error: String(e?.message ?? e) };
+  }
   const rows = [];
   let bad = 0;
-  for (const line of readFileSync(file, 'utf8').split(/\r?\n/)) {
+  for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue;
     try { rows.push(JSON.parse(line)); } catch { bad += 1; if (bad === 1) console.warn('[dsh-inbox] ' + file + ' 含坏行,首条:' + line.slice(0, 80)); }
   }

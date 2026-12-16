@@ -3,6 +3,7 @@
  * 入口:name、inject、apply、default
  * 判据:node --check本文件；红＝node --check失败或注册导出缺项
  * 变更:2026-11-05 摘text-clean(思考段空格始终没治住，留着只增噪声)；其余行为未改
+ * 2026-12-16(Gemini 4 Neon): 默认导出补齐 inject 与 obs/maid-lore 保持一致
  * ⚠ 踩过:text-clean对reasoning-delta的清洗在 0.4.x上不稳定，正文干净而思考仍带空格 ⇒ 整件摘除
  */
 /**
@@ -32,4 +33,4 @@ export function apply(ctx, config = {}) {
   return { enabled: Boolean(dedupe.enabled), dedupe }
 }
 
-export default { name, apply }
+export default { name, inject, apply }

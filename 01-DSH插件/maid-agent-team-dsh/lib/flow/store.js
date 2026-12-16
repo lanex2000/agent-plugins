@@ -7,16 +7,16 @@
  * 变更:2026-11-28 增加resubmit、禁覆写approved;2026-12-01 inquiry改可选;2026-12-12 原子落盘复用atomic-fs、缺writer拒裁决、approved禁addCommit
  * ⚠ 踩过:状态机只允许pending→in_review→approved|changes_requested(退回须带「文件:行号」)；task id必须是task-<数字>。
  */
-import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { readFileSync, existsSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { atomicWriteJson, atomicWriteText } from '../../../_shared/core/atomic-fs.mjs';
+import { getDshHome } from '../../../_shared/core/dsh-paths.mjs';
 import { assertFlowWritable } from './migration.js';
 import { withLock } from './lock.js';
 
-export const FLOW_DIR = process.env.MAID_FLOW_DIR || join(homedir(), '.dsh', 'flow');
-function activeFlowDir() { return process.env.MAID_FLOW_DIR || FLOW_DIR; }
+export const FLOW_DIR = process.env.MAID_FLOW_DIR || join(getDshHome(), 'flow');
+function activeFlowDir() { return process.env.MAID_FLOW_DIR || join(getDshHome(), 'flow'); }
 const VERDICTS = new Set(['pending', 'in_review', 'approved', 'changes_requested']);
 
 function ensureDir() { const d = activeFlowDir(); if (!existsSync(d)) mkdirSync(d, { recursive: true }); }
@@ -117,8 +117,14 @@ function restoreCurrent(snap) {
   if (!snap) return;
   const target = join(activeFlowDir(), 'current.json');
   try {
-    if (snap.exists) writeFileSync(target, snap.raw, 'utf8');
-    else rmSync(target, { force: true });
+    withLock('flow:current', () => {
+      if (snap.exists) {
+        ensureDir();
+        atomicWriteText(target, snap.raw);
+      } else {
+        rmSync(target, { force: true });
+      }
+    });
   } catch { /* 可吞：当前指针还原失败不盖住主错 */ }
 }
 
@@ -137,9 +143,13 @@ export function open({ task, acceptance, scopes, reviewer, inquiry = '', writer 
   if (!whoReviews) throw new Error('必须有 reviewer（写的人不许自审）');
   if (whoWrites === whoReviews) throw new Error('writer与reviewer不能是同一个:写的人不许自审');
   if (!Array.isArray(scopes) || scopes.length === 0) throw new Error('scopes 不能为空：空作用域等于没隔离');
+  if (scopes.some((s) => !String(s ?? '').trim())) throw new Error('scopes 不能包含空项：空作用域等于放开仓根');
   if (!Array.isArray(acceptance) || acceptance.length === 0) throw new Error('acceptance 不能为空：没有判据的活不许开工');
   const inquiryPath = String(inquiry || '').trim();
-  if (inquiryPath && !existsSync(inquiryPath)) throw new Error('inquiry 指向的问询件不存在：' + inquiryPath);
+  if (inquiryPath) {
+    if (!existsSync(inquiryPath)) throw new Error('inquiry 指向的问询件不存在：' + inquiryPath);
+    if (statSync(inquiryPath).isDirectory()) throw new Error('inquiry 必须指向文件，不能是目录：' + inquiryPath);
+  }
   return withLock(lockKey(task), () => {
     const existed = existsSync(pathOf(task));
     if (existed && !force) throw new Error('任务已存在，重复open默认拒绝：' + task + '（确要重开须显式force，并先处理旧裁决侧车）');
@@ -211,6 +221,7 @@ export function review({ task, verdict, notes = [], reviewer }) {
       if (bad.length) throw new Error('退回意见必须带文件:行号,缺行号的有:' + JSON.stringify(bad));
     }
     const entry = { task: String(task), ts: new Date().toISOString(), reviewer: who, verdict: normVerdict, notes };
+    if (!Array.isArray(rec.reviews)) rec.reviews = [];
     rec.reviews.push(entry);
     rec.verdict = normVerdict === 'approve' ? 'approved' : 'changes_requested';
     if (normVerdict === 'changes_requested') rec.round += 1;

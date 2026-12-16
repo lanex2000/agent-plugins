@@ -126,7 +126,7 @@ export function stripSpawnTool(assembly) {
  * 做法：在**桌面档**单独挂一条`system-prompt/assemble`钩子，只做纯变换：
  * ①禁子代理(剥subagent、subagent_* 系、workflow、ralph，root 与 agent 平面均生效)；
  * ②禁搜索类(glob/grep等)并幂等单次调用 tools.restrict；
- * ③人数闸/拉人票(agent 平面按拉人票与现役 ≥6 剥 spawn_teammate)
+ * ③人数闸/拉人票(root 与 agent 平面均按拉人票与现役 ≥6 剥 spawn_teammate)
  * @param {object} ctx宿主ctx(要ctx.on)
  * @param {{logger?:object, record?:Function, countMembers?:Function}} opts
  * countMembers:返回现役人数(含lead)；返null/undefined/抛错 ⇒ 视为未知，不摘spawn
@@ -165,26 +165,7 @@ export function wireDesktopStrips(ctx, opts = {}) {
     const scope = context !== null && typeof context === 'object' ? context.scope : undefined;
     let out = assembled;
     const steps = [];
-    if (scope === undefined || scope === null) {
-      // root 平面同步摘除通用子代理工具与搜索工具
-      if (noSubagentGateEnabled()) {
-        const before = Array.isArray(out && out.tools) ? out.tools.length : 0;
-        out = stripSubagentTools(out);
-        const after = Array.isArray(out && out.tools) ? out.tools.length : 0;
-        if (after < before) steps.push('摘子代理 ' + (before - after) + ' 件');
-      }
-      if (noSearchGateEnabled()) {
-        const before = Array.isArray(out && out.tools) ? out.tools.length : 0;
-        out = stripSearchTools(out);
-        const after = Array.isArray(out && out.tools) ? out.tools.length : 0;
-        if (after < before) {
-          steps.push('摘搜索工具 ' + (before - after) + ' 件(只留dsh_find)');
-          ensureSearchRestricted();
-        }
-      }
-      note('root（摘子代理+搜索工具）' + (steps.length ? '｜' + steps.join('；') : ''));
-      return out;
-    }
+    const isRootScope = (scope === undefined || scope === null);
     if (noSubagentGateEnabled()) {
       const before = Array.isArray(out && out.tools) ? out.tools.length : 0;
       out = stripSubagentTools(out);
@@ -228,7 +209,7 @@ export function wireDesktopStrips(ctx, opts = {}) {
         steps.push('人数未知(spawn保留,不误拦)');
       }
     }
-    note('已挂 scope=agent｜' + (steps.join('；') || '无改动'));
+    note('已挂 scope=' + (isRootScope ? 'root' : 'agent') + '｜' + (steps.join('；') || '无改动'));
     return out;
   });
   if (typeof ctx.effect === 'function') {

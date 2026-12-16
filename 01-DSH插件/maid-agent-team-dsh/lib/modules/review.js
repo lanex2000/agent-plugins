@@ -56,15 +56,25 @@ export function record(dataRoot, { taskId, verdict, notes = [], reviewer = '' } 
     }
     if (/^task-\d+$/.test(tid)) {
       let flowRec = null;
-      try { flowRec = loadFlow(tid); } catch { /* 可吞:flow读取失败退回本地裁决校验 */ }
+      try {
+        flowRec = loadFlow(tid);
+      } catch (e) {
+        if (!e || e.code !== 'ENOENT') throw new Error('flow 状态文件损坏或不可读，拒绝绕过校验(' + tid + ')：' + String((e && e.message) || e));
+      }
       if (flowRec) {
         const who = String(reviewer ?? '').trim();
         const writer = String(flowRec.writer ?? '').trim();
         if (writer && who && who === writer) {
           throw new Error('写的人不许自审：reviewer 不能与 flow.writer 相同 (' + who + ')');
         }
+        if (flowRec.verdict === 'approved' && g.verdict !== 'approved') {
+          throw new Error('flow 已处于 approved 终态，禁止用 ' + g.verdict + ' 覆写:' + tid);
+        }
         if (flowRec.verdict === 'changes_requested' && (g.verdict === 'approved' || g.verdict === 'pending')) {
           throw new Error('flow 处于 changes_requested 未重提，禁止写入 ' + g.verdict + ':' + tid);
+        }
+        if (flowRec.verdict !== 'approved' && g.verdict === 'approved') {
+          throw new Error('flow 处于 ' + flowRec.verdict + '，请走 maid_flow(action=review) 统一裁决而非单写 maid_review(approved):' + tid);
         }
       }
     }
@@ -107,7 +117,11 @@ export function completeAllowed(dataRoot, taskId) {
   const r = latest(dataRoot, tid);
   let flowRec = null;
   if (/^task-\d+$/.test(tid)) {
-    try { flowRec = loadFlow(tid); } catch { /* 可吞:flow读取失败退回本地裁决 */ }
+    try {
+      flowRec = loadFlow(tid);
+    } catch (e) {
+      if (!e || e.code !== 'ENOENT') return { ok: false, why: 'maid_flow 状态文件损坏(' + tid + ')：' + String((e && e.message) || e) };
+    }
   }
   const rTs = r && r.ts ? Date.parse(r.ts) : NaN;
   const fTs = flowRec && flowRec.updated ? Date.parse(flowRec.updated) : NaN;

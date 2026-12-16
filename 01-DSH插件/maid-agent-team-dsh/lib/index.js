@@ -203,7 +203,24 @@ export async function apply(ctx, config = {}) {
       if (!out || !Array.isArray(out.sections)) return out;
       try {
         const sid = resolveSessionId(context, { fallback: 'global' });
-        const st = division.readMode(DATA_ROOT, sid);
+        const parentSid = context && typeof context === 'object'
+          ? String(
+            context.parentSessionId
+            ?? context.parentId
+            ?? context.rootSessionId
+            ?? context.session?.parentSessionId
+            ?? context.session?.parentId
+            ?? context.agent?.parentSessionId
+            ?? context.agent?.parentId
+            ?? context.agent?.rootSessionId
+            ?? ''
+          ).trim()
+          : '';
+        let st = division.readMode(DATA_ROOT, sid);
+        if (st.mode === 'solo' && isMaidSubagent(context) && parentSid) {
+          const parentSt = division.readMode(DATA_ROOT, parentSid);
+          if (parentSt && parentSt.mode !== 'solo') st = parentSt;
+        }
         const drop = st.mode === 'solo' ? 'maid-division' : 'maid-agent-team:solo';
         const wantName = st.mode === 'solo' ? 'maid-agent-team:solo' : 'maid-division';
         const wantOrder = st.mode === 'solo' ? 1 : 2;

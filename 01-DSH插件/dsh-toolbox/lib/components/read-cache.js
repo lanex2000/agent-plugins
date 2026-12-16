@@ -24,6 +24,7 @@ import {
 export { READ_TOOLS as READ_CACHE_TOOLS, WRITE_INVALIDATE_TOOLS, extractWritePaths };
 
 export const NAME = 'read-cache';
+export const READ_CACHE_META = Symbol.for('dsh.readCache.meta');
 export const DEFAULT_HOT_WINDOW = 18;
 const MAX_HOT_WINDOW = 23;
 const MAX_SESSIONS = 64;
@@ -535,10 +536,9 @@ export function maybeInnerShortCircuit(exec, res, opts = {}) {
 
   const hasHostEnvelope = Object.hasOwn(res, 'isError') && Object.hasOwn(res, 'value');
   const origVal = Object.hasOwn(res, 'value') ? res.value : res;
-  // 非破坏性浅合并:完整保留 origVal.data / data.items[].content,仅附加缓存命中统计字段
-  const preservedValue = (origVal && typeof origVal === 'object' && !Array.isArray(origVal))
-    ? { ...origVal, ...meta }
-    : origVal;
+  // 2026-12-16(Gemini 4 Neon): 绝不向 res.value 注入未声明枚举字段(防宿主 Zod 校验报 INVALID_TOOL_OUTPUT);
+  // 缓存命中元数据通过不可枚举 Symbol 旁路挂载供 obs-log 与观测消费
+  const preservedValue = origVal;
 
   let nextRes;
   if (hasHostEnvelope) {
@@ -550,7 +550,10 @@ export function maybeInnerShortCircuit(exec, res, opts = {}) {
   } else if (Object.hasOwn(res, 'value')) {
     nextRes = { ...res, value: preservedValue };
   } else {
-    nextRes = preservedValue;
+    nextRes = (origVal && typeof origVal === 'object' && !Array.isArray(origVal)) ? { ...origVal } : origVal;
+  }
+  if (nextRes && typeof nextRes === 'object') {
+    Object.defineProperty(nextRes, READ_CACHE_META, { value: meta, enumerable: false, configurable: true });
   }
 
   return {

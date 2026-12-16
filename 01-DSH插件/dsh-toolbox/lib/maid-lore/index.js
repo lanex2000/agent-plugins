@@ -3,6 +3,7 @@
  * 入口:name、inject、apply、default、detectLoreIntent、isEngineeringText、resolveTargetRole、loadLoreSections、injectLoreIntoMessages
  * 判据:node --check 本文件；纯工程文本及「女仆长，开工」等纯工程短口令零注入；闲聊/工装仅浅改末条 user 消息并按格切片；重复流经幂等；disabled/卸载立即停用
  * 变更:2026-12-15(Gemini 4 Hydrogen): 从 maid-agent-team-dsh 解耦新建独立按需注入件，同步 D 栋女仆宅设定与工程防误触过滤；移除 LORE_RE 末尾称呼词误触发(仅保留在 resolveTargetRole 路由)；兼容 [ADad]\\s*栋 与角色名可选空格
+ * 2026-12-16(Gemini 4 Neon): 兼容 tool-result 与非 user source.kind 过滤;修正 loadLoreSections mtimeMs 竞态并限制 cacheByDir 上限且卸载清理;冻结 options 时回退原地替换
  * ⚠ 踩过:绝不可在 system-prompt/assemble 里按会话文本动态插拔前缀段(会打穿 DSH 99.6%+ KV Prefix Cache)；必须走 llm/stream 末条真实 user 消息尾部注入
  */
 import { readFileSync, statSync } from 'node:fs'
@@ -35,6 +36,7 @@ const ROLE_HEADINGS = {
   support: '## 七、支援线',
 }
 
+const MAX_CACHE_DIRS = 32
 const cacheByDir = new Map()
 
 function splitH2Sections(markdown) {
@@ -59,8 +61,8 @@ function findSection(sections, prefix) {
 }
 
 function readFileWithStat(filePath) {
-  const st = statSync(filePath)
   const text = readFileSync(filePath, 'utf8')
+  const st = statSync(filePath)
   return { mtimeMs: st.mtimeMs, text }
 }
 
@@ -87,8 +89,9 @@ export function loadLoreSections(docsDir = DEFAULT_DOCS_DIR) {
   let team = ''
   if (membersMtime >= 0) {
     try {
-      const { text } = readFileWithStat(membersPath)
-      const secs = splitH2Sections(text)
+      const read = readFileWithStat(membersPath)
+      membersMtime = read.mtimeMs
+      const secs = splitH2Sections(read.text)
       team = findSection(secs, ROLE_HEADINGS.team)
       for (const [roleKey, heading] of Object.entries(ROLE_HEADINGS)) {
         if (roleKey === 'team') continue
@@ -102,8 +105,9 @@ export function loadLoreSections(docsDir = DEFAULT_DOCS_DIR) {
   let outfitScene = ''
   if (outfitMtime >= 0) {
     try {
-      const { text } = readFileWithStat(outfitPath)
-      const secs = splitH2Sections(text)
+      const read = readFileWithStat(outfitPath)
+      outfitMtime = read.mtimeMs
+      const secs = splitH2Sections(read.text)
       outfitSummary = [
         findSection(secs, '## 一、总则'),
         findSection(secs, '## 二、分职分'),
@@ -118,6 +122,10 @@ export function loadLoreSections(docsDir = DEFAULT_DOCS_DIR) {
 
   const data = { team, roles, outfitSummary, outfitScene }
   cacheByDir.set(dir, { membersMtime, outfitMtime, data })
+  while (cacheByDir.size > MAX_CACHE_DIRS) {
+    const oldest = cacheByDir.keys().next().value
+    cacheByDir.delete(oldest)
+  }
   return data
 }
 
@@ -156,7 +164,7 @@ function msgTextOf(msg) {
 
 function isToolResultOnlyUserMsg(msg) {
   if (!msg || msg.role !== 'user' || !Array.isArray(msg.content) || msg.content.length === 0) return false
-  return msg.content.every((part) => part && part.type === 'tool_result')
+  return msg.content.some((part) => part && (part.type === 'tool_result' || part.type === 'tool-result'))
 }
 
 function normalizeRoleSlug(raw) {
@@ -190,6 +198,8 @@ function findLastRealUserIndex(messages) {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const m = messages[i]
     if (!m || m.role !== 'user' || isToolResultOnlyUserMsg(m)) continue
+    const kind = m?.source?.kind
+    if (typeof kind === 'string' && kind && kind !== 'user') continue
     if (msgTextOf(m).trim()) return i
   }
   return -1
@@ -225,15 +235,21 @@ export function injectLoreIntoMessages(options, config = {}) {
   if (!body) return false
 
   const block = `${LORE_START_MARK}\n${body}\n${LORE_END_MARK}`
-  const nextMsgs = msgs.slice()
+  let updated
   if (typeof lastMsg.content === 'string') {
-    nextMsgs[lastIdx] = { ...lastMsg, content: `${lastMsg.content}\n\n${block}` }
+    updated = { ...lastMsg, content: `${lastMsg.content}\n\n${block}` }
   } else if (Array.isArray(lastMsg.content)) {
-    nextMsgs[lastIdx] = { ...lastMsg, content: [...lastMsg.content, { type: 'text', text: block }] }
+    updated = { ...lastMsg, content: [...lastMsg.content, { type: 'text', text: block }] }
   } else {
     return false
   }
-  options.messages = nextMsgs
+  const nextMsgs = msgs.slice()
+  nextMsgs[lastIdx] = updated
+  try {
+    options.messages = nextMsgs
+  } catch {
+    msgs[lastIdx] = updated
+  }
   return true
 }
 
@@ -257,7 +273,10 @@ export function apply(ctx, config = {}) {
 
   const offStream = registerStream(ctx, wrap)
   if (typeof ctx?.effect === 'function' && typeof offStream === 'function') {
-    ctx.effect(() => () => offStream(), 'dsh-maid-lore: llm/stream hook')
+    ctx.effect(() => () => {
+      cacheByDir.clear()
+      offStream()
+    }, 'dsh-maid-lore: llm/stream hook')
   }
   logger.info?.('[dsh-maid-lore] 已挂：llm/stream 末条真实 user 尾部按需注入 L2')
   return { enabled: true }

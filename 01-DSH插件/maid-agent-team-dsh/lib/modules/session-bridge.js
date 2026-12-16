@@ -7,13 +7,12 @@
  */
 import { request } from 'node:http';
 import { readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { defineTool } from '../core/define-tool.js';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
+import { getDshHome } from '../../../_shared/core/dsh-paths.mjs';
 
 const ENDPOINT = { host: '127.0.0.1', port: 8799, path: '/mcp' };
-const TOKEN_PATH = join(homedir(), '.dsh', 'inbox-token');
 const RPC_TIMEOUT_MS = 20000;
 const MAX_RESP_BYTES = 256 * 1024;
 const DETAIL_MAX = 4000;
@@ -41,7 +40,7 @@ function sanitizeToken(raw) {
 function readToken() {
   const envTok = sanitizeToken(process.env.INBOX_TOKEN);
   if (envTok) return envTok;
-  try { return sanitizeToken(readFileSync(TOKEN_PATH, 'utf8')); } catch { return ''; }
+  try { return sanitizeToken(readFileSync(join(getDshHome(), 'inbox-token'), 'utf8')); } catch { return ''; }
 }
 
 function sleep(ms) {

@@ -2,7 +2,7 @@
 
 ## 一句话
 
-五件合一:观测、拦截链、流去重与阶梯折旧、本机检索、外部入站口,一个包、五条子路径、一份 cordis patch
+六件合一:观测、拦截链、流去重与阶梯折旧、本机检索、外部入站口、女仆世界书动态注入,一个包、六条子路径、一份 cordis patch
 
 - 2026-11-05:输出侧归一(`text-clean`)已摘除
 - 2026-12-03:`stream` 补阶梯折旧(跨回合清旧思考链 + 整块折旧旧工具结果),与去重并列为两件
@@ -12,7 +12,7 @@
 
 本机件,走 link 装配:
 
-- 在 profile 的 `package.json` 里加 `"dsh-toolbox": "link:E:/Dev/DSH-Plugins/dsh-toolbox"`
+- 在 profile 的 `package.json` 里加 `"dsh-toolbox": "link:<插件仓根>/dsh-toolbox"`
 - 在 `dsh.profile.bundles` 里写 `dsh-toolbox` 一条,位置放在 `maid-agent-team-dsh` 之前
 - 在 profile 目录跑 `pnpm install`,确认 `node_modules/dsh-toolbox` 存在
 
@@ -25,12 +25,13 @@
 - `dsh-toolbox-stream`:`config.enabled`(关整件);去重 `config.dedupe.enabled`;折旧 `config.dedupe.compact`(对象,`false` 关)或环境变量 `CTX_COMPACT_DISABLED=1`;整件关 `CTX_DEDUPE_DISABLED=1`
 - `dsh-toolbox-everything`:`config.enabled`;`esPath` 可指定 `es.exe`
 - `dsh-toolbox-inbox`:`config.enabled`;`port` 与 `sessionId`
+- `dsh-toolbox-maid-lore`:`config.enabled`;按关键词动态注入女仆世界书段落
 
 ## 判据
 
-- 本地活源语法:`node dsh-toolbox/check.mjs` 对 `lib/` 下全部 32 件 `.js`/`.mjs` 跑 `node --check` 并验证 5 条 exports 子路径导入,末行打印 `PASS files=32 failed=0`
-- 本地闸与折旧探针:`dsh-toolbox/test/` 下 9 套 `*.cases.mjs` 全绿(`approval-gate`、`ctx-compact`、`everything`、`gate-guard`、`guards`、`irreversible-repeat`、`output-guard`、`period-guard`、`read-cache`)
-- 远端 CI:GitHub Actions `checks.yml`(手动触发),覆盖全仓语法、9 套探针与文本卫生判据
+- 本地活源语法:`node dsh-toolbox/check.mjs` 对 `lib/` 下全部 34 件 `.js`/`.mjs` 跑 `node --check` 并验证 6 条 exports 子路径导入,末行打印 `PASS files=34 failed=0`
+- 本地闸与折旧探针:`dsh-toolbox/test/` 下 11 套 `*.cases.mjs` 全绿(`approval-gate`、`ctx-compact`、`everything`、`gate-guard`、`guards`、`inbox`、`irreversible-repeat`、`maid-lore`、`output-guard`、`period-guard`、`read-cache`)
+- 远端 CI:GitHub Actions `checks.yml`(手动触发),覆盖全仓语法、全量探针与文本卫生判据
 
 ## 闸一览(2026-12-12 对齐纯编排器现码)
 

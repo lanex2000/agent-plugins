@@ -9,7 +9,7 @@
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { bjTimestamp, dayStamp } from '../../../_shared/core/obs-writer.mjs';
+import { bjTimestamp, dayStamp, resolveRootCallId } from '../../../_shared/core/obs-writer.mjs';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 import { SHELL_TOOLS, commandSegments, stripComments, stripDocHeredoc, stripSafeQuoted, trimMap } from './shared.js';
 
@@ -41,6 +41,7 @@ const SUBAGENT_NAME_RE = /(?:^|[\s:/_-])(?:assistant|maid[-_]?\d+|subagent|worke
 
 const subagentCounts = new Map();
 const askApprovedAt = new Map();
+const consumedByRoot = new Map();
 const ASK_APPROVAL_TTL_MS = 10 * 60 * 1000;
 
 function validSid(sid) {
@@ -73,17 +74,30 @@ export function hasRecentAsk(sid, scope = 'gate', now = Date.now()) {
   return Boolean(findTicketKey(sid, scope, now));
 }
 
-/** 一次性消费提问同意票(用完即销;非team域可兼容核销通用gate票) */
-export function consumeAskApproved(sid, scope = 'gate', now = Date.now()) {
+/** 一次性消费提问同意票(用完即销;同一PTC rootCallId子树内幂等防外层run_code与内层pwsh双层抢票) */
+export function consumeAskApproved(sid, scope = 'gate', now = Date.now(), rootCallId = '') {
+  const s = validSid(sid);
+  const sc = String(scope || 'gate');
+  const rid = String(rootCallId || '').trim();
+  const rootKey = (s && rid) ? (rid + '|' + s + '|' + sc) : '';
+  if (rootKey) {
+    const prevTs = consumedByRoot.get(rootKey);
+    if (typeof prevTs === 'number' && (now - prevTs) <= ASK_APPROVAL_TTL_MS) return true;
+  }
   const key = findTicketKey(sid, scope, now);
   if (!key) return false;
   askApprovedAt.delete(key);
+  if (rootKey) {
+    consumedByRoot.set(rootKey, now);
+    trimMap(consumedByRoot, 256);
+  }
   return true;
 }
 
 export function resetCounters() {
   subagentCounts.clear();
   askApprovedAt.clear();
+  consumedByRoot.clear();
 }
 export const clear = resetCounters;
 export const reset = resetCounters;
@@ -172,7 +186,7 @@ export function check(exec, mode = defaultMode) {
     };
   }
 
-  if (hit.okToken && (hit.envOk || !hit.requireTicket || consumeAskApproved(hit.sid, 'gate'))) {
+  if (hit.okToken && (hit.envOk || !hit.requireTicket || consumeAskApproved(hit.sid, 'gate', Date.now(), resolveRootCallId(exec)))) {
     record({ tool: hit.tool, role: 'lead', sid: hit.sid, matched: hit.matched, okToken: true, decision: 'allow' });
     return null;
   }

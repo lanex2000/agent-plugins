@@ -77,7 +77,7 @@ async function verifyEverything() {
   const a3 = core.buildArgs({ query: "src", mode: "path", ext: "py" }).argv;
   let badExt = false; try { core.buildArgs({ query: "x", ext: "ts) OR ext:exe" }); } catch { badExt = true; }
   const ri = a2.indexOf("-regex");
-  check("everything buildArgs ext", a1.includes("ext:ts;md") && a3.includes("ext:py") && ri >= 0 && a2[ri + 1] === "a.*b", "name/regex/path");
+  check("everything buildArgs ext", a1.includes("ext:ts;md") && a3.includes("ext:py") && a2.includes("regex:a.*b") && ri < 0, "name/regex/path");
   check("everything ext injection", badExt, "bad ext rejected");
   const rendered = core.renderRows(JSON.stringify([{ filename: "E:/a.js", size: 2048, date_modified: 133000000000000000 }]), 5);
   check("everything renderRows files", rendered.count === 1 && rendered.files[0].path === "E:/a.js" && rendered.files[0].size === 2048, JSON.stringify(rendered.files[0]));
@@ -197,7 +197,7 @@ async function verifyContextGuard() {
     return { hd, hb };
   };
   const parallelFlow = async () => {
-    const parFiles = Array.from({ length: 8 }, (_, i) => { const p = path.join(TMP, `cg-par${i}.txt`); fs.writeFileSync(p, "file " + i + "\n", "utf8"); return p; });
+    const parFiles = Array.from({ length: 8 }, (_, i) => { const p = path.join(TMP, `cg-par${i}.txt`); fs.writeFileSync(p, Array.from({ length: 200 }, (_, j) => "file " + i + " line " + j).join("\n") + "\n", "utf8"); return p; });
     await Promise.all(parFiles.map((p) => call("read-guard.mjs", { conversationId: "c-merge", toolCall: { args: { Path: p } } })));
     return { ms: stateOf("c-merge"), lockLeft: fs.existsSync(path.join(stateDir, "c-merge.json.lock")) };
   };

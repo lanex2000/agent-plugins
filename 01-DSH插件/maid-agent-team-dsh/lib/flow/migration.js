@@ -6,13 +6,13 @@
  * ⚠ 踩过:getMode先读env FLOW_MIGRATION再读migration.json，落盘改了mode仍被env盖住 ⇒ 排查先看env
  */
 import { existsSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { atomicWriteJson } from '../../../_shared/core/atomic-fs.mjs';
+import { getDshHome } from '../../../_shared/core/dsh-paths.mjs';
 
 export const MODES = ['off', 'board-only', 'flow-only'];
 export function MARKER() {
-  return join(process.env.MAID_FLOW_DIR || join(homedir(), '.dsh', 'flow'), 'migration.json');
+  return join(process.env.MAID_FLOW_DIR || join(getDshHome(), 'flow'), 'migration.json');
 }
 
 /** flow状态 → board状态；check-flow-window用它判映射一致 */

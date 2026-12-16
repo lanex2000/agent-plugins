@@ -45,7 +45,7 @@ function isShortPollLoop(t) {
 /** 计算单条sleep/Start-Sleep语句总等待毫秒(支持GNU多参求和如sleep 30 30) */
 function sleepSegmentMs(seg) {
   const isMsFlag = /-\s*(?:Milliseconds|ms)\b/i.test(seg);
-  const tokens = seg.replace(/[()]/g, ' ').trim().split(/\s+/).filter(Boolean);
+  const tokens = seg.replace(/[()'"`]/g, ' ').trim().split(/\s+/).filter(Boolean);
   let totalMs = 0;
   for (const tok of tokens) {
     if (/^-/.test(tok)) continue;
@@ -70,6 +70,49 @@ function skipQuotedLiteral(s, i) {
 }
 
 /** 2026-12-14: 原实现只要文本里同时出现两个无关片段就判下载循环造成误杀;改为定位for循环体本身再看是否含下载调用;终审返工:扫括号/花括号时跳过引号字面量防字符串里的括号截断 */
+function loopBodyHasLongWait(t) {
+  const re = /\b(?:while|for)\s*\(/g;
+  let m;
+  while ((m = re.exec(t))) {
+    let i = m.index + m[0].length;
+    let depth = 1;
+    while (i < t.length && depth > 0) {
+      const c = t[i];
+      if (c === '"' || c === "'" || c === '`') { i = skipQuotedLiteral(t, i); continue; }
+      if (c === '(') depth += 1;
+      else if (c === ')') depth -= 1;
+      i += 1;
+    }
+    if (depth !== 0) continue;
+    let j = i;
+    while (j < t.length && /\s/.test(t[j])) j += 1;
+    let body = '';
+    if (t[j] === '{') {
+      let d = 0;
+      let k = j;
+      while (k < t.length) {
+        const c = t[k];
+        if (c === '"' || c === "'" || c === '`') { k = skipQuotedLiteral(t, k); continue; }
+        if (c === '{') d += 1;
+        else if (c === '}') { d -= 1; if (d === 0) { k += 1; break; } }
+        k += 1;
+      }
+      body = t.slice(j, k);
+    } else {
+      let k = j;
+      while (k < t.length && t[k] !== ';' && t[k] !== '\n') {
+        if (t[k] === '"' || t[k] === "'" || t[k] === '`') { k = skipQuotedLiteral(t, k); continue; }
+        k += 1;
+      }
+      body = t.slice(j, k);
+    }
+    if (/(await\s+new\s+Promise|setTimeout|setInterval|Start-Sleep|sleep)/i.test(body) && !isShortPollLoop(body)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function forLoopHasDownload(t) {
   const re = /\bfor\s*\(/g;
   let m;
@@ -146,7 +189,7 @@ function timedHit(t, isShell = true) {
   if (/\bwhile\s+True\s*:/i.test(t) && /(?:time\.|asyncio\.)?sleep\s*\(/i.test(t) && !isShortPollLoop(t)) {
     return { why: 'Python while True循环带等待' };
   }
-  if (/\b(?:while|for)\s*\(/.test(t) && /(await\s+new\s+Promise|setTimeout|setInterval|Start-Sleep|sleep)/i.test(t) && !isShortPollLoop(t)) {
+  if (loopBodyHasLongWait(t)) {
     return { why: '循环里带长等待' };
   }
   if (forLoopHasDownload(t)) return { why: 'for里做下载' };

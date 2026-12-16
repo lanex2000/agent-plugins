@@ -81,7 +81,7 @@ function writeTicketsStoreAtomic(dataRoot, buckets) {
 }
 
 function normalizeBucketsFromRaw(raw) {
-  const buckets = {};
+  const buckets = Object.create(null);
   if (!raw || typeof raw !== 'object') return buckets;
   if (raw.buckets && typeof raw.buckets === 'object' && !Array.isArray(raw.buckets)) {
     for (const [k, v] of Object.entries(raw.buckets)) {
@@ -156,7 +156,7 @@ export function readSpawnTickets(dataRoot, sessionId = null) {
 }
 
 function pruneExpiredBuckets(buckets, nowMs) {
-  const out = {};
+  const out = Object.create(null);
   for (const [k, v] of Object.entries(buckets)) {
     if (!v || typeof v !== 'object') continue;
     const stamped = Date.parse(String(v.grantedAt || ''));
@@ -282,7 +282,7 @@ function readModeStoreRaw(dataRoot) {
     const raw = readFileSync(join(dataRoot, STATE_DIR, STATE_FILE), 'utf8');
     const j = JSON.parse(raw);
     if (j && typeof j === 'object' && j.sessions && typeof j.sessions === 'object') {
-      const sessions = {};
+      const sessions = Object.create(null);
       for (const [k, v] of Object.entries(j.sessions)) {
         const entry = normModeEntry(v);
         if (entry) sessions[k] = entry;
@@ -291,22 +291,24 @@ function readModeStoreRaw(dataRoot) {
     }
     // 兼容旧版单文件扁平格式: 仅归入 global 桶，避免真实会话误继承旧全局锁
     const legacy = normModeEntry(j);
-    return legacy ? { [MODE_DEFAULT_BUCKET]: legacy } : {};
+    const out = Object.create(null);
+    if (legacy) out[MODE_DEFAULT_BUCKET] = legacy;
+    return out;
   } catch { /* 可吞：没状态文件 = 空表 */ }
-  return {};
+  return Object.create(null);
 }
 
 function pruneModeSessions(sessions) {
   const entries = Object.entries(sessions);
   if (entries.length <= MAX_MODE_SESSIONS) return sessions;
   entries.sort((a, b) => String(b[1]?.updatedAt || '').localeCompare(String(a[1]?.updatedAt || '')));
-  return Object.fromEntries(entries.slice(0, MAX_MODE_SESSIONS));
+  return Object.assign(Object.create(null), Object.fromEntries(entries.slice(0, MAX_MODE_SESSIONS)));
 }
 
 export function readMode(dataRoot, sessionId = null) {
   const key = modeBucketKey(sessionId);
   const sessions = readModeStoreRaw(dataRoot);
-  return sessions[key] || defaultModeState();
+  return (Object.hasOwn(sessions, key) ? sessions[key] : null) || defaultModeState();
 }
 
 /** 统一 division.json 按 sessionId 分桶加锁原子更新，彻底隔离跨窗口待命锁与名册 */
@@ -325,7 +327,7 @@ function patchModeState(dataRoot, patch = {}, sessionId = null) {
     const nextEntry = {
       mode,
       standby,
-      updatedAt: 'updatedAt' in patch ? patch.updatedAt : new Date().toISOString(),
+      updatedAt: patch.preserveUpdatedAt === true ? cur.updatedAt : ('updatedAt' in patch ? patch.updatedAt : new Date().toISOString()),
       reason: 'reason' in patch ? String(patch.reason || '') : cur.reason,
       by: 'by' in patch ? String(patch.by || '') : cur.by,
       usedSlugs: 'usedSlugs' in patch ? normUsedSlugs(patch.usedSlugs) : normUsedSlugs(cur.usedSlugs),
@@ -351,8 +353,7 @@ export function setStandby(dataRoot, flag, sessionId = null) {
 
 /** 更新 division.json 中对应会话的已占 slug 列表,保留现行 mode 与元数据 */
 export function writeUsedSlugs(dataRoot, usedSlugs, sessionId = null) {
-  const cur = readMode(dataRoot, sessionId);
-  return patchModeState(dataRoot, { usedSlugs, updatedAt: cur.updatedAt }, sessionId);
+  return patchModeState(dataRoot, { usedSlugs, preserveUpdatedAt: true }, sessionId);
 }
 
 /** 写作用域归一:反斜杠→斜杠、小写、去尾斜杠、去 ./ 前缀;仓根 "."/"/" 归一为 "." */
@@ -474,7 +475,7 @@ export function renderSection(state) {
     '· 桌面分工:`spawn_teammate`由长调;`team_task_create`/`send_message`可由助理执行;任务板为唯一进度真源;助理用`maid_team(action=board)`汇总催办、派前核作用域与验收并做初验,不改源码且不对用户开口',
     '· 本窗名册(name仅用英文slug,中文名号进任务描述,禁自造代号):' + rosterLine() + '',
     '· 切换与拉人票:`maid_mode`(读=无参,写=带mode;切duo/team须`confirm=true`并默认进待命只读锁,开工调`maid_mode({ standby: false })`解锁;应急`MAID_NEW_SLOT=1`);可选:' + others + '',
-    state.updatedAt ? '· 上次切换:' + state.updatedAt + (state.reason ? '(' + state.reason + ')' : '') + (state.by === 'model' ? '｜**本模式由模型自授,非大人点名**' : '') : '',
+    (state.reason || state.by === 'model') ? '· 切换说明:' + (state.reason || '已切换') + (state.by === 'model' ? '｜**本模式由模型自授,非大人点名**' : '') : '',
   ].filter(Boolean).join('\n');
 }
 
@@ -517,29 +518,41 @@ function isToolResultOnlyUserMsg(msg) {
   return msg.content.every((b) => b && typeof b === 'object' && (b.type === 'tool_result' || b.type === 'tool-result'));
 }
 
-function userMsgTextOf(msg) {
+const INJECTED_TAG_RE = /<(system-reminder|time-context)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const DEPRECIATED_THINK_RE = /〔思考已折旧〕/g;
+
+function stripInjectedTags(s) {
+  return String(s || '').replace(INJECTED_TAG_RE, '').trim();
+}
+
+function userMsgTextOf(msg, { stripThinkingMarker = false } = {}) {
   if (!msg || typeof msg !== 'object') return '';
-  if (typeof msg.content === 'string') return msg.content;
-  if (Array.isArray(msg.content)) {
+  let raw = '';
+  if (typeof msg.content === 'string') {
+    raw = msg.content;
+  } else if (Array.isArray(msg.content)) {
     const parts = [];
     for (const b of msg.content) {
       if (typeof b === 'string') { parts.push(b); continue; }
       if (!b || typeof b !== 'object') continue;
-      if (b.type === 'tool_result' || b.type === 'tool-result') continue;
+      if (b.type === 'tool_result' || b.type === 'tool-result' || b.type === 'thinking' || b.type === 'reasoning') continue;
       if (typeof b.text === 'string') parts.push(b.text);
       else if (typeof b.content === 'string') parts.push(b.content);
     }
-    return parts.join('\n');
+    raw = parts.join('\n');
   }
-  return '';
+  let cleaned = stripInjectedTags(raw);
+  if (stripThinkingMarker) cleaned = cleaned.replace(DEPRECIATED_THINK_RE, '').trim();
+  return cleaned;
 }
 
-/** 单次扫描 llm/stream 的 messages 提取末条真实 user 消息指纹与原文(跳过纯 tool_result 包装；并入消息 id/时间戳或紧邻前一条 assistant 摘要，同文连发可分且不受头部裁剪与同轮工具循环影响) */
+/** 单次扫描 llm/stream 的 messages 提取末条真实 user 消息指纹与原文(跳过纯 tool_result 与系统注入包装；并入消息 id/时间戳或紧邻前一条 assistant 摘要，同文连发可分且不受头部裁剪与同轮工具循环/dedupe 思考折旧影响) */
 export function extractLastUser(messages) {
   if (!Array.isArray(messages) || messages.length === 0) return { fp: '', text: '' };
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const m = messages[i];
     if (!m || m.role !== 'user' || isToolResultOnlyUserMsg(m)) continue;
+    if (m.source && typeof m.source === 'object' && m.source.kind && m.source.kind !== 'user') continue;
     const text = userMsgTextOf(m).trim();
     if (!text) continue;
     const msgKey = String(m.id ?? m.messageId ?? m.uuid ?? m.seq ?? m.timestamp ?? m.createdAt ?? '').trim();
@@ -548,7 +561,7 @@ export function extractLastUser(messages) {
       for (let j = i - 1; j >= 0; j -= 1) {
         const prev = messages[j];
         if (!prev || prev.role !== 'assistant') continue;
-        const pText = userMsgTextOf(prev).trim();
+        const pText = userMsgTextOf(prev, { stripThinkingMarker: true }).trim();
         const pId = String(prev.id ?? prev.messageId ?? prev.timestamp ?? '').trim();
         anchor = pId || (pText ? createHash('sha256').update(pText).digest('hex').slice(0, 12) : 'asst');
         break;

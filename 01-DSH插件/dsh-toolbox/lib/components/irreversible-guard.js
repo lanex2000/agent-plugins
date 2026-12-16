@@ -8,6 +8,7 @@
  */
 import { openSync, readSync, closeSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
+import { resolveRootCallId } from '../../../_shared/core/obs-writer.mjs';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 import * as gateGuard from './gate-guard.js';
 import { SHELL_TOOLS, stripComments, stripDocHeredoc, stripSafeQuoted } from './shared.js';
@@ -82,7 +83,7 @@ export function check(exec) {
   if (process.env.IRREVERSIBLE_OK === '1') return null;
   const hit = findHit(exec);
   if (!hit) return null;
-  if (gateGuard.consumeAskApproved(resolveSessionId(exec), 'irreversible')) return null;
+  if (gateGuard.consumeAskApproved(resolveSessionId(exec), 'irreversible', Date.now(), resolveRootCallId(exec))) return null;
   return {
     source: NAME,
     detail: 'BLOCK irreversible :: ' + hit.sample,

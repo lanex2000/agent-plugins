@@ -74,6 +74,7 @@ function freshState() {
   return {
     last: null,
     count: 0,
+    recentKeys: [],
     phase: '',
     find: null,
     cmd: null,
@@ -413,6 +414,8 @@ export function decide(exec) {
   const key = keyOf(exec, name);
   if (st.last === key) st.count += 1;
   else { st.last = key; st.count = 1; }
+  st.recentKeys.push(key);
+  if (st.recentKeys.length > 6) st.recentKeys.shift();
   STATES.delete(sid);
   STATES.set(sid, st);
   trimMap(STATES, 256);
@@ -422,10 +425,26 @@ export function decide(exec) {
   const turnId = turnOf(exec);
   const now = tsOf(exec);
   const hitB = checkTrackB(st, exec, name, turnId, now);
-  if (hitB && (hitB.action !== 'warn' || st.count < LIMIT)) return hitB;
+  const isAltLoop = st.recentKeys.length === 6
+    && st.recentKeys[0] !== st.recentKeys[1]
+    && st.recentKeys[0] === st.recentKeys[2] && st.recentKeys[2] === st.recentKeys[4]
+    && st.recentKeys[1] === st.recentKeys[3] && st.recentKeys[3] === st.recentKeys[5];
+  if (hitB && (hitB.action !== 'warn' || (st.count < LIMIT && !isAltLoop))) return hitB;
 
   if (st.count >= LIMIT) {
     return { track: 'A', action: 'block', kind: 'same-args', name, count: st.count };
+  }
+  if (isAltLoop) {
+    return {
+      track: 'A',
+      action: 'block',
+      kind: 'alt-loop',
+      name,
+      count: 6,
+      detail: 'BLOCK alt-loop ' + name + ' x6',
+      message: '[重复闸]检测到 A-B 交替重复调用循环(连续6次),请跳出重试循环并改换排查路径(确需放行加REPEAT_OK=1)',
+      fixHint: '停止交替重试,检查前置状态或换用不同参数/工具',
+    };
   }
   return hitB || null;
 }
@@ -465,11 +484,12 @@ function analyzeJobOutcome(res) {
     const running = !(doneByStatus || doneByFlag);
     const mcpArr = Array.isArray(res) ? res : (Array.isArray(res.content) ? res.content : (Array.isArray(data.content) ? data.content : []));
     const mcpTexts = mcpArr.filter((b) => b && b.type === 'text' && typeof b.text === 'string').map((b) => b.text);
+    const EMPTY_JOB_HINT_RE = /^(?:\[?running\]?|no new output|still running|运行中|暂无新输出)$/i;
     const chunks = [
       data.stdout, data.stderr, data.output, data.text, data.delta,
       res.stdout, res.stderr, res.output, res.text, res.delta,
       ...mcpTexts,
-    ].filter((x) => typeof x === 'string' && x.trim().length > 0);
+    ].filter((x) => typeof x === 'string' && x.trim().length > 0 && !EMPTY_JOB_HINT_RE.test(x.trim()));
     const hasOutput = chunks.length > 0 || (typeof data.newBytes === 'number' && data.newBytes > 0) || (typeof res.newBytes === 'number' && res.newBytes > 0);
     return { running, hasOutput, status: status || (running ? 'running' : 'done') };
   }

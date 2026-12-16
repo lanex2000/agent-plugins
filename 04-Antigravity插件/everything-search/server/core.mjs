@@ -25,7 +25,6 @@ const NUM_DEFAULT = 20;
 const NUM_MAX = 128;
 export const BATCH_QUERIES_MAX = 10;
 export const BATCH_TIME_BUDGET_MS = 10_000;
-const BATCH_TIME_BUDGET_CAP_MS = 30_000;
 const TIMEOUT_MS = 8000;
 const OUT_MAX = 8192;
 const CACHE_TTL = 3000;
@@ -180,13 +179,6 @@ function clampLimit(v) {
   return Math.max(1, Math.min(NUM_MAX, Math.trunc(n)));
 }
 
-function dedupFileKey(p) {
-  const s = String(p || '');
-  if (/^\\\\[^\\]/.test(s)) return s.replace(/\//g, '\\').toLowerCase();
-  const norm = s.replace(/\\/g, '/').replace(/^([a-zA-Z]):\//, (_, d) => d.toUpperCase() + ':/');
-  return process.platform === 'win32' ? norm.toLowerCase() : norm;
-}
-
 export function formatFileLine(f) {
   if (f.line !== undefined) {
     return `${f.path}:${f.line}${f.preview ? `  ${f.preview}` : ''}`;
@@ -230,12 +222,19 @@ export function buildArgs(args = {}) {
   offset = Math.trunc(offset);
   const out = ['-json', '-n', String(n), ...(offset > 0 ? ['-offset', String(offset)] : []), '-size', '-dm', '-utf8-bom'];
   const mode = String(args.mode ?? 'name').toLowerCase();
-  // ES只把紧跟在-regex后的参数当表达式，先挂查询词再挂其余开关
+  const rawExtPre = args.ext;
+  const hasExt = (Array.isArray(rawExtPre) ? rawExtPre : String(rawExtPre ?? '').split(','))
+    .map((x) => String(x).trim().replace(/^\.+|\.+$/g, ''))
+    .filter(Boolean).length > 0;
+  // ES只把紧跟在-regex后的参数当表达式；与ext组合时改用词级 regex:<q> 避免 -regex 吞掉 ext:a;b
   if (mode === 'regex') {
+    if (!q) {
+      throw new Error('[dsh_find]mode=regex 时 query 不能为空');
+    }
     if (/^[-/]/.test(q)) {
       throw new Error('[dsh_find]正则查询词禁止以 - 或 / 开头(防 es.exe 选项注入)');
     }
-    out.push('-regex', q);
+    if (!hasExt) out.push('-regex', q);
   } else if (mode === 'path') out.push('-match-path');
 
   const dirs = args.dirs === true ? 'only' : args.dirs === false ? 'no' : String(args.dirs ?? 'no').toLowerCase();
@@ -280,7 +279,9 @@ export function buildArgs(args = {}) {
   else if (sort === 'size') out.push('-sort', desc ? 'size-descending' : 'size');
   else out.push('-sort', 'path');
 
-  if (mode !== 'regex') {
+  if (mode === 'regex' && hasExt) {
+    out.push('regex:' + q);
+  } else if (mode !== 'regex') {
     const tokens = (q.match(/(?:[^\s"']|"[^"]*"|'[^']*')+/g) || [])
       .map((x) => (/^"[^"]*"$|^'[^']*'$/.test(x) ? x.slice(1, -1) : x))
       .filter(Boolean);

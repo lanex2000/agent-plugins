@@ -50,9 +50,10 @@ function frontField(front, key) {
 }
 
 function parseSkillFile(raw, fallback) {
-  const m = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/);
+  const clean = String(raw ?? '').replace(/^\uFEFF/, '');
+  const m = clean.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/);
   const front = m ? m[1] : "";
-  const content = (m ? m[2] : raw).trim();
+  const content = (m ? m[2] : clean).trim();
   const name = ((front.match(/^name:\s*(.+)$/m) || [])[1] || fallback).trim();
   const description = frontField(front, 'description');
   return { name, description, content };

@@ -93,7 +93,7 @@ export function apply(ctx, config = {}) {
       seenSessions.delete(oldest);
     }
   }
-  function enqueuePendingRequest(sessionId, requestId) {
+  function enqueuePendingRequest(sessionId, requestId, mode = 'queue', ts = Date.now()) {
     const sid = String(sessionId);
     let q = pendingRequestsBySession.get(sid);
     if (!q) {
@@ -103,20 +103,23 @@ export function apply(ctx, config = {}) {
       pendingRequestsBySession.delete(sid);
       pendingRequestsBySession.set(sid, q);
     }
-    q.push(requestId);
+    const item = { id: requestId, ts, mode };
+    if (mode === 'steer') q.unshift(item);
+    else q.push(item);
     if (q.length > MAX_PENDING_REQUESTS_PER_SESSION) {
-      q.splice(0, q.length - MAX_PENDING_REQUESTS_PER_SESSION);
+      if (mode === 'steer') q.length = MAX_PENDING_REQUESTS_PER_SESSION;
+      else q.splice(0, q.length - MAX_PENDING_REQUESTS_PER_SESSION);
     }
   }
   function removePendingRequest(sessionId, requestId) {
     const sid = String(sessionId);
     const q = pendingRequestsBySession.get(sid);
     if (!q || !q.length) return;
-    const idx = q.indexOf(requestId);
+    const idx = q.findIndex((it) => (typeof it === 'string' ? it : it.id) === requestId);
     if (idx >= 0) q.splice(idx, 1);
     if (q.length === 0) pendingRequestsBySession.delete(sid);
   }
-  function dequeuePendingRequest(sessionId, explicitRequestId) {
+  function dequeuePendingRequest(sessionId, explicitRequestId, replyTs = Date.now()) {
     const sid = String(sessionId);
     if (explicitRequestId) {
       removePendingRequest(sid, explicitRequestId);
@@ -124,9 +127,11 @@ export function apply(ctx, config = {}) {
     }
     const q = pendingRequestsBySession.get(sid);
     if (!q || q.length === 0) return null;
-    const head = q.shift() ?? null;
+    const idx = q.findIndex((it) => (typeof it === 'string' ? true : replyTs >= (it.ts - 50)));
+    if (idx < 0) return null;
+    const [hit] = q.splice(idx, 1);
     if (q.length === 0) pendingRequestsBySession.delete(sid);
-    return head;
+    return typeof hit === 'string' ? hit : hit.id;
   }
 
   // 盘→内存水合:跳过accepted===false与已过TTL的记录
@@ -210,8 +215,15 @@ export function apply(ctx, config = {}) {
     if (!ctl) throw new Error('sessionController 不可用(插件没拿到服务)');
     if (requested) return requested;
     if (fixedSessionId) return fixedSessionId;
-    const list = await ctl.list();
-    const rows = listSessionRows(list);
+    let rows = [];
+    try {
+      const list = await withTimeout(Promise.resolve(ctl.list()), promptTimeoutMs, 'ctl.list');
+      rows = listSessionRows(list);
+    } catch { /* 可吞:ctl.list失败或超时时回退seenSessions */ }
+    if (rows.length === 0 && seenSessions.size > 0) {
+      const seenList = [...seenSessions.values()].sort((a, b) => (Date.parse(b.updatedAt || 0) || 0) - (Date.parse(a.updatedAt || 0) || 0));
+      if (seenList[0]?.id) return seenList[0].id;
+    }
     if (rows.length === 0) throw new Error('没有任何会话可投');
     const withTime = rows.map((r) => ({ r, t: Date.parse(r?.updatedAt ?? r?.updated_at ?? r?.header?.updatedAt ?? 0) || 0 }));
     withTime.sort((a, b) => b.t - a.t);
@@ -239,7 +251,15 @@ export function apply(ctx, config = {}) {
           text: '重复投递(同会话同内容·key=' + key.slice(0, 8) + '·requestId=' + hit.requestId + '):已合并到进行中的那次' + (row.accepted ? '' : '(那次未被接受,可稍后重试)'),
         };
       }
-      if (Date.now() - (hit.ts || 0) <= dedupTtlMs) {
+      if (hit.timedOut && Date.now() - (hit.ts || 0) <= 15000) {
+        return {
+          ok: false,
+          deduped: true,
+          requestId: hit.requestId || null,
+          text: '上次投递超时但宿主可能已受理(key=' + key.slice(0, 8) + '·requestId=' + (hit.requestId || '-') + '),请先调 inbox_read 确认再决定是否重投',
+        };
+      }
+      if (!hit.timedOut && Date.now() - (hit.ts || 0) <= dedupTtlMs) {
         return {
           ok: true,
           deduped: true,
@@ -253,7 +273,7 @@ export function apply(ctx, config = {}) {
     const request = { requestId: randomUUID(), sessionId, mode, content: [{ type: 'text', text }] };
     const ts = Date.now();
     const abort = new AbortController();
-    enqueuePendingRequest(sessionId, request.requestId);
+    enqueuePendingRequest(sessionId, request.requestId, mode, ts);
     const pending = withTimeout(Promise.resolve(ctl.prompt(request, abort.signal)), promptTimeoutMs, 'ctl.prompt')
       .catch((e) => { abort.abort(); throw e; });
     setSentKey(key, { at: new Date(ts).toISOString(), ts, key, sessionId, mode, requestId: request.requestId, pending });
@@ -262,7 +282,11 @@ export function apply(ctx, config = {}) {
       res = await pending;
     } catch (e) {
       removePendingRequest(sessionId, request.requestId);
-      sentByKey.delete(key);
+      if (/超时|timeout/i.test(String(e?.message || e))) {
+        setSentKey(key, { at: new Date().toISOString(), ts: Date.now(), key, sessionId, mode, requestId: request.requestId, timedOut: true });
+      } else {
+        sentByKey.delete(key);
+      }
       throw e;
     }
     const accepted = res?.accepted !== false;
@@ -285,7 +309,7 @@ export function apply(ctx, config = {}) {
     let rows = [];
     let listErr = '';
     if (ctl) {
-      try { rows = listSessionRows(await ctl.list()); } catch (e) { listErr = String(e?.message ?? e); }
+      try { rows = listSessionRows(await withTimeout(Promise.resolve(ctl.list()), promptTimeoutMs, 'ctl.list')); } catch (e) { listErr = String(e?.message ?? e); }
     }
     // 2026-12-14: 合并ctl.list()与近期经session/event/replies见过的活跃会话,来源标live/seen;避免inbox_list失明而inbox_read有回执
     const merged = new Map();
@@ -320,7 +344,7 @@ export function apply(ctx, config = {}) {
   function readReply(args = {}) {
     const n = Number(args.limit ?? 1);
     const limit = Number.isFinite(n) && n > 0 ? Math.trunc(n) : 1;
-    const pool = replies.last(args.sessionId, args.requestId ? Math.max(limit, 50) : limit);
+    const pool = replies.last(args.sessionId, args.requestId ? Math.max(limit, args.sessionId ? 50 : 200) : limit);
     let hit = pool;
     if (args.requestId) {
       hit = pool.filter((h) => h.requestId === args.requestId).slice(-limit);
@@ -474,6 +498,7 @@ export function apply(ctx, config = {}) {
     clearInterval(sweepTimer);
     pendingRequestsBySession.clear();
     seenSessions.clear();
+    sentByKey.clear();
     if (typeof offSession === 'function') {
       try { offSession(); } catch { /* 可吞:取消监听失败不影响退出 */ }
       offSession = null;
@@ -515,11 +540,14 @@ export function apply(ctx, config = {}) {
     });
     if (event.type !== 'assistant/message') return;
     const message = event?.data?.message;
-    const text = extractMessageText(message);
-    if (!text) return;
+    const rawText = extractMessageText(message);
+    if (!rawText) return;
+    const MAX_REPLY_CHARS = 65536;
+    const text = rawText.length > MAX_REPLY_CHARS ? (rawText.slice(0, MAX_REPLY_CHARS) + '…[已截断]') : rawText;
     const transition = isToolTransitionMessage(event, message);
+    const replyTs = Date.parse(event?.at || event?.timestamp || '') || Date.now();
     // 2026-12-14: 工具调用前的中间过渡语不dequeue,requestId留给最终答复(waitMs才不会拿半截话、最终答复带req)
-    const requestId = transition ? null : dequeuePendingRequest(sessionId, event?.data?.requestId ?? null);
+    const requestId = transition ? null : dequeuePendingRequest(sessionId, event?.data?.requestId ?? null, replyTs);
     const row = { sessionId, requestId, text, at: new Date().toISOString(), ...(transition ? { interim: true } : {}) };
     replies.push(row);
     try { appendJsonl(REPLY_LOG, row); } catch (e) { logger.warn?.('[dsh-inbox] 回执落盘失败:' + String(e?.message ?? e)); }

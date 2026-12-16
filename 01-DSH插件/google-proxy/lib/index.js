@@ -1,7 +1,7 @@
 /**
  * 做什么:把谷歌域名的fetch交给本地代理,宿主其余请求照旧直连
  * 入口:apply(ctx)(宿主载入插件时调用)
- * 判据:重启后谷歌路由能出话;DeepSeek路由不受影响;兼容Request/URL输入与热重载卸载还原
+ * 判据:重启后谷歌路由能出话;DeepSeek路由不受影响;兼容Request/URL输入与热重载卸载还原;白名单内307/308安全跟随
  * 变更:2026-11-28 首版
  * 2026-11-28(Gemini 4 Neon): 兼容Request与URL对象,改用hostname精确匹配,支持HTTPS_PROXY/HTTP_PROXY覆盖并挂ctx.effect卸载还原
  * 2026-11-29(deepseek):补inject;只代理https;init过滤undefined且headers过undici.Headers;卸载走活动槽+透传
@@ -9,6 +9,7 @@
  * 2026-12-12: 强制 redirect=manual 防跨域名重定向上代理;校验 http:/https: proxyUrl 并设 ProxyAgent 超时;覆盖 body 时取消旧流;保留单槽委托防热重载叠层
  * 变更:2026-12-14: PROXY_HEADERS_TIMEOUT_MS 60s→300s防误杀Gemini长思考首包;热重载existing.active时不再空return,重建agent并更新同槽代理URI
  * 变更:2026-12-14(终审返工): 旧槽未绑定ctx.effect dispose时覆盖/清空前显式close旧ProxyAgent;已绑定dispose的仍由旧cleanup收尾防重复误伤
+ * 变更:2026-12-16(Gemini 4 Neon): 补 bodyTimeout=300s 防流式大包中断;扩充 oauth2/storage 白名单主机;对白名单内 307/308 重定向安全跟随(最多3跳);明确提示 socks5 不受支持避免静默直连误判
  * ⚠ 踩过:Node的fetch不读系统代理,直接url.includes会误伤查询参数,覆盖globalThis.fetch不还原会在热重载时叠层
  */
 import { createRequire } from "node:module";
@@ -17,10 +18,14 @@ import { dirname, join } from "node:path";
 const DEFAULT_PROXY_URL = "http://127.0.0.1:7890";
 const PROXY_CONNECT_TIMEOUT_MS = 15_000;
 const PROXY_HEADERS_TIMEOUT_MS = 300_000; // 2026-12-14: 60s过短会误杀Gemini长思考首包,放宽至300s
+const PROXY_BODY_TIMEOUT_MS = 300_000;
+const MAX_WHITELIST_REDIRECTS = 3;
 const PROXIED_HOSTS = new Set([
   "generativelanguage.googleapis.com",
   "www.googleapis.com",
   "aiplatform.googleapis.com",
+  "oauth2.googleapis.com",
+  "storage.googleapis.com",
 ]);
 const REQUEST_PASSTHROUGH_FIELDS = [
   "method",
@@ -75,7 +80,9 @@ function resolveProxyUrl() {
     throw new Error(`google-proxy:无效代理地址 ${raw}`);
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error(`google-proxy:代理协议仅支持 http:/https:,收到 ${parsed.protocol}`);
+    throw new Error(
+      `google-proxy:代理协议仅支持 http:/https:,收到 ${parsed.protocol}(undici ProxyAgent 不支持 socks5,请改配本地 HTTP 代理端口如 http://127.0.0.1:7890)`,
+    );
   }
   return parsed.href;
 }
@@ -140,6 +147,56 @@ function buildUndiciInit(input, init, agent, undici) {
   return merged;
 }
 
+/** 在白名单域名内安全跟随 307/308/302/301 重定向(非白名单直接返回原 3xx 防止 SSRF 透出) */
+async function fetchWithSafeRedirects(url, reqInit, undici) {
+  let currentUrl = url;
+  let currentInit = reqInit;
+  for (let hop = 0; hop <= MAX_WHITELIST_REDIRECTS; hop += 1) {
+    const res = await undici.fetch(currentUrl, currentInit);
+    const status = res?.status ?? 0;
+    if (hop === MAX_WHITELIST_REDIRECTS || ![301, 302, 303, 307, 308].includes(status)) {
+      return res;
+    }
+    const loc = res.headers?.get?.("location");
+    if (!loc) return res;
+    let nextUrl;
+    try {
+      nextUrl = new URL(loc, currentUrl).href;
+    } catch {
+      return res;
+    }
+    if (!shouldProxy(nextUrl)) return res;
+    // 按 Fetch 规范: 303 或 POST 遇 301/302 改 GET 并剥 body; 其余保留 body 的 3xx 遇流式 body 不可重放则直接返回原响应
+    const curMethod = String(currentInit.method || "GET").toUpperCase();
+    const shouldDropBody = status === 303 || ((status === 301 || status === 302) && curMethod === "POST");
+    const isStreamBody = currentInit.body && typeof currentInit.body === "object" && typeof currentInit.body.getReader === "function";
+    if (!shouldDropBody && isStreamBody) return res;
+    if (res.body && typeof res.body.cancel === "function") {
+      Promise.resolve(res.body.cancel()).catch(() => { /* 可吞:重定向旧响应体取消失败不影响后续跳 */ });
+    }
+    const nextInit = { ...currentInit };
+    const nextHeaders = new Headers(currentInit.headers || undefined);
+    if (shouldDropBody) {
+      nextInit.method = "GET";
+      delete nextInit.body;
+      delete nextInit.duplex;
+      nextHeaders.delete("content-length");
+      nextHeaders.delete("content-type");
+    }
+    // 跨 origin 跳转剥离敏感认证头,防止凭据透传或干扰 GCS 签名 URL
+    try {
+      if (new URL(nextUrl).origin !== new URL(currentUrl).origin) {
+        nextHeaders.delete("authorization");
+        nextHeaders.delete("x-goog-api-key");
+        nextHeaders.delete("cookie");
+      }
+    } catch { /* 可吞:URL 解析已在上文校验 */ }
+    nextInit.headers = nextHeaders;
+    currentUrl = nextUrl;
+    currentInit = nextInit;
+  }
+}
+
 /** 安全关闭被替换且无dispose兜底的旧ProxyAgent(失败只记日志,不影响新实例) */
 function closeAgentQuietly(agent) {
   try {
@@ -160,6 +217,7 @@ export function apply(ctx) {
       uri: proxyUrl,
       connectTimeout: PROXY_CONNECT_TIMEOUT_MS,
       headersTimeout: PROXY_HEADERS_TIMEOUT_MS,
+      bodyTimeout: PROXY_BODY_TIMEOUT_MS,
     });
 
     // 单槽委托:仅当原槽位仍在调用链顶(或处于活跃链)且未被外层直接覆写脱离时复用
@@ -185,7 +243,7 @@ export function apply(ctx) {
         if (!slot.active || !slot.agent || !shouldProxy(url)) {
           return slot.original.call(globalThis, input, init);
         }
-        return slot.undici.fetch(url, buildUndiciInit(input, init, slot.agent, slot.undici));
+        return fetchWithSafeRedirects(url, buildUndiciInit(input, init, slot.agent, slot.undici), slot.undici);
       };
       slot.wrapper = proxiedFetch;
       globalThis.fetch = proxiedFetch;
@@ -209,6 +267,6 @@ export function apply(ctx) {
       });
     }
   } catch (error) {
-    console.error("google-proxy:载入失败", error);
+    console.error("google-proxy:载入失败(谷歌请求将退回直连,请检查代理配置)", error);
   }
 }

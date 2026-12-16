@@ -1,8 +1,8 @@
 {
-  "generatedAt": "2026-12-12T13:42:00+08:00",
+  "generatedAt": "2026-12-16T12:00:00+08:00",
   "caliber": {
-    "root": "E:\\Dev\\DSH-Plugins",
-    "profiles": "C:\\Users\\LANE\\.dsh\\profiles",
+    "root": "<DSH_PLUGINS_ROOT>",
+    "profiles": "~/.dsh/profiles",
     "extras": []
   },
   "profiles": [
@@ -57,7 +57,7 @@
       "name": "@local/dsh-bmpt-preset",
       "version": "1.1.0",
       "purpose": "BMPT预设:Bash · Minimal · PTC · Ops-Tool",
-      "path": "E:\\Dev\\DSH-Plugins\\bmpt-preset",
+      "path": "<DSH_PLUGINS_ROOT>/bmpt-preset",
       "bundlePatch": "./cordis.patch.yml",
       "loadedIn": [
         "desktop"
@@ -75,8 +75,8 @@
     {
       "name": "dsh-toolbox",
       "version": "1.1.0",
-      "purpose": "五件合一工具箱: obs / guards(纯编排器) / stream / everything / inbox, 一个包五条子路径",
-      "path": "E:\\Dev\\DSH-Plugins\\dsh-toolbox",
+      "purpose": "六件合一工具箱: obs / guards(纯编排器) / stream / everything / inbox / maid-lore, 一个包六条子路径",
+      "path": "<DSH_PLUGINS_ROOT>/dsh-toolbox",
       "bundlePatch": "./cordis.patch.yml",
       "loadedIn": [
         "desktop"
@@ -121,13 +121,13 @@
       ],
       "calls": {},
       "skills": [],
-      "tests": 10
+      "tests": 11
     },
     {
       "name": "@local/dsh-google-proxy",
       "version": "1.0.0",
       "purpose": "仅本机:只把谷歌域名交给本地代理,宿主的其余请求照旧直连",
-      "path": "E:\\Dev\\DSH-Plugins\\google-proxy",
+      "path": "<DSH_PLUGINS_ROOT>/google-proxy",
       "bundlePatch": "./cordis.patch.yml",
       "loadedIn": [
         "desktop"
@@ -146,7 +146,7 @@
       "name": "maid-agent-team-dsh",
       "version": "1.1.0",
       "purpose": "女仆内核(2026-11-23合并):五面合一——人设注入、团务(分工/任务板/裁决/工具面)、改动记录(maid_flow)、内核载体与工序闸;技能件随包注册",
-      "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh",
+      "path": "<DSH_PLUGINS_ROOT>/maid-agent-team-dsh",
       "bundlePatch": "./cordis.patch.yml",
       "loadedIn": [
         "desktop"
@@ -178,7 +178,7 @@
           "bodyLines": 29,
           "chars": 740,
           "source": "maid-agent-team-dsh",
-          "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\audit\\SKILL.md",
+          "path": "<DSH_PLUGINS_ROOT>/maid-agent-team-dsh/skills/audit/SKILL.md",
           "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         },
         {
@@ -187,7 +187,7 @@
           "bodyLines": 30,
           "chars": 768,
           "source": "maid-agent-team-dsh",
-          "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\bug\\SKILL.md",
+          "path": "<DSH_PLUGINS_ROOT>/maid-agent-team-dsh/skills/bug/SKILL.md",
           "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         },
         {
@@ -196,7 +196,7 @@
           "bodyLines": 46,
           "chars": 2419,
           "source": "maid-agent-team-dsh",
-          "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\code-quality\\SKILL.md",
+          "path": "<DSH_PLUGINS_ROOT>/maid-agent-team-dsh/skills/code-quality/SKILL.md",
           "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         },
         {
@@ -205,7 +205,7 @@
           "bodyLines": 42,
           "chars": 2238,
           "source": "maid-agent-team-dsh",
-          "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\dev-workflow\\SKILL.md",
+          "path": "<DSH_PLUGINS_ROOT>/maid-agent-team-dsh/skills/dev-workflow/SKILL.md",
           "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         },
         {
@@ -214,7 +214,7 @@
           "bodyLines": 32,
           "chars": 1091,
           "source": "maid-agent-team-dsh",
-          "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\maid-ab-restart\\SKILL.md",
+          "path": "<DSH_PLUGINS_ROOT>/maid-agent-team-dsh/skills/maid-ab-restart/SKILL.md",
           "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         },
         {
@@ -223,7 +223,7 @@
           "bodyLines": 26,
           "chars": 1086,
           "source": "maid-agent-team-dsh",
-          "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\maid-ask\\SKILL.md",
+          "path": "<DSH_PLUGINS_ROOT>/maid-agent-team-dsh/skills/maid-ask/SKILL.md",
           "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         },
         {
@@ -232,7 +232,7 @@
           "bodyLines": 31,
           "chars": 858,
           "source": "maid-agent-team-dsh",
-          "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\maid-brief\\SKILL.md",
+          "path": "<DSH_PLUGINS_ROOT>/maid-agent-team-dsh/skills/maid-brief/SKILL.md",
           "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         },
         {
@@ -241,7 +241,7 @@
           "bodyLines": 32,
           "chars": 601,
           "source": "maid-agent-team-dsh",
-          "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\maid-inventory\\SKILL.md",
+          "path": "<DSH_PLUGINS_ROOT>/maid-agent-team-dsh/skills/maid-inventory/SKILL.md",
           "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         },
         {
@@ -250,7 +250,7 @@
           "bodyLines": 32,
           "chars": 787,
           "source": "maid-agent-team-dsh",
-          "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\maid-ledger\\SKILL.md",
+          "path": "<DSH_PLUGINS_ROOT>/maid-agent-team-dsh/skills/maid-ledger/SKILL.md",
           "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         },
         {
@@ -259,7 +259,7 @@
           "bodyLines": 33,
           "chars": 1152,
           "source": "maid-agent-team-dsh",
-          "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\maid-review\\SKILL.md",
+          "path": "<DSH_PLUGINS_ROOT>/maid-agent-team-dsh/skills/maid-review/SKILL.md",
           "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         },
         {
@@ -268,7 +268,7 @@
           "bodyLines": 75,
           "chars": 2572,
           "source": "maid-agent-team-dsh",
-          "path": "E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\skills\\tool-craft\\SKILL.md",
+          "path": "<DSH_PLUGINS_ROOT>/maid-agent-team-dsh/skills/tool-craft/SKILL.md",
           "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         }
       ],
@@ -278,7 +278,7 @@
       "name": "dsh-plugins-shared-tools",
       "version": "",
       "purpose": "DSH-Plugins仓内共享原语(_shared/core/{atomic-fs,dsh-paths,inject-sections,obs-writer,session-id}.mjs)与共用检查工具依赖位(不随插件发布:eslint+globals,供仓根eslint.config.mjs使用)",
-      "path": "E:\\Dev\\DSH-Plugins\\_shared",
+      "path": "<DSH_PLUGINS_ROOT>/_shared",
       "bundlePatch": null,
       "loadedIn": [],
       "depsIn": [],

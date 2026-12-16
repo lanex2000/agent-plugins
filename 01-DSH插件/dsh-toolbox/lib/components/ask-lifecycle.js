@@ -149,8 +149,12 @@ export function noteAskApproval(normExec, res, sid, savedPartial = null, emit = 
     if (act === "open") {
       const panelId = String(payload?.panelId || payload?.id || normExec.arguments?.panelId || normExec.arguments?.id || "").trim();
       if (panelId && curTurn) {
-        const questionIds = Array.isArray(normExec.arguments?.questions)
-          ? normExec.arguments.questions.map((q) => String(q?.id || "").trim()).filter(Boolean)
+        let rawQs = normExec.arguments?.questions;
+        if (typeof rawQs === "string") {
+          try { rawQs = JSON.parse(rawQs); } catch { rawQs = []; }
+        }
+        const questionIds = Array.isArray(rawQs)
+          ? rawQs.map((q) => String(q?.id || "").trim()).filter(Boolean)
           : [];
         openedPanels.set(realSid + "|" + panelId, {
           sid: realSid,

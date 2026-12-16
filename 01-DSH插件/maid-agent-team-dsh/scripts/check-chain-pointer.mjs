@@ -70,7 +70,7 @@ export function auditPointer(fx) {
       .map((l) => l.trim())
       .filter((l) => l.startsWith("'") || l.startsWith('"') || l.startsWith(SYMBOL));
     if (lines.length > 6) bad.push('CHAIN_RULES有' + lines.length + '行，已不是指针形态(上限6)');
-    if (!/见女仆长段|maid\s*侧\s*.?CHAIN_HEAD/.test(chainRules)) bad.push('CHAIN_RULES缺指针(须含「见女仆长段」或「maid侧CHAIN_HEAD」)');
+    if (!/见(?:分工模式|女仆长)段|maid\s*侧\s*.?CHAIN_HEAD/.test(chainRules)) bad.push('CHAIN_RULES缺指针(须含「见分工模式段」「见女仆长段」或「maid侧CHAIN_HEAD」)');
     if (/非单步小事|默认分派|三处独立代码/.test(chainRules)) bad.push('CHAIN_RULES里出现了完整分工条文(应只在真源侧)');
     if (/上报：|下发：|maid_report/.test(chainRules)) bad.push('CHAIN_RULES复述了上报/下发/报账条文(只许指针)');
   }

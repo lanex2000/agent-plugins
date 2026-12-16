@@ -751,11 +751,11 @@ expect('SG 管道尾带-r递归仍拦', Boolean(sg.check(nx({ name: 'ops_bash', 
 
 // ── delete-guard 回归:RECYCLE_HINT有直删动词仍拦/run_code/find -delete/xargs/PS逗号多路径 ──
 {
-  expect('DG RECYCLE_HINT混入直删动词仍拦', Boolean(dg.decide(cmd('rm -rf src SendToRecycleBin'))), true);
+  expect('DG RECYCLE_HINT混入直删动词仍拦', Boolean(dg.decide(nx({ name: 'pwsh', arguments: { command: 'rm -rf src SendToRecycleBin', cwd: '/workspace/app' } }))), true);
   expect('DG 纯回收站写法放行', Boolean(dg.decide(cmd("[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('a.txt','OnlyErrorDialogs','SendToRecycleBin')"))), false);
-  expect('DG run_code直删拦', Boolean(dg.decide(nx({ name: 'run_code', arguments: { code: 'rm -rf src' } }))), true);
-  expect('DG code直删拦', Boolean(dg.decide(nx({ name: 'code', arguments: { code: 'rm -rf src' } }))), true);
-  expect('DG find . -delete拦', Boolean(dg.decide(cmd('find . -name "*.log" -delete'))), true);
+  expect('DG run_code直删拦', Boolean(dg.decide(nx({ name: 'run_code', arguments: { code: 'rm -rf src', cwd: '/workspace/app' } }))), true);
+  expect('DG code直删拦', Boolean(dg.decide(nx({ name: 'code', arguments: { code: 'rm -rf src', cwd: '/workspace/app' } }))), true);
+  expect('DG find . -delete拦', Boolean(dg.decide(nx({ name: 'pwsh', arguments: { command: 'find . -name "*.log" -delete', cwd: '/workspace/app' } }))), true);
   expect('DG find /tmp/a -delete放行', Boolean(dg.decide(cmd('find /tmp/a -name "*.log" -delete'))), false);
   expect('DG xargs rm拦', Boolean(dg.decide(cmd('echo a.txt | xargs rm -f'))), true);
   expect('DG PS逗号多路径混入非临时拦', Boolean(dg.decide(cmd('Remove-Item /tmp/a, C:\\prod\\b'))), true);

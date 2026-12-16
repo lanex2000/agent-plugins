@@ -155,7 +155,8 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
         },
         [['ok', 'boolean'], ['action', 'string'], ['id', 'string'], ['text', 'string'], ['approval', 'string'], ['teamApproved', 'boolean'], ['dedupeKey', 'string']],
         (_a, v) => [{ type: 'text', text: 'maid_ask｜' + v.action + '｜' + v.text }],
-        function (args, execCtx) {
+        function (rawArgs, execCtx) {
+          const args = (rawArgs && typeof rawArgs === 'object') ? rawArgs : {};
           const action = String(args.action || 'open').toLowerCase();
           const sid = resolveSessionId(execCtx, { fallback: 'global' });
           const turnOpts = { sessionId: sid, turnSeq: division.getUserTurnSeq(sid) };
@@ -174,7 +175,7 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
             if (action === 'answer') {
               const ans = typeof args.answers === 'string' ? JSON.parse(args.answers) : args.answers;
               const st = ask.answerAsk(args.id, ans, undefined, turnOpts);
-              if (ask.isTeamPanel(st) && ask.summarizeApproval(st) === 'approve') {
+              if (st && st.newlyTeamApproved === true) {
                 division.noteStructuredGrant(sid, 1);
               }
               return askReply(true, action, st.id, ask.renderAsk(st), st);

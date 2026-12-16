@@ -13,6 +13,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
+import { getDshHome, getDshScratch } from '../../../_shared/core/dsh-paths.mjs';
 import { dirname, join } from 'node:path';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 import { fileURLToPath } from 'node:url';
@@ -103,6 +104,8 @@ function writeRoots() {
     ...(process.env.DSH_WRITE_ROOTS ? process.env.DSH_WRITE_ROOTS.split(';') : []),
     homedir() + '\\documents\\创作与档案',
     homedir() + '\\documents\\女仆团-工作区',
+    getDshScratch(),
+    getDshHome(),
     'e:\\dev\\cache\\dsh-scratch',
     'e:\\dev\\dsh-plugins',
     'e:\\dev\\projects',

@@ -1,7 +1,7 @@
 /**
  * 做什么:dsh-toolbox/guards —— 拦截链纯编排器(合成件:fuck-long-timeouts + repo-guard-dsh，2026-10-27)
  * 入口:name、inject、normalizeExec、mountTeamGate、mountResidentProcessGuard、mountForeground、mountRepoGuard、mountBlockingGuard、mountDeleteGuard
- *   mountWaitAgentGuard、mountSearchGuard、mountIrreversibleGuard、mountRepeatGuard、mountApprovalGate、mountGateGuard、mountPeriodGuard、saveAskPartial、noteAskApproval、buildChain、apply
+ *   mountWaitAgentGuard、mountSearchGuard、mountIrreversibleGuard、mountRepeatGuard、mountApprovalGate、mountGateGuard、mountPeriodGuard、mountHashGuard、saveAskPartial、noteAskApproval、buildChain、apply
  * 判据:node --check本文件；红＝任一mount缺失或链顺序错；textGuard.mount(ctx 须位于 ctx.on("tools/execute" 之前
  * 变更:2026-12-12[Neon小姐](方案3): 纯编排器化——拆出 team-gate、resident-process-guard、ask-lifecycle、ptc-monitor、guard-state，复用 _shared/core/{session-id,obs-writer}.mjs
  * 2026-12-12: 透传 emit 给 noteAskApproval 记录同轮自答拒绝日志，并在卸载清理回调中调用 askLifecycle.reset()
@@ -221,7 +221,9 @@ export function apply(ctx, config = {}) {
       throw blockErr;
     }
 
-    for (const c of chain) state.guardBlockStreaks.delete(sid + "|" + c.name);
+    if (normExec._tool !== "run_code") {
+      for (const c of chain) state.guardBlockStreaks.delete(sid + "|" + c.name);
+    }
     noteSearchEvasion(normExec, sid, state, emit);
     const teamTicketConsumed = normExec._teamGateConsumed === true;
 

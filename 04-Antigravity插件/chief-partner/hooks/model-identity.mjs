@@ -39,7 +39,7 @@ const L2_CUE_RE = /(?:人设|性格|穿搭|穿什么|样子|长什么样|眼镜|
 /** 2026-12-14架构升级: L2防工程文本误触——含代码块围栏、盘符路径/file:///、堆栈/日志特征或>=8行时默认不自动挂L2 */
 function isEngineeringText(txt) {
   if (/```|~~~/.test(txt)) return true;
-  if (/[A-Za-z]:\\/.test(txt) || /file:\/\/\//i.test(txt)) return true;
+  if (/[A-Za-z]:[\\/]/.test(txt) || /file:\/\/\//i.test(txt)) return true;
   if (/\b(?:Traceback \(most recent call last\)|TypeError:|SyntaxError:|ReferenceError:|RangeError:|Error:\s|Exception\b|ECONNRESET|ENOENT|EACCES|npm ERR!|panic:)|\bat\s+\S+\s+\([^)]*:\d+:\d+\)/.test(txt)) return true;
   if (txt.split(/\r?\n/).length >= 8) return true;
   return false;
@@ -263,19 +263,20 @@ function loadState(fp) {
 
 /** 2026-12-14终审返工: LRU刷新——命中时delete再set排到末尾(最新),超200槽只淘汰最久未用 */
 function touchSession(st, cid, entry) {
-  if (Object.prototype.hasOwnProperty.call(st, cid)) delete st[cid];
+  const keysBefore = Object.keys(st);
+  const wasLast = keysBefore.length > 0 && keysBefore[keysBefore.length - 1] === cid;
+  const had = Object.prototype.hasOwnProperty.call(st, cid);
+  const sameEntry = had && JSON.stringify(st[cid]) === JSON.stringify(entry);
+  if (had) delete st[cid];
   st[cid] = entry;
   const keys = Object.keys(st);
   if (keys.length > 200) {
     for (const k of keys.slice(0, keys.length - 200)) delete st[k];
   }
+  return !wasLast || !sameEntry;
 }
 
 function saveState(fp, st) {
-  const keys = Object.keys(st);
-  if (keys.length > 200) {
-    for (const k of keys.slice(0, keys.length - 200)) delete st[k];
-  }
   const tmp = `${fp}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   try {
     writeFileSync(tmp, JSON.stringify(st), "utf8");
@@ -350,8 +351,8 @@ function main() {
       };
       if (!needL1 && !injectL2Now) {
         // 同一模型、未压缩且无需补挂 L2：零输出，100% 保护前缀缓存;仍刷新LRU热序并持久化tx偏移
-        touchSession(st, cid, entry);
-        if (locked) saveState(fp, st);
+        const stateChanged = touchSession(st, cid, entry);
+        if (locked && stateChanged) saveState(fp, st);
         return "{}";
       }
       const blocks = [];

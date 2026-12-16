@@ -11,9 +11,9 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { homedir } from 'node:os';
+import { getDshHome } from '../../_shared/core/dsh-paths.mjs';
 
-const DATA_ROOT_DEFAULT = process.env.DSH_DATA_ROOT || join(homedir(), '.dsh');
+const DATA_ROOT_DEFAULT = process.env.DSH_DATA_ROOT || getDshHome();
 
 const argv = process.argv.slice(2);
 const opt = (k, d = '') => { const i = argv.indexOf(k); return i >= 0 ? (argv[i + 1] ?? d) : d; };
@@ -37,8 +37,9 @@ try {
     touched = git(['show', '--pretty=format:', '--name-only', '--end-of-options', commit, '--']).split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     subject = git(['log', '-1', '--pretty=%s', '--end-of-options', commit, '--']);
     const body = git(['log', '-1', '--pretty=%B', '--end-of-options', commit, '--']);
-    if (!/^(feat|fix|docs|refactor|test|chore|perf|build|ci|style|revert)\([^)]+\):/.test(subject)) fails.push('提交信息缺 type(scope): 前缀');
-    if (!/判据[:：]/.test(body)) fails.push('提交信息缺「判据：」行');
+    if (!/^(feat|fix|docs|refactor|test|chore|perf|build|ci|style|revert)\([^)]+\)!?:/.test(subject)) fails.push('提交信息缺 type(scope): 前缀');
+    const bodyLines = body.split(/\r?\n/).filter((l) => !/^\s*#/.test(l));
+    if (!bodyLines.some((l) => /^\s*判据[:：]/.test(l))) fails.push('提交信息缺「判据：」行');
   }
 } catch (e) { console.error('git 调用失败：' + String(e && e.message)); process.exit(2); }
 
@@ -75,7 +76,9 @@ if (tasks.length) {
   for (const f of touched) {
     const nf = norm(f);
     for (const t of tasks) {
-      const own = (scopes[t] || []).map(norm);
+      const own = (scopes[t] || [])
+        .filter((x) => String(x ?? '').trim() !== '')
+        .map(norm);
       if (own.some((s) => s === '' || nf === s || nf.startsWith(s + '/'))) (hitTasks[t] = hitTasks[t] || []).push(f);
     }
   }

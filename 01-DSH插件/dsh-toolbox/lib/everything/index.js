@@ -118,13 +118,23 @@ function launchEverything() {
   return false;
 }
 
-/** 跑es；若报IPC连不上(Everything不在本会话)，自拉一次再重试。 */
+let reviveInFlight = null;
+function launchEverythingOnce() {
+  if (!reviveInFlight) {
+    reviveInFlight = Promise.resolve(launchEverything()).finally(() => {
+      setTimeout(() => { reviveInFlight = null; }, 2000).unref?.();
+    });
+  }
+  return reviveInFlight;
+}
+
+/** 跑es；若报IPC连不上(Everything不在本会话)，自拉一次再重试(带并发互斥)。 */
 async function runEsWithRevive(es, argv) {
   try {
     return await runEs(es, argv);
   } catch (first) {
     if (!RE_ES_IPC.test(String(first?.message || first))) throw first;
-    if (!launchEverything()) throw first;
+    if (!(await launchEverythingOnce())) throw first;
     for (let i = 0; i < 8; i += 1) {
       await new Promise((r) => setTimeout(r, 150));
       try {
@@ -249,12 +259,19 @@ export function buildArgs(args = {}) {
   offset = Math.trunc(offset);
   const out = ['-json', '-n', String(n), ...(offset > 0 ? ['-offset', String(offset)] : []), '-size', '-dm', '-utf8-bom'];
   const mode = String(args.mode ?? 'name').toLowerCase();
-  // ES只把紧跟在-regex后的参数当表达式，先挂查询词再挂其余开关
+  const rawExtPre = args.ext;
+  const hasExt = (Array.isArray(rawExtPre) ? rawExtPre : String(rawExtPre ?? '').split(','))
+    .map((x) => String(x).trim().replace(/^\.+|\.+$/g, ''))
+    .filter(Boolean).length > 0;
+  // ES只把紧跟在-regex后的参数当表达式；与ext组合时改用词级 regex:<q> 避免 -regex 吞掉 ext:a;b
   if (mode === 'regex') {
+    if (!q) {
+      throw new Error('[dsh_find]mode=regex 时 query 不能为空');
+    }
     if (/^[-/]/.test(q)) {
       throw new Error('[dsh_find]正则查询词禁止以 - 或 / 开头(防 es.exe 选项注入)');
     }
-    out.push('-regex', q);
+    if (!hasExt) out.push('-regex', q);
   } else if (mode === 'path') out.push('-match-path');
 
   const dirs = args.dirs === true ? 'only' : args.dirs === false ? 'no' : String(args.dirs ?? 'no').toLowerCase();
@@ -299,7 +316,9 @@ export function buildArgs(args = {}) {
   else if (sort === 'size') out.push('-sort', desc ? 'size-descending' : 'size');
   else out.push('-sort', 'path');
 
-  if (mode !== 'regex') {
+  if (mode === 'regex' && hasExt) {
+    out.push('regex:' + q);
+  } else if (mode !== 'regex') {
     const tokens = (q.match(/(?:[^\s"']|"[^"]*"|'[^']*')+/g) || [])
       .map((x) => (/^"[^"]*"$|^'[^']*'$/.test(x) ? x.slice(1, -1) : x))
       .filter(Boolean);
@@ -496,15 +515,13 @@ export function apply(ctx, config = {}) {
       const q = norm.queries[i];
       const contentMatch = /^content:(.*)$/i.exec(q);
       const isContentSub = Boolean(contentMatch) || isContentMode;
-      if (isContentSub) {
-        const remainingMs = batchDeadline - Date.now();
-        if (remainingMs <= 0) {
-          batchTimedOut = true;
-          anySubTruncated = true;
-          batch.push({ query: q, count: 0, truncated: true, error: `已达批量时间预算(${batchBudgetMs}ms)跳过` });
-          groupLines.push(`[${i + 1}/${norm.queries.length}] query=${JSON.stringify(q)} (跳过: 批量时间预算耗尽)`);
-          continue;
-        }
+      const remainingBatchMs = batchDeadline - Date.now();
+      if (remainingBatchMs <= 0) {
+        batchTimedOut = true;
+        anySubTruncated = true;
+        batch.push({ query: q, count: 0, truncated: true, error: `已达批量时间预算(${batchBudgetMs}ms)跳过` });
+        groupLines.push(`[${i + 1}/${norm.queries.length}] query=${JSON.stringify(q)} (跳过: 批量时间预算耗尽)`);
+        continue;
       }
 
       let subRes;
@@ -538,7 +555,8 @@ export function apply(ctx, config = {}) {
       let dedupAddedCount = 0;
       for (const f of subFiles) {
         if (!f || !f.path) continue;
-        const key = dedupFileKey(f.path);
+        const baseKey = dedupFileKey(f.path);
+        const key = (isContentSub && f.line !== undefined) ? (baseKey + '#' + f.line) : baseKey;
         const existing = seenMap.get(key);
         if (existing) {
           if (existing.line === undefined && f.line !== undefined) {
