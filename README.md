@@ -7,6 +7,7 @@
 - `01-DSH插件/`:DSH桌面端插件套件(`maid-agent-team-dsh` / `dsh-toolbox` / `bmpt-preset` / `_shared` / `_registry` / `google-proxy` / `spec` / `docs`)
 - `02-AB侧/`:AstrBot插件(`运行插件/astr-core` / `astr-memory` / `astr-pulse` / `astr-tools` / `astr-tts` / `scripts`,无独立`02-AB侧/.github/`)
 - `03-第三方-dsh-ops/`:dsh-ops上游件快照(第三方),**不含`runtime/`二进制**(约126MB);只作只读参考,别在这里改
+- 仓级指引:根 `AGENTS.md`、`01-DSH插件/AGENTS.md`、`02-AB侧/AGENTS.md`
 
 ## 检查
 
