@@ -342,11 +342,11 @@ Args:
         drives = json.loads(st.get("drives") or "{}")
         if a == "on":
             await self._run_db(self.save_fields, st, enabled=1)
-            await event.send(MessageChain([Plain("开着了。")]))
+            await event.send(MessageChain([Plain("开着了.")]))
             return
         if a == "off":
             await self._run_db(self.save_fields, st, enabled=0)
-            await event.send(MessageChain([Plain("先闭着。")]))
+            await event.send(MessageChain([Plain("先闭着.")]))
             return
         if a == "now":
             if self._stopping or self._closing or self._terminated:
@@ -357,13 +357,13 @@ Args:
             try:
                 await _t
             except asyncio.TimeoutError:
-                await event.send(MessageChain([Plain("这拍超时了，看日志。")]))
+                await event.send(MessageChain([Plain("这拍超时了，看日志.")]))
                 return
-            await event.send(MessageChain([Plain("试了一拍，看日志。")]))
+            await event.send(MessageChain([Plain("试了一拍，看日志.")]))
             return
         if a in ("recall", "撤回"):
             _ok, _why = await self._recall_last(str(getattr(event, "unified_msg_origin", "") or ""))
-            await event.send(MessageChain([Plain("撤了。" if _ok else "没撤成：" + _why)]))
+            await event.send(MessageChain([Plain("撤了." if _ok else "没撤成：" + _why)]))
             return
         if a in ("unknown", "待对账"):
             _rows_u, _rows_r = await self._run_db(
@@ -371,7 +371,7 @@ Args:
             )
             if not _rows_u and not _rows_r:
                 await event.send(MessageChain([Plain(
-                    "没有待对账记录（主动/开机 unknown 与提醒都为空）。")]))
+                    "没有待对账记录（主动/开机 unknown 与提醒都为空）.")]))
                 return
             _body = format_unknown_rows(_rows_u, _rows_r)
             await event.send(MessageChain([Plain(
@@ -381,7 +381,7 @@ Args:
         if a in ("ack", "清账"):
             _n = await self._run_db(self._ack_unknowns)
             await event.send(MessageChain([Plain(
-                "已忽略 %d 条主动/开机挂账（只是不再跟，不代表核对过送达）；提醒仍需 got/miss。"
+                "已忽略 %d 条主动/开机挂账（只是不再跟，不代表核对过送达）；提醒仍需 got/miss."
                 % int(_n))]))
             return
         if a.startswith("got ") or a.startswith("miss "):
@@ -390,18 +390,18 @@ Args:
                 _kind, _num = parse_unknown_target(a.split(None, 1)[1])
             except Exception:  # noqa: BLE001
                 await event.send(MessageChain([Plain(
-                    "格式：/pulse got U<号>（主动/开机）或 /pulse got <提醒号>；miss 同理。")]))
+                    "格式：/pulse got U<号>（主动/开机）或 /pulse got <提醒号>；miss 同理.")]))
                 return
             if _kind == "unknown":
                 _hit = await self._run_db(self._resolve_unknown, _num, _got)
                 await event.send(MessageChain([Plain(
-                    ("记下了：U#%d 已到达。" if _got else "记下了：U#%d 未到达。") % _num
-                    if _hit else "没这条待对账的主动/开机记录：U#%d。" % _num)]))
+                    ("记下了：U#%d 已到达." if _got else "记下了：U#%d 未到达.") % _num
+                    if _hit else "没这条待对账的主动/开机记录：U#%d." % _num)]))
                 return
             _hit = await self._run_db(self._resolve_reminder, _num, _got)
             await event.send(MessageChain([Plain(
-                ("记下了：提醒 #%d 已到达。" if _got else "记下了：提醒 #%d 未到达，已放回待发队列。") % _num
-                if _hit else "没这条待对账提醒：#%d。" % _num)]))
+                ("记下了：提醒 #%d 已到达." if _got else "记下了：提醒 #%d 未到达，已放回待发队列.") % _num
+                if _hit else "没这条待对账提醒：#%d." % _num)]))
             return
         if a == "week":
             _lines = await self._run_db(
@@ -409,7 +409,7 @@ Args:
                 umo=str(getattr(event, "unified_msg_origin", "") or ""),
             )
             _txt = _weekly.weekly_text(_lines)
-            await event.send(MessageChain([Plain(_txt or "这周你说过的话还不满三条。")]))
+            await event.send(MessageChain([Plain(_txt or "这周你说过的话还不满三条.")]))
             return
         mood, _hint = await self._run_db(self._mood_now, drives, st)
         await event.send(MessageChain([Plain("%s\n心情：%s\n开关：%s" % (

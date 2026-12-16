@@ -65,6 +65,12 @@ function emit(hit) {
   } catch { /* 可吞:留痕失败不许反过来挡住拦截 */ }
 }
 
+function toolResultFailed(res) {
+  if (!res || typeof res !== "object") return false;
+  if (res.isError === true || res.ok === false) return true;
+  return Boolean(res.value && typeof res.value === "object" && (res.value.ok === false || res.value.isError === true));
+}
+
 export function normalizeExec(exec) {
   const raw = exec && typeof exec === "object" ? exec : {};
   const args = raw.arguments && typeof raw.arguments === "object" ? raw.arguments : {};
@@ -217,11 +223,16 @@ export function apply(ctx, config = {}) {
 
     for (const c of chain) state.guardBlockStreaks.delete(sid + "|" + c.name);
     noteSearchEvasion(normExec, sid, state, emit);
+    const teamTicketConsumed = normExec._teamGateConsumed === true;
 
     let res;
     try {
       res = await runWithRootCallId(normExec._rootCallId, () => next());
     } catch (err) {
+      if (teamTicketConsumed) {
+        gateGuard.markAskApproved?.(sid, "team");
+        emit({ source: "team-gate:refund", detail: "DOWNSTREAM_ERROR_REFUND sid=" + sid });
+      }
       repeatGuard.noteOutcome?.(normExec, { ok: false, error: err });
       const saved = saveAskPartial(normExec, null, err);
       if (saved) {
@@ -232,6 +243,10 @@ export function apply(ctx, config = {}) {
         throw wrapped;
       }
       throw err;
+    }
+    if (teamTicketConsumed && toolResultFailed(res)) {
+      gateGuard.markAskApproved?.(sid, "team");
+      emit({ source: "team-gate:refund", detail: "DOWNSTREAM_REJECT_REFUND sid=" + sid });
     }
 
     const isInnerCall = exec?.parent !== undefined && exec?.parent !== null;

@@ -5,15 +5,14 @@
 # 判据:python3 -m compileall -q astr-memory 通过；敏感/注入/机制/外形过滤不误伤正常句
 # 变更:2026-12-12[Neon小姐]: 写入统一走 memory_store.commit_facts；相关词抽取复用 memory_const.extract_terms
 # 踩过:外部校验可能直接读取本模块 _MECH_RE 与 _SELF_LOOK_RE，须在模块顶层导入保留
-# 依赖:标准库 + astrbot.api.logger + .pluginlog + .memory_const + .memory_store
+# 依赖:标准库 + .pluginlog + .memory_const + .memory_store
 
 import asyncio
 import hashlib
 import re
 
-from astrbot.api import logger
 
-from .pluginlog import exc, info
+from .pluginlog import debug, exc, info
 from .memory_const import (
     KNOW_PROMPT, MAX_NEW_PER_RUN, PUB_MARK, SECTIONS,
     _INJECT_RE, _LIMIT_RE, _MECH_RE, _SELF_LOOK_RE, _SENSITIVE_RE, extract_terms, umo_hash,
@@ -122,7 +121,7 @@ async def run_extract(pairs, umo="", chat_fn=None) -> None:
     blob = "\n".join("用户：%s\n助手：%s" % (u, a) for u, a in pairs)
     ok, why = await asyncio.to_thread(_worth_recording, blob)
     if not ok:
-        logger.debug(f"[astr-memory] 跳过提取：{why}")
+        debug(f"[astr-memory] 跳过提取：{why}")
         info("extract_skip", branch="not_worth", umo=umo_hash(umo), len=len(blob), why=why)
         return
     _known = await asyncio.to_thread(_prepare_known, blob)
@@ -136,10 +135,10 @@ async def run_extract(pairs, umo="", chat_fn=None) -> None:
         if _LIMIT_RE.search(raw_s):
             continue
         if _MECH_RE.search(raw_s):
-            logger.info(f"[astr-memory] 拦下内部机制读数，不入库：len={len(raw_s)}")
+            info(f"[astr-memory] 拦下内部机制读数，不入库：len={len(raw_s)}")
             continue
         if _SENSITIVE_RE.search(raw_s):
-            logger.info(f"[astr-memory] 拦下敏感内容，不入库：len={len(raw_s)}")
+            info(f"[astr-memory] 拦下敏感内容，不入库：len={len(raw_s)}")
             continue
         f = _clip120(raw_s.strip().lstrip("- ").strip())
         if not f or f == "无":
@@ -161,12 +160,12 @@ async def run_extract(pairs, umo="", chat_fn=None) -> None:
             continue
         f = re.sub(r"[\r\n]+", " ", f).replace(PUB_MARK, "").strip()
         if not f or _INJECT_RE.search(f):
-            logger.info(f"[astr-memory] 拦下注入式条目，不入库：len={len(str(f))}")
+            info(f"[astr-memory] 拦下注入式条目，不入库：len={len(str(f))}")
             continue
         if not who:
             group = _route(f)
         if group == "她自己" and _SELF_LOOK_RE.search(f):
-            logger.info(f"[astr-memory] 外形/来历归人设，不入她自己段：len={len(f)}")
+            info(f"[astr-memory] 外形/来历归人设，不入她自己段：len={len(f)}")
             continue
         candidates.append((group, f))
     if not candidates:
@@ -175,5 +174,5 @@ async def run_extract(pairs, umo="", chat_fn=None) -> None:
     added = await asyncio.to_thread(commit_facts, candidates, _ev, max_new=MAX_NEW_PER_RUN)
     if not added:
         return
-    logger.info(f"[astr-memory] 自动记下 {len(added)} 条")
+    info(f"[astr-memory] 自动记下 {len(added)} 条")
     await asyncio.to_thread(_usage, "extract", added=len(added))

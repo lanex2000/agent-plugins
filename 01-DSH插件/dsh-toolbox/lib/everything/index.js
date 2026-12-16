@@ -318,7 +318,7 @@ export function buildArgs(args = {}) {
   }
   const exts = [...new Set(extList)];
   if (exts.length) out.push('ext:' + exts.join(';'));
-  return { argv: out, limit: n, offset, query: q, paths: dirList };
+  return { argv: out, limit: n, offset, query: q, paths: dirList, exts };
 }
 
 /** 解析es的JSON输出为记录数组(纯函数) */
@@ -398,8 +398,8 @@ export function apply(ctx, config = {}) {
     } catch (e) {
       return { ok: false, count: 0, lines: '', files: [], note: String(e?.message ?? e), reason: 'invalid-args' };
     }
-    const { argv, limit, offset, query, paths } = built;
-    if (!query) {
+    const { argv, limit, offset, query, paths, exts } = built;
+    if (!query && !exts.length) {
       return { ok: false, count: 0, lines: '', files: [], note: '搜索词为空（名字检索给query/queries，内容检索给content+path/paths）' };
     }
     if (!es) {

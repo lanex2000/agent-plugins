@@ -31,11 +31,13 @@ function stripShellComments(src) {
     if (q) {
       out += ch;
       if (q !== "'" && ch === "\\" && i + 1 < s.length) { out += s[i + 1]; i += 2; continue; }
+      if (q !== "'" && ch === BACKTICK && i + 1 < s.length) { out += s[i + 1]; i += 2; continue; }
       if (ch === q) q = "";
       i += 1;
       continue;
     }
-    if (ch === '"' || ch === "'" || ch === BACKTICK) { q = ch; out += ch; i += 1; continue; }
+    if (ch === BACKTICK) { if (i + 1 < s.length) { out += s[i + 1]; i += 2; } else { i += 1; } continue; }
+    if (ch === '"' || ch === "'") { q = ch; out += ch; i += 1; continue; }
     if (ch === "<" && s[i + 1] === "#") {
       const end = s.indexOf("#>", i + 2);
       i = end >= 0 ? end + 2 : s.length;
@@ -69,11 +71,13 @@ function lexShellSegments(src) {
     if (q) {
       if (ch === q) { q = ""; i += 1; continue; }
       if (q !== "'" && ch === "\\" && i + 1 < s.length && s[i + 1] === q) { cur += q; i += 2; continue; }
+      if (q !== "'" && ch === BACKTICK && i + 1 < s.length) { cur += s[i + 1]; i += 2; continue; }
       cur += ch;
       i += 1;
       continue;
     }
-    if (ch === '"' || ch === "'" || ch === BACKTICK) { q = ch; inToken = true; i += 1; continue; }
+    if (ch === BACKTICK) { if (i + 1 < s.length) { cur += s[i + 1]; inToken = true; i += 2; } else { i += 1; } continue; }
+    if (ch === '"' || ch === "'") { q = ch; inToken = true; i += 1; continue; }
     if (ch === " " || ch === "\t") { endToken(); i += 1; continue; }
     if (ch === "\n" || ch === "\r" || ch === ";" || ch === "|" || ch === "&") {
       endSegment();
@@ -88,9 +92,62 @@ function lexShellSegments(src) {
   return segments;
 }
 
+/** 读取一个 $() 命令替换的配对内容(支持嵌套与引号);返回 null 表示未闭合 */
+function readCommandSubstitution(s, start) {
+  let i = start + 2;
+  let depth = 1;
+  let q = "";
+  while (i < s.length && depth > 0) {
+    const ch = s[i];
+    if (q) {
+      if (q === '"' && ch === BACKTICK && i + 1 < s.length) { i += 2; continue; }
+      if (ch === q) q = "";
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { q = ch; i += 1; continue; }
+    if (ch === BACKTICK) { i += i + 1 < s.length ? 2 : 1; continue; }
+    if (ch === "$" && s[i + 1] === "(") { depth += 1; i += 2; continue; }
+    if (ch === "(") depth += 1;
+    else if (ch === ")") depth -= 1;
+    i += 1;
+  }
+  if (depth !== 0) return null;
+  return { inner: s.slice(start + 2, i - 1), end: i };
+}
+
+/** 提取命令串内(含双引号内)所有 $(...) 子命令,交由 checkCommand 递归复查 */
+function extractCommandSubstitutions(src) {
+  const s = String(src || "");
+  const out = [];
+  let i = 0;
+  let q = "";
+  while (i < s.length) {
+    const ch = s[i];
+    if (q) {
+      if (q === '"' && ch === BACKTICK && i + 1 < s.length) { i += 2; continue; }
+      if (q === '"' && ch === "$" && s[i + 1] === "(") {
+        const sub = readCommandSubstitution(s, i);
+        if (sub) { out.push(sub.inner); i = sub.end; continue; }
+      }
+      if (ch === q) q = "";
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { q = ch; i += 1; continue; }
+    if (ch === BACKTICK) { i += i + 1 < s.length ? 2 : 1; continue; }
+    if (ch === "$" && s[i + 1] === "(") {
+      const sub = readCommandSubstitution(s, i);
+      if (sub) { out.push(sub.inner); i = sub.end; continue; }
+    }
+    i += 1;
+  }
+  return out;
+}
+
 /** 省去sudo/env/变量赋值等前缀,让真正的可执行文件回到tokens[0] */
 function normalizeSegmentTokens(rawTokens) {
-  const tokens = rawTokens.slice();
+  const tokens = rawTokens.map((t) => String(t).replace(/[)}]+$/, "")).filter((t) => t !== "");
   while (tokens.length) {
     const first = String(tokens[0]);
     let stripped = 0;
@@ -123,7 +180,7 @@ function unwrapShellCommand(bare, tokens) {
   }
   if (bare === "bash" || bare === "sh") {
     for (let i = 1; i < tokens.length; i += 1) {
-      if (/^-[A-Za-z]*c[A-Za-z]*$/.test(tokens[i])) return tokens.slice(i + 1).join(" ").trim() || null;
+      if (/^-[A-Za-z]*c[A-Za-z]*$/.test(tokens[i])) return String(tokens[i + 1] || "").trim() || null;
     }
     return null;
   }
@@ -151,6 +208,12 @@ function checkCommand(rawCmd, depth) {
   const cleaned = stripShellComments(rawCmd);
   const segments = lexShellSegments(cleaned);
   let sawAsk = null;
+  for (const inner of extractCommandSubstitutions(cleaned)) {
+    if (depth >= MAX_SHELL_DEPTH) return { action: "ask", reason: "[Safety Guard] 嵌套 shell 超过深度上限（8 层），需大人确认后放行" };
+    const sub = checkCommand(inner, depth + 1);
+    if (sub?.action === "deny") return sub;
+    if (sub?.action === "ask" && !sawAsk) sawAsk = sub;
+  }
   for (const rawTokens of segments) {
     const tokens = normalizeSegmentTokens(rawTokens);
     if (!tokens.length) continue;
@@ -195,7 +258,7 @@ function checkCommand(rawCmd, depth) {
       continue;
     }
     if (/^(?:rm|rmdir|rd|del|erase|remove-item|ri)$/i.test(bare)) {
-      const targets = tokens.slice(1).map((t) => t.replace(/["']/g, "").replace(/[\\/]+$/, ""));
+      const targets = tokens.slice(1).map((t) => t.replace(/^-[A-Za-z]+:/, "").replace(/["']/g, "").replace(/[\\/]+$/, ""));
       if (targets.some((t) => /(?:^|[\\/])\.git$/i.test(t))) {
         return { action: "deny", reason: "[Safety Guard] 检测到删除 .git 目录，请整体移动弃仓并留记录" };
       }
@@ -224,7 +287,7 @@ function checkWritePath(rawPath) {
   if (/(?:^|\/)bmpt-preset\/cordis\.patch\.yml$/i.test(p)) {
     return { action: "deny", reason: `[Safety Guard] 命中绝对禁碰红线路径 ${p}（bmpt-preset/cordis.patch.yml 压缩参数）` };
   }
-  if (/(?:^|\/)dsh-ops(?:\/|$)/i.test(p)) {
+  if (/(?:^|\/)(?:[^/]*-)?dsh-ops(?:\/|$)/i.test(p)) {
     return { action: "deny", reason: `[Safety Guard] 命中绝对禁碰红线路径 ${p}（dsh-ops 上游原生件）` };
   }
   if (/(?:^|\/)docs\/归档(?:\/|$)/i.test(p)) {
@@ -236,7 +299,9 @@ function checkWritePath(rawPath) {
     const first = rest.split("/")[0] || "";
     const base = rest.split("/").pop() || "";
     const isDb = /\.(?:db|sqlite)[^/]*$/i.test(base);
-    if (first.toLowerCase() !== "plugins" || isDb) {
+    const pluginSubPath = rest.slice(first.length + 1);
+    const runtimeData = /(?:^|\/)data(?:\/|$)/i.test(pluginSubPath);
+    if (first.toLowerCase() !== "plugins" || isDb || runtimeData) {
       return { action: "deny", reason: `[Safety Guard] 命中绝对禁碰红线路径 ${p}（AstrBot data/运行期库只读）` };
     }
   }

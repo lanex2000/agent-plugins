@@ -54,7 +54,6 @@ def _now():
     import _now，绑定发生在导入期 ⇒ 假时钟失效、sim 读数不可复现（2026-10-28 T10 实测 NameError）。
     """
     return _pulse_text._now()
-from astrbot.api import logger
 
 # ══════════════════════════════════════════════════════════════════
 # 表驱动引擎(2026-10-27 task-20 落盘；草案与双跑脚本原在 Cache/dsh-scratch/spec/，已清)
@@ -596,7 +595,7 @@ def balance_table(d, dt_hours=None):
     def cap_joy(limit, why):
         _cur = cur("joy")
         if _cur - limit >= 1.0:
-            logger.info("[astr-pulse] 平衡闸压愉悦：%s ⇒ 上限 %.0f（joy %.1f→%.1f）"
+            info("[astr-pulse] 平衡闸压愉悦：%s ⇒ 上限 %.0f（joy %.1f→%.1f）"
                         % (why, limit, _cur, limit))
         pull("joy", limit)
 

@@ -249,10 +249,12 @@ def acquire_http_session():
     """引用计数式借用进程级共享连接池，配对 release_http_session() 使用。"""
     if get_http_session is not _ORIG_GET_HTTP_SESSION:
         # 兼容离线单测/桩覆写 get_http_session：保持引用计数配平，未覆写时零开销走下方原子锁路径
+        # 先成功拿到 session 才登记借用；桩抛错时不得留下无对应归还的 refs
+        sess = get_http_session()
         box = _state()
         with box.lock:
             box.session_refs = int(getattr(box, "session_refs", 0)) + 1
-        return get_http_session()
+        return sess
     if aiohttp is None:
         raise RuntimeError("aiohttp 未安装，无法创建异步 HTTP 会话")
     loop = asyncio.get_running_loop()
@@ -263,11 +265,8 @@ def acquire_http_session():
         # 2026-12-14: 会话选择与refs++合并在同一把锁内,不再get_http_session后再单独加计数(消除与release/close的TOCTOU)
         sess = box.session
         alive = sess is not None and not getattr(sess, "closed", True) and box.session_loop is loop
-        if alive and not bool(getattr(box, "session_closing", False)):
-            box.session_refs = int(getattr(box, "session_refs", 0)) + 1
-            return sess
         if alive:
-            # 已标记待关但仍有在途借用:继续计数借用同一池,由最后归还者统一关闭;不能另建新池,否则旧借用归还会错减新池计数
+            # 无论是否已标记待关，只要仍有在途借用就计数借用同一池，由最后归还者统一关闭；不能另建新池，否则旧借用归还会错减新池计数
             box.session_refs = int(getattr(box, "session_refs", 0)) + 1
             return sess
         old_sess = sess

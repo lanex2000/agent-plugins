@@ -31,6 +31,7 @@ from .memory_pack import register as _register_pack
 
 _NO_PROVIDER_WARNED = False
 _MAX_SESSIONS = 128
+_CHAT_TIMEOUT_S = 30.0
 
 
 def _set_bounded(od: OrderedDict, key: str, value) -> None:
@@ -161,7 +162,14 @@ class AstrMemory(star.Star):
                 _NO_PROVIDER_WARNED = True
                 warn("skip", gate="extract", reason="no_provider", umo_h=umo_hash(umo))
             return ""
-        resp = await provider.text_chat(prompt=user_prompt, system_prompt=system_prompt, contexts=[])
+        try:
+            resp = await asyncio.wait_for(
+                provider.text_chat(prompt=user_prompt, system_prompt=system_prompt, contexts=[]),
+                timeout=_CHAT_TIMEOUT_S,
+            )
+        except asyncio.TimeoutError:
+            warn("skip", gate="extract", reason="chat_timeout", umo_h=umo_hash(umo), timeout_s=_CHAT_TIMEOUT_S)
+            return ""
         return (resp.completion_text or "").strip()
 
     @filter.on_llm_request(priority=-30)

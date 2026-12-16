@@ -297,17 +297,21 @@ export function searchContent(args = {}) {
   const page = files.slice(offset, offset + limit);
   const body = page.map((f) => f.path + (f.matches.length ? '\n' + f.matches.map((m) => '  ' + m.line + ': ' + m.text).join('\n') : '')).join('\n');
   const nextOffset = Math.min(offset + page.length, files.length);
+  const textTruncated = body.length > 8192;
+  const lines = textTruncated ? body.slice(0, 8192) + '\n……（截断）' : body;
   return {
     ok: true,
     count: totalLines,
     total: files.length,
-    lines: body.slice(0, 8192),
+    lines,
     files: page,
     nextOffset,
-    truncated: truncated || nextOffset < files.length,
+    truncated: truncated || textTruncated || nextOffset < files.length,
     note: timedOut
       ? '已达内容检索时间预算(' + timeBudgetMs + 'ms)提前停止;可收窄path/ext/maxBytesPerFile'
-      : ((truncated || nextOffset < files.length) ? '还有后续(用offset翻页)或已到扫描上限;可收窄path/ext/maxBytesPerFile' : ''),
+      : (textTruncated
+        ? '正文超过8192字符已截断;可收窄path/ext或降低单文件匹配数'
+        : ((truncated || nextOffset < files.length) ? '还有后续(用offset翻页)或已到扫描上限;可收窄path/ext/maxBytesPerFile' : '')),
     reason: '',
   };
 }

@@ -8,7 +8,6 @@
 import asyncio
 import time
 
-from astrbot.api import logger
 
 from .pluginlog import info, warn
 from .pulse_arbiter import over_hits_table, resolve_table, tier_table
@@ -180,7 +179,7 @@ class EngineMixin(BeatMixin):
         if _boot_res is SEND_UNKNOWN:
             self._boot_notice_fired = True
             await self._run_db(self.save_fields, st, boot_run_id=_RUN_ID)
-            logger.warning("[astr-pulse] 重启自报结果不明，不重发、待对账：%s" % text[:24])
+            warn("[astr-pulse] 重启自报结果不明，不重发、待对账：%s" % text[:24])
             return False
         if not _boot_res:
             _done = boot_note_attempt(st, _RUN_ID)
@@ -196,7 +195,7 @@ class EngineMixin(BeatMixin):
             last_boot_notice_at=_now().isoformat(timespec="seconds"),
             boot_run_id=_RUN_ID,
         )
-        logger.info("[astr-pulse] 重启后自报平安：%s" % text)
+        info("[astr-pulse] 重启后自报平安：%s" % text)
         return True
 
     async def _send_boot_with_retry(self, text, drives):

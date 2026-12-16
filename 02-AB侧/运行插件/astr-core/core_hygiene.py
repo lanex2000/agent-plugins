@@ -146,6 +146,7 @@ def _sweep_db(live_head: str = "") -> tuple[int, int]:
                     elif has_think:
                         skipped_think += 1
                 if _map_msg_texts(msg, _clean_prefix, text_types=("text", "plain")):
+                    d_stripped += 1
                     changed = True
                 if msg.get("reasoning_content"):
                     msg.pop("reasoning_content", None)
@@ -421,8 +422,8 @@ class Hygiene:
         while True:
             try:
                 n, freed = await asyncio.to_thread(_sweep_db, self._live_head())
-                if n:
-                    info("purge", detail=f"扫库：剥去思考块 {n} 段，回收 {freed} 字符")
+                if n or freed:
+                    info("purge", detail=f"扫库：剥去思考块/旧前缀 {n} 段，回收 {freed} 字符")
             except Exception as e:  # noqa: BLE001
                 info("purge", detail=f"扫库循环异常：{type(e).__name__}")
             await asyncio.sleep(_SWEEP_SECONDS)

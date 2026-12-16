@@ -350,10 +350,12 @@ def _napcat_post(endpoint: str, payload=None, timeout=8, *,
     """NapCat OneBot HTTP 统一调用原语（有界读 + UTF-8 JSON 解码）。"""
     tok = _napcat_token() if token is None else str(token)
     data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    method = "POST" if payload is None else None
     req = urllib.request.Request(
         napcat_base() + endpoint,
         data=data,
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + tok},
+        method=method,
     )
     with urllib.request.urlopen(req, timeout=timeout) as r:
         raw = r.read(max_bytes + 1)

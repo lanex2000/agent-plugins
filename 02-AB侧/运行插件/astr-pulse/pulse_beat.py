@@ -12,10 +12,9 @@ import os
 import random
 import time
 
-from astrbot.api import logger
 
 from .abshared import swallow
-from .pluginlog import exc, info, warn
+from .pluginlog import debug, exc, info, warn
 from .pulse_arbiter import (
     chat_is_group,
     over_hits_table,
@@ -204,7 +203,7 @@ class BeatMixin:
             _cand = resolve_table(drives, st, win, last_key=_lk, pending=_pend, umo=self._umo)
             if _cand and _cand.get("key") == "over_taste" and quiet_hours >= _ask_need:
                 _over = _cand
-                logger.debug("[astr-pulse] ask 走放宽门槛（静默 %.2fh）" % quiet_hours)
+                debug("[astr-pulse] ask 走放宽门槛（静默 %.2fh）" % quiet_hours)
         _over = self._fatigue_override(drives, _over)
         self._beat_tier_now(st, drives, _over)
         _over = self._beat_taste_gate(st, drives, win, _over, _quiet_ok, _pend, _lk)
@@ -265,7 +264,7 @@ class BeatMixin:
                     _extra["decline_silent_until"] = (
                         _now() + timedelta(seconds=SHAPE_SILENT_S)
                     ).isoformat(timespec="seconds")
-                logger.info("[astr-pulse] 索求被拒：委屈 +%.0f，冷却 %d 分钟，连拒 %d 次%s"
+                info("[astr-pulse] 索求被拒：委屈 +%.0f，冷却 %d 分钟，连拒 %d 次%s"
                             % (ASK_SULK_ON_REJECT, ASK_DECLINE_MIN, _dn,
                                "（静默 %d 秒）" % SHAPE_SILENT_S if _dn >= 3 else ""))
             drives = balance_table(drives, dt_hours)
@@ -274,7 +273,7 @@ class BeatMixin:
                              last_tick=_now().isoformat(timespec="seconds"),
                              last_proactive_replied=-1,
                              noreply=n_nr, **_extra, **_pen)
-            logger.info(f"[astr-pulse] 上次那条没人接（第 {n_nr} 次，{win}），情绪按 {win} 规则走")
+            info(f"[astr-pulse] 上次那条没人接（第 {n_nr} 次，{win}），情绪按 {win} 规则走")
         else:
             drives, _spend = self._settle_step(drives, _prev_drives, st)
             self.save_fields(st, drives=json.dumps(drives), step_pending=json.dumps(_spend),
@@ -293,27 +292,27 @@ class BeatMixin:
             try:
                 _res = await self._send(_txt, "reminder", drives, respect_quota=False, umo=_umo)
             except asyncio.CancelledError:
-                await self._run_db(self._mark_reminder_unknown, _rid, _tok)
-                logger.warning("[astr-pulse] 到点提醒发送被取消，已挂账待对账（不重发）：%s" % str(_txt)[:24])
+                await asyncio.shield(self._run_db(self._mark_reminder_unknown, _rid, _tok))
+                warn("[astr-pulse] 到点提醒发送被取消，已挂账待对账（不重发）：%s" % str(_txt)[:24])
                 raise
             if _res is SEND_OK:
                 await self._run_db(self._done_reminder, _rid, _tok)
-                logger.info("[astr-pulse] 到点提醒已发：%s" % str(_txt)[:24])
+                info("[astr-pulse] 到点提醒已发：%s" % str(_txt)[:24])
             elif _res is SEND_SUPPRESS:
                 await self._run_db(self._suppress_reminder, _rid, _tok)
-                logger.warning("[astr-pulse] 到点提醒被出口闸判为不发，置终态不再重试：%s" % str(_txt)[:24])
+                warn("[astr-pulse] 到点提醒被出口闸判为不发，置终态不再重试：%s" % str(_txt)[:24])
             elif _res is SEND_FAIL:
                 await self._run_db(self._release_reminder, _rid, _tok)
-                logger.info("[astr-pulse] 到点提醒未发成，已退回待重试：%s" % str(_txt)[:24])
+                info("[astr-pulse] 到点提醒未发成，已退回待重试：%s" % str(_txt)[:24])
             else:
                 await self._run_db(self._mark_reminder_unknown, _rid, _tok)
-                logger.warning("[astr-pulse] 到点提醒结果不明，已挂账待对账（不重发）：%s" % str(_txt)[:24])
+                warn("[astr-pulse] 到点提醒结果不明，已挂账待对账（不重发）：%s" % str(_txt)[:24])
             return True
         return False
 
     async def _beat_night_gate(self, st, drives, win, force, quiet_hours):
         """夜晚/凌晨闸：转独白就返回 True。"""
-        win = win if win in ("morning", "noon", "afternoon", "evening", "night", "dawn") else _window()
+        win = win if win in ("day", "night", "dawn") else _window()
         if win in ("night", "dawn") and not force:
             at = _parse(st.get("last_proactive_at") or "")
             unanswered = (st.get("last_proactive_text") and st.get("last_proactive_replied") == 0
@@ -361,9 +360,9 @@ class BeatMixin:
                 self._last_line = _line
                 self._last_tier = tier_table(_over, _line, stage=st.get("stage"))
                 if _line in ("light", "clear"):
-                    logger.debug("[astr-pulse] 欲望线被频率压住（%s），降级为 %s" % (_line, _over["act"]))
+                    debug("[astr-pulse] 欲望线被频率压住（%s），降级为 %s" % (_line, _over["act"]))
                 elif _line != "ask":
-                    logger.debug("[astr-pulse] 欲望线冷却中（%s），本拍不提" % _line)
+                    debug("[astr-pulse] 欲望线冷却中（%s），本拍不提" % _line)
         if _quiet_ok:
             _stage = st.get("stage") or STAGE_DEFAULT
             _hour = _now().hour if HOUR_SHIFT_ON else None
@@ -384,7 +383,7 @@ class BeatMixin:
         _over_n = int(st.get("over_n") or 0) if st.get("over_day") == _day else 0
         _until = _parse(st.get("over_until") or "")
         if _deadline_active(_until, _now_dt, 12 * 3600) and not force:
-            logger.debug("[astr-pulse] 超限后的静默窗口内，不说话")
+            debug("[astr-pulse] 超限后的静默窗口内，不说话")
             return True, "", None
         _mark_over = None
         _over_counts = bool(_over) and taste_peak_counts(_over.get("act"))
@@ -409,7 +408,7 @@ class BeatMixin:
                 )
 
             if _over["act"] == "silent":
-                logger.info("[astr-pulse] 超限沉默：%s（不发送，只记独白）" % _over["key"])
+                info("[astr-pulse] 超限沉默：%s（不发送，只记独白）" % _over["key"])
                 await self._run_db(_mark_over)
                 await self._night_soliloquy(st, drives, force=True)
                 return True, "", None
@@ -441,7 +440,7 @@ class BeatMixin:
                 except Exception:  # noqa: BLE001
                     swallow("pulse_engine._beat.skip")
             if why == "还没有可用会话":
-                logger.warning(f"[astr-pulse] 触发{reason}但拦住：{why}（重启后还没收到过私聊消息）")
+                warn(f"[astr-pulse] 触发{reason}但拦住：{why}（重启后还没收到过私聊消息）")
             return False
         return True
 
@@ -472,7 +471,7 @@ class BeatMixin:
             _prev_at = _parse(st.get("last_send") or "")
             if (reason == _prev_reason and _prev_at
                     and 0.0 <= (_now() - _prev_at).total_seconds() < FLOOR_TOPIC_GAP_SEC):
-                logger.debug("[astr-pulse] 保底同话题去重：%s 刚说过，跳过本拍" % reason)
+                debug("[astr-pulse] 保底同话题去重：%s 刚说过，跳过本拍" % reason)
                 return
         if await self._run_db(
             self._beat_early_send_gate, st, force=force,
@@ -495,15 +494,15 @@ class BeatMixin:
         _gact = str((_cur_ov or {}).get("act") or "") or None
         text, _gch = _scene_only_guard(text, self._last_tier, _gact)
         if _gch:
-            logger.info("[astr-pulse] 括号守卫整理过一次（tier=%s）" % self._last_tier)
+            info("[astr-pulse] 括号守卫整理过一次（tier=%s）" % self._last_tier)
         _send_res = await self._send(text, reason, drives, force=force)
         _logged_text = self._last_sent_text or text
         if _send_res is SEND_UNKNOWN:
-            logger.warning(f"[astr-pulse] 主动发送结果不明（{reason}|tier={self._last_tier}），不重发、待对账 len={len(_logged_text)}")
+            warn(f"[astr-pulse] 主动发送结果不明（{reason}|tier={self._last_tier}），不重发、待对账 len={len(_logged_text)}")
         elif _send_res is SEND_SUPPRESS:
-            logger.info(f"[astr-pulse] 主动消息被出口闸拦截（{reason}|tier={self._last_tier}）")
+            info(f"[astr-pulse] 主动消息被出口闸拦截（{reason}|tier={self._last_tier}）")
         elif _send_res is SEND_OK:
-            logger.info(f"[astr-pulse] 主动发出（{reason}|tier={self._last_tier}）len={len(_logged_text)}")
+            info(f"[astr-pulse] 主动发出（{reason}|tier={self._last_tier}）len={len(_logged_text)}")
             if _mark_over or reason == "over_taste":
                 def _after_ok():
                     if _mark_over:
@@ -535,10 +534,10 @@ class BeatMixin:
                 if getattr(self, "_stopping", False) or self._closing or self._terminated:
                     break
                 if int(_wake_st.get("last_proactive_replied") or 0) == 1:
-                    logger.info(f"[astr-pulse] 连发中止：她已经回了（{reason}）")
+                    info(f"[astr-pulse] 连发中止：她已经回了（{reason}）")
                     break
                 if _window() == "dawn":
-                    logger.info(f"[astr-pulse] 连发中止：已经在深夜（{reason}）")
+                    info(f"[astr-pulse] 连发中止：已经在深夜（{reason}）")
                     break
                 _prompt = (
                     f"你刚才主动发了一句：「{str(prev_text or '')[:80]}」，她还没回。"
@@ -551,13 +550,13 @@ class BeatMixin:
                     _line, reason, drives, is_burst=True, tier=tier, reason_src=reason_src,
                 )
                 if _res is SEND_UNKNOWN:
-                    logger.warning(f"[astr-pulse] 连发第 {_i + 2} 条结果不明，停止后续连发（{reason}）")
+                    warn(f"[astr-pulse] 连发第 {_i + 2} 条结果不明，停止后续连发（{reason}）")
                     break
                 if _res is not SEND_OK:
-                    logger.info(f"[astr-pulse] 连发第 {_i + 2} 条被闸（{reason}）")
+                    info(f"[astr-pulse] 连发第 {_i + 2} 条被闸（{reason}）")
                     break
                 prev_text = _line
-                logger.info(f"[astr-pulse] 连发第 {_i + 2} 条（{reason}）")
+                info(f"[astr-pulse] 连发第 {_i + 2} 条（{reason}）")
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
@@ -765,7 +764,7 @@ class BeatMixin:
             )
             return True
         except Exception as e:  # noqa: BLE001
-            logger.warning(f"[astr-pulse] 索求记账失败: {type(e).__name__}")
+            warn(f"[astr-pulse] 索求记账失败: {type(e).__name__}")
             return False
 
     def _on_rejected(self, st=None, drives=None):
@@ -791,10 +790,10 @@ class BeatMixin:
                 last_ask_rejected_at=_now().isoformat(timespec="seconds"),
                 ask_decline_until=(_now() + timedelta(minutes=ASK_DECLINE_MIN)).isoformat(timespec="seconds"),
             )
-            logger.info("[astr-pulse] 索求被拒：委屈 +%.0f，冷却 %d 分钟" % (ASK_SULK_ON_REJECT, ASK_DECLINE_MIN))
+            info("[astr-pulse] 索求被拒：委屈 +%.0f，冷却 %d 分钟" % (ASK_SULK_ON_REJECT, ASK_DECLINE_MIN))
             return True
         except Exception as e:  # noqa: BLE001
-            logger.warning(f"[astr-pulse] 被拒记账失败: {type(e).__name__}")
+            warn(f"[astr-pulse] 被拒记账失败: {type(e).__name__}")
             return False
 
     def _fatigue_override(self, drives, over):
@@ -836,7 +835,7 @@ class BeatMixin:
                 st["decline_n"] = 0
                 st["decline_silent_until"] = ""
         except Exception as e:  # noqa: BLE001
-            logger.warning(f"[astr-pulse] 退避计数清零失败: {type(e).__name__}")
+            warn(f"[astr-pulse] 退避计数清零失败: {type(e).__name__}")
         return st
 
     def _probe_positive(self, st):

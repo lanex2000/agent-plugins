@@ -738,9 +738,9 @@ class SendMixin:
                                 exempt=_exempt, reserved=_cancel_reserved,
                                 uncertain=True,
                             )
-                        await self._run_db(_on_cancel)
+                        await asyncio.shield(self._run_db(_on_cancel))
                     else:
-                        await self._run_db(self._release_quota, _reserved)
+                        await asyncio.shield(self._run_db(self._release_quota, _reserved))
                 raise
             except Exception as e:  # noqa: BLE001
                 if _sent_ok:

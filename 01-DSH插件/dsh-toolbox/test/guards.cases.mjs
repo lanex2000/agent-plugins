@@ -417,6 +417,21 @@ expect('SG 管道尾带-r递归仍拦', Boolean(sg.check(nx({ name: 'ops_bash', 
   );
   expect('IDX ask_user_question 拒绝不签发gate票', gateMod.hasRecentAsk('ask_gate_s2', 'gate'), false);
 
+  gateMod.resetCounters();
+  gateMod.markAskApproved('tg_preserve_1', 'team');
+  let tgPreserveBlocked = false;
+  try {
+    await execHandler({ name: 'maid_mode', sessionId: 'tg_preserve_1', arguments: { mode: 'team' } }, async () => ({ ok: true }));
+  } catch (e) {
+    tgPreserveBlocked = String(e?.message || e).includes('开团要先问过大人');
+  }
+  expect('IDX team-gate 未传confirm不核销team票', tgPreserveBlocked && gateMod.hasRecentAsk('tg_preserve_1', 'team'), true);
+  gateMod.resetCounters();
+  gateMod.markAskApproved('tg_refund_1', 'team');
+  const tgRefundRes = await execHandler({ name: 'maid_mode', sessionId: 'tg_refund_1', arguments: { mode: 'team', confirm: true, standby: false } }, async () => ({ ok: false, note: '下游拒单' }));
+  expect('IDX team-gate 下游拒单退票', tgRefundRes?.ok === false && gateMod.hasRecentAsk('tg_refund_1', 'team'), true);
+  gateMod.resetCounters();
+
   const truncOut = await execHandler({ name: 'read', sessionId: 'rt_s1', arguments: { file_path: 'x.js' } }, async () => 'line1\ncomplete=false');
   expect('IDX read-truncated 温和提醒文案', String(truncOut).includes('[read-truncated] 当前读取已截断(仅返回部分行),请勿对未读内容下结论'), true);
 
@@ -488,6 +503,19 @@ expect('SG 管道尾带-r递归仍拦', Boolean(sg.check(nx({ name: 'ops_bash', 
 
     const subEditAfterUnlock = await cgHandler({ name: 'edit', agent: { isSubagent: true, name: 'maid1' }, arguments: { file_path: join(stRoot, 'a.js') } }, async () => 'sub-ok');
     expect('STANDBY standby=false放行子格写盘', subEditAfterUnlock === 'sub-ok', true);
+
+    const cgSidA = 'cg_multi_1'; div.resetTurnAuth(cgSidA);
+    await cgHandler({ name: 'ask_user_question', sessionId: cgSidA, arguments: {} }, async () => ({ ok: true, answers: [{ id: 'maid_team_1', selected: 'Y' }, { id: 'biz_2', selected: 'N' }] }));
+    expect('CALLGATE 多题业务否不误杀maid_team授权', div.getUserGrantLevel(cgSidA) >= 1, true);
+    const cgSidB = 'cg_selstr_1'; div.resetTurnAuth(cgSidB);
+    await cgHandler({ name: 'ask_user_question', sessionId: cgSidB, arguments: {} }, async () => ({ ok: true, answers: [{ id: 'maid_team_2', selected: 'Y' }] }));
+    expect('CALLGATE selected字符串统一数组', div.getUserGrantLevel(cgSidB) >= 1, true);
+    div.resetTurnAuth(cgSidA); div.resetTurnAuth(cgSidB);
+
+    div.resetTurnAuth('cg_msg_1'); div.noteStructuredGrant('cg_msg_1', 1);
+    const cgMsg = div.checkMaidModeGate({ curMode: 'team', want: '', hasStandbyArg: true, standby: false, sessionId: 'cg_msg_1' });
+    expect('DIV L2提示与WORK_GRANT_RE一致', cgMsg.ok === false && cgMsg.note.includes('开干') && !/放开|动手/.test(cgMsg.note), true);
+    div.resetTurnAuth('cg_msg_1');
   } finally {
     rmSync(stRoot, { recursive: true, force: true });
   }

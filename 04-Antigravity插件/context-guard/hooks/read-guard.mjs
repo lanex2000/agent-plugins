@@ -134,7 +134,7 @@ function main() {
     effEnd = Math.min(info.lines || 1, AUTO_SLICE_END);
     overwrite = { StartLine: effStart, EndLine: effEnd };
   } else if (isOversizedFile && effEnd - effStart + 1 > MAX_SLICE_SPAN) {
-    effEnd = effStart + AUTO_SLICE_END - 1;
+    effEnd = Math.max(effStart, Math.min(info.lines || 1, effStart + AUTO_SLICE_END - 1));
     overwrite = { StartLine: effStart, EndLine: effEnd };
   }
 
@@ -155,7 +155,8 @@ function main() {
     }
 
     // Guard 2: Block redundant full/large re-reads of unmodified files within same compaction epoch
-    if (spanLines >= DUP_GUARD_MIN_LINES) {
+    const sparseFullRead = isOversizedFile && effStart === 1 && effEnd >= (info.lines || 1);
+    if (spanLines >= DUP_GUARD_MIN_LINES || sparseFullRead) {
       const dup = state.reads.find(
         (r) =>
           r.p === normPath &&

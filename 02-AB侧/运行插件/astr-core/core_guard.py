@@ -75,6 +75,7 @@ _FENCE_OPEN_RE = re.compile(r"```[\s\S]*$")
 _WS_RE = re.compile(r"\s+")
 _INLINE_CODE_RE = re.compile(r"`[^`]*`")
 _RESTORE_RE = re.compile(r"@@(?:C(\d+)|U(\d+)U)@@")
+_PLACEHOLDER_SPLIT_RE = re.compile(r"(@@(?:C\d+|U\d+U)@@)")
 _ELLIPSIS_DOT_RE = re.compile(r"\.{3,}")
 _MD_HIT_RE = re.compile(r"(\*\*|##?\s|^\s*[-*]\s)", re.M)
 _MD_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
@@ -343,11 +344,18 @@ def _protect(text: str):
         holds.append(m.group(0))
         return f"@@U{len(holds) - 1}U@@"
 
+    def _sub_plain(rx, repl, text):
+        # 只对占位符之外的普通段跑后续保护正则；已入 holds 的行内代码占位符不得被 URL/PATH 再吞进外层 hold
+        parts = _PLACEHOLDER_SPLIT_RE.split(text)
+        for i in range(0, len(parts), 2):
+            parts[i] = rx.sub(repl, parts[i])
+        return "".join(parts)
+
     t = text.replace("@@C", "@@CC").replace("@@U", "@@UU")
     t = _INLINE_CODE_RE.sub(_stash, t)
     # _URL_RE 优先于 _PATH_RE，独立占位符防前后空格被删粘连
-    t = _URL_RE.sub(_stash_url, t)
-    t = _PATH_RE.sub(_stash, t)
+    t = _sub_plain(_URL_RE, _stash_url, t)
+    t = _sub_plain(_PATH_RE, _stash, t)
     for term in _TERMS_SORTED:
         if term in t:
             t = t.replace(term, f"@@C{len(holds)}@@")
@@ -356,14 +364,19 @@ def _protect(text: str):
 
 
 def _restore(text: str, holds) -> str:
-    out = _RESTORE_RE.sub(
-        lambda m: (
-            holds[int(m.group(1) or m.group(2))]
-            if int(m.group(1) or m.group(2)) < len(holds)
-            else m.group(0)
-        ),
-        text,
-    )
+    def _expand(s: str, depth: int = 0) -> str:
+        def _repl(m):
+            idx = int(m.group(1) or m.group(2))
+            if idx >= len(holds):
+                return m.group(0)
+            val = holds[idx]
+            # 兼容历史/外部已嵌套的 hold：递归还原内层占位符；字面 @@CC/@@UU 已在保护期转义，不会命中
+            if depth < 8 and _RESTORE_RE.search(val):
+                return _expand(val, depth + 1)
+            return val
+        return _RESTORE_RE.sub(_repl, s)
+
+    out = _expand(text)
     return out.replace("@@UU", "@@U").replace("@@CC", "@@C")
 
 
@@ -433,7 +446,7 @@ def fix_punct(text: str) -> str:
     return "".join(out)
 
 
-def normalize(text: str, intimate: bool = False) -> tuple[str, list[str]]:
+def normalize(text: str) -> tuple[str, list[str]]:
     """单次规范化（单次围栏拆装）：先保护围栏再剥泄漏标签并做 SECRETS 打码，随后在非保护段清洗格式。"""
     hits: list[str] = []
     if not isinstance(text, str) or not text:
@@ -604,7 +617,7 @@ class OutputGuard:
         """直发安全层：按目标会话独立判闸执行 normalize + reply_guard；异常或删空一律 suppress，绝不回原文。"""
         box = self._box(ev, target_umo=target_umo)
         try:
-            norm, hits = normalize(src, intimate=bool(box["intimate"]))
+            norm, hits = normalize(src)
         except Exception as e:  # noqa: BLE001
             exc("OutputGuard._safe_direct_text.normalize", e)
             info("gate", rule="output", detail="直发规范化异常，原文已拦下不发送")
@@ -861,13 +874,12 @@ class OutputGuard:
             return
 
         norm_err = False
-        is_int = intimate_active(_sess_key(event))
         for comp in chain:
             txt = getattr(comp, "text", None)
             if not isinstance(txt, str) or not txt:
                 continue
             try:
-                new, hits = normalize(txt, intimate=is_int)
+                new, hits = normalize(txt)
             except Exception as e:  # noqa: BLE001
                 exc("OutputGuard.guard.normalize", e)
                 info("gate", rule="output", detail="规范化异常，本段已拦下不外发")

@@ -66,7 +66,7 @@ const heldLocks = new Map();
 const waitCell = new Int32Array(new SharedArrayBuffer(4));
 function waitSync(ms) { Atomics.wait(waitCell, 0, 0, ms); }
 
-function tryAcquireLock(lockPath, timeoutMs = 4000) {
+function tryAcquireLock(lockPath, timeoutMs = 1500) {
   const deadline = Date.now() + timeoutMs;
   while (true) {
     try {
@@ -77,7 +77,7 @@ function tryAcquireLock(lockPath, timeoutMs = 4000) {
       if (e?.code !== "EEXIST") return false;
       try {
         const st = statSync(lockPath);
-        if (Date.now() - st.mtimeMs > 10000) { try { unlinkSync(lockPath); } catch { /* 别人刚清掉 */ } continue; }
+        if (Date.now() - st.mtimeMs > 6000) { try { unlinkSync(lockPath); } catch { /* 别人刚清掉 */ } continue; }
       } catch { /* 锁文件刚消失,立刻重试 */ }
       if (Date.now() >= deadline) return false;
       waitSync(8 + Math.floor(Math.random() * 16));
@@ -92,19 +92,23 @@ function releaseLockFile(lockPath) {
 /** 借出会话状态锁;必须在finally里调用返回的release。同进程已持有时只加计数不再嵌套加锁 */
 export function acquireStateLock(conversationId) {
   const lockPath = getStatePath(conversationId) + ".lock";
-  if (heldLocks.has(lockPath)) { heldLocks.set(lockPath, heldLocks.get(lockPath) + 1); return () => { const n = heldLocks.get(lockPath) || 0; if (n > 1) heldLocks.set(lockPath, n - 1); else heldLocks.delete(lockPath); }; }
+  if (heldLocks.has(lockPath)) {
+    heldLocks.set(lockPath, heldLocks.get(lockPath) + 1);
+    const release = () => { const n = heldLocks.get(lockPath) || 0; if (n > 1) heldLocks.set(lockPath, n - 1); else heldLocks.delete(lockPath); };
+    release.acquired = true;
+    return release;
+  }
   const ok = tryAcquireLock(lockPath);
   if (ok) heldLocks.set(lockPath, 1);
-  return () => { if (!ok) return; heldLocks.delete(lockPath); releaseLockFile(lockPath); };
+  const release = () => { if (!ok) return; heldLocks.delete(lockPath); releaseLockFile(lockPath); };
+  release.acquired = ok;
+  return release;
 }
 
 export function saveState(conversationId, state) {
   const p = getStatePath(conversationId);
   const lockPath = `${p}.lock`;
-  const outerHeld = heldLocks.has(lockPath);
-  let acquired = false;
-  if (!outerHeld) acquired = tryAcquireLock(lockPath);
-  if (!outerHeld && !acquired) return; // fail-open:拿不到锁时不冒险覆盖别人
+  if (!heldLocks.has(lockPath)) return; // fail-open:未持锁不写盘,避免再等一轮锁或覆盖其他会话
   let tmp = "";
   try {
     tmp = `${p}.${process.pid}.${Date.now()}.${Math.floor(Math.random() * 1e6)}.tmp`;
@@ -114,8 +118,6 @@ export function saveState(conversationId, state) {
   } catch {
     // fail-open: never block agent on state persistence error; cleanup orphan tmp
     if (tmp) { try { unlinkSync(tmp); } catch { /* 临时件也可能尚未写出 */ } }
-  } finally {
-    if (acquired) releaseLockFile(lockPath);
   }
 }
 
@@ -132,9 +134,10 @@ export function normalizeFilePath(p) {
  */
 function applyTranscriptIncrement(tx, transcriptPath) {
   const pathStr = transcriptPath ? String(transcriptPath) : "";
+  const prevCount = Number(tx.compactions) || 0;
   if (!pathStr || !existsSync(pathStr)) {
-    tx.txPath = pathStr; tx.txSize = 0; tx.txMtimeMs = 0; tx.txCarry = ""; tx.compactions = 0;
-    return 0;
+    // 临时缺失(空值或文件暂不可见)保留已持久化偏移与计数,防止恢复后误报复锚
+    return prevCount;
   }
   try {
     const st = statSync(pathStr);

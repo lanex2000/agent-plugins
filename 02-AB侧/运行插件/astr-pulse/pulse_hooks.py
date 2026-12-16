@@ -128,7 +128,7 @@ async def check_state(self, event: AstrMessageEvent, mode: str = "feel"):
     """查自己此刻的状态。参数 mode：feel（默认）只答感受，full 给完整状态条；返回一段文本。"""
     try:
         if not is_master_private(event):
-            return "状态查询只在私聊里用。"
+            return "状态查询只在私聊里用."
 
         def _read_state():
             _s = self._load() or {}

@@ -11,11 +11,10 @@
 import asyncio
 import time
 
-from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 
 from .core_const import DEFAULTS, STALE
-from .pluginlog import exc
+from .pluginlog import error, exc, info, warn
 
 
 class MsgMerge:
@@ -137,7 +136,7 @@ class MsgMerge:
         if len(rows) > self._ORPHAN_PER_KEY:
             dropped = len(rows) - self._ORPHAN_PER_KEY
             rows = rows[-self._ORPHAN_PER_KEY:]
-            logger.warning("[astr-msg-merge] orphan_drop key=%s n=%d 单键超限" % (key[-24:], dropped))
+            warn("[astr-msg-merge] orphan_drop key=%s n=%d 单键超限" % (key[-24:], dropped))
         self._orphans.pop(key, None)
         self._orphans[key] = rows
         total = sum(len(v) for v in self._orphans.values())
@@ -145,7 +144,7 @@ class MsgMerge:
             k0 = next(iter(self._orphans))
             gone = len(self._orphans.pop(k0))
             total -= gone
-            logger.warning("[astr-msg-merge] orphan_drop key=%s n=%d 总量超限" % (k0[-24:], gone))
+            warn("[astr-msg-merge] orphan_drop key=%s n=%d 总量超限" % (k0[-24:], gone))
 
     def _append_pre(self, event: AstrMessageEvent, key: str, heads, where: str) -> int:
         """将非空 heads 拼入 abmerge_pre；写失败回塞孤儿池。返回写入条数。"""
@@ -174,7 +173,7 @@ class MsgMerge:
                 texts = texts[:-1]
             n = self._append_pre(event, key, texts, "MsgMerge._flush_into.deliver")
             if n:
-                logger.info("[astr-msg-merge] flush %d 条并入前缀（非文本/命令/异常放行）" % n)
+                info("[astr-msg-merge] flush %d 条并入前缀（非文本/命令/异常放行）" % n)
             return n
         except Exception as e:  # noqa: BLE001
             exc("MsgMerge._flush_into", e)
@@ -209,7 +208,7 @@ class MsgMerge:
                         text = ph
                         try:
                             event.message_str = ph
-                            logger.info("[astr-core] 非文本消息补占位：%s" % ph)
+                            info("[astr-core] 非文本消息补占位：%s" % ph)
                         except Exception as e:  # noqa: BLE001
                             exc("MsgMerge.on_msg", e)
                 if self._is_command(text):
@@ -288,7 +287,7 @@ class MsgMerge:
             self._adopt_orphans(event, key)
             n = self._append_pre(event, key, st["texts"][:-1], "MsgMerge.on_msg.deliver")
             if n:
-                logger.info("[astr-msg-merge] 合并 %d 条消息" % (n + 1))
+                info("[astr-msg-merge] 合并 %d 条消息" % (n + 1))
             self._sync_merged_text(event)
             self._kill(st)
             self._st.pop(key, None)
@@ -303,7 +302,7 @@ class MsgMerge:
             raise
         except Exception as e:  # noqa: BLE001
             try:
-                logger.error("[astr-msg-merge] 出错（已放行本条）：%s" % e)
+                error("[astr-msg-merge] 出错（已放行本条）：%s" % e)
                 self._flush_into(event, drop_last=mine_buffered)
             except Exception as e2:  # noqa: BLE001
                 exc("MsgMerge.on_msg", e2)
@@ -314,7 +313,7 @@ class MsgMerge:
             return
         n = self._append_pre(event, key, heads, "MsgMerge._adopt_orphans")
         if n:
-            logger.info("[astr-msg-merge] 接回散桶正文 %d 条" % n)
+            info("[astr-msg-merge] 接回散桶正文 %d 条" % n)
 
     def _sync_merged_text(self, event: AstrMessageEvent) -> None:
         """将合并前缀同步透传到 event.message_str，并置 abmerge_synced 防下游重复拼接。"""

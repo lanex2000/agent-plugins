@@ -184,7 +184,7 @@ class ComposeMixin:
                     raise ValueError("LLM 响应体超过上限 %d 字节" % _max_bytes)
                 body = json.loads(_raw.decode("utf-8", "replace"))
             text = (body.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
-            text = text.replace("！", "。").replace("~", "").replace("～", "").strip()
+            text = text.replace("~", "").replace("～", "").strip()
             return (text or None), ("" if text else "empty")
         except urllib.error.HTTPError as e:
             warn("http", where="llm", code=e.code)
@@ -224,7 +224,7 @@ class ComposeMixin:
                 timeout=MODEL_TIMEOUT_S,
             )
             out = (getattr(resp, "completion_text", "") or "").strip()
-            out = out.replace("！", "。").replace("~", "").replace("～", "").strip()
+            out = out.replace("~", "").replace("～", "").strip()
             return (out or None), ("" if out else "empty")
         except Exception as e:  # noqa: BLE001
             warn("http", where="provider", etype=type(e).__name__, msg=str(e)[:80])

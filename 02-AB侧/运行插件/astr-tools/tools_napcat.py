@@ -22,7 +22,7 @@ from astrbot.api.event import AstrMessageEvent
 
 from .abnet import anapcat_send
 from .abshared import archive_direct, now_bj, outgoing_text
-from .napcat_api import _ctx, acall, apull, resolve_bot_id
+from .napcat_api import _ctx, acall, apull, aresolve_bot_id
 from .pluginlog import exc, info, warn
 from .tools_cache import TTLCache
 from .tools_const import (
@@ -302,9 +302,8 @@ def _msg_in_session(m, kind, target) -> bool:
     return any(v is not None and str(v) not in ("", "0") and str(v) == tgt for v in candidates)
 
 
-def _is_mine(m) -> bool:
+def _is_mine(m, bid: int) -> bool:
     """这条是不是本人发的；本人号或对方号读不出都算「不是」，堵死 0 与 0 相等即放行。"""
-    bid = resolve_bot_id()
     try:
         uid = int((m.get("sender") or {}).get("user_id") or 0)
     except (TypeError, ValueError):
@@ -315,13 +314,14 @@ def _is_mine(m) -> bool:
 async def _refresh_one(mid, win, kind, target):
     """执行前重读一条(异步通道)：重算年龄、重核本人与会话，顺手留住原文。返回 ((age,mid,text), 原因)。"""
     now = int(time.time())
+    bot_id = await aresolve_bot_id()
     try:
         got = await acall("/get_msg", {"message_id": int(mid)}, timeout=DEL_TIMEOUT, retry_read=True)
     except Exception as e:
         exc("onebot_action._refresh_one.get_msg", e)
         return None, "读不到原消息：%s" % str(e)[:40]
     m = got.get("data") or {}
-    if not _is_mine(m):
+    if not _is_mine(m, bot_id):
         return None, "已不是本人发的"
     if not _msg_in_session(m, kind, target):
         return None, "不属于本会话"
@@ -387,6 +387,7 @@ async def recall_messages(self, event: AstrMessageEvent,
                           confirm: bool = False, by_id: str = "",
                           before_id: str = "", after_id: str = "") -> str:
     """撤回我自己刚发出去的消息（S11：本会话 + 窗口内 + 令之前 + 默认 dry-run）。"""
+    bot_id = await aresolve_bot_id()
     gid = ("" if group_id is None else str(group_id)).strip()
     umo = str(getattr(event, "unified_msg_origin", "") or "")
     try:
@@ -446,7 +447,7 @@ async def recall_messages(self, event: AstrMessageEvent,
                 else:
                     missing.append(mid)
                 continue
-            if not _is_mine(m):
+            if not _is_mine(m, bot_id):
                 not_mine += 1
                 continue
             try:
@@ -475,7 +476,7 @@ async def recall_messages(self, event: AstrMessageEvent,
         if lo > hi:
             return "这条我撤不掉：两个锚点之间没有消息。"
         for m in prior[lo:hi]:
-            if not _is_mine(m):
+            if not _is_mine(m, bot_id):
                 not_mine += 1
                 continue
             try:
@@ -488,7 +489,7 @@ async def recall_messages(self, event: AstrMessageEvent,
                 expired += 1
         todo.sort()
     else:
-        cands, _skip = collect_recall_candidates(msgs, cmd_mid, now, win, resolve_bot_id(), RECALL_CAND_MAX)
+        cands, _skip = collect_recall_candidates(msgs, cmd_mid, now, win, bot_id, RECALL_CAND_MAX)
         if not cands:
             return "这条我撤不掉：" + _why_no_target(_skip, win)
         _scope = classify_recall_scope(_cmd_text(event))
@@ -527,7 +528,7 @@ async def recall_messages(self, event: AstrMessageEvent,
             except (TypeError, ValueError):
                 # 可吞:单条消息的 time 字段坏了就跳过这条
                 continue
-            if _age <= win and _is_mine(_m):
+            if _age <= win and _is_mine(_m, bot_id):
                 _after_bot += 1
         if _after_bot:
             _extra += "；令后还有 %d 条我方消息在窗口内（硬边界不撤，要撤请点名 id）" % _after_bot
@@ -537,7 +538,7 @@ async def recall_messages(self, event: AstrMessageEvent,
             if _pos:
                 _span = msgs[min(_pos):max(_pos) + 1]
                 _gaps = sum(1 for _m in _span
-                            if not _is_mine(_m)
+                            if not _is_mine(_m, bot_id)
                             and str(_m.get("message_id")) not in _idset)
                 if _gaps >= 1:
                     _extra += "；撤完会在她的话之间留 %d 个空档（她那边只看到「已撤回」）" % _gaps

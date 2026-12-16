@@ -12,6 +12,7 @@
 import json
 import os
 import re
+import tempfile
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -243,6 +244,7 @@ def refresh_and_hint(window_min: int = HINT_WINDOW_MIN) -> str:
 
 
 def _self_test() -> None:
+    global data_dir
     lines = ["11-25 03:26:30 [info] 接收 <- 私聊 x",
              "11-25 03:26:35 [info] 账号状态变更为离线",
              "11-25 03:26:40 [info] 登录成功"]
@@ -251,21 +253,32 @@ def _self_test() -> None:
     assert scan_offline(["11-25 03:26:30 [info] 接收 <- 私聊 x"]) is None
     ev = parse_offline_time(got, now=datetime(2026, 11, 27, 12, 0, tzinfo=TZ))
     assert ev and ev.isoformat(timespec="seconds") == "2026-11-25T03:26:35+08:00", ev
-    rec = {"last_offline_at": (_now() - timedelta(minutes=5)).isoformat(timespec="seconds"), "line": got}
-    os.makedirs(data_dir(), exist_ok=True)
-    sp = state_path()
-    tmp = sp + ".selftest"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(rec, fh, ensure_ascii=False)
-    os.replace(tmp, sp)
-    hint = offline_hint()
-    assert "掉线" in hint and "没收到" in hint, hint
-    old = {"last_offline_at": (_now() - timedelta(minutes=HINT_WINDOW_MIN + 5)).isoformat(timespec="seconds"),
-           "line": got}
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(old, fh, ensure_ascii=False)
-    os.replace(tmp, sp)
-    assert offline_hint() == "", "超窗口不该再提示"
+    orig_data_dir = data_dir
+    orig_cache = dict(_STATE_CACHE)
+    with tempfile.TemporaryDirectory(prefix="pulse-watch-selftest-") as tmpdir:
+        def data_dir() -> str:
+            return tmpdir
+
+        _STATE_CACHE.update({"key": None, "rec": {}})
+        try:
+            rec = {"last_offline_at": (_now() - timedelta(minutes=5)).isoformat(timespec="seconds"), "line": got}
+            sp = state_path()
+            tmp = sp + ".selftest"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(rec, fh, ensure_ascii=False)
+            os.replace(tmp, sp)
+            hint = offline_hint()
+            assert "掉线" in hint and "没收到" in hint, hint
+            old = {"last_offline_at": (_now() - timedelta(minutes=HINT_WINDOW_MIN + 5)).isoformat(timespec="seconds"),
+                   "line": got}
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(old, fh, ensure_ascii=False)
+            os.replace(tmp, sp)
+            assert offline_hint() == "", "超窗口不该再提示"
+        finally:
+            data_dir = orig_data_dir
+            _STATE_CACHE.clear()
+            _STATE_CACHE.update(orig_cache)
     print("CASE1 命中离线行:", got)
     print("CASE2 状态往返 + 提示:", hint[:60], "...")
     print("CASE3 超窗口静默: OK")

@@ -8,7 +8,7 @@
  * 变更:2026-12-14 架构升级: 新增queries[]批量检索(normalizeQueries/BATCH_TIME_BUDGET_MS/按归一化路径去重/batch统计/OUT_MAX与truncated统一);2026-12-14复审补刀: 批量行改用core.formatFileLine直接渲染结构化item(修非内容批量只余尺寸丢路径)
  */
 import { createInterface } from 'node:readline';
-import { buildArgs, renderRows, formatRows, formatFileLine, runEsWithRevive, decode, esPath, cacheGet, cacheSet, normalizeQueries, BATCH_TIME_BUDGET_MS } from './core.mjs';
+import { buildArgs, renderRows, formatRows, formatFileLine, runEsWithRevive, decode, esPath, cacheGet, cacheSet, normalizeQueries, BATCH_TIME_BUDGET_MS, FATAL_BATCH_REASONS } from './core.mjs';
 import { searchContent } from './content.mjs';
 
 const NUM_MAX = 128;
@@ -95,6 +95,10 @@ async function findBatch(safe) {
     const sub = await find({ ...safe, queries: undefined, query: q, content: undefined, offset: 0, max: limit, timeBudgetMs: Math.max(1, remain) });
     if (!sub || sub.ok === false) {
       const errNote = sub?.note || sub?.reason || 'failed';
+      if (FATAL_BATCH_REASONS.has(sub?.reason)) {
+        batch.push({ query: q, count: 0, truncated: false, error: errNote });
+        return { ...sub, ok: false, count: 0, lines: '', files: [], batch, note: errNote };
+      }
       if (!firstErr) firstErr = sub || { ok: false, reason: 'batch-failed', note: errNote };
       batch.push({ query: q, count: 0, truncated: false, error: errNote });
       groupLines.push(`[${i + 1}/${norm.queries.length}] query=${JSON.stringify(q)} (失败: ${errNote})`);
@@ -141,9 +145,9 @@ async function findBatch(safe) {
   const lines = textTruncated ? rawBody.slice(0, OUT_MAX) + '\n……（截断）' : rawBody;
   const truncated = Boolean(anySubTruncated || textTruncated || allDeduped.length > displayed.length);
   const note = displayed.length
-    ? `批量 ${norm.queries.length} 组查询，去重后 ${displayed.length}/${allDeduped.length} 条${budgetHit ? '（已达批量时间预算提前停止）' : (truncated ? '（已达上限或部分截断）' : '')}`
+    ? `批量 ${norm.queries.length} 组查询，去重后 ${displayed.length}/${allDeduped.length} 条${budgetHit ? '（已达批量时间预算提前停止）' : (truncated ? '（已达上限或部分截断；批量结果不分页）' : '')}`
     : `批量 ${norm.queries.length} 组查询，均未命中`;
-  return { ok: true, count: displayed.length, total: allDeduped.length, lines, files: displayed, batch, truncated, nextOffset: displayed.length, note };
+  return { ok: true, count: displayed.length, total: allDeduped.length, lines, files: displayed, batch, truncated, nextOffset: 0, note };
 }
 
 async function find(args) {
@@ -168,8 +172,11 @@ async function find(args) {
   const cacheKey = argv.join('\u0001') + '\u0002' + (paths || []).join('\u0003') + '\u0002' + offset + '\u0002' + String(Boolean(safe.desc));
   const cached = cacheGet(cacheKey);
   if (cached) return cached;
+  const rawBudget = Number(safe.timeBudgetMs);
+  const budgetMs = Number.isFinite(rawBudget) && rawBudget > 0 ? Math.min(30000, Math.max(1, Math.trunc(rawBudget))) : 6000;
+  const deadline = Date.now() + budgetMs;
   try {
-    let count = 0, lines = [], files = [], multiTotal, multiSubCapped = false;
+    let count = 0, lines = [], files = [], multiTotal, multiSubCapped = false, budgetHit = false;
     if (Array.isArray(paths) && paths.length > 1) {
       const merged = [];
       const seenFile = new Set();
@@ -179,6 +186,7 @@ async function find(args) {
         const dirRows = [];
         let subOffset = 0;
         while (dirRows.length < want) {
+          if (Date.now() >= deadline) { budgetHit = true; break; }
           const chunk = Math.min(NUM_MAX, want - dirRows.length);
           const sub = buildArgs({ ...safe, path: dir, paths: undefined, offset: subOffset, max: chunk });
           const rawText = decode(await runEsWithRevive(es, sub.argv)).trim();
@@ -191,6 +199,7 @@ async function find(args) {
           subOffset += parsed.length;
           if (subOffset >= INTERNAL_MULTI_FETCH_MAX) break;
         }
+        if (budgetHit) break;
         if (dirRows.length >= want) multiSubCapped = true;
         for (const row of dirRows) {
           const fn = String(row?.filename || '');
@@ -213,10 +222,14 @@ async function find(args) {
       files = rendered.files;
       multiTotal = merged.length;
     } else {
+      if (Date.now() >= deadline) {
+        return { ok: true, count: 0, lines: '', files: [], total: 0, truncated: true, nextOffset: 0, note: `已达查询时间预算(${budgetMs}ms)提前停止;可收窄path/ext/query` };
+      }
       const rendered = renderRows(decode(await runEsWithRevive(es, argv)), limit);
       count = rendered.count;
       lines = rendered.lines;
       files = rendered.files || [];
+      if (Date.now() >= deadline) budgetHit = true;
     }
     if (count < 0) return { ok: false, count: 0, lines: lines[0] ?? '', files: [], note: 'es 输出不是 JSON，原文截一段', reason: 'es-bad-json' };
     const body = lines.join('\n');
@@ -226,14 +239,14 @@ async function find(args) {
           ok: true, count,
           lines: textTruncated ? body.slice(0, OUT_MAX) + '\n……（截断）' : body,
           files,
-          note: count >= limit ? 'es=' + es + '｜已到上限 ' + limit + ' 条，可能还有更多' : 'es=' + es,
+          note: (count >= limit ? 'es=' + es + '｜已到上限 ' + limit + ' 条，可能还有更多' : 'es=' + es) + (budgetHit ? `｜已达查询时间预算(${budgetMs}ms)提前停止` : ''),
           total: typeof multiTotal === 'number' ? multiTotal : count,
           // 2026-12-14终审返工: OUT_MAX截断正文时truncated必须置true
-          truncated: Boolean(textTruncated || (typeof multiTotal === 'number' ? (offset + count < multiTotal || multiSubCapped) : (count >= limit))),
+          truncated: Boolean(textTruncated || budgetHit || (typeof multiTotal === 'number' ? (offset + count < multiTotal || multiSubCapped) : (count >= limit))),
           nextOffset: count >= limit ? offset + limit : offset + count,
         }
-      : { ok: true, count: 0, lines: '', files: [], note: '没找到', total: 0, truncated: false, nextOffset: 0 };
-    if (done.ok) cacheSet(cacheKey, done);
+      : { ok: true, count: 0, lines: '', files: [], note: budgetHit ? `已达查询时间预算(${budgetMs}ms)提前停止;可收窄path/ext/query` : '没找到', total: 0, truncated: Boolean(budgetHit), nextOffset: 0 };
+    if (done.ok && !budgetHit) cacheSet(cacheKey, done);
     return done;
   } catch (err) {
     const msg = String(err?.message || err);

@@ -66,8 +66,8 @@ function inspectTranscript(prev, transcriptPath) {
   const info = { model: "", compactions: 0 };
   const pathStr = transcriptPath ? String(transcriptPath) : "";
   if (!pathStr || !existsSync(pathStr)) {
-    prev.txPath = ""; prev.txSize = 0; prev.txMtimeMs = 0; prev.txCarry = ""; prev.compactions = 0; prev.txModel = "";
-    return info;
+    // 临时缺失(空值或文件暂不可见)保留已持久化偏移/计数,防止恢复后误触发压缩后复锚
+    return { model: typeof prev.txModel === "string" ? prev.txModel : "", compactions: Number(prev.compactions) || 0 };
   }
   let fd = -1;
   try {
@@ -217,7 +217,7 @@ const heldStateLocks = new Map();
 const lockWaitCell = new Int32Array(new SharedArrayBuffer(4));
 function lockWait(ms) { Atomics.wait(lockWaitCell, 0, 0, ms); }
 
-function tryAcquireStateLock(lockPath, timeoutMs = 3000) {
+function tryAcquireStateLock(lockPath, timeoutMs = 1500) {
   const deadline = Date.now() + timeoutMs;
   while (true) {
     try {
@@ -228,7 +228,7 @@ function tryAcquireStateLock(lockPath, timeoutMs = 3000) {
       if (e?.code !== "EEXIST") return false;
       try {
         const st = statSync(lockPath);
-        if (Date.now() - st.mtimeMs > 10000) { try { unlinkSync(lockPath); } catch { /* 别人刚清掉 */ } continue; }
+        if (Date.now() - st.mtimeMs > 6000) { try { unlinkSync(lockPath); } catch { /* 别人刚清掉 */ } continue; }
       } catch { /* 锁刚消失,重试 */ }
       if (Date.now() >= deadline) return false;
       lockWait(8 + Math.floor(Math.random() * 16));
@@ -240,11 +240,15 @@ function acquireStateLock(fp) {
   const lockPath = `${fp}.lock`;
   if (heldStateLocks.has(lockPath)) {
     heldStateLocks.set(lockPath, heldStateLocks.get(lockPath) + 1);
-    return () => { const n = heldStateLocks.get(lockPath) || 0; if (n > 1) heldStateLocks.set(lockPath, n - 1); else heldStateLocks.delete(lockPath); };
+    const release = () => { const n = heldStateLocks.get(lockPath) || 0; if (n > 1) heldStateLocks.set(lockPath, n - 1); else heldStateLocks.delete(lockPath); };
+    release.acquired = true;
+    return release;
   }
   const ok = tryAcquireStateLock(lockPath);
   if (ok) heldStateLocks.set(lockPath, 1);
-  return () => { if (!ok) return; heldStateLocks.delete(lockPath); try { unlinkSync(lockPath); } catch { /* 锁已不存在 */ } };
+  const release = () => { if (!ok) return; heldStateLocks.delete(lockPath); try { unlinkSync(lockPath); } catch { /* 锁已不存在 */ } };
+  release.acquired = ok;
+  return release;
 }
 
 function loadState(fp) {
@@ -311,6 +315,7 @@ function main() {
     if (!cid) return "{}";
     const fp = stateFile();
     const release = acquireStateLock(fp);
+    const locked = release.acquired === true;
     try {
       const st = loadState(fp);
       const prev = normalizeEntry(st[cid]);
@@ -346,7 +351,7 @@ function main() {
       if (!needL1 && !injectL2Now) {
         // 同一模型、未压缩且无需补挂 L2：零输出，100% 保护前缀缓存;仍刷新LRU热序并持久化tx偏移
         touchSession(st, cid, entry);
-        saveState(fp, st);
+        if (locked) saveState(fp, st);
         return "{}";
       }
       const blocks = [];
@@ -361,7 +366,7 @@ function main() {
       }
       if (injectL2Now) blocks.push(`[当前在席搭档 · ${ident.shortName} · L2 情境细则]\n${sceneDoc}`);
       touchSession(st, cid, entry);
-      saveState(fp, st);
+      if (locked) saveState(fp, st);
       return JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: blocks.join("\n\n") } }] });
     } finally {
       release();

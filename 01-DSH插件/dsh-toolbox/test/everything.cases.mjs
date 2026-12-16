@@ -122,6 +122,8 @@ try {
   expect('SINGLE 文件名模式返回files[]', singleRes.ok && Array.isArray(singleRes.files) && singleRes.files.length === 2, true);
   expect('SINGLE files可直接map出path', JSON.stringify(singleRes.files.map((f) => f.path)), JSON.stringify(['/repo/a.js', '/repo/shared.js']));
   expect('SINGLE files带size与mtime', singleRes.files[0].size === 120 && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(singleRes.files[0].mtime), true);
+  const pathExtRes = await registeredTool.execute({ path: 'E:/Dev', ext: 'md', max: 5 });
+  expect('PATH+EXT 无query放开且不再报搜索词为空', pathExtRes.ok === true && !/搜索词为空/.test(pathExtRes.note || '') && pathExtRes.reason !== 'invalid-args', true);
 
   // 批量文件名模式 queries[] 去重 + batch[] 统计
   const batchFileRes = await registeredTool.execute({ queries: ['foo', 'bar'], max: 10 });
@@ -154,6 +156,18 @@ try {
 } finally {
   rmSync(dir, { recursive: true, force: true });
   rmSync(dir2, { recursive: true, force: true });
+}
+
+// 2026-12-16: content 8192字正文截断联动truncated与尾注
+{
+  const truncDir = mkdtempSync(join(tmpdir(), 'dsh-find-trunc-'));
+  try {
+    writeFileSync(join(truncDir, 'big.txt'), Array.from({ length: 50 }, () => 'NEEDLE ' + 'x'.repeat(193)).join('\n') + '\n');
+    const tr = searchContent({ path: truncDir, content: 'NEEDLE', literal: true, max: 60 });
+    expect('SCAN 8192截断联动truncated与尾注', tr.truncated === true && tr.lines.length > 8192 && tr.lines.endsWith('……（截断）'), true);
+  } finally {
+    rmSync(truncDir, { recursive: true, force: true });
+  }
 }
 
 // 2026-12-07(Gemini 4 Neon): 非法正则立即返回 invalid-regex

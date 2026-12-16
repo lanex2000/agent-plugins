@@ -12,7 +12,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$Data = "C:/Users/LANE/.astrbot/data"
+$Data = if ($env:AB_DATA_DIR) { $env:AB_DATA_DIR } else { "C:/Users/LANE/.astrbot/data" }
 $Plug = Join-Path $Data "plugins"
 
 if (-not (Test-Path -LiteralPath $SevenZip)) { Write-Output ("MISS-7Z " + $SevenZip); exit 1 }
@@ -34,9 +34,6 @@ try {
   $dst = Join-Path $stage "plugins"
   robocopy $Plug $dst /E /XD __pycache__ /XF *.db *.db-wal *.db-shm /NFL /NDL /NJH /NJS /NP | Out-Null
   if ($LASTEXITCODE -ge 8) { Write-Output ("FAIL-COPY rc=" + $LASTEXITCODE); exit 1 }
-
-  $db = Join-Path $Data "data_v4.db"
-  if (Test-Path -LiteralPath $db) { }  # 库已由步骤 1 落进暂存根
 
   & $SevenZip a -t7z -mx=5 -sccUTF-8 $dest (Join-Path $stage "*") | Out-Null
   if ($LASTEXITCODE -ne 0) { Write-Output ("FAIL-7Z rc=" + $LASTEXITCODE); exit 1 }

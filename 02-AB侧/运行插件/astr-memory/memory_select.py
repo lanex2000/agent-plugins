@@ -5,7 +5,7 @@
 # 判据:python3 -m compileall -q astr-memory
 # 变更:2026-12-12[Neon小姐]: _LAST_KEYS 改用 MemoCache(64) 恢复真 LRU；删除冗余 _without_superseded；_keys 复用 extract_terms；sha12/purge_injected_turns 从 abshared 下沉本模块
 # 踩过:_gseen 若在 MAX_CHARS 预算前递增会导致超长被跳条目误占同组 2 条配额
-# 依赖:标准库 + astrbot.api.logger + .pluginlog + .abshared + .memory_const + .memory_store
+# 依赖:标准库 + .pluginlog + .abshared + .memory_const + .memory_store
 
 import asyncio
 import hashlib
@@ -13,9 +13,8 @@ import re
 import threading
 import time
 
-from astrbot.api import logger
 
-from .pluginlog import exc
+from .pluginlog import debug, exc, info, warn
 from .abshared import (
     cut_injected_suffix,
     intimate_phase,
@@ -225,7 +224,7 @@ def pick_memo_block(keys, private, allow_meta=False, is_task=False):
     for _b in picked_bodies:
         _bump_count(_b)
     _stale_touch(picked_bodies)
-    logger.debug("[astr-memory] 候选 %d 条、进注入 %d 条（只有后者记提及）" % (_cand_n, len(picked)))
+    debug("[astr-memory] 候选 %d 条、进注入 %d 条（只有后者记提及）" % (_cand_n, len(picked)))
     return _MEM_BLOCK_HDR + "\n" + "\n".join("- " + x for x in picked), len(picked)
 
 
@@ -296,13 +295,13 @@ def _memo_block(keys, private, umo, now, allow_meta=False, is_task=False):
     hit = _memo_cache.get(umo_k)
     if (hit and hit["win"] == win and hit["sig"] == sig
             and hit.get("stamp") == stamp and hit.get("scene") == scene_tag):
-        logger.debug(f"[cache] 记忆 复用 窗口={win} 条={hit['n']}")
+        debug(f"[cache] 记忆 复用 窗口={win} 条={hit['n']}")
         return hit["text"], hit["n"]
     with write_lock():
         stamp = file_stamp()
         block, n = pick_memo_block(keys, private, allow_meta=allow_meta, is_task=is_task)
     _memo_cache.set(umo_k, {"win": win, "sig": sig, "text": block, "n": n, "stamp": stamp, "scene": scene_tag})
-    logger.debug(f"[cache] 记忆 重算 窗口={win} 条={n} 字符={len(block)}")
+    debug(f"[cache] 记忆 重算 窗口={win} 条={n} 字符={len(block)}")
     return block, n
 
 
@@ -319,7 +318,7 @@ def _health_once():
     try:
         st = health_report()
         if st.get("status") != "ok":
-            logger.warning(
+            warn(
                 "[astr-memory] 入口体检 status=%s entries=%s age_hours=%s"
                 % (st.get("status"), st.get("entries"), st.get("age_hours"))
             )
@@ -375,12 +374,12 @@ async def apply_inject(event, req) -> None:
             _memo_block, keys, _private, umo, now_ts, _allow_meta, _is_task,
         )
         if block and _push_turn(req, block, umo=umo):
-            logger.info(f"[astr-memory] 注入 {n} 条记忆")
+            info(f"[astr-memory] 注入 {n} 条记忆")
             await asyncio.to_thread(_usage, "inject", count=n, keys=sorted(keys)[:5])
     except Exception as e:  # noqa: BLE001
         now_err = time.time()
         if now_err - float(_READ_ERR_LOGGED.get("ts") or 0.0) >= _READ_ERR_LOG_GAP:
             _READ_ERR_LOGGED["ts"] = now_err
-            logger.warning(f"[astr-memory] 注入失败，本轮不注入: {type(e).__name__}: {e}")
+            warn(f"[astr-memory] 注入失败，本轮不注入: {type(e).__name__}: {e}")
         else:
-            logger.debug(f"[astr-memory] 注入失败: {type(e).__name__}: {e}")
+            debug(f"[astr-memory] 注入失败: {type(e).__name__}: {e}")

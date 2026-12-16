@@ -30,7 +30,7 @@ const TIMEOUT_MS = 8000;
 const OUT_MAX = 8192;
 const CACHE_TTL = 3000;
 const CACHE = new Map();
-const FATAL_BATCH_REASONS = new Set(['es-missing', 'es-ipc', 'path-required', 'path-missing']);
+export const FATAL_BATCH_REASONS = new Set(['es-missing', 'es-ipc', 'path-required', 'path-missing']);
 
 export function cacheGet(key) {
   const v = CACHE.get(key);
@@ -299,7 +299,7 @@ export function buildArgs(args = {}) {
   }
   const exts = [...new Set(extList)];
   if (exts.length) out.push('ext:' + exts.join(';'));
-  return { argv: out, limit: n, offset, query: q, paths: dirList };
+  return { argv: out, limit: n, offset, query: q, paths: dirList, exts };
 }
 
 /** 解析es的JSON输出为记录数组(纯函数) */

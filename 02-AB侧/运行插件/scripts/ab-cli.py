@@ -2,8 +2,8 @@
 # scripts/ab-cli.py —— AB 侧统一运维与离线行为自测 CLI
 # 做什么:统一封装 sync/prune/snapshot/persona 运维子命令转发，并提供零网络、零 AstrBot 宿主依赖的常驻行为自测套件 selftest
 # 入口:python3 02-AB侧/运行插件/scripts/ab-cli.py <sync|prune|snapshot|persona|selftest> [args...]
-# 判据:compileall 通过；selftest 覆盖 4 组核心行为用例且临时目录自动清理，绝不在 astr-pulse/data/ 留下脏文件
-# 变更:2026-12-12 新建(AB 大优化 6b)
+# 判据:compileall 通过；selftest 覆盖 7 组核心行为用例且临时目录自动清理，绝不在 astr-pulse/data/ 留下脏文件
+# 变更:2026-12-12 新建(AB 大优化 6b)；2026-12-16 回归补 core_guard 行内占位符嵌套还原(A-NEW-1)
 # 依赖:仅 Python 标准库
 import argparse
 import asyncio
@@ -530,16 +530,36 @@ async def _case5_abnet_hardening_and_tts(tmp_dir: str) -> None:
         with open(cfg_p, "w", encoding="utf-8") as fh:
             json.dump({"network": {"httpServers": [{"token": "tok_secret"}]}}, fh)
         assert abnet.read_token_cached(cfg_p) == "tok_secret"
-        os.chmod(cfg_p, 0o000)
-        perm_denied = False
-        try:
-            abnet.read_token_cached(cfg_p)
-        except PermissionError:
-            perm_denied = True
-        assert perm_denied, "chmod 000 后不得返回旧缓存 Token，必须抛 PermissionError"
-        with box.lock:
-            assert cfg_p not in box.token_cache, "无权限后应同步清理该路径缓存"
-        os.chmod(cfg_p, 0o600)
+        if os.name == "nt":
+            # Windows 的 os.chmod(0o000) 不撤属主读权限；在 abnet.os.access 边界模拟拒读，验证清缓存与 PermissionError 分支
+            orig_access = abnet.os.access
+
+            def _deny_access(_path, _mode):
+                return False
+
+            try:
+                abnet.os.access = _deny_access
+                perm_denied = False
+                try:
+                    abnet.read_token_cached(cfg_p)
+                except PermissionError:
+                    perm_denied = True
+                assert perm_denied, "拒读后不得返回旧缓存 Token，必须抛 PermissionError"
+                with box.lock:
+                    assert cfg_p not in box.token_cache, "无权限后应同步清理该路径缓存"
+            finally:
+                abnet.os.access = orig_access
+        else:
+            os.chmod(cfg_p, 0o000)
+            perm_denied = False
+            try:
+                abnet.read_token_cached(cfg_p)
+            except PermissionError:
+                perm_denied = True
+            assert perm_denied, "chmod 000 后不得返回旧缓存 Token，必须抛 PermissionError"
+            with box.lock:
+                assert cfg_p not in box.token_cache, "无权限后应同步清理该路径缓存"
+            os.chmod(cfg_p, 0o600)
         assert abnet.read_token_cached(cfg_p) == "tok_secret"
 
         # 5c: acquire/release 引用计数保护 + astr-tts 卸载不误杀共享池
@@ -828,6 +848,33 @@ async def _case6_acl_probe_and_memory_sort(tmp_dir: str) -> None:
         _purge_pkg(pkg_mem)
 
 
+def _case7_core_guard_nested_placeholders() -> None:
+    """A-NEW-1 回归：URL/路径中夹行内代码时，内层行内占位符必须完整还原，不得泄漏 @@C0@@。"""
+    pkg = "_ab_st_core7"
+    _purge_pkg(pkg)
+    _register_pkg(pkg, "astr-core")
+    try:
+        cg = importlib.import_module(pkg + ".core_guard")
+        cases = [
+            "https://e.test/a`b`c@@CC",
+            "https://e.test/a`b`c@@UU",
+            "看 https://e.test/@@C`@@C` 结束",
+            r"C:\tmp\a`b`c@@CC",
+            "`https://example.com/@@CC` 和正文@@UU",
+        ]
+        for raw in cases:
+            body, holds = cg._protect(raw)
+            got = cg._restore(body, holds)
+            assert got == raw, "protect/restore 改写了嵌套占位符: got=%r want=%r" % (got, raw)
+            assert "@@C0@@" not in got and "@@U0U@@" not in got, "占位符泄漏: %r" % got
+            norm, _hits = cg.normalize(raw)
+            assert "@@C0@@" not in norm and "@@U0U@@" not in norm, "normalize 泄漏占位符: %r" % norm
+            if raw.isascii():
+                assert norm == raw, "normalize 改写了 ASCII URL/行内代码原串: got=%r want=%r" % (norm, raw)
+    finally:
+        _purge_pkg(pkg)
+
+
 def run_selftest() -> int:
     _install_astrbot_stub()
     real_pulse_data = os.path.join(PLUGINS_ROOT, "astr-pulse", "data")
@@ -849,6 +896,7 @@ def run_selftest() -> int:
         ("case4_abnet_and_tools_cache", lambda: asyncio.run(_case4_abnet_and_tools_cache(os.path.join(tmp_dir, "c4")))),
         ("case5_abnet_hardening_and_tts", lambda: asyncio.run(_case5_abnet_hardening_and_tts(os.path.join(tmp_dir, "c5")))),
         ("case6_acl_probe_and_memory_sort", lambda: asyncio.run(_case6_acl_probe_and_memory_sort(os.path.join(tmp_dir, "c6")))),
+        ("case7_core_guard_nested_placeholders", lambda: _case7_core_guard_nested_placeholders()),
     ]
 
     passed = 0

@@ -685,7 +685,7 @@ export function checkMaidModeGate({ curMode, want, hasStandbyArg, standby, sessi
         return {
           ok: false,
           code: 'no-work-grant',
-          note: '[越权硬闸] 本回合大人仅授权进团待命(level 1),未下「开工/解锁/放开/动手」令(level 2)' + seenTip + ',禁止解除待命只读锁;先把方案报给大人,等大人一句话',
+          note: '[越权硬闸] 本回合大人仅授权进团待命(level 1),未下「开工/解锁/解除待命/开干」令(level 2)' + seenTip + ',禁止解除待命只读锁;先把方案报给大人,等大人一句话',
         };
       }
       return {

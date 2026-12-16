@@ -17,7 +17,18 @@ export function check(exec) {
   const wantMode = String(exec.arguments.mode || "").trim().toLowerCase();
   if (wantMode !== "duo" && wantMode !== "team") return null;
   const sid = resolveSessionId(exec);
-  if (gateGuard.consumeAskApproved(sid, "team")) return null;
+  if (exec.arguments.confirm !== true) {
+    return {
+      source: NAME,
+      detail: "BLOCK_TEAM_CONFIRM_REQUIRED mode=" + wantMode,
+      message: "[工序闸·拦] 开团要先问过大人：切到 " + wantMode + " 须带 confirm=true 才算授权（本次未核销团队同意票）",
+      fixHint: '先调 ask_user_question(id 以 maid_team 开头,如 maid_team_confirm) 请大人点选同意,再带 confirm=true 切 ' + wantMode,
+    };
+  }
+  if (gateGuard.consumeAskApproved(sid, "team")) {
+    exec._teamGateConsumed = true;
+    return null;
+  }
   return {
     source: NAME,
     detail: "BLOCK_TEAM_NO_ASK mode=" + wantMode,

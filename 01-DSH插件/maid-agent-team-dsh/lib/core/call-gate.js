@@ -47,13 +47,15 @@ function maybeGrantFromAskUserQuestion(toolName, res, sid) {
     : Object.entries(answers);
   let teamYes = false;
   for (const [k, v] of entries) {
+    const key = String(k || '').toLowerCase();
+    if (!key.startsWith('maid_team')) continue;
+    const selectedRaw = v && typeof v === 'object' ? v.selected : undefined;
+    const selected = Array.isArray(selectedRaw) ? selectedRaw : (typeof selectedRaw === 'string' ? [selectedRaw] : []);
     const raw = typeof v === 'string'
       ? v
-      : (v && typeof v === 'object' ? [v.custom, ...(Array.isArray(v.selected) ? v.selected : []), v.verdict, v.choice].flat().filter(Boolean).join(' ') : '');
+      : (v && typeof v === 'object' ? [v.custom, ...selected, v.verdict, v.choice].flat().filter(Boolean).join(' ') : '');
     if (AUQ_NO_RE.test(raw)) return;
-    if (String(k || '').toLowerCase().startsWith('maid_team') && AUQ_YES_RE.test(raw.trim())) {
-      teamYes = true;
-    }
+    if (AUQ_YES_RE.test(raw.trim())) teamYes = true;
   }
   if (teamYes) division.noteStructuredGrant(sid, 1);
 }

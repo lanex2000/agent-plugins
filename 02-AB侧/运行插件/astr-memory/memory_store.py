@@ -8,7 +8,7 @@
 # 变更:2026-12-12[Neon小姐]: 收口单一写事务 commit_facts、_put 改为纯内存变换去 defer_assertions；抽 _JsonSidecar；
 #   usage.jsonl 增加体积/行数截断；/mem compact 同步压缩 assertions.jsonl；补齐 health_report/superseded_ids 异常兜底
 # 踩过:复活仅写 assertions.jsonl 不改 memory.md，file_stamp 必须返回 (mem_mtime, assertions_mtime) 双戳
-# 依赖:标准库 + astrbot.api.logger + .abshared + .pluginlog + .memory_const
+# 依赖:标准库 + .abshared + .pluginlog + .memory_const
 
 import contextlib
 import io
@@ -20,7 +20,6 @@ import threading
 import time
 from datetime import datetime
 
-from astrbot.api import logger
 
 from .abshared import BJ_TZ, now_bj
 from .pluginlog import exc, info
@@ -375,7 +374,7 @@ def _worth_recording(blob: str) -> tuple[bool, str]:
         return False, "这段没有值得长期记住的信息"
     _written = _today_written()
     if _written >= DAILY_CAP:
-        logger.info(f"[astr-memory] 今日配额已满（{_written}/{DAILY_CAP}），本轮跳过抽取")
+        info(f"[astr-memory] 今日配额已满（{_written}/{DAILY_CAP}），本轮跳过抽取")
         return False, "今日配额已满(%d)" % DAILY_CAP
     if _active_count(_load_sections()) >= MAX_ENTRIES:
         return False, "记忆已满(%d 条)，不再新增" % MAX_ENTRIES
@@ -798,7 +797,7 @@ def mem_cmd_text(arg: str) -> str:
         items = _entries(_load())
         picked = [(i, b) for i, (g, b) in enumerate(items, 1) if g == a and mid(b) not in dead]
         if not picked:
-            return "「%s」还没有条目。" % a
+            return "「%s」还没有条目." % a
         body = "\n".join("%2d. %s" % (i, b) for i, b in picked[:30])
         return "【%s】%d 条\n%s" % (a, len(picked), body)
     if a == "compact":
@@ -854,7 +853,7 @@ def mem_cmd_text(arg: str) -> str:
         added = commit_facts([(group, rest)], ev={"src": "mem_cmd"}, check_channel_cap=False, check_daily_cap=False)
         if not added:
             if _active_count(_load_sections()) >= MAX_ENTRIES:
-                return "记忆已满（%d 条），先删几条再记。" % MAX_ENTRIES
+                return "记忆已满（%d 条），先删几条再记." % MAX_ENTRIES
             return "已有相近记忆，未重复记录：%s" % rest[:30]
         return "记到「%s」：%s" % (group, added[0][:30])
     if a.startswith("del "):
@@ -864,7 +863,8 @@ def mem_cmd_text(arg: str) -> str:
             exc("AstrMemory.mem_cmd", e)
             return "用法：/mem del 序号"
         with _W_LOCK:
-            items = _entries(_load())
+            raw = _load()
+            items = _entries(raw)
             if idx < 1 or idx > len(items):
                 return "序号越界，共 %d 条" % len(items)
             target = items[idx - 1][1]
@@ -873,7 +873,7 @@ def mem_cmd_text(arg: str) -> str:
                 return "停写中，未删（旧件已停用）：%s" % target[:40]
             out = []
             _seen = 0
-            for _line in _load().splitlines():
+            for _line in raw.splitlines():
                 _s = _line.strip()
                 if _s.startswith("- ") and _s[2:].strip():
                     _seen += 1

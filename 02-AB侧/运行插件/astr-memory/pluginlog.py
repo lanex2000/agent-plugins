@@ -1,6 +1,6 @@
 # pluginlog.py —— AB 插件统一日志(四件共用同一份实现，副本各自同目录)
 # 做什么:四件统一的插件日志——时间/件名/级别/事件＋k=v，线程安全只 append；失败不挡业务
-# 入口:log/info/warn/error/exc(常量 LOG_ROOT/KEEP_DAYS/MAX_BYTES)
+# 入口:log/debug/info/warn/error/exc(常量 LOG_ROOT/KEEP_DAYS/MAX_BYTES)
 # 判据:py -3 -m compileall -q <件目录>；四份 sha256 相同
 # 变更:2026-10-28 补五段头(内容未改，四份同步；task-31)
 # 变更:2026-11-28(Gemini 4 Neon): 给 _write 与 20MB 轮转加 threading.Lock，支持 env 动态覆盖路径并去除硬编码用户名
@@ -89,6 +89,10 @@ def log(event, level='INFO', **kv):
 
 def info(event, **kv):
     log(event, 'INFO', **kv)
+
+
+def debug(event, **kv):
+    log(event, 'DEBUG', **kv)
 
 
 def warn(event, **kv):
