@@ -4,20 +4,26 @@
  * 判据:末行打印 MODE GATE SELFTEST PASS;任意断言失败非零退出
  * 变更:2026-12-09(Gemini 4 Neon): 新建 P0 越权硬闸离线自检(直测 division + call-gate 真实联动与 index.js 源码接线断言)
  * 2026-12-12 补充否定词排除、两级授权防同回合 duo(standby=true)->standby=false 绕过、head 白名单、suspect 待命硬拦与 resolveSessionId 用例
+ * 2026-12-17(Gemini 4 Neon): v10 同步更新 { prepend: true } 桩契约并补 context.scope、花名同步、dsh_find 缺失防死锁、助理拦 approved/串联命令/apply_patch、ask turnSeq===0、write-scan 数组参数、deskassist 与 budget 分桶回归用例
  * ⚠ 踩过:离线环境无宿主 @deepseek-ai/dsh-tools,不得直接 import lib/index.js 触发 define-tool.js 宿主硬校验
  */
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import * as division from '../lib/modules/division.js';
 import * as deskassist from '../lib/modules/deskassist.js';
-import { apply as applyPersona } from '../lib/persona/index.js';
-import { ROLE_VOICE_CARDS, rosterLine } from '../lib/persona/naming.js';
+import { classifyWrite } from '../lib/modules/write-scan.js';
+import { createObserver as createBudgetObserver } from '../lib/modules/budget.js';
+import { ROLE_VOICE_CARDS, rosterLine, assignName } from '../lib/persona/naming.js';
 import { ensureSectionsOnAssemble, __peekFoldFallback, releaseFoldFallback } from '../../_shared/fold-fallback.mjs';
 import { isMaidSubagent, mountCallGate } from '../lib/core/call-gate.js';
+import { restrictSearchTools, wireDesktopStrips } from '../lib/core/tool-strip.js';
+import { resolveParentSessionId } from '../../_shared/core/session-id.mjs';
+import { apply as applyPersona } from '../lib/persona/index.js';
 import { resolveSessionId } from '../../_shared/core/session-id.mjs';
 
 const __dir = dirname(fileURLToPath(import.meta.url));
@@ -31,14 +37,25 @@ try {
   assert.ok(indexSrc.includes('division.checkMaidModeGate('), 'lib/index.js 必须调用 division.checkMaidModeGate');
   assert.ok(!indexSrc.includes('standby: false, confirm: true'), 'maid_mode 工具描述不得残留单步解锁示例');
 
-  // 统一会话 id 解析:优先 agent.session.id
+  // 统一会话 id 解析:优先 agent.session.id 并兼容 context.scope 对象形态
   assert.equal(resolveSessionId({ agent: { session: { id: 's-agent' } }, session: { id: 's-sess' } }), 's-agent');
+  assert.equal(resolveSessionId({ scope: { session: { id: 's-scope' } } }), 's-scope', '应兼容 scope.session.id');
+  assert.equal(resolveSessionId({ scope: { sessionId: 's-scope-flat' } }), 's-scope-flat', '应兼容 scope.sessionId');
   assert.equal(resolveSessionId({}, { fallback: null }), null);
   assert.equal(isMaidSubagent({ role: 'head' }), false, 'head 角色应视为主格不误判为子格');
+  assert.equal(isMaidSubagent({ scope: { name: 'maid1', isSubagent: true } }), true, 'exec.scope 对象形态应识别为子格');
 
   // 搭建真实 call-gate 桩(无宿主依赖)
   const execHooks = [];
+  const warnLogs = [];
+  const subagentsMock = {
+    namesOf(agent) {
+      if (agent && agent._rosterSelf) return { self: agent._rosterSelf };
+      return null;
+    },
+  };
   const ctx = {
+    get(k) { return k === 'subagents' ? subagentsMock : null; },
     on(ev, fn) { if (ev === 'tools/execute') execHooks.push(fn); return () => {}; },
     effect() {},
   };
@@ -56,7 +73,7 @@ try {
     refund() {},
   };
   mountCallGate(ctx, {}, {
-    LOGGER: { info() {}, warn() {}, error() {} },
+    LOGGER: { info() {}, warn(m) { warnLogs.push(String(m)); }, error() {} },
     RECORDER: { note() {} },
     CALLS: { tool() {} },
     procedure: { evaluateCommand: () => ({ level: 'ok', findings: [] }), clipCommand: (s) => String(s) },
@@ -67,7 +84,11 @@ try {
   assert.equal(execHooks.length, 1, 'call-gate 应挂载 1 条 tools/execute 钩子');
 
   const fireToolExec = async (toolName, args, extra = {}) => {
-    return execHooks[0]({ name: toolName, toolName, tool: { name: toolName }, arguments: args, agent: { session: { id: sid }, ...(extra.agent || {}) }, ...extra }, async () => ({ ok: true }));
+    const payload = { name: toolName, toolName, tool: { name: toolName }, arguments: args, ...extra };
+    if (!('agent' in extra) && !('scope' in extra)) {
+      payload.agent = { session: { id: sid } };
+    }
+    return execHooks[0](payload, async () => ({ ok: true }));
   };
 
   // 用例 1: 真实用户消息到来 -> 首次从 solo 切 team 同次传 standby=false 必须硬拒
@@ -233,60 +254,267 @@ try {
   assert.ok(secText.includes(rosterLine({ setIndex: pinned1.nameSetIndex })), 'renderSection 名册必须与固化 nameSetIndex 一致');
   assert.ok(ROLE_VOICE_CARDS.assistant.length <= 25, 'assistant 语态卡必须 <= 25 字');
 
-  // 用例 8(v9): persona & fold-fallback 优先走 ctx.on('system-prompt/assemble', ..., 1000)
-  let assemblePatched = false;
+  // 用例 8(v10): persona & fold-fallback 走 ctx.on('system-prompt/assemble', ..., { prepend: true })，兼容 context.scope 与主/子格同套名号
+  let fbOptOk = false;
   const spMock = { async assemble() { return { sections: [] }; } };
   const origSpAssemble = spMock.assemble;
   const pListeners = [];
   const pCtx = {
-    get(k) { return k === 'systemPrompt' ? spMock : null; },
+    get(k) {
+      if (k === 'systemPrompt') return spMock;
+      if (k === 'subagents') return subagentsMock;
+      return null;
+    },
     provide() {},
     emit() {},
     effect() {},
-    on(ev, fn, order) { if (ev === 'system-prompt/assemble') pListeners.push({ fn, order }); return () => {}; },
+    on(ev, fn, opts) { if (ev === 'system-prompt/assemble') pListeners.push({ fn, opts }); return () => {}; },
   };
-  applyPersona(pCtx);
+  applyPersona(pCtx, { dataRoot: tempRoot });
+  applyPersona(pCtx, { dataRoot: tempRoot }); // 防重复注册
   assert.equal(spMock.assemble, origSpAssemble, '有 ctx.on 时 persona 不得 monkey-patch systemPrompt.assemble');
-  assert.equal(pListeners.length, 1, 'persona 应注册 1 个 system-prompt/assemble 事件监听器');
-  assert.equal(pListeners[0].order, 1000, 'persona 事件监听器优先级应为 1000');
-  const pOut = await pListeners[0].fn({ sections: [] }, { agent: { session: { id: sidPin } } }, async () => ({ sections: [] }));
-  assert.ok(pOut.sections.some((s) => s.name === 'sister-persona' && s.text.includes('对话语气层')), 'persona 事件应注入 MAID_PERSONA/VOICE_LAYER');
+  assert.equal(pListeners.length, 1, 'persona 同 ctx 重复 apply 只应注册 1 个事件监听器');
+  assert.deepEqual(pListeners[0].opts, { prepend: true }, 'persona 事件监听器选项应为 { prepend: true }');
+  const pOut = await pListeners[0].fn({ sections: [] }, { scope: { session: { id: sidPin }, options: { model: 'deepseek-chat' } } }, async () => ({ sections: [] }));
+  const leadPersona = pOut.sections.find((s) => s.name === 'sister-persona');
+  assert.ok(leadPersona && leadPersona.text.includes('对话语气层'), 'persona 经 context.scope 应注入 MAID_PERSONA/VOICE_LAYER');
+  assert.ok(leadPersona.text.includes('DeepSeek模型补丁'), 'persona 经 context.scope.options.model 应识别 DeepSeek');
+  const subOut = await pListeners[0].fn(
+    { sections: [] },
+    { scope: { session: { id: sidPin + '-sub' }, parentSessionId: sidPin, _rosterSelf: 'maid1' } },
+    async () => ({ sections: [] }),
+  );
+  const subPersona = subOut.sections.find((s) => s.name === 'sister-persona');
+  const expectedMaid1 = rosterLine({ setIndex: pinned1.nameSetIndex }).split('｜').find((x) => x.startsWith('maid1='))?.slice('maid1='.length);
+  assert.ok(subPersona && expectedMaid1 && subPersona.text.includes(expectedMaid1), '子格通过 context.scope + parentSessionId 应与主格取同一套名号');
 
+  // naming.js 优先使用 sessionId 而非 WEZTERM_UNIX_SOCKET
+  const prevSock = process.env.WEZTERM_UNIX_SOCKET;
+  try {
+    process.env.WEZTERM_UNIX_SOCKET = '/tmp/gui-sock-999999';
+    const nA = assignName({ sessionId: 'v10-sid-a-' + Date.now() });
+    const nB = assignName({ sessionId: 'v10-sid-b-' + Date.now() });
+    assert.notEqual(nA.setIndex, nB.setIndex, '不同 sessionId 在同一 WEZTERM_UNIX_SOCKET 下应独立轮转而不撞套');
+  } finally {
+    if (prevSock === undefined) delete process.env.WEZTERM_UNIX_SOCKET;
+    else process.env.WEZTERM_UNIX_SOCKET = prevSock;
+  }
+
+  // fold-fallback: { prepend: true }、无改动原样返回、注入时浅拷贝并按 order 排序
+  let fbHandler = null;
   const fbCtx = {
     systemPrompt: spMock,
     effect() {},
-    on(ev, fn, order) { if (ev === 'system-prompt/assemble') assemblePatched = order === 1000; return () => {}; },
+    on(ev, fn, opts) { if (ev === 'system-prompt/assemble') { fbOptOk = opts?.prepend === true; fbHandler = fn; } return () => {}; },
   };
-  const fbRes = ensureSectionsOnAssemble(fbCtx, { marker: 'v9-test', guardNames: ['g'], hint: { name: 'h', order: 9, text: 'hi' } });
+  const fbRes = ensureSectionsOnAssemble(fbCtx, { marker: 'v10-test', guardNames: ['g'], hint: { name: 'h', order: 2, text: 'hi' } });
   assert.equal(fbRes.hook, 'event', 'fold-fallback 应优先走 event');
-  assert.equal(assemblePatched, true, 'fold-fallback 事件优先级应为 1000');
+  assert.equal(fbOptOk, true, 'fold-fallback 事件选项应为 { prepend: true }');
   assert.equal(__peekFoldFallback(fbCtx)?.hook, 'event');
-  releaseFoldFallback(fbCtx, 'v9-test');
+  const origNoop = { sections: [{ name: 'g', order: 1, text: 'present' }] };
+  const afterNoop = await fbHandler(origNoop, {}, async () => origNoop);
+  assert.equal(afterNoop, origNoop, 'fold-fallback 无改动时必须原样返回原 assembly 引用');
+  const origNeed = { sections: [{ name: 'late', order: 10, text: 'z' }] };
+  const afterNeed = await fbHandler(origNeed, {}, async () => origNeed);
+  assert.notEqual(afterNeed, origNeed, 'fold-fallback 注入时应返回浅拷贝对象');
+  assert.equal(origNeed.sections.length, 1, 'fold-fallback 不得原地修改原 sections 数组');
+  assert.deepEqual(afterNeed.sections.map((s) => s.name), ['h', 'late'], 'fold-fallback 注入后应按 order 排序');
+  releaseFoldFallback(fbCtx, 'v10-test');
 
-  // 用例 9(v9): deskassist owner 兼容、3 行口径校验、悬空子卡统计
+  // 用例 9(v10): deskassist owner.trim()、阻塞/悬空[#id]/在忙工位、shapeCheck 接线 scopeHeaderCheck
   const sum = deskassist.summarize([
-    { id: 't1', subject: '主任务', status: 'completed', owner: 'maid1' },
-    { id: 't2', subject: '子任务', status: 'pending', ownerName: 'maid2' },
+    { id: 't1', subject: '主任务', status: 'completed', owner: ' maid1 ' },
+    { id: 't2', subject: '子任务', status: 'in_progress', ownerName: ' maid2 ', blockedBy: ['t1'] },
   ]);
-  assert.equal(sum.rows[0].owner, 'maid1', 'deskassist 应优先读 t.owner');
-  assert.equal(sum.rows[1].owner, 'maid2', 'deskassist 应兼容回退 t.ownerName');
+  assert.equal(sum.rows[0].owner, 'maid1', 'deskassist 应对 t.owner 做 trim');
+  assert.equal(sum.rows[1].owner, 'maid2', 'deskassist 应对 t.ownerName 做 trim');
   assert.equal(sum.danglingCount, 1, 'deskassist 应统计悬空未结任务数');
+  assert.ok(sum.text.includes('阻塞 1 条'), 'summarize 摘要应含 阻塞 B 条');
+  assert.ok(sum.text.includes('悬空[#t2]'), 'summarize 摘要应含 悬空[#id]');
+  assert.ok(sum.text.includes('在忙工位：maid2'), 'summarize 摘要应含在忙工位');
   assert.equal(deskassist.scopeHeaderCheck('范围上限: 仅改A\n明确不动区: B\n完工判据: PASS').ok, true, '完整 3 行口径应通过');
   assert.equal(deskassist.scopeHeaderCheck('随便写点啥').ok, false, '缺 3 行口径应判不通过');
+  const badShape = deskassist.shapeCheck({
+    subject: '改A',
+    description: '在 feat 分支上修改模块 A 并跑完所有验收测试确保完全通过且无回归问题。',
+    writeScopes: ['lib/a.js'],
+  });
+  assert.equal(badShape.ok, false, 'shapeCheck 接线 scopeHeaderCheck 后缺 3 行口径应判不通过');
 
-  // 用例 10(v9): assistant 轻分层——硬拦源码写入,放行只读 git/node --check
+  // 用例 10(v10): assistant 轻分层与闭环——scope/subagents 识别、硬拦源码/apply_patch/ops_batch/maid_git(commit)/approved/串联命令、放行 git -C/--no-pager/只读 git branch
   division.writeMode(tempRoot, 'duo', 'unlock', 'model', [], false, sid);
-  let asstWriteBlocked = false;
-  try {
-    await fireToolExec('write', { file_path: 'src/app.js', content: 'x' }, { agent: { session: { id: sid }, name: 'assistant', isSubagent: true } });
-  } catch (e) {
-    asstWriteBlocked = String(e?.message || e).includes('女仆助理禁写源码');
-  }
-  assert.equal(asstWriteBlocked, true, 'assistant 写源码必须被硬拦');
-  const asstGitRes = await fireToolExec('pwsh', { command: 'git status' }, { agent: { session: { id: sid }, name: 'assistant', isSubagent: true } });
-  assert.equal(asstGitRes.ok, true, 'assistant 只读 git 应放行');
+  const asstScopeExec = { scope: { session: { id: sid }, _rosterSelf: 'assistant', isSubagent: true } };
+  const expectBlock = async (tool, args, execExtra, needle, msg) => {
+    let hit = false;
+    try {
+      await fireToolExec(tool, args, execExtra);
+    } catch (e) {
+      hit = String(e?.message || e).includes(needle);
+    }
+    assert.equal(hit, true, msg);
+  };
+  await expectBlock('write', { file_path: 'src/app.js', content: 'x' }, { agent: { session: { id: sid }, name: 'assistant', isSubagent: true } }, '女仆助理禁写源码', 'assistant 写 .js 必须被硬拦');
+  await expectBlock('write', { file_path: 'cfg/app.json', content: '{}' }, asstScopeExec, '女仆助理禁写源码', 'assistant 经 scope+subagents 写 .json 必须被硬拦');
+  await expectBlock('apply_patch', { patch: '*** Begin Patch' }, asstScopeExec, '女仆助理禁写源码', 'assistant 调 apply_patch 必须被硬拦');
+  await expectBlock('ops_batch', { ops: [] }, asstScopeExec, '女仆助理禁写源码', 'assistant 调 ops_batch 必须被硬拦');
+  await expectBlock('maid_git', { action: 'commit', message: 'x' }, asstScopeExec, '女仆助理禁写源码', 'assistant 调 maid_git(commit) 必须被硬拦');
+  await expectBlock('maid_review', { action: 'verdict', task_id: 't1', verdict: 'approved' }, asstScopeExec, '禁止代落最终 approved', 'assistant 调 maid_review(approved) 必须被硬拦');
+  await expectBlock('maid_flow', { action: 'review', task: 'task-1', verdict: 'approve' }, asstScopeExec, '禁止代落最终 approved', 'assistant 调 maid_flow(approve) 必须被硬拦');
+  await expectBlock('pwsh', { command: 'git status && echo hi' }, asstScopeExec, '禁执行多命令串联', 'assistant 串联命令 && 必须被硬拦');
+  await expectBlock('pwsh', { command: 'git log $(whoami)' }, asstScopeExec, '禁执行多命令串联', 'assistant 命令替换 $() 必须被硬拦');
+  const asstGitRes = await fireToolExec('pwsh', { command: 'git -C repo --no-pager status' }, asstScopeExec);
+  assert.equal(asstGitRes.ok, true, 'assistant 只读 git -C --no-pager 应放行');
+  const asstBranchRo = await fireToolExec('pwsh', { command: 'git branch --show-current' }, asstScopeExec);
+  assert.equal(asstBranchRo.ok, true, 'assistant 只读 git branch --show-current 应放行');
+  const beforeWarnCount = warnLogs.length;
+  await fireToolExec('pwsh', { command: 'git branch new-feature' }, { scope: { session: { id: sid + '-br' }, slug: 'assistant', isSubagent: true } });
+  assert.ok(warnLogs.length > beforeWarnCount, 'assistant 非只读 git branch new-feature 不在白名单应触发告警');
 
-  console.log('MODE GATE SELFTEST PASS', JSON.stringify({ cases: 11, soloStandbyBlocked: true, sameTurnBypassBlocked: true, negExcluded: true, suspectStandbyBlocked: true, v9Regressions: true }));
+  // 用例 11(v10): P0-5 tool-strip.js 防 dsh_find 缺失死锁
+  let restrictCalled = 0;
+  const noFindCtx = {
+    get(k) {
+      if (k !== 'tools') return null;
+      return { definitions: () => [{ name: 'glob' }, { name: 'grep' }], restrict: () => { restrictCalled += 1; return () => {}; } };
+    },
+  };
+  const rNoFind = restrictSearchTools(noFindCtx, { warn() {} });
+  assert.equal(rNoFind.ok, false, '缺少 dsh_find 时不得摘除宿主 glob/grep');
+  assert.equal(restrictCalled, 0, '缺少 dsh_find 时不得调用 tools.restrict');
+  const withFindCtx = {
+    get(k) {
+      if (k !== 'tools') return null;
+      return { definitions: () => [{ name: 'dsh_find' }, { name: 'glob' }, { name: 'grep' }], restrict: () => { restrictCalled += 1; return () => {}; } };
+    },
+  };
+  const rWithFind = restrictSearchTools(withFindCtx, { warn() {} });
+  assert.equal(rWithFind.ok, true, '存在 dsh_find 时应正常摘除宿主 glob/grep');
+  assert.equal(restrictCalled, 1);
+
+  // 用例 12(v10): ask.js turnSeq === 0 落盘 0 而非 Number.MAX_SAFE_INTEGER（隔离临时 DATA_ROOT）
+  const askUrl = pathToFileURL(join(__dir, '../lib/modules/ask.js')).href;
+  const askScript = `
+    import assert from 'node:assert/strict';
+    import * as ask from ${JSON.stringify(askUrl)};
+    const st = ask.openAsk([{ id: 'q1', kind: 'approval', title: '确认?' }], { sessionId: 's0', turnSeq: 0 });
+    assert.equal(st.openedTurnSeq, 0, 'turnSeq===0 应落盘 0 而非 MAX_SAFE_INTEGER');
+    let sameBlocked = false;
+    try { ask.answerAsk(st.id, { q1: 'Y' }, undefined, { sessionId: 's0', turnSeq: 0 }); } catch { sameBlocked = true; }
+    assert.equal(sameBlocked, true, '同轮 turnSeq=0 仍应拒答');
+    const ans = ask.answerAsk(st.id, { q1: 'Y' }, undefined, { sessionId: 's0', turnSeq: 1 });
+    assert.equal(ans.answers.q1.verdict, 'approve', '下一轮 turnSeq=1 应正常答复不死卡');
+  `;
+  execFileSync(process.execPath, ['--input-type=module', '-e', askScript], {
+    env: { ...process.env, MAID_TEAM_LOG_DIR: tempRoot },
+    stdio: 'pipe',
+  });
+
+  // 用例 13(v10): write-scan.js 数组参数拼接与 fs 写规则 + budget.js 按 sessionId 分桶
+  assert.equal(classifyWrite('run_code', { code: "execFile('rm', ['-rf', 'tmp.txt'])" }).verdict, 'write', 'execFile 数组 rm 应判 write');
+  assert.equal(classifyWrite('run_code', { code: "spawn('git', ['commit', '-m', 'ok'])" }).verdict, 'write', 'spawn 数组 git commit 应判 write');
+  assert.equal(classifyWrite('run_code', { code: 'fs.writeSync(fd, buf)' }).verdict, 'write', 'writeSync 应判 write');
+  assert.equal(classifyWrite('run_code', { code: 'fs.symlinkSync(a, b)' }).verdict, 'write', 'symlinkSync 应判 write');
+  assert.equal(classifyWrite('run_code', { code: 'fs.rm("a.txt", cb)' }).verdict, 'write', '回调版 fs.rm 应判 write');
+
+  const budgetRows = [];
+  const obs = createBudgetObserver((r) => budgetRows.push(r), () => 'dsh');
+  const runStream = async (sKey, promptTokens) => {
+    const it = obs({ agent: { session: { id: sKey } } }, () => (async function* () {
+      yield { type: 'usage', usage: { promptTokens, completionTokens: 10 } };
+    })());
+    for await (const _c of it) { /* consume */ }
+  };
+  await runStream('b-s1', 100);
+  await runStream('b-s2', 500);
+  await runStream('b-s1', 160);
+  assert.deepEqual(budgetRows.map((r) => r.delta), [0, 0, 60], 'budget delta 应按 sessionId 独立分桶不串扰');
+
+  // 用例 14(holistic-review, Gemini 4 Neon): AsyncLocalStorage 并发 system-prompt/assemble 不互相吞人设 + 同上下文重入仍防重入
+  {
+    const handlers = [];
+    const pCtx = {
+      provide() {},
+      get(k) { return k === 'systemPrompt' ? { assemble: async () => ({ sections: [] }) } : null; },
+      on(ev, fn) { if (ev === 'system-prompt/assemble') handlers.push(fn); return () => {}; },
+      effect() {},
+    };
+    applyPersona(pCtx, { dataRoot: tempRoot });
+    assert.equal(handlers.length, 1);
+    const assembleFn = handlers[0];
+    const [resA, resB] = await Promise.all([
+      assembleFn({ sections: [] }, { session: { id: 'conc-main' } }, async () => {
+        await new Promise((r) => setTimeout(r, 25));
+        return { sections: [] };
+      }),
+      assembleFn({ sections: [] }, { session: { id: 'conc-sub' }, parentSessionId: 'conc-main', agent: { slug: 'maid1' } }, async () => {
+        await new Promise((r) => setTimeout(r, 10));
+        return { sections: [] };
+      }),
+    ]);
+    assert.ok(resA.sections.some((s) => s.name === 'sister-persona'), '并发主格装配应保留 sister-persona');
+    assert.ok(resB.sections.some((s) => s.name === 'sister-persona'), '并发子格装配不应被主格吞掉 sister-persona');
+
+    let reentrantInnerHasPersona = null;
+    await assembleFn({ sections: [] }, { session: { id: 'reent-1' } }, async () => {
+      const inner = await assembleFn({ sections: [] }, { session: { id: 'reent-1' } }, async () => ({ sections: [] }));
+      reentrantInnerHasPersona = inner.sections.some((s) => s.name === 'sister-persona');
+      return { sections: [] };
+    });
+    assert.equal(reentrantInnerHasPersona, false, '同一异步上下文内的重入 system-prompt/assemble 应仍被防重入跳过');
+  }
+
+  // 用例 15(holistic-review, Gemini 4 Neon): resolveParentSessionId 全形态覆盖 + isMaidSubagent 识别 subagents.namesOf
+  {
+    assert.equal(resolveParentSessionId({ parentSessionId: 'p1' }), 'p1');
+    assert.equal(resolveParentSessionId({ session: { parentId: 'p2' } }), 'p2');
+    assert.equal(resolveParentSessionId({ scope: { parentSessionId: 'p3' } }), 'p3');
+    assert.equal(resolveParentSessionId({ scope: { session: { parentId: 'p4' } } }), 'p4');
+    assert.equal(resolveParentSessionId({ agent: { parentId: 'p5' } }), 'p5');
+    assert.equal(resolveParentSessionId({ agent: { session: { parentSessionId: 'p6' } } }), 'p6');
+
+    const agentObj = { opaque: true };
+    const subCtx = { get(k) { return k === 'subagents' ? { namesOf: (a) => (a === agentObj ? { self: 'maid2' } : { self: 'lead' }) } : null; } };
+    assert.equal(isMaidSubagent({ scope: agentObj }, subCtx), true, 'subagents.namesOf 返回 maid2 应识别为子格');
+    assert.equal(isMaidSubagent({ scope: { opaque: false } }, subCtx), false, 'subagents.namesOf 返回 lead 不应误判为子格');
+  }
+
+  // 用例 16(holistic-review, Gemini 4 Neon): ask.js turnSeq 为 null / '' / undefined 时 fail-closed 落盘 Number.MAX_SAFE_INTEGER
+  {
+    const askFailClosedScript = `
+      import assert from 'node:assert/strict';
+      import * as ask from ${JSON.stringify(askUrl)};
+      for (const badSeq of [null, '', undefined]) {
+        const meta = badSeq === undefined ? { sessionId: 's-fc' } : { sessionId: 's-fc', turnSeq: badSeq };
+        const st = ask.openAsk([{ id: 'q1', kind: 'approval', title: '确认?' }], meta);
+        assert.equal(st.openedTurnSeq, Number.MAX_SAFE_INTEGER, 'bad turnSeq=' + String(badSeq) + ' must fail-closed');
+      }
+    `;
+    execFileSync(process.execPath, ['--input-type=module', '-e', askFailClosedScript], {
+      env: { ...process.env, MAID_TEAM_LOG_DIR: tempRoot },
+      stdio: 'pipe',
+    });
+  }
+
+  // 用例 17(holistic-review, Gemini 4 Neon): wireDesktopStrips 仅在 searchRestricted 为 true 时才摘 assembly.tools 搜索工具
+  {
+    let stripHandlerNoFind = null;
+    wireDesktopStrips({
+      on(ev, fn) { if (ev === 'system-prompt/assemble') stripHandlerNoFind = fn; return () => {}; },
+      get(k) { return k === 'tools' ? { definitions: () => [{ name: 'glob' }, { name: 'grep' }], restrict: () => () => {} } : null; },
+    }, { logger: { info() {}, warn() {} } });
+    const keptAsm = await stripHandlerNoFind({ tools: [{ name: 'glob' }, { name: 'read' }] }, {}, async () => ({ tools: [{ name: 'glob' }, { name: 'read' }] }));
+    assert.equal(keptAsm.tools.some((t) => t.name === 'glob'), true, '缺少 dsh_find 时 wireDesktopStrips 不应摘除 assembly.tools 中的 glob');
+
+    let stripHandlerWithFind = null;
+    wireDesktopStrips({
+      on(ev, fn) { if (ev === 'system-prompt/assemble') stripHandlerWithFind = fn; return () => {}; },
+      get(k) { return k === 'tools' ? { definitions: () => [{ name: 'dsh_find' }, { name: 'glob' }], restrict: () => () => {} } : null; },
+    }, { logger: { info() {}, warn() {} } });
+    const strippedAsm = await stripHandlerWithFind({ tools: [{ name: 'glob' }, { name: 'read' }] }, {}, async () => ({ tools: [{ name: 'glob' }, { name: 'read' }] }));
+    assert.equal(strippedAsm.tools.some((t) => t.name === 'glob'), false, '存在 dsh_find 且 restrict 成功后应摘除 assembly.tools 中的 glob');
+  }
+
+  console.log('MODE GATE SELFTEST PASS', JSON.stringify({ cases: 18, soloStandbyBlocked: true, sameTurnBypassBlocked: true, negExcluded: true, suspectStandbyBlocked: true, v10Regressions: true, holisticRegressions: true }));
 } finally {
   division.resetTurnAuth();
   try { rmSync(tempRoot, { recursive: true, force: true }); } catch { /* 可吞:清理临时目录失败不影响测试结果 */ }

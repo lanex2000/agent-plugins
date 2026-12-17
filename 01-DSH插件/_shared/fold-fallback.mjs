@@ -6,6 +6,7 @@
  * 2026-11-28(Gemini 4 Neon): 返回对称dispose清理句柄并在全撤时即时还原systemPrompt.assemble,避免热重载叠层(判据:node --check)
  * 2026-11-29(deepseek): 闭包改读 registry.specs(原读局部 specs,撤登记后再装会错位);释放改原地 splice 保持数组引用
  * 2026-12-12: 仅在实际还原 assemble 时删 FOLD_FALLBACK_MARK;同 marker 不重复挂 ctx.effect 且按 entry 引用移除;清理无用 HINT_PUSHED/registry.hints
+ * 2026-12-17(Gemini 4 Neon): v10 Cordis 钩子改 { prepend: true };注入时浅拷贝 sections 并按 order 排序,无改动原样返回
  * ⚠ 踩过:自定义兜底apply漏存会导致回调不执行;旧版releaseFoldFallback只清specs未还原assemble,热重载会叠层
  */
 
@@ -60,18 +61,43 @@ export function ensureSectionsOnAssemble(ctx, spec = {}) {
 
   const applySpecsToAssembly = (specs, assembly, args) => {
     try {
-      const sections = sectionsOf(assembly);
-      if (sections !== null) {
+      const origSections = sectionsOf(assembly);
+      if (origSections !== null) {
+        let nextSections = null;
+        let workingAssembly = assembly;
+        let changed = false;
+        const ensureCopied = () => {
+          if (!nextSections) {
+            nextSections = [...origSections];
+            workingAssembly = { ...assembly, sections: nextSections };
+          }
+          return nextSections;
+        };
         for (const item of [...specs]) {
           if (typeof item.apply === 'function') {
-            try { item.apply(assembly, args); } catch { /* 可吞:兜底失败不影响组装 */ }
+            try {
+              const targetSecs = ensureCopied();
+              const beforeLen = targetSecs.length;
+              const beforeSnap = [...targetSecs];
+              item.apply(workingAssembly, args);
+              const afterSecs = sectionsOf(workingAssembly);
+              if (afterSecs !== targetSecs || targetSecs.length !== beforeLen || targetSecs.some((s, i) => s !== beforeSnap[i])) {
+                changed = true;
+              }
+            } catch { /* 可吞:兜底失败不影响组装 */ }
             continue;
           }
-          if (item.guardNames.some((n) => hasSection(sections, n))) continue;
-          if (hasSection(sections, item.hint.name)) continue;
+          const curSecs = nextSections || origSections;
+          if (item.guardNames.some((n) => hasSection(curSecs, n))) continue;
+          if (hasSection(curSecs, item.hint.name)) continue;
           const text = typeof item.hint.text === 'function' ? item.hint.text() : item.hint.text;
-          sections.push({ name: item.hint.name, order: item.hint.order, text });
+          ensureCopied().push({ name: item.hint.name, order: item.hint.order, text });
+          changed = true;
         }
+        if (!changed) return assembly;
+        const finalSecs = sectionsOf(workingAssembly);
+        if (finalSecs) finalSecs.sort((a, b) => (a?.order ?? 0) - (b?.order ?? 0));
+        return workingAssembly;
       }
     } catch {
       // 可吞:注入失败不影响组装
@@ -107,7 +133,7 @@ export function ensureSectionsOnAssemble(ctx, spec = {}) {
     return { installed: true, reason: 'ok', hook, dispose };
   };
 
-  // 2026-12-17(v9): 优先注册 ctx.on('system-prompt/assemble', ..., 1000),仅在 ctx.on 不可用时降级 monkey-patch
+  // 2026-12-17(Gemini 4 Neon): 优先注册 ctx.on('system-prompt/assemble', ..., { prepend: true }),仅在 ctx.on 不可用时降级 monkey-patch
   if (typeof ctx?.on === 'function') {
     let registry = CTX_EVENT_REGISTRIES.get(ctx);
     if (!registry) {
@@ -119,7 +145,7 @@ export function ensureSectionsOnAssemble(ctx, spec = {}) {
           console.info('[dsh-fold-fallback] first-hit hook=event');
         }
         return applySpecsToAssembly(specs, out, [context]);
-      }, 1000);
+      }, { prepend: true });
       registry = { specs, off, hook: 'event' };
       CTX_EVENT_REGISTRIES.set(ctx, registry);
     }

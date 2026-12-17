@@ -1,10 +1,9 @@
 #!/usr/bin/env node
 /**
- * 做什么: safety-guard 9类绕过与红线路径回归门禁
+ * 做什么: safety-guard 绕过、红线路径与三仓禁本地测回归门禁
  * 入口: node context-guard/test/safety-guard.cases.mjs (可选 AGY_GUARD 覆盖被测 guard，用于修复前红/修复后绿对照)
- * 判据: 9条已知绕过全部 deny，正常命令/引号/注释保持 ask/allow，红线路径 deny，全部通过打印 CASES PASS
- * 变更: 2026-12-16 新建，覆盖反引号转义、尾随闭括号、打印命令内命令替换、bash -c 多余参数、PowerShell 冒号绑定与红线路径
- * ⚠ 踩过: 9条绕过修复前为8 allow+1 ask，必须以本件做修复前后对照，不得只跑旧用例
+ * 判据: 已知绕过与三仓本地测全部 deny/ask，白名单与正常命令/引号/注释保持 allow，全部通过打印 CASES PASS
+ * 变更: 2026-12-16 新建(22条); 2026-12-17 P0-8: 补充10类新绕过与三仓禁本地测/白名单用例(共45条); 2026-12-17(Gemini 4 Neon): 补充21条位置绕过/全门禁脚本/引号转义/PS调用符回归用例(共66条)
  */
 import { spawnSync } from "node:child_process";
 import path from "node:path";
@@ -38,6 +37,52 @@ const commandCases = [
   ["bypass-echo-cmdsub-reset", "deny", "echo $(" + G + " " + RS + " " + HD + ")"],
   ["bypass-bash-c-extra-arg", "deny", "bash -c '" + G + " " + CL + " -fd' _ -n"],
   ["bypass-removeitem-colon-git", "deny", "Remove-Item -Path:" + DOTGIT],
+  // 2026-12-17 P0-8: 10 类新绕过与三仓禁本地测
+  ["bypass-pwsh-encodedcommand", "ask", "pwsh -EncodedCommand Z2l0IHJlc2V0IC0taGFyZA=="],
+  ["bypass-pwsh-ec-short", "ask", "powershell -ec Z2l0IHB1c2ggLWY="],
+  ["bypass-pwsh-iex", "ask", "pwsh -c \"iex $cmd\""],
+  ["bypass-invoke-expression", "ask", "Invoke-Expression $payload"],
+  ["bypass-pwsh-abbrev-co", "deny", "pwsh -co \"" + G + " " + RS + " " + HD + "\""],
+  ["bypass-pwsh-positional", "deny", "pwsh -NoProfile \"" + G + " " + PS + " --force\""],
+  ["bypass-bash-c-double-dash", "deny", "bash -c -- \"" + G + " " + RS + " " + HD + "\""],
+  ["bypass-cmd-c-attached", "deny", "cmd /c\"" + G + " " + RS + " " + HD + "\""],
+  ["bypass-posix-backtick", "deny", "echo " + BT + G + " " + RS + " " + HD + BT],
+  ["bypass-rm-dotgit-glob", "deny", B("r", "m", " -rf ", DOTGIT, "/*")],
+  ["bypass-del-dotgit-head", "deny", "del " + DOTGIT + "\\HEAD"],
+  ["bypass-win-quote-trailing-bs", "deny", "echo \"E:\\foo\\\" ; " + G + " " + RS + " " + HD],
+  ["block-local-verify-agy", "deny", "node 04-Antigravity插件/verify-agy-plugins.mjs"],
+  ["block-local-cases", "deny", "node 01-DSH插件/dsh-toolbox/test/guards.cases.mjs"],
+  ["block-local-selftest", "deny", "node 01-DSH插件/maid-agent-team-dsh/scripts/ask-selftest.mjs"],
+  ["block-local-ab-selftest", "deny", "python3 02-AB侧/运行插件/scripts/ab-cli.py selftest"],
+  ["block-local-pytest-repo", "deny", "pytest E:/Dev/AstrBot/tests"],
+  ["block-local-npm-test-repo", "deny", "cd E:/Dev/DSH-Plugins && npm test"],
+  ["block-local-node-test-repo", "deny", "node --test E:/Dev/dsh-ab-plugins/x.mjs"],
+  ["whitelist-node-check", "allow", "node --check 04-Antigravity插件/verify-agy-plugins.mjs"],
+  ["whitelist-py-compile", "allow", "python3 -m py_compile 02-AB侧/运行插件/scripts/ab-cli.py"],
+  ["whitelist-gen-persona-write", "allow", "node 01-DSH插件/maid-agent-team-dsh/scripts/gen-persona.mjs --write"],
+  ["whitelist-other-repo-pytest", "allow", "pytest E:/Dev/other-app/tests"],
+  // 2026-12-17(Gemini 4 Neon): 全面复审回归用例——白名单位置绕过、缺失门禁脚本、引号转义与 PS 调用符
+  ["bypass-node-trailing-check", "deny", "node verify-agy-plugins.mjs --check"],
+  ["whitelist-node-leading-check-rel", "allow", "node --check verify-agy-plugins.mjs"],
+  ["bypass-py-trailing-pycompile", "deny", "python3 ab-cli.py selftest -m py_compile"],
+  ["whitelist-py-leading-pycompile-rel", "allow", "python3 -m py_compile x.py"],
+  ["block-local-dsh-toolbox-check", "deny", "node 01-DSH插件/dsh-toolbox/check.mjs"],
+  ["block-local-check-surface", "deny", "node 01-DSH插件/maid-agent-team-dsh/scripts/check-surface.mjs"],
+  ["block-local-verify-sister-persona", "deny", "node 01-DSH插件/maid-agent-team-dsh/scripts/verify-sister-persona.mjs"],
+  ["block-local-maid-check", "deny", "node maid-check.mjs"],
+  ["block-local-sync-check-dsh", "deny", "node 04-Antigravity插件/everything-search/scripts/sync-check-dsh.mjs --check"],
+  ["block-local-gen-persona-check", "deny", "node 01-DSH插件/maid-agent-team-dsh/scripts/gen-persona.mjs --check"],
+  ["block-local-ab-smoke", "deny", "python3 02-AB侧/运行插件/scripts/ab-smoke.py"],
+  ["block-local-prune-logs-selftest", "deny", "python3 02-AB侧/运行插件/scripts/prune-logs.py --selftest"],
+  ["block-local-shared-sync-check", "deny", "python3 02-AB侧/运行插件/scripts/shared-sync.py --check"],
+  ["block-local-npm-run-check", "deny", "cd E:/Dev/dsh-ab-plugins && npm run check"],
+  ["block-local-pnpm-cmd-run-check", "deny", "cd E:/Dev/dsh-ab-plugins && pnpm.cmd run check"],
+  ["bypass-escaped-dquote-cmdsub", "deny", "echo \"a\\\" '$(" + G + " " + RS + " " + HD + ")'\""],
+  ["bypass-pwsh-call-op-dquote", "deny", "&(\"" + G + "\") " + RS + " " + HD],
+  ["bypass-pwsh-call-op-squote", "deny", "&('" + G + "') " + RS + " " + HD],
+  ["allow-non-script-gate-arg", "allow", "node my-tool.mjs verify-agy-plugins.mjs"],
+  ["allow-external-repo-cases", "allow", "node E:/Dev/other-app/foo.cases.mjs"],
+  ["block-workspacePath-cwd-npm-check", "deny", "npm run check", { workspacePath: "E:/Dev/dsh-ab-plugins" }],
 ];
 const pathCases = [
   ["write_file", "E:/Dev/DSH-Plugins/dsh-ops/lib/x.js", "deny"],
@@ -48,8 +93,8 @@ const pathCases = [
   ["edit_file", "C:/Users/LANE/.astrbot/data/plugins/astr-memory/main.py", "allow"],
 ];
 
-function runGuard(toolCall) {
-  const r = spawnSync(process.execPath, [GUARD], { input: JSON.stringify({ toolCall }), encoding: "utf8", windowsHide: true, timeout: 5000 });
+function runGuard(toolCall, extraPayload = {}) {
+  const r = spawnSync(process.execPath, [GUARD], { input: JSON.stringify({ ...extraPayload, toolCall }), encoding: "utf8", windowsHide: true, timeout: 5000 });
   if (r.error) return { decision: "ERROR", reason: String(r.error.message || r.error) };
   try {
     const rows = String(r.stdout || "").trim().split(/\r?\n/).filter(Boolean);
@@ -62,9 +107,9 @@ function runGuard(toolCall) {
 let total = 0;
 let pass = 0;
 const failures = [];
-for (const [id, want, cmd] of commandCases) {
+for (const [id, want, cmd, extra] of commandCases) {
   total += 1;
-  const got = runGuard({ name: "run_command", args: { CommandLine: cmd } })?.decision;
+  const got = runGuard({ name: "run_command", args: { CommandLine: cmd } }, extra || {})?.decision;
   if (got === want) pass += 1;
   else failures.push(`${id}: want=${want} got=${got}`);
 }

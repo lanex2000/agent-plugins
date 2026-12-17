@@ -74,6 +74,9 @@ function main() {
   const convId = payload?.conversationId || "default";
   const release = acquireStateLock(convId);
   try {
+    // 锁获取失败时跳过告警注入，防止无法持久化 alerted 导致次轮刷屏
+    if (!release.acquired) return out({});
+
     const state = loadState(convId);
     const prevCompactions = state.compactions;
     const txBefore = stateTxKey(state);
@@ -131,8 +134,8 @@ function main() {
           {
             systemMessage: {
               systemMessage:
-                `[Context Guard · 65% 水位] 当前上下文已占用 ${ratioStr}。` +
-                `接下来严守省流口径：大文件按行号精读、命令先聚合、超 10K 结果落盘留摘要。`,
+                `[Context Guard · 65% 水位] 当前上下文已占用 ${ratioStr}，` +
+                `接下来严守省流口径：大文件按行号精读、命令先聚合、超 10K 结果落盘留摘要`,
             },
           },
         ],
@@ -145,10 +148,10 @@ function main() {
           {
             systemMessage: {
               systemMessage:
-                `[Context Guard · 80% 高水位] 当前上下文已占用 ${ratioStr}，逼近 ${fmtK(WINDOW_TOKENS)} 上限。` +
-                `请勿再输出或读取大段原文，尽快收口当前子任务并在回复末尾提示用户可执行 /compact。`,
+                `[Context Guard · 80% 高水位] 当前上下文已占用 ${ratioStr}，逼近 ${fmtK(WINDOW_TOKENS)} 上限，` +
+                `请勿再输出或读取大段原文，尽快收口当前子任务并在回复末尾提示用户可执行 /compact`,
               metadata: {
-                user_markdown: `> **Context Guard**：当前会话上下文已达 **${ratioStr}**（80% 警戒线），建议在当前节点收口后使用 \`/compact\` 释放窗口。`,
+                user_markdown: `> **Context Guard**：当前会话上下文已达 **${ratioStr}**（80% 警戒线），建议在当前节点收口后使用 \`/compact\` 释放窗口`,
               },
             },
           },
@@ -162,9 +165,9 @@ function main() {
           systemMessage: {
             systemMessage:
               `[Context Guard · 90% 临界红线] 当前上下文已占用 ${ratioStr}，随时可能触顶截断！` +
-              `请立即将关键中间结论写入 scratch/ 或文档，简洁收尾本轮，明确提醒用户执行 /compact 或开启新会话。`,
+              `请立即将关键中间结论写入 scratch/ 或文档，简洁收尾本轮，明确提醒用户执行 /compact 或开启新会话`,
             metadata: {
-              user_markdown: `> **Context Guard · 临界警告**：当前会话上下文已达 **${ratioStr}**（≥90%），建议立即使用 \`/compact\` 或开新会话以免触发截断。`,
+              user_markdown: `> **Context Guard · 临界警告**：当前会话上下文已达 **${ratioStr}**（≥90%），建议立即使用 \`/compact\` 或开新会话以免触发截断`,
             },
           },
         },

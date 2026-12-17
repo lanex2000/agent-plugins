@@ -284,5 +284,67 @@ try {
     true);
 }
 
+// v10 P1(Gemini 4 Neon): 单查 OUT_MAX=8192 正文截断联动 truncated:true、Schema 补齐 4 字段、runBatch 透传 remainingBatchMs 给 runEs
+{
+  let v10Tool = null;
+  const esTimeouts = [];
+  apply({
+    logger: { info() {}, warn() {} },
+    tools: { register(def) { v10Tool = def; return () => {}; } },
+  }, {
+    esPath: 'mock-es-v10',
+    batchTimeBudgetMs: 1200,
+    runEs: async (_es, argv, timeoutMs) => {
+      if (timeoutMs !== undefined) esTimeouts.push(timeoutMs);
+      if (argv.includes('huge_single')) {
+        const rows = Array.from({ length: 15 }, (_, idx) => ({
+          filename: 'E:/Dev/' + 'very_long_segment_'.repeat(35) + idx + '.js',
+          size: 1024,
+        }));
+        return Buffer.from(JSON.stringify(rows), 'utf8');
+      }
+      return Buffer.from(JSON.stringify([{ filename: 'E:/Dev/a.js', size: 10 }]), 'utf8');
+    },
+  });
+  const props = v10Tool?.parameters?.properties || {};
+  expect('SCHEMA v10 dsh_find补齐depth/maxMatchesPerFile/maxMatchesChars/timeBudgetMs',
+    Boolean(props.depth && props.maxMatchesPerFile && props.maxMatchesChars && props.timeBudgetMs), true);
+
+  const singleHuge = await v10Tool.execute({ query: 'huge_single', max: 50 });
+  expect('SINGLE v10 OUT_MAX=8192正文截断联动truncated:true',
+    singleHuge.ok && singleHuge.count === 15 && singleHuge.lines.includes('……（截断）') && singleHuge.truncated === true, true);
+
+  const batchEsRes = await v10Tool.execute({ queries: ['alpha', 'beta'], max: 10, timeBudgetMs: 900 });
+  expect('BATCH v10 runBatch透传remainingBatchMs给runEs',
+    batchEsRes.ok && esTimeouts.length === 2 && esTimeouts.every((t) => t > 0 && t <= 900), true);
+
+  // holistic-review(Gemini 4 Neon): 单查透传 timeBudgetMs + 多目录循环按绝对 deadline 早停并返回部分结果
+  const singleTimeoutSeen = [];
+  let hrTool = null;
+  apply({
+    logger: { info() {}, warn() {} },
+    tools: { register(def) { hrTool = def; return () => {}; } },
+  }, {
+    esPath: 'mock-es-hr-deadline',
+    runEs: async (_es, argv, timeoutMs) => {
+      singleTimeoutSeen.push({ argv, timeoutMs });
+      if (argv.includes('slow_multi')) {
+        await new Promise((r) => setTimeout(r, 60));
+        return Buffer.from(JSON.stringify([{ filename: 'E:/Dev/dir1/hit.js', size: 42 }]), 'utf8');
+      }
+      return Buffer.from(JSON.stringify([{ filename: 'E:/Dev/single.js', size: 12 }]), 'utf8');
+    },
+  });
+  const singleBudgetRes = await hrTool.execute({ query: 'single_budget', max: 5, timeBudgetMs: 1234 });
+  expect('SINGLE holistic-review透传timeBudgetMs给runEs',
+    singleBudgetRes.ok && singleTimeoutSeen.length === 1 && singleTimeoutSeen[0].timeoutMs === 1234, true);
+
+  singleTimeoutSeen.length = 0;
+  const multiBudgetRes = await hrTool.execute({ query: 'slow_multi', paths: ['E:/Dev/dir1', 'E:/Dev/dir2', 'E:/Dev/dir3'], max: 10, timeBudgetMs: 40 });
+  expect('MULTI holistic-review按deadline耗尽早停返回部分结果并标truncated',
+    multiBudgetRes.ok && singleTimeoutSeen.length === 1 && multiBudgetRes.count === 1 && multiBudgetRes.truncated === true && /时间预算/.test(multiBudgetRes.note),
+    true);
+}
+
 console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);
 process.exit(bad === 0 ? 0 : 1);

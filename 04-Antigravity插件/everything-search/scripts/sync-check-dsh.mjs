@@ -3,7 +3,7 @@
  * 做什么: 只读漂移检查——对比Antigravity侧content.mjs/core.mjs关键函数与DSH正本是否同源(供verify-agy-plugins.mjs调用)
  * 入口: node scripts/sync-check-dsh.mjs --check (退出码0=无漂移,1=有漂移)
  * 判据: 无漂移时全部PASS且exit 0;任一文件/函数缺失或不一致打印FAIL且exit 1
- * 变更: 2026-12-14架构升级新建;核心函数覆盖buildArgs/decode/parseRows/formatRows/normalizeQueries
+ * 变更: 2026-12-14架构升级新建;2026-12-17 P0-9:默认优先同仓SIBLING_DSH_ROOT,仅显式指定DSH_EVERYTHING_ROOT时覆盖
  */
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -13,7 +13,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVER = join(HERE, "..", "server");
 const WIN_DSH_ROOT = "E:/Dev/DSH-Plugins/dsh-toolbox/lib/everything";
 const SIBLING_DSH_ROOT = join(HERE, "..", "..", "..", "01-DSH插件", "dsh-toolbox", "lib", "everything");
-const DSH_ROOT = process.env.DSH_EVERYTHING_ROOT || (existsSync(WIN_DSH_ROOT) ? WIN_DSH_ROOT : SIBLING_DSH_ROOT);
+const DSH_ROOT = process.env.DSH_EVERYTHING_ROOT || (existsSync(SIBLING_DSH_ROOT) ? SIBLING_DSH_ROOT : WIN_DSH_ROOT);
 const DSH_CONTENT = process.env.DSH_EVERYTHING_CONTENT || join(DSH_ROOT, "content.js");
 const DSH_INDEX = process.env.DSH_EVERYTHING_INDEX || join(DSH_ROOT, "index.js");
 const KEY_FUNCTIONS = ["buildArgs", "decode", "parseRows", "formatRows", "normalizeQueries"];

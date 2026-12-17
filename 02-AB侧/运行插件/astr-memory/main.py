@@ -73,6 +73,10 @@ class AstrMemory(star.Star):
         _ensure()
         self._turns = OrderedDict()
         self._pairs = OrderedDict()
+        # 2026-12-17(Gemini 4 Neon): 单调序号防并发滑窗丢裁剪 + 失败单次重试状态
+        self._pair_seq = 0
+        self._extract_retry_pending = OrderedDict()
+        self._extract_retry_count = OrderedDict()
         if WRITE_OFF:
             _write_off_skip("register_pack")
         else:
@@ -126,28 +130,47 @@ class AstrMemory(star.Star):
                     am = v.strip()[:_PAIR_TEXT_MAX]
                     break
             _umo_key = str(getattr(event, "unified_msg_origin", "") or "")
-            _turn = self._turns.get(_umo_key, 0) + 1
-            _set_bounded(self._turns, _umo_key, _turn)
             if intimate_phase(_umo_key) != "off":
-                if self._pairs.get(_umo_key) or _turn % EXTRACT_EVERY == 0:
+                if self._pairs.get(_umo_key):
                     _info("skip", reason="intimate_active", where="memory.extract")
                 return
+            _turn = self._turns.get(_umo_key, 0) + 1
+            _set_bounded(self._turns, _umo_key, _turn)
             _bucket = list(self._pairs.get(_umo_key) or ())
             if um:
-                _bucket.append((um, am))
-                _set_bounded(self._pairs, _umo_key, _bucket[-8:])
-            if self._turns[_umo_key] % EXTRACT_EVERY or not self._pairs[_umo_key]:
+                self._pair_seq += 1
+                _bucket.append((self._pair_seq, um, am))
+                _set_bounded(self._pairs, _umo_key, _bucket[-EXTRACT_EVERY:])
+            _retry_due = bool(self._extract_retry_pending.get(_umo_key))
+            _regular_due = (self._turns[_umo_key] % EXTRACT_EVERY == 0)
+            if not (_regular_due or _retry_due) or not self._pairs.get(_umo_key):
                 return
-            _snap_pairs = list(self._pairs[_umo_key])
-            _set_bounded(self._pairs, _umo_key, _snap_pairs[-1:])
+            if _retry_due:
+                _set_bounded(self._extract_retry_pending, _umo_key, False)
+            else:
+                _set_bounded(self._extract_retry_count, _umo_key, 0)
+            _snap_entries = list(self._pairs[_umo_key])
+            _snap_last_seq = _snap_entries[-1][0]
+            _snap_pairs = [(u, a) for _, u, a in _snap_entries]
 
-            async def _run_bg(pairs, umo_k):
+            # 2026-12-17(Gemini 4 Neon): 按单调 seq 精确裁剪已抽对话，失败仅挂单次重试
+            async def _run_bg(pairs, snap_last_seq, umo_k):
                 try:
                     await run_extract(pairs, umo_k, chat_fn=self._chat)
                 except Exception as _be:  # noqa: BLE001
                     exc("AstrMemory.run_extract_bg", _be)
+                    cnt = int(self._extract_retry_count.get(umo_k, 0))
+                    if cnt < 1:
+                        _set_bounded(self._extract_retry_count, umo_k, cnt + 1)
+                        _set_bounded(self._extract_retry_pending, umo_k, True)
+                    return
+                _set_bounded(self._extract_retry_pending, umo_k, False)
+                _set_bounded(self._extract_retry_count, umo_k, 0)
+                cur = list(self._pairs.get(umo_k) or ())
+                tail = [item for item in cur if item[0] > snap_last_seq]
+                _set_bounded(self._pairs, umo_k, tail[-EXTRACT_EVERY:])
 
-            _t = asyncio.create_task(_run_bg(_snap_pairs, _umo_key))
+            _t = asyncio.create_task(_run_bg(_snap_pairs, _snap_last_seq, _umo_key))
             self._extract_tasks.add(_t)
             _t.add_done_callback(self._extract_tasks.discard)
         except Exception as e:  # noqa: BLE001
@@ -169,8 +192,8 @@ class AstrMemory(star.Star):
             )
         except asyncio.TimeoutError:
             warn("skip", gate="extract", reason="chat_timeout", umo_h=umo_hash(umo), timeout_s=_CHAT_TIMEOUT_S)
-            return ""
-        return (resp.completion_text or "").strip()
+            raise
+        return (getattr(resp, "completion_text", "") or "").strip()
 
     @filter.on_llm_request(priority=-30)
     async def inject(self, event: AstrMessageEvent, req) -> None:

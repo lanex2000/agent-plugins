@@ -906,5 +906,149 @@ expect('SG run_code直接spawnSync es.exe拦', Boolean(sg.check(code('spawnSync(
   expect('PTC v9 满30步冷却重置配额为0', st.ptcHintCounts.get(sid) === 0, true);
 }
 
+// ── v10 P0-4 & P1 回归(Gemini 4 Neon) ──
+{
+  // P0-4: run_code 写文档/纯数据不误拦 repo-guard / delete-guard / hash-guard,真实 exec/tools.bash 仍硬拦
+  expect('RG v10 run_code tools.write含git reset --hard放行', Boolean(rg.check(code('await tools.write({ path: "doc.md", content: "切勿运行 git reset --hard 或 git push --force" })'))), false);
+  expect('RG v10 run_code反引号execSync git reset --hard拦', Boolean(rg.check(code('cp.execSync(`git reset --hard`)'))), true);
+  expect('RG v10 run_code tools.ops_bash git push --force拦', Boolean(rg.check(code('await tools.ops_bash({ command: "git push --force" })'))), true);
+
+  expect('DG v10 run_code tools.write含rm -rf放行', Boolean(dg.decide(code('await tools.write({ path: "doc.md", content: "不要执行 rm -rf src" })'))), false);
+  expect('DG v10 run_code tools.bash rm -rf拦', Boolean(dg.decide(nx({ name: 'run_code', arguments: { code: 'await tools.bash({ command: "rm -rf src" })', cwd: '/workspace/app' } }))), true);
+  expect('DG v10 Python del obj[key]放行', Boolean(dg.decide(nx({ name: 'code', arguments: { code: 'del obj["k"]\ndel self.items[0]' } }))), false);
+
+  const hgMod = await import('../lib/components/hash-guard.js');
+  expect('HASH v10 run_code tools.write含sha256sum与createHash放行', Boolean(hgMod.check(code('await tools.write({ path: "README.md", content: "禁用 sha256sum 与 crypto.createHash(\'sha256\')" })'))), false);
+  expect('HASH v10 run_code反引号execSync sha256sum拦', Boolean(hgMod.check(code('cp.execSync(`sha256sum a.txt`)'))), true);
+  expect('HASH v10 bash echo引号sha256sum放行', Boolean(hgMod.check(cmd('echo "sha256sum a.txt"'))), false);
+
+  // P1 search-guard: 反引号/包装器/rg=赋值/Get-ChildItem -Filter/folded EXEC_WORD
+  expect('SG v10 detectSpawnSearch反引号rg拦', Boolean(sg.check(code('cp.spawnSync(`rg`, [`foo`])'))), true);
+  expect('SG v10 detectSpawnSearch bash包装器多段命令rg拦', Boolean(sg.check(code('cp.spawnSync("bash", ["-c", "echo ok && rg foo src"])'))), true);
+  expect('SG v10 detectSpawnSearch pwsh包装器Get-ChildItem拦', Boolean(sg.check(code('cp.spawnSync("pwsh", ["-Command", "Get-ChildItem src"])'))), true);
+  expect('SG v10 detectSpawnSearch cmd包装器dir拦', Boolean(sg.check(code('cp.spawnSync("cmd", ["/c", "dir /s"])'))), true);
+  expect('SG v10 rg=1与rg = 1赋值不误拦为rg', Boolean(sg.check(cmd('rg=1; rg="hello world"; rg = 2; echo $rg'))), false);
+  expect('SG v10 Get-ChildItem Env: -Filter白名单放行', Boolean(sg.check(cmd('Get-ChildItem Env: -Filter "PATH*"'))), false);
+  expect('SG v10 Get-ChildItem Env: -Include -Exclude白名单放行', Boolean(sg.check(cmd('Get-ChildItem Env: -Include "DSH*" -Exclude "OLD*"'))), false);
+  expect('SG v10 EXEC_WORD_RE检测folded拼接execSync拦', Boolean(sg.check(code('cp["exec"+"Sync"]("echo hi")'))), true);
+
+  // P1 ptc-monitor: 内层[poll-hint]写rootHintStash、无重复list_agents文案、多setTimeout含逗号回调+数字分隔符+maid_session、0-inner>=4、30步清ptcHintedPaths
+  const { trackInnerPostExecute, finishRunCodePostExecute, runPostExecute } = await import('../lib/components/ptc-monitor.js');
+  const { createGuardState } = await import('../lib/components/guard-state.js');
+  const st10 = createGuardState();
+  const sid10 = 'ptc-v10-test';
+  const noopEmit10 = () => {};
+  trackInnerPostExecute({ name: 'list_agents', sessionId: sid10, _ts: 1000, arguments: {} }, 'rk-poll', [], st10);
+  trackInnerPostExecute({ name: 'list_agents', sessionId: sid10, _ts: 2000, arguments: {} }, 'rk-poll', [], st10);
+  trackInnerPostExecute({ name: 'list_agents', sessionId: sid10, _ts: 3000, arguments: {} }, 'rk-poll', [], st10);
+  const stashedPoll = st10.rootHintStash.get('rk-poll') || [];
+  expect('PTC v10 内层3次list_agents写入rootHintStash且无重复文案',
+    stashedPoll.some((h) => h.includes('[poll-hint]') && !h.includes('list_agents/list_agents')), true);
+  trackInnerPostExecute({ name: 'team_task_update', sessionId: sid10, _ts: 4000, arguments: {} }, 'rk-poll2', [], st10);
+  trackInnerPostExecute({ name: 'list_agents', sessionId: sid10, _ts: 5000, arguments: {} }, 'rk-poll2', [], st10);
+  expect('PTC v10 内层team_task_update重置pollHistory', (st10.rootHintStash.get('rk-poll2') || []).length === 0, true);
+
+  // hasLongJsSleepWithPoll: 注释内忽略,全局扫第2个setTimeout含逗号回调与数字分隔符+maid_session
+  st10.rootSubCalls.set('rk-w0', 0);
+  const hwComment = finishRunCodePostExecute(
+    { name: 'run_code', arguments: { code: '// setTimeout(r, 10000); maid_session()\nconst x = 1;' } },
+    'rk-w0', sid10 + '-w', st10, noopEmit10,
+  );
+  expect('PTC v10 注释内setTimeout不触发wait-hint', Boolean(hwComment && hwComment.includes('[wait-hint]')), false);
+  st10.rootSubCalls.set('rk-w1', 0);
+  const hwMulti = finishRunCodePostExecute(
+    { name: 'run_code', arguments: { code: 'setTimeout(r, 100); setTimeout((a, b) => { fn(1, 2); }, 5_000); tools.maid_session({ action: "read" });' } },
+    'rk-w1', sid10 + '-w', st10, noopEmit10,
+  );
+  expect('PTC v10 全局扫第2个setTimeout含逗号回调与数字分隔符+maid_session触发wait-hint', Boolean(hwMulti && hwMulti.includes('[wait-hint]')), true);
+
+  // 连续 0-inner >= 4 次纯脚本碎步触发轻量 [ptc-hint]
+  const sidZero = 'ptc-v10-zero';
+  let zeroHit = null;
+  for (let zi = 1; zi <= 4; zi += 1) {
+    st10.rootSubCalls.set('rk-z' + zi, 0);
+    zeroHit = finishRunCodePostExecute({ name: 'run_code', arguments: {} }, 'rk-z' + zi, sidZero, st10, noopEmit10);
+    if (zi < 4) expect('PTC v10 0-inner第' + zi + '次不触发ptc-hint', Boolean(zeroHit), false);
+  }
+  expect('PTC v10 连续4次0-inner触发轻量[ptc-hint]', Boolean(zeroHit && zeroHit.includes('[ptc-hint]')), true);
+
+  // 30 步重置同步清 state.ptcHintedPaths
+  st10.ptcHintedPaths.ensure(sidZero, () => new Set()).add('/a/b.js');
+  st10.ptcHintCounts.set(sidZero + '|turn', 30);
+  st10.ptcHintCounts.set(sidZero + '|reset', 0);
+  st10.rootSubCalls.set('rk-rst', 1);
+  finishRunCodePostExecute({ name: 'run_code', arguments: {} }, 'rk-rst', sidZero, st10, noopEmit10);
+  expect('PTC v10 30步重置同步清ptcHintedPaths', st10.ptcHintedPaths.has(sidZero), false);
+
+  // P1 blocking-guard: consumeAskApproved 透传 rootCallId 同根幂等
+  const gateMod = await import('../lib/components/gate-guard.js');
+  gateMod.resetCounters();
+  gateMod.markAskApproved('blk-v10-sid', 'blocking');
+  const blk1 = blk.check(nx({ name: 'bash', sessionId: 'blk-v10-sid', rootCallId: 'rc-blk-1', arguments: { command: 'sleep 120' } }));
+  const blk2 = blk.check(nx({ name: 'bash', sessionId: 'blk-v10-sid', rootCallId: 'rc-blk-1', arguments: { command: 'sleep 120' } }));
+  const blk3 = blk.check(nx({ name: 'bash', sessionId: 'blk-v10-sid', rootCallId: 'rc-blk-2', arguments: { command: 'sleep 120' } }));
+  expect('BLK v10 同rootCallId复用blocking审批票', blk1 === null && blk2 === null, true);
+  expect('BLK v10 换rootCallId后blocking票已核销仍拦', Boolean(blk3), true);
+
+  // P1 text-guard: 归档目录写入接入一次性审批票逃生口
+  let tgExecHandler = null;
+  tg.mount({ on(ev, fn) { if (ev === 'tools/execute') tgExecHandler = fn; return () => {}; } }, { pathWarn: false });
+  const archiveExec = { name: 'write', sessionId: 'tg-arch-v10', rootCallId: 'rc-arch-1', arguments: { path: 'E:/Dev/05-历史存档/note.md', content: 'ok' } };
+  let archBlockedNoTicket = false;
+  try { await tgExecHandler(archiveExec, async () => 'ok'); } catch { archBlockedNoTicket = true; }
+  expect('TG v10 归档目录无票拒写', archBlockedNoTicket, true);
+  gateMod.markAskApproved('tg-arch-v10', 'archive');
+  const archAllowed = await tgExecHandler(archiveExec, async () => 'written');
+  expect('TG v10 归档目录持一次性审批票放行', archAllowed === 'written', true);
+  let archBlockedAgain = false;
+  try { await tgExecHandler({ ...archiveExec, rootCallId: 'rc-arch-2' }, async () => 'ok'); } catch { archBlockedAgain = true; }
+  expect('TG v10 归档目录审批票消费后二次拒写', archBlockedAgain, true);
+
+  // P0-3 guards/index: warnHints 去重+上限2条+每条<=120字
+  let idxExecHandler = null;
+  applyGuards({ on(ev, fn) { if (ev === 'tools/execute') idxExecHandler = fn; return () => {}; } }, {
+    textGuard: { enabled: false },
+    outputGuard: { enabled: false },
+    readCache: { enabled: false },
+    modes: { 'repeat-guard': 'warn' },
+  });
+  const warnRes = await idxExecHandler(
+    { name: 'read', sessionId: 'idx-warn-v10', arguments: { path: '/tmp/a.js' } },
+    async () => ({ truncated: true, text: 'body' }),
+  );
+  const appendedLines = String(warnRes?.text || '').split('\n').slice(1);
+  expect('IDX v10 warnHints<=2条且每条<=120字', appendedLines.length <= 2 && appendedLines.every((l) => l.length <= 120), true);
+
+  // holistic-review 回归(Gemini 4 Neon): shared 拼接折叠防 git reset --hard 绕过 + ask-lifecycle archive 作用域 + text-guard 仅归档附审批提示
+  const sharedMod = await import('../lib/components/shared.js');
+  const payloads = sharedMod.extractRunCodeShellPayloads("execSync('git ' + 'reset --hard')");
+  expect('SHARED execSync拼接折叠捕获git reset --hard', payloads.some((p) => /git\s+reset\s+--hard/i.test(p)), true);
+  expect("SHARED stripCodeLiterals跳过正则/don't/g保留后续语句", sharedMod.stripCodeLiterals("const r = /don't/g; git reset --hard").includes('git reset --hard'), true);
+  expect('SHARED stripCodeLiterals未闭合三引号fail-closed', sharedMod.stripCodeLiterals('"""unclosed git reset --hard').includes('git reset --hard'), true);
+
+  const askLife = await import('../lib/components/ask-lifecycle.js');
+  askLife.reset();
+  gateMod.resetCounters();
+  askLife.noteAskApproval(
+    nx({ name: 'ask_user_question', sessionId: 'arch-scope-s1', arguments: {} }),
+    { ok: true, answers: { maid_archive_write: { selected: ['Y/同意'] } } },
+    'arch-scope-s1',
+  );
+  expect('ASK archive作用域正确签发archive票', gateMod.hasRecentAsk('arch-scope-s1', 'archive'), true);
+
+  let backupErrMsg = '';
+  try {
+    await tgExecHandler({ name: 'write', sessionId: 'tg-bak-hr', arguments: { path: 'E:/Dev/foo.js.bak', content: 'x' } }, async () => 'ok');
+  } catch (e) { backupErrMsg = String(e?.message || e); }
+  let archiveErrMsg = '';
+  try {
+    await tgExecHandler({ name: 'write', sessionId: 'tg-arch-hr', arguments: { path: 'E:/Dev/05-历史存档/a.md', content: 'x' } }, async () => 'ok');
+  } catch (e) { archiveErrMsg = String(e?.message || e); }
+  expect('TG backup拒写不附带归档审批提示且archive附带',
+    backupErrMsg.includes('[text-guard]拒绝写入:') && !backupErrMsg.includes('确需写入归档目录请先经提问工具获批')
+      && archiveErrMsg.includes('确需写入归档目录请先经提问工具获批'),
+    true);
+}
+
 console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);
 process.exit(bad === 0 ? 0 : 1);

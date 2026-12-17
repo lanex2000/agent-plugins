@@ -8,6 +8,7 @@
  * 2026-12-03(Gemini 4 Neon): 优化maid_ask工具描述,明确多题/慢看优先用maid_ask与approval快捷Y/N/D确认
  * 2026-12-12(Neon小姐): 合并低频只读团队工具 maid_split 与 maid_board 为统一入口 maid_team(action=split|board)
  * 2026-12-12(小Neon DSH-C): maid_ask 全分支统一出参(approval/teamApproved/dedupeKey)并透传 sessionId+turnSeq，对齐描述与 schema
+ * 2026-12-17(Gemini 4 Neon): v10 maid_team(board) 透出 danglingCount 与 danglingIds
  * ⚠ 踩过:工具注册必须经由ctx.tools.register，否则调用不进calls日志(本仓早期漏包过，审计面整段空)
  */
 import * as gitx from '../modules/gitx.js';
@@ -67,7 +68,7 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
     if (typeof ctx.tools?.register === 'function') {
       const offTeam = ctx.tools.register(defineTool({
         name: 'maid_team',
-        description: '团队只读辅助统一入口(不改盘):action=board 汇总 team_task_list 任务板(待办/在办/已完成/超时催办,staleMinutes 默认 24);action=split 跑分工四判据闸(块数>=2/每块改盘/串行更慢/写域不重叠,块>=3 或现役>=4 走 team 其余 duo,判据齐仍须大人点名)',
+        description: '团队只读辅助统一入口(不改盘):action=board 汇总 team_task_list 任务板(待办/在办/已完成/超时催办/悬空未结,staleMinutes 默认 24);action=split 跑分工四判据闸(块数>=2/每块改盘/串行更慢/写域不重叠,块>=3 或现役>=4 走 team 其余 duo,判据齐仍须大人点名)',
         parameters: {
           action: { type: 'string', required: true, description: 'board | split' },
           tasks: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'board 用:team_task_list 返回的 tasks 原样传入' },
@@ -90,6 +91,8 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
               text: { type: 'string', required: true },
               total: { type: 'integer' },
               nudgeCount: { type: 'integer' },
+              danglingCount: { type: 'integer' },
+              danglingIds: { type: 'array', items: { type: 'string' } },
               verdict: { type: 'string' },
               mode: { type: 'string' },
               fails: { type: 'array', items: { type: 'string' } },
@@ -103,7 +106,15 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
           try {
             if (action === 'board') {
               const s = deskassist.summarize(args.tasks, { staleMinutes: args.staleMinutes });
-              return Promise.resolve({ ok: true, action: 'board', total: s.total, text: s.text, nudgeCount: s.nudge.length });
+              return Promise.resolve({
+                ok: true,
+                action: 'board',
+                total: s.total,
+                text: s.text,
+                nudgeCount: s.nudge.length,
+                danglingCount: s.danglingCount,
+                danglingIds: s.danglingIds,
+              });
             }
             if (action === 'split') {
               const scopes = (Array.isArray(args.scopesA) || Array.isArray(args.scopesB))

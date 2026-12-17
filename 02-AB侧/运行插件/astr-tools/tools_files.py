@@ -31,7 +31,7 @@ ES_CANDIDATES = (
     r"C:\Program Files (x86)\Everything\es.exe",
 )
 
-NUM_DEFAULT = 20
+NUM_DEFAULT = 10
 NUM_MAX = 100
 TIMEOUT = 8.0
 OUT_MAX = 6000

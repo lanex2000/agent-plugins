@@ -29,9 +29,8 @@
 
 ## 判据
 
-- 本地活源语法:`node dsh-toolbox/check.mjs` 对 `lib/` 下全部 34 件 `.js`/`.mjs` 跑 `node --check` 并验证 6 条 exports 子路径导入,末行打印 `PASS files=34 failed=0`
-- 本地闸与折旧探针:`dsh-toolbox/test/` 下 11 套 `*.cases.mjs` 全绿(`approval-gate`、`ctx-compact`、`everything`、`gate-guard`、`guards`、`inbox`、`irreversible-repeat`、`maid-lore`、`output-guard`、`period-guard`、`read-cache`)
-- 远端 CI:GitHub Actions `checks.yml`(手动触发),覆盖全仓语法、全量探针与文本卫生判据
+- 本地仅允许单文件 `node --check <file>` 语法核对;三仓严禁在本地运行测试与门禁套件
+- 远端 CI:GitHub Actions `checks.yml`(`workflow_dispatch` 手动触发,`scope=dsh` 或 `all`)统一执行 `node 01-DSH插件/dsh-toolbox/check.mjs`(校验 `lib/` 语法与 6 条 exports 导入)与 `dsh-toolbox/test/` 下全部 11 套 `*.cases.mjs`(`approval-gate`、`ctx-compact`、`everything`、`gate-guard`、`guards`、`inbox`、`irreversible-repeat`、`maid-lore`、`output-guard`、`period-guard`、`read-cache`),全跑汇总失败项并写入 `GITHUB_STEP_SUMMARY`
 
 ## 闸一览(2026-12-12 对齐纯编排器现码)
 
@@ -61,7 +60,7 @@
 
 ## stream 阶梯折旧(2026-12-09 对齐现码)
 
-- 判据:`node dsh-toolbox/test/ctx-compact.cases.mjs`,末行 `CASES PASS total=11`
+- 判据:由远端 CI `checks.yml`(`dsh` 作业)执行 `dsh-toolbox/test/ctx-compact.cases.mjs`,末行 `CASES PASS total=11`
 - 默认:`hotToolTurns 24`、`stepToolTurns 120`、`minWatermarkStep 120`、`watermarkChars 1800000`、`foldMinChars 1200`、`maxSessions 64`
 - 规则:system 去重改为**正序保留首次出现**保 KV Prefix Cache;跨用户回合清旧思考链;工具结果按步长或字符水位整块折到热区之前(热区 24 条与短于 1200 字不动),水位线推进时同步折叠热区外超长 `run_code` 代码入参(`>1200` 字)并保留 `description`
 - 占位符:`[ctx-compact已折旧|工具:read|原长:N字|需要时请重读]`,不含时间戳;锚点用 `tool_call_id`,宿主前裁不下标漂移

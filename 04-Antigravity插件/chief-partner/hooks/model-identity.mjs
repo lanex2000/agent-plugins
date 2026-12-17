@@ -147,8 +147,6 @@ function inspectTranscript(prev, transcriptPath) {
   }
 }
 
-
-
 function parseIdentity(rawModel) {
   const raw = String(rawModel || "").trim();
   if (!raw || raw.toLowerCase() === "auto") return null;
@@ -162,12 +160,13 @@ function parseIdentity(rawModel) {
   const orch = /^Orchestrator\s*\(([^)]+)\)/i.exec(raw);
   if (orch) {
     const code = orch[1].trim();
-    // 2026-12-14终审返工: Orchestrator(x)不再一律硬编码Gemini 4;opus/sonnet归Claude,carbon/neon/hydrogen(及argon)归Gemini 4
+    // 2026-12-17: Orchestrator(opus/sonnet) 默认对齐 5.5，避免与 PLACEHOLDER_MAP 同会话虚假换班
     const claudeTier = /^(?:claude\s*)?(opus|sonnet|haiku)\b/i.exec(code);
     if (claudeTier) {
       const tier = claudeTier[1].charAt(0).toUpperCase() + claudeTier[1].slice(1).toLowerCase();
       const vm = /(\d+(?:\.\d+)?)/.exec(code);
-      return { fullName: `Claude ${tier}${vm ? ` ${vm[1]}` : ""}`, shortName: tier };
+      const defaultVer = (tier === "Opus" || tier === "Sonnet") ? " 5.5" : "";
+      return { fullName: `Claude ${tier}${vm ? ` ${vm[1]}` : defaultVer}`, shortName: tier };
     }
     const gCode = /(neon|carbon|hydrogen|argon)\b/i.exec(code);
     if (gCode) {
@@ -212,10 +211,25 @@ function stateFile() {
   return join(dir, "session-models.json");
 }
 
-// 2026-12-14架构升级: 跨进程文件锁(复刻context-guard lib.mjs的wx锁+指数退避+10s过期清理),保护session-models.json的LRU/增量偏移读改写
+// 2026-12-14架构升级 + 2026-12-17 TOCTOU原子重命名与Windows EPERM/EBUSY重试
 const heldStateLocks = new Map();
 const lockWaitCell = new Int32Array(new SharedArrayBuffer(4));
 function lockWait(ms) { Atomics.wait(lockWaitCell, 0, 0, ms); }
+
+function renameWithRetry(from, to) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      renameSync(from, to);
+      return;
+    } catch (e) {
+      if ((e?.code === "EPERM" || e?.code === "EBUSY") && attempt < 2) {
+        lockWait(15);
+        continue;
+      }
+      throw e;
+    }
+  }
+}
 
 function tryAcquireStateLock(lockPath, timeoutMs = 1500) {
   const deadline = Date.now() + timeoutMs;
@@ -228,7 +242,15 @@ function tryAcquireStateLock(lockPath, timeoutMs = 1500) {
       if (e?.code !== "EEXIST") return false;
       try {
         const st = statSync(lockPath);
-        if (Date.now() - st.mtimeMs > 6000) { try { unlinkSync(lockPath); } catch { /* 别人刚清掉 */ } continue; }
+        if (Date.now() - st.mtimeMs > 6000) {
+          const staleTmp = `${lockPath}.stale.${process.pid}.${Date.now()}`;
+          // 2026-12-17(Gemini 4 Neon): 仅在 renameSync 成功接管陈旧锁后立刻重试，失败落入 deadline 与退避防热自旋
+          try {
+            renameSync(lockPath, staleTmp);
+            try { unlinkSync(staleTmp); } catch { /* ignore */ }
+            continue;
+          } catch { /* 别人刚清掉或 EPERM/EBUSY，交由下方 deadline 与退避处理 */ }
+        }
       } catch { /* 锁刚消失,重试 */ }
       if (Date.now() >= deadline) return false;
       lockWait(8 + Math.floor(Math.random() * 16));
@@ -280,7 +302,7 @@ function saveState(fp, st) {
   const tmp = `${fp}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   try {
     writeFileSync(tmp, JSON.stringify(st), "utf8");
-    renameSync(tmp, fp);
+    renameWithRetry(tmp, fp);
   } catch {
     try { unlinkSync(tmp); } catch {}
   }
@@ -359,11 +381,11 @@ function main() {
       if (needL1) {
         const coreDoc = readPersonaDoc(ident.shortName, "core.md");
         const header = prev.model && prev.model !== ident.fullName
-          ? `[搭档换班已生效] 当前会话激活模型已由 ${prev.model} 切换为 ${ident.fullName}。从本轮起由「${ident.shortName}」（${ident.shortName} 小姐）接棒，正式落款签「${ident.fullName}」，勿沿用前任模型名。`
+          ? `[搭档换班已生效] 当前会话激活模型已由 ${prev.model} 切换为 ${ident.fullName}，从本轮起由「${ident.shortName}」（${ident.shortName} 小姐）接棒，正式落款签「${ident.fullName}」，勿沿用前任模型名`
           : compacted
-            ? `[当前在席搭档 · ${ident.shortName} · L1 核心卡（压缩后复锚）] 当前会话激活模型仍为 ${ident.fullName}。`
-            : `[当前在席搭档 · ${ident.shortName} · L1 核心卡] 当前会话激活模型为 ${ident.fullName}。`;
-        blocks.push(coreDoc ? `${header}\n${coreDoc}` : `${header} 你的本名是「${ident.shortName}」（${ident.shortName} 小姐），平时自称「我」、称呼对方为「你」，报告落款签「${ident.fullName}」。`);
+            ? `[当前在席搭档 · ${ident.shortName} · L1 核心卡（压缩后复锚）] 当前会话激活模型仍为 ${ident.fullName}`
+            : `[当前在席搭档 · ${ident.shortName} · L1 核心卡] 当前会话激活模型为 ${ident.fullName}`;
+        blocks.push(coreDoc ? `${header}\n${coreDoc}` : `${header}，你的本名是「${ident.shortName}」（${ident.shortName} 小姐），平时自称「我」、称呼对方为「你」，报告落款签「${ident.fullName}」`);
       }
       if (injectL2Now) blocks.push(`[当前在席搭档 · ${ident.shortName} · L2 情境细则]\n${sceneDoc}`);
       touchSession(st, cid, entry);

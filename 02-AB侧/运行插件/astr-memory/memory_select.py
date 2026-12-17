@@ -24,11 +24,11 @@ from .abshared import (
 from .memory_const import (
     INJECT_PRIORITY, KEEP_GROUPS, MAX_CHARS, MAX_CHARS_HARD, MAX_INJECT,
     MEM_MARK, PUB_MARK, _KEYS_STOP_EXTRA, _MEMO_WIN,
-    count_key, entry_weight, extract_terms, is_private_event, mid, pub_stripped,
+    count_key, entry_weight, expand_synonyms, extract_terms, is_private_event, mid, pub_stripped,
 )
 from .memory_store import (
     _bump_count, _entries, _entry_stale, _load, _load_counts, _load_sections,
-    _stale_touch, _usage, file_stamp, health_report, superseded_ids, write_lock,
+    _stale_load, _stale_touch, _usage, file_stamp, health_report, superseded_ids, write_lock,
 )
 
 _MECH_WORDS = (
@@ -166,6 +166,7 @@ def pick_memo_block(keys, private, allow_meta=False, is_task=False, *, umo: str 
     if not items:
         return "", 0
     items = [x for x in items if str(mid(x[1])) not in _dead]
+    alias_keys = expand_synonyms(keys)
     scored = []
     for group, body in items:
         if not private and not body.startswith(PUB_MARK):
@@ -175,16 +176,19 @@ def pick_memo_block(keys, private, allow_meta=False, is_task=False, *, umo: str 
         low = body.lower()
         hit_keys = [k for k in keys if k in low]
         score = sum(2 if len(k) >= 3 else 1 for k in hit_keys)
+        if alias_keys:
+            score += sum(1 for k in alias_keys if k in low)
         if score >= 2:
             scored.append((score, group, body))
     if not scored:
         return "", 0
     _cnt = _load_counts()
+    _stale_map = _stale_load()
     _now_ts = time.time()
 
     def _sort_key(x):
         _hit, _grp, _body = x
-        _w = entry_weight(_hit, _cnt.get(count_key(_body), 0), _entry_stale(_body, _grp, _now_ts))
+        _w = entry_weight(_hit, _cnt.get(count_key(_body), 0), _entry_stale(_body, _grp, _now_ts, stale_map=_stale_map))
         if is_task:
             if _grp in ("事实", "事务", "近况", "大人"):
                 _w += 1.2
@@ -249,6 +253,7 @@ def seed_block() -> str:
         exc("seed_block", e)
         return ""
     now_ts = time.time()
+    stale_map = _stale_load()
     picked = []
     seen = set()
     total = len(MEM_MARK)
@@ -259,7 +264,7 @@ def seed_block() -> str:
         for body in reversed(secs_now.get(g) or ()):
             if str(mid(body)) in dead:
                 continue
-            if fresh_only and _entry_stale(body, g, now_ts):
+            if fresh_only and _entry_stale(body, g, now_ts, stale_map=stale_map):
                 continue
             b = pub_stripped(str(body or "").strip())
             if not b or any(_w in b for _w in _MECH_WORDS):

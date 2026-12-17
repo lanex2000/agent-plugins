@@ -98,7 +98,7 @@ export function loadLoreSections(docsDir = DEFAULT_DOCS_DIR) {
         const sec = findSection(secs, heading)
         if (sec) roles[roleKey] = sec
       }
-    } catch { /* 可吞:读取成员文档异常时降级为空 */ }
+    } catch { membersMtime = -1 /* 可吞:读取成员文档异常时重置 mtime=-1 避免永久缓存空设定(Gemini 4 Neon) */ }
   }
 
   let outfitSummary = ''
@@ -117,7 +117,7 @@ export function loadLoreSections(docsDir = DEFAULT_DOCS_DIR) {
         findSection(secs, '## 六、戏里怎么用'),
         findSection(secs, '## 七、禁忌'),
       ].filter(Boolean).join('\n\n')
-    } catch { /* 可吞:读取工装文档异常时降级为空 */ }
+    } catch { outfitMtime = -1 /* 可吞:读取工装文档异常时重置 mtime=-1 避免永久缓存空设定(Gemini 4 Neon) */ }
   }
 
   const data = { team, roles, outfitSummary, outfitScene }

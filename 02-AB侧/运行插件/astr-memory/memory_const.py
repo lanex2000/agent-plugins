@@ -254,3 +254,38 @@ def is_private_event(event, on_err=None) -> bool:
         if sid not in master_ids:
             return False
     return True
+
+# 15 组轻个人高频同义词小表（仅作 1 跳扩展召回，单别名计 1 分防误召回）
+SYNONYM_GROUPS = (
+    ("感冒", "发烧", "着凉", "流鼻涕", "生病"),
+    ("头疼", "头痛", "偏头痛", "脑袋疼"),
+    ("胃疼", "胃痛", "拉肚子", "肚子疼", "吃坏"),
+    ("失眠", "睡不着", "熬夜", "通宵", "没睡好"),
+    ("加班", "赶图", "赶工", "忙疯", "加晚班"),
+    ("出差", "外勤", "去工地", "跑现场"),
+    ("算量", "造价", "工程量", "清单", "定额"),
+    ("施工图", "图纸", "模型", "建模", "cad"),
+    ("奶茶", "咖啡", "美式", "拿铁", "果茶"),
+    ("外卖", "点餐", "晚饭", "夜宵", "干饭"),
+    ("快递", "包裹", "下单", "网购", "拆箱"),
+    ("发薪", "工资", "薪水", "奖金", "报销"),
+    ("写文", "码字", "小说", "草稿", "大纲"),
+    ("插件", "脚本", "代码", "重构", "报错"),
+    ("烦躁", "郁闷", "累了", "疲惫", "心情不好"),
+)
+_SYNONYM_INDEX = {}
+for _grp in SYNONYM_GROUPS:
+    _low = tuple(w.lower() for w in _grp)
+    for _w in _low:
+        _SYNONYM_INDEX.setdefault(_w, set()).update(x for x in _low if x != _w)
+
+
+def expand_synonyms(keys) -> set:
+    """按 15 组同义词小表做 1 跳别名扩展，排除已在原 keys 中的词项。"""
+    base = {str(k or "").lower() for k in (keys or ()) if k}
+    aliases = set()
+    for k in base:
+        got = _SYNONYM_INDEX.get(k)
+        if got:
+            aliases.update(got)
+    return aliases - base

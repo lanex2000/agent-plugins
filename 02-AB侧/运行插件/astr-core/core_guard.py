@@ -9,6 +9,8 @@
 # 被谁用:main
 # 不许做:不改结构、不另发消息、不碰 req、不写库
 
+from __future__ import annotations
+
 import asyncio
 import difflib
 import json
@@ -56,7 +58,17 @@ _RECENT: dict[str, list[str]] = {}
 _RECENT_KEEP = 6
 _LAST_SENT: dict[str, tuple[str, float]] = {}
 _REPEAT_ASK_RE = re.compile(r"没看清|没听清|再说一|再说|重复|重发|啥意思|你说啥|说什么")
-_BRACKET_OPEN = {")": "(", "]": "[", "）": "（", "】": "【", "」": "「", "》": "《"}
+_BRACKET_OPEN = {")": "(", "]": "[", "）": "（", "】": "【", "」": "「", "』": "『", "》": "《"}
+_FALLBACK_REPLIES = ("嗯？", "我在听", "刚才走神了，你说")
+_FALLBACK_IDX = 0
+
+
+def _next_fallback() -> str:
+    global _FALLBACK_IDX
+    msg = _FALLBACK_REPLIES[_FALLBACK_IDX % len(_FALLBACK_REPLIES)]
+    _FALLBACK_IDX += 1
+    return msg
+
 _XML_THINK_TAG_RE = re.compile(
     r"<(?:think|thought|system_reminder)\b[^>]*>[\s\S]*?(?:</(?:think|thought|system_reminder)>|$)",
     re.I,
@@ -429,6 +441,8 @@ def fix_punct(text: str) -> str:
             l = text[li] if li >= 0 else ""
             r = _next_nonspace(text, i)
             l_cjk = bool(_CJK_RE.match(l)) if l else False
+            if not l_cjk and l and l in "”’』…":
+                l_cjk = True
             if not l_cjk and li >= 0 and _close_bracket_has_cjk(text, li):
                 l_cjk = True
             r_cjk = bool(_CJK_RE.match(r)) if r else False
@@ -446,7 +460,7 @@ def fix_punct(text: str) -> str:
     return "".join(out)
 
 
-def normalize(text: str) -> tuple[str, list[str]]:
+def normalize(text: str, intimate: bool = False) -> tuple[str, list[str]]:
     """单次规范化（单次围栏拆装）：先保护围栏再剥泄漏标签并做 SECRETS 打码，随后在非保护段清洗格式。"""
     hits: list[str] = []
     if not isinstance(text, str) or not text:
@@ -645,6 +659,8 @@ class OutputGuard:
                         str(getattr(event, "unified_msg_origin", "") or ""),
                     )
                     kw["text"] = new
+                    if not str(new or "").strip():
+                        return
                     _prune_pending()
                     entry = {
                         "texts": [new], "name": name, "args": dict(kw), "ts": time.time(),
@@ -774,6 +790,14 @@ class OutputGuard:
             else:
                 merged = list(texts)
             _put_fifo(_SENT, target_skey, (merged, now))
+        # 2026-12-17(Gemini 4 Neon): 跨会话 send_message_to_user 不得误标当前轮已发
+        if pname.endswith("generate_speech") or (pname == "send_message_to_user" and not is_cross):
+            set_ex = getattr(event, "set_extra", None)
+            if callable(set_ex):
+                try:
+                    set_ex("_ab_tool_sent_in_turn", True)
+                except Exception as e:  # noqa: BLE001
+                    exc("OutputGuard.tool_respond.mark_sent", e)
         _remember_sent_key(target_skey, "\n".join(texts))
         info("gate", rule="output", detail="记下已发：%s %d 段（真实回执后）" % (pname, len(texts)))
         if pname == "send_message_to_user":
@@ -807,30 +831,32 @@ class OutputGuard:
                 return
             get_extra = getattr(event, "get_extra", None)
             if callable(get_extra):
+                if get_extra("_ab_tool_sent_in_turn", False):
+                    return
                 direct_sent = get_extra("_send_message_to_user_current_session_plain_texts", None)
                 if isinstance(direct_sent, list) and any(str(x or "").strip() for x in direct_sent):
                     return
             rc = str(getattr(response, "reasoning_content", None) or "")
             if not rc.strip():
                 info("gate", rule="empty_reply", hits=0, action="empty_rc", chars=0)
-                response.completion_text = "我在"
+                response.completion_text = _next_fallback()
                 return
             ms = list(_EMPTY_MARKER_RE.finditer(rc))
             m = ms[-1] if ms else None
             if not m:
                 info("gate", rule="empty_reply", hits=0, action="no_marker", chars=len(rc))
-                response.completion_text = "我在"
+                response.completion_text = _next_fallback()
                 return
             cand = rc[m.end():].split("\n[想]")[0].strip()
             if cand:
                 alpha = sum(1 for c in cand if c.isascii() and c.isalpha())
                 if alpha / max(1, len(cand)) > 0.35:
                     info("gate", rule="empty_reply", hits=0, action="reject_en", chars=len(cand))
-                    response.completion_text = "我在"
+                    response.completion_text = _next_fallback()
                     return
             if not cand:
                 info("gate", rule="empty_reply", hits=0, action="no_fallback", chars=len(rc))
-                response.completion_text = "我在"
+                response.completion_text = _next_fallback()
                 return
             response.completion_text = cand
             info("gate", rule="empty_reply", hits=1, action="fallback", chars=len(cand))
@@ -838,28 +864,20 @@ class OutputGuard:
             exc("OutputGuard.empty_reply_fallback", e)
 
     async def polish_response(self, event, response) -> None:
-        """priority=0：剥泄漏的思考块/XML标签/系统块标记，并做轻量围栏外标点归一，严禁在此调用 normalize()。"""
-        def _light_punct(text: str) -> str:
-            masked, fences = _mask_fences(text)
-            work = masked.replace("（", "(").replace("）", ")")
-            work = re.sub(r"。(?=\s*(?:\n|$))", "", work)
-            return _unmask_fences(work, fences)
-
+        """priority=0：仅剥泄漏的思考块/XML标签/系统块标记，标点交下游唯一 normalize() 在 _protect 下统一处理。"""
         try:
             chain = getattr(getattr(response, "result_chain", None), "chain", None)
             for comp in chain or ():
                 txt = getattr(comp, "text", None)
                 if isinstance(txt, str) and txt:
                     new, changed = _strip_leak(event, txt, "dict repr")
-                    clean = _light_punct(new)
-                    if changed or clean != txt:
-                        comp.text = clean
+                    if changed:
+                        comp.text = new
             ct = getattr(response, "completion_text", None)
             if isinstance(ct, str) and ct:
                 new_ct, changed = _strip_leak(event, ct, "completion_text")
-                clean_ct = _light_punct(new_ct)
-                if changed or clean_ct != ct:
-                    response.completion_text = clean_ct
+                if changed:
+                    response.completion_text = new_ct
         except Exception as e:  # noqa: BLE001
             exc("OutputGuard.polish_response", e)
 
@@ -930,8 +948,9 @@ class OutputGuard:
 
         vis2 = _join_texts(chain)
         if not vis2 and (vis_txt or norm_err):
-            chain.append(Plain("我在"))
-            vis2 = "我在"
+            fb = _next_fallback()
+            chain.append(Plain(fb))
+            vis2 = fb
             info("gate", rule="output", detail="规范化/表达闸把正文删空或异常拦截 ⇒ 补一句短话")
         if vis2:
             _remember_sent(event, vis2)

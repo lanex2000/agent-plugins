@@ -12,6 +12,7 @@
 import argparse
 import asyncio
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -261,24 +262,26 @@ def _sqlite_backup(src_path, dst_path):
         src_con.close()
 
 
-def _close_store(store):
-    """回滚前显式释放 MemoryStore SQLite 句柄，避免 Windows 下 -wal/-shm 占用。"""
+async def _aclose_store(store):
+    """显式释放 MemoryStore SQLite 句柄（兼容异步 close/aclose），避免 Windows 下 -wal/-shm 占用。"""
     if store is None:
         return
-    for attr in ("close", "aclose"):
+    for attr in ("aclose", "close"):
         fn = getattr(store, attr, None)
         if callable(fn):
             try:
                 res = fn()
-                if hasattr(res, "close"):
-                    res.close()
+                if inspect.isawaitable(res):
+                    await res
             except Exception:
                 pass
     for attr in ("conn", "_conn", "connection", "_connection"):
         c = getattr(store, attr, None)
         if c is not None and callable(getattr(c, "close", None)):
             try:
-                c.close()
+                res = c.close()
+                if inspect.isawaitable(res):
+                    await res
             except Exception:
                 pass
 
@@ -377,13 +380,17 @@ async def _write_store(target, plan):
             written += 1
         after, _ids_after, _cnt_after, _map_after = _db_core_state(target)
     except Exception:
-        _close_store(store)
+        await _aclose_store(store)
+        store = None
         _restore_target(backup_path, target, existed_before)
         raise
+    finally:
+        if store is not None:
+            await _aclose_store(store)
+            store = None
 
     reconcile_ok = (after == before + written) and ((written + updated + skipped) == len(records))
     if not reconcile_ok:
-        _close_store(store)
         _restore_target(backup_path, target, existed_before)
     return {
         "backup": backup_path,
@@ -452,11 +459,6 @@ def main(argv=None):
     if not args.target:
         print("STOP 缺 --target（落库目标）")
         return 2
-    out = os.path.abspath(args.out or data_dir)
-    os.makedirs(out, exist_ok=True)
-    path = os.path.join(out, "migration-plan.json")
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(plan, f, ensure_ascii=False, indent=1)
     stat = asyncio.run(_write_store(os.path.abspath(args.target), plan))
     print(
         "NEW_COUNT before=%d written=%d updated=%d skipped=%d after=%d planned=%d"
@@ -465,6 +467,11 @@ def main(argv=None):
     if not stat["reconcile_ok"]:
         print("STOP 增量对账不符（已从备份恢复）：%r" % (stat,))
         return 1
+    out = os.path.abspath(args.out or data_dir)
+    os.makedirs(out, exist_ok=True)
+    path = os.path.join(out, "migration-plan.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(plan, f, ensure_ascii=False, indent=1)
     print("APPLY 已落库 %s" % os.path.abspath(args.target))
     return 0
 

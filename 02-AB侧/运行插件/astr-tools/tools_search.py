@@ -320,7 +320,11 @@ async def web_fetch(self, event: AstrMessageEvent, url: str,
     if cached is not None:
         info("tool", name="web_fetch", ok=1, cache="hit", chars=len(cached))
         return cached
-    _blocked = await asyncio.to_thread(_host_blocked, u)
+    try:
+        _blocked = await asyncio.wait_for(asyncio.to_thread(_host_blocked, u), timeout=3.0)
+    except asyncio.TimeoutError:
+        warn("tool", name="web_fetch", ok=0, err="dns_check_timeout")
+        return "错误：主机解析超时"
     if _blocked:
         warn("tool", name="web_fetch", ok=0, err=_blocked[:120])
         return "错误：" + _blocked

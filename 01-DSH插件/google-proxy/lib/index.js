@@ -1,6 +1,6 @@
 /**
  * 做什么:把谷歌域名的fetch交给本地代理,宿主其余请求照旧直连
- * 入口:apply(ctx)(宿主载入插件时调用)
+ * 入口:apply(ctx, config)(宿主载入插件时调用)
  * 判据:重启后谷歌路由能出话;DeepSeek路由不受影响;兼容Request/URL输入与热重载卸载还原;白名单内307/308安全跟随
  * 变更:2026-11-28 首版
  * 2026-11-28(Gemini 4 Neon): 兼容Request与URL对象,改用hostname精确匹配,支持HTTPS_PROXY/HTTP_PROXY覆盖并挂ctx.effect卸载还原
@@ -10,6 +10,7 @@
  * 变更:2026-12-14: PROXY_HEADERS_TIMEOUT_MS 60s→300s防误杀Gemini长思考首包;热重载existing.active时不再空return,重建agent并更新同槽代理URI
  * 变更:2026-12-14(终审返工): 旧槽未绑定ctx.effect dispose时覆盖/清空前显式close旧ProxyAgent;已绑定dispose的仍由旧cleanup收尾防重复误伤
  * 变更:2026-12-16(Gemini 4 Neon): 补 bodyTimeout=300s 防流式大包中断;扩充 oauth2/storage 白名单主机;对白名单内 307/308 重定向安全跟随(最多3跳);明确提示 socks5 不受支持避免静默直连误判
+ * 变更:2026-12-17(Gemini 4 Neon): v10 尊重调用方 redirect 策略(manual/error);isStreamBody 兼容 Symbol.asyncIterator;统一使用 new undici.Headers;apply(ctx, config = {}) 支持 config.proxyUrl 与 config.extraHosts
  * ⚠ 踩过:Node的fetch不读系统代理,直接url.includes会误伤查询参数,覆盖globalThis.fetch不还原会在热重载时叠层
  */
 import { createRequire } from "node:module";
@@ -45,6 +46,18 @@ const SLOT = Symbol.for("dsh.googleProxy.slot");
 export const name = "google-proxy";
 export const inject = [];
 
+/** 合并默认白名单主机与 config.extraHosts */
+function buildHostSet(extraHosts) {
+  const hosts = new Set(PROXIED_HOSTS);
+  if (Array.isArray(extraHosts)) {
+    for (const h of extraHosts) {
+      const norm = String(h || "").trim().toLowerCase();
+      if (norm) hosts.add(norm);
+    }
+  }
+  return hosts;
+}
+
 /** 从字符串、URL实例或Request对象提取目标URL文本 */
 function extractUrl(input) {
   if (typeof input === "string") return input;
@@ -54,20 +67,21 @@ function extractUrl(input) {
 }
 
 /** 仅按解析后的hostname精确匹配,防止查询参数或路径伪造 */
-function shouldProxy(url) {
+function shouldProxy(url, hosts = PROXIED_HOSTS) {
   if (!url) return false;
   try {
     const u = new URL(url);
-    return u.protocol === "https:" && PROXIED_HOSTS.has(u.hostname.toLowerCase());
+    return u.protocol === "https:" && hosts.has(u.hostname.toLowerCase());
   } catch {
     return false;
   }
 }
 
-/** 解析并校验代理地址,仅允许合法 http:/https: URL */
-function resolveProxyUrl() {
+/** 解析并校验代理地址,优先 config.proxyUrl,仅允许合法 http:/https: URL */
+function resolveProxyUrl(configProxyUrl) {
   const raw = String(
-    process.env.HTTPS_PROXY
+    configProxyUrl
+    || process.env.HTTPS_PROXY
     || process.env.https_proxy
     || process.env.HTTP_PROXY
     || process.env.http_proxy
@@ -115,7 +129,7 @@ function runtimeRequire() {
   throw new Error("google-proxy:没有找到带undici的dsh运行时根目录");
 }
 
-/** 按白名单透传Request字段并叠加init,强制 redirect=manual 防 3xx 绕过白名单,覆盖旧 body 流时主动 cancel */
+/** 按白名单透传Request字段并叠加init,底层强制 redirect=manual 防 3xx 绕过白名单,同时保留调用方 redirect 策略供安全跟随层执行 */
 function buildUndiciInit(input, init, agent, undici) {
   const merged = {};
   const isReq = input && typeof input === "object" && !(input instanceof URL) && typeof input.url === "string";
@@ -130,7 +144,12 @@ function buildUndiciInit(input, init, agent, undici) {
       if (v !== undefined) merged[k] = v;
     }
   }
-  // 强制 manual,避免 3xx Location 跳转到非白名单域名时继续借代理通道透出
+  const callerRedirect = String(
+    (init && typeof init === "object" && init.redirect !== undefined ? init.redirect : undefined)
+    ?? (isReq && input.redirect !== undefined ? input.redirect : undefined)
+    ?? "follow",
+  ).toLowerCase();
+  // 底层强制 manual,避免 3xx Location 跳转到非白名单域名时继续借代理通道透出
   merged.redirect = "manual";
   merged.dispatcher = agent;
   if (merged.headers != null) merged.headers = new undici.Headers(merged.headers);
@@ -144,19 +163,27 @@ function buildUndiciInit(input, init, agent, undici) {
   if (origBody && origBody !== merged.body && typeof origBody.cancel === "function") {
     Promise.resolve(origBody.cancel()).catch(() => { /* 可吞:取消被覆盖旧流失败不阻断请求 */ });
   }
-  return merged;
+  return { init: merged, redirectMode: callerRedirect };
 }
 
-/** 在白名单域名内安全跟随 307/308/302/301 重定向(非白名单直接返回原 3xx 防止 SSRF 透出) */
-async function fetchWithSafeRedirects(url, reqInit, undici) {
+/** 在白名单域名内安全跟随 307/308/302/301 重定向(尊重调用方 manual/error 策略,非白名单直接返回原 3xx 防止 SSRF 透出) */
+async function fetchWithSafeRedirects(url, reqSpec, undici, hosts = PROXIED_HOSTS) {
   let currentUrl = url;
-  let currentInit = reqInit;
+  let currentInit = reqSpec.init;
+  const redirectMode = reqSpec.redirectMode || "follow";
   for (let hop = 0; hop <= MAX_WHITELIST_REDIRECTS; hop += 1) {
     const res = await undici.fetch(currentUrl, currentInit);
     const status = res?.status ?? 0;
-    if (hop === MAX_WHITELIST_REDIRECTS || ![301, 302, 303, 307, 308].includes(status)) {
-      return res;
+    const isRedirect = [301, 302, 303, 307, 308].includes(status);
+    if (!isRedirect) return res;
+    if (redirectMode === "manual") return res;
+    if (redirectMode === "error") {
+      if (res.body && typeof res.body.cancel === "function") {
+        Promise.resolve(res.body.cancel()).catch(() => { /* 可吞:取消响应体失败不影响抛错 */ });
+      }
+      throw new TypeError(`google-proxy: redirect mode is 'error' (status=${status})`);
     }
+    if (hop === MAX_WHITELIST_REDIRECTS) return res;
     const loc = res.headers?.get?.("location");
     if (!loc) return res;
     let nextUrl;
@@ -165,17 +192,21 @@ async function fetchWithSafeRedirects(url, reqInit, undici) {
     } catch {
       return res;
     }
-    if (!shouldProxy(nextUrl)) return res;
-    // 按 Fetch 规范: 303 或 POST 遇 301/302 改 GET 并剥 body; 其余保留 body 的 3xx 遇流式 body 不可重放则直接返回原响应
+    if (!shouldProxy(nextUrl, hosts)) return res;
+    // 按 Fetch 规范: 303 或 POST 遇 301/302 改 GET 并剥 body; 其余保留 body 的 3xx 遇流式 body(ReadableStream 或 AsyncIterable)不可重放则直接返回原响应
     const curMethod = String(currentInit.method || "GET").toUpperCase();
     const shouldDropBody = status === 303 || ((status === 301 || status === 302) && curMethod === "POST");
-    const isStreamBody = currentInit.body && typeof currentInit.body === "object" && typeof currentInit.body.getReader === "function";
+    const isStreamBody = Boolean(
+      currentInit.body
+      && typeof currentInit.body === "object"
+      && (typeof currentInit.body.getReader === "function" || typeof currentInit.body[Symbol.asyncIterator] === "function"),
+    );
     if (!shouldDropBody && isStreamBody) return res;
     if (res.body && typeof res.body.cancel === "function") {
       Promise.resolve(res.body.cancel()).catch(() => { /* 可吞:重定向旧响应体取消失败不影响后续跳 */ });
     }
     const nextInit = { ...currentInit };
-    const nextHeaders = new Headers(currentInit.headers || undefined);
+    const nextHeaders = new undici.Headers(currentInit.headers || undefined);
     if (shouldDropBody) {
       nextInit.method = "GET";
       delete nextInit.body;
@@ -206,13 +237,14 @@ function closeAgentQuietly(agent) {
   } catch { /* 可吞:同步close异常不影响新实例 */ }
 }
 
-export function apply(ctx) {
+export function apply(ctx, config = {}) {
   const existing = globalThis[SLOT];
   // 2026-12-14: 不再因existing.active直接return;热重载重建agent并写回同一slot,代理URI/超时配置才会更新(单槽委托仍防叠层)
   try {
     const requireFromRuntime = runtimeRequire();
     const undici = requireFromRuntime("undici");
-    const proxyUrl = resolveProxyUrl();
+    const proxyUrl = resolveProxyUrl(config?.proxyUrl);
+    const hosts = buildHostSet(config?.extraHosts);
     const agent = new undici.ProxyAgent({
       uri: proxyUrl,
       connectTimeout: PROXY_CONNECT_TIMEOUT_MS,
@@ -228,6 +260,7 @@ export function apply(ctx) {
       if (prevAgent && prevAgent !== agent && !(slot.disposeBound && slot.disposeBound.has(prevAgent))) closeAgentQuietly(prevAgent);
       slot.agent = agent;
       slot.undici = undici;
+      slot.hosts = hosts;
       slot.active = true;
     } else {
       if (existing) {
@@ -237,13 +270,14 @@ export function apply(ctx) {
         if (prevAgent && prevAgent !== agent && !(existing.disposeBound && existing.disposeBound.has(prevAgent))) closeAgentQuietly(prevAgent);
       }
       const original = globalThis.fetch;
-      slot = { active: true, agent, undici, original, wrapper: null };
+      slot = { active: true, agent, undici, hosts, original, wrapper: null };
       const proxiedFetch = function proxiedFetch(input, init) {
         const url = extractUrl(input);
-        if (!slot.active || !slot.agent || !shouldProxy(url)) {
+        const activeHosts = slot.hosts || PROXIED_HOSTS;
+        if (!slot.active || !slot.agent || !shouldProxy(url, activeHosts)) {
           return slot.original.call(globalThis, input, init);
         }
-        return fetchWithSafeRedirects(url, buildUndiciInit(input, init, slot.agent, slot.undici), slot.undici);
+        return fetchWithSafeRedirects(url, buildUndiciInit(input, init, slot.agent, slot.undici), slot.undici, activeHosts);
       };
       slot.wrapper = proxiedFetch;
       globalThis.fetch = proxiedFetch;

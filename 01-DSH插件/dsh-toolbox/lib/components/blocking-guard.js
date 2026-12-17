@@ -9,6 +9,7 @@
  * 变更:2026-12-16: 抽出extractLoopBodies,封堵for/while/forEach循环内串行调用spawnSync/execFileSync/execSync,收紧timeout字面量正则防60*1000绕过,并兼容方括号属性调用
  * ⚠ 踩过:wait-agent-guard曾对sleep>1s一刀切导致与本闸互锁,现两闸统一>=60s口径
  */
+import { resolveRootCallId } from '../../../_shared/core/obs-writer.mjs';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 import * as gateGuard from './gate-guard.js';
 import { COMMAND_TOOLS, SHELL_TOOLS, stripComments, stripSafeQuoted } from './shared.js';
@@ -258,7 +259,8 @@ export function check(exec) {
   if (process.env.BLOCKING_OK === '1') return null;
   const hit = findHit(exec);
   if (!hit) return null;
-  if (gateGuard.consumeAskApproved(resolveSessionId(exec), 'blocking')) return null;
+  // 2026-12-17(Gemini 4 Neon): v10 P1——补传 resolveRootCallId(exec) 保证 PTC 同根调用幂等
+  if (gateGuard.consumeAskApproved(resolveSessionId(exec), 'blocking', Date.now(), resolveRootCallId(exec))) return null;
   return {
     source: NAME,
     detail: 'BLOCK wait ' + hit.reason + ' :: ' + hit.sample,

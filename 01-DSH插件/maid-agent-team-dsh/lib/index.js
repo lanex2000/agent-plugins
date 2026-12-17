@@ -8,6 +8,7 @@
  * 2026-12-12 改用统一 resolveSessionId 与 extractLastUser；合并 maid_mode 重复 standby 分支；readSpawnTickets 全补 sid；git show 补 timeout:15000
  * 2026-12-12(Neon小姐): 工具面精简合并——maid_change_scope 并入 maid_review(action=verdict|scope)，maid_split 并入 toolface 的 maid_team；消除 spawnGate.sessionId 全局单槽并挂载 tools.register 清理函数到 ctx.effect
  * 2026-12-12(小Neon DSH-C): offTurnAuth 跳过子格流；同 userTurnSeq 仅领票一次；ctx.effect 清理 resetTurnAuth；对齐 maid_mode 描述；_flow.apply 加 try/catch；diff-tree 加 -m --first-parent -z 按 \0 切分；verdict 返回真实落盘相对路径
+ * 2026-12-17(Gemini 4 Neon): v10 子格命中 parentSt 时 modeSid=parentSid 统一传给 ensureNameSetIndex 与 renderSection；usedSlugsBySid 与 ticketGrantedTurn 加容量上限并在 ctx.effect 清理 usedSlugsBySid.clear()
  * ⚠ 踩过:v0.3.0→0.3.1 不写ctx属性(曾致装配中止)；日志不许先于事实说「已注册」；llm/stream 曾漏取 options?.agent?.session?.id
  */
 import { readFileSync } from 'node:fs';
@@ -17,7 +18,7 @@ import { makeLogger, makeCallLogger } from './core/log.js';
 import { touchedPath, isMaidSubagent } from './core/call-gate.js';
 import { defineTool } from './core/define-tool.js';
 import { checkReadiness } from './core/readiness.js';
-import { resolveSessionId } from '../../_shared/core/session-id.mjs';
+import { resolveSessionId, resolveParentSessionId } from '../../_shared/core/session-id.mjs';
 
 import * as audit from './modules/audit.js';
 import * as procedure from './procedure/procedure.js';
@@ -119,6 +120,14 @@ export async function apply(ctx, config = {}) {
     } catch { /* 可吞:动态读roster失败回退文件 */ }
     return division.readMemberCount(DATA_ROOT);
   };
+  const MAX_SESSION_CACHE = 128;
+  const trimSessionMap = (m) => {
+    while (m.size > MAX_SESSION_CACHE) {
+      const oldest = m.keys().next().value;
+      if (oldest === undefined) break;
+      m.delete(oldest);
+    }
+  };
   const usedSlugsBySid = new Map();
   const getSessionSlugs = (sessionId = null) => {
     const key = sessionId != null && String(sessionId).trim() ? String(sessionId).trim() : 'global';
@@ -129,6 +138,7 @@ export async function apply(ctx, config = {}) {
       } catch {
         usedSlugsBySid.set(key, []);
       }
+      trimSessionMap(usedSlugsBySid);
     }
     return usedSlugsBySid.get(key);
   };
@@ -176,6 +186,7 @@ export async function apply(ctx, config = {}) {
   const ticketGrantedTurn = new Map();
   if (typeof ctx.effect === 'function') {
     ctx.effect(() => () => {
+      usedSlugsBySid.clear();
       ticketGrantedTurn.clear();
       division.resetTurnAuth();
     });
@@ -203,31 +214,24 @@ export async function apply(ctx, config = {}) {
       if (!out || !Array.isArray(out.sections)) return out;
       try {
         const sid = resolveSessionId(context, { fallback: 'global' });
-        const parentSid = context && typeof context === 'object'
-          ? String(
-            context.parentSessionId
-            ?? context.parentId
-            ?? context.rootSessionId
-            ?? context.session?.parentSessionId
-            ?? context.session?.parentId
-            ?? context.agent?.parentSessionId
-            ?? context.agent?.parentId
-            ?? context.agent?.rootSessionId
-            ?? ''
-          ).trim()
-          : '';
+        // 2026-12-17(Gemini 4 Neon): 复用 _shared/core/session-id.mjs 的 resolveParentSessionId
+        const parentSid = resolveParentSessionId(context);
         let st = division.readMode(DATA_ROOT, sid);
-        if (st.mode === 'solo' && isMaidSubagent(context) && parentSid) {
+        let modeSid = sid;
+        if (st.mode === 'solo' && isMaidSubagent(context, ctx) && parentSid) {
           const parentSt = division.readMode(DATA_ROOT, parentSid);
-          if (parentSt && parentSt.mode !== 'solo') st = parentSt;
+          if (parentSt && parentSt.mode !== 'solo') {
+            st = parentSt;
+            modeSid = parentSid;
+          }
         }
         const drop = st.mode === 'solo' ? 'maid-division' : 'maid-agent-team:solo';
         const wantName = st.mode === 'solo' ? 'maid-agent-team:solo' : 'maid-division';
         const wantOrder = st.mode === 'solo' ? 1 : 2;
         if (st.mode !== 'solo' && st.nameSetIndex == null) {
-          st = division.ensureNameSetIndex(DATA_ROOT, sid);
+          st = division.ensureNameSetIndex(DATA_ROOT, modeSid);
         }
-        const wantText = st.mode === 'solo' ? SOLO_HEAD : (division.renderSection({ ...st, sessionId: sid }) + '\n· ' + host.describe());
+        const wantText = st.mode === 'solo' ? SOLO_HEAD : (division.renderSection({ ...st, sessionId: modeSid }) + '\n· ' + host.describe());
         const curSec = out.sections.find((s) => s?.name === wantName);
         const staleSec = out.sections.some((s) => s?.name === drop);
         if (curSec && !staleSec && curSec.text === wantText && (curSec.order ?? 0) === wantOrder) return out;
@@ -243,7 +247,7 @@ export async function apply(ctx, config = {}) {
     // 只读透传观察主格 llm/stream 末条真实 user 消息指纹与原文(跳过子格流),供 P0 两级授权硬闸使用
     const offTurnAuth = ctx.on('llm/stream', (options, next) => {
       try {
-        if (!isMaidSubagent(options)) {
+        if (!isMaidSubagent(options, ctx)) {
           const msgs = options && Array.isArray(options.messages) ? options.messages : null;
           if (msgs && msgs.length > 0) {
             const sid = resolveSessionId(options, { fallback: 'global' });
@@ -424,7 +428,9 @@ export async function apply(ctx, config = {}) {
               ? division.readSpawnTickets(DATA_ROOT, sid)
               : division.grantSpawnTickets(DATA_ROOT, wantSlots, args.reason || ('maid_mode ' + want), sid);
             if (!skipDupGrant && want !== 'solo' && wantSlots > 0 && curTurnSeq > 0) {
+              if (ticketGrantedTurn.has(sid)) ticketGrantedTurn.delete(sid);
               ticketGrantedTurn.set(sid, curTurnSeq);
+              trimSessionMap(ticketGrantedTurn);
             }
             LOGGER.info('maid_mode self-grant ' + want + ' confirm=' + String(args.confirm === true) + ' standby=' + String(st.standby) + ' slots=' + tk.remaining + (skipDupGrant ? ' dupGrantSkipped=true' : ''));
             emitPromptChange();

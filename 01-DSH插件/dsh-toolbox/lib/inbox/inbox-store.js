@@ -41,8 +41,36 @@ function tailWithinBudget(text, budget) {
     const cost = Buffer.byteLength(lines[i], 'utf8') + 1;
     if (used + cost > budget) {
       if (kept.length === 0) {
-        // 单条超预算时至少截断保留末条，防止整库被清空
-        kept.push(lines[i].slice(0, Math.max(256, Math.floor(budget / 4))));
+        // 2026-12-17(Gemini 4 Neon): v10 P1——单行超预算先 JSON.parse 截断 text 再序列化,防原始 slice 产出坏行
+        const maxChars = Math.max(256, Math.floor(budget / 4));
+        try {
+          const parsed = JSON.parse(lines[i]);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            if (typeof parsed.text === 'string' && parsed.text.length > maxChars) {
+              parsed.text = parsed.text.slice(0, maxChars) + '…';
+              parsed.truncated = true;
+            }
+            let serialized = JSON.stringify(parsed);
+            // 2026-12-17(Gemini 4 Neon): 非 text 字段仍超 budget 时降级截断为摘要壳
+            if (Buffer.byteLength(serialized, 'utf8') + 1 > budget) {
+              const summary = { truncated: true };
+              if (parsed.ts !== undefined) summary.ts = parsed.ts;
+              if (parsed.sessionId !== undefined) summary.sessionId = parsed.sessionId;
+              if (parsed.key !== undefined) summary.key = parsed.key;
+              const previewMax = Math.max(32, Math.min(maxChars, Math.floor(budget / 8)));
+              summary.text = (typeof parsed.text === 'string' ? parsed.text : lines[i]).slice(0, previewMax) + '…';
+              serialized = JSON.stringify(summary);
+              if (Buffer.byteLength(serialized, 'utf8') + 1 > budget) {
+                serialized = JSON.stringify({ truncated: true });
+              }
+            }
+            kept.push(serialized);
+          } else {
+            kept.push(JSON.stringify({ truncated: true, text: lines[i].slice(0, maxChars) + '…' }));
+          }
+        } catch {
+          kept.push(JSON.stringify({ truncated: true, raw: lines[i].slice(0, maxChars) + '…' }));
+        }
       }
       break;
     }

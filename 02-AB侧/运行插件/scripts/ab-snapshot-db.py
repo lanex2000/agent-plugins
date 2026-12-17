@@ -57,7 +57,8 @@ def main():
             rel = os.path.relpath(src_abs, DATA)
             dst = os.path.join(stage, rel)
         else:
-            dst = os.path.join(stage, "archive", os.path.basename(src_abs))
+            rel = os.path.join("archive", os.path.basename(src_abs))
+            dst = os.path.join(stage, rel)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         s = d = None
         try:

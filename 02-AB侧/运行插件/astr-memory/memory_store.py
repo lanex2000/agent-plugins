@@ -473,7 +473,7 @@ def _safe_bj_date(year: int, mm: int, dd: int) -> datetime:
         raise
 
 
-def _entry_stale(body, group, now_ts=None) -> bool:
+def _entry_stale(body, group, now_ts=None, stale_map=None) -> bool:
     """降权判定(只压排序，不剔除)：近况超 JINKUANG_TTL，或超 STALE_DAYS 未提及。"""
     now_ts = time.time() if now_ts is None else now_ts
     s = str(body or "")
@@ -490,7 +490,8 @@ def _entry_stale(body, group, now_ts=None) -> bool:
                     return True
             except ValueError:
                 pass
-    age = days_since(_stale_load().get(mid(s)), now_ts)
+    smap = _stale_load() if stale_map is None else stale_map
+    age = days_since(smap.get(mid(s)), now_ts)
     return bool(age is not None and age > STALE_DAYS)
 
 
@@ -903,11 +904,18 @@ def mem_cmd_text(arg: str) -> str:
                         continue
                 out.append(_line)
             _atomic_write(MEM, "\n".join(out) + "\n")
-            _append_assertions([{
-                "ev": "del",
-                "id": str(mid(target)),
-                "ts": now_bj().isoformat(timespec="seconds"),
-            }])
+            try:
+                _append_assertions([{
+                    "ev": "del",
+                    "id": str(mid(target)),
+                    "ts": now_bj().strftime("%Y-%m-%dT%H:%M:%S"),
+                }])
+            except Exception:
+                try:
+                    _atomic_write(MEM, raw)
+                except Exception as rb_err:  # noqa: BLE001
+                    exc("mem_cmd.del.rollback", rb_err)
+                raise
             with _counts_sc.lock:
                 _cd = _counts_sc._raw_locked()
                 if _cd.pop(count_key(target), None) is not None:

@@ -60,11 +60,25 @@ export function loadState(conversationId) {
   }
 }
 
-// ── 轻量跨进程文件锁 + 原子读写(2026-12-14终审返工) ─────────────────────────
-// 并行read_file会各起一个hook进程读写同一<convId>.json;用lock文件串行化,再靠临时文件+rename原子替换
+// ── 轻量跨进程文件锁 + 原子读写(2026-12-14终审返工; 2026-12-17 TOCTOU+Windows重试) ──
 const heldLocks = new Map();
 const waitCell = new Int32Array(new SharedArrayBuffer(4));
 function waitSync(ms) { Atomics.wait(waitCell, 0, 0, ms); }
+
+function renameWithRetry(from, to) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      renameSync(from, to);
+      return;
+    } catch (e) {
+      if ((e?.code === "EPERM" || e?.code === "EBUSY") && attempt < 2) {
+        waitSync(15);
+        continue;
+      }
+      throw e;
+    }
+  }
+}
 
 function tryAcquireLock(lockPath, timeoutMs = 1500) {
   const deadline = Date.now() + timeoutMs;
@@ -77,7 +91,15 @@ function tryAcquireLock(lockPath, timeoutMs = 1500) {
       if (e?.code !== "EEXIST") return false;
       try {
         const st = statSync(lockPath);
-        if (Date.now() - st.mtimeMs > 6000) { try { unlinkSync(lockPath); } catch { /* 别人刚清掉 */ } continue; }
+        if (Date.now() - st.mtimeMs > 6000) {
+          const staleTmp = `${lockPath}.stale.${process.pid}.${Date.now()}`;
+          // 2026-12-17(Gemini 4 Neon): 仅在 renameSync 成功接管陈旧锁后立刻重试，失败落入 deadline 与退避防热自旋
+          try {
+            renameSync(lockPath, staleTmp);
+            try { unlinkSync(staleTmp); } catch { /* ignore */ }
+            continue;
+          } catch { /* 别人刚清掉或 EPERM/EBUSY，交由下方 deadline 与退避处理 */ }
+        }
       } catch { /* 锁文件刚消失,立刻重试 */ }
       if (Date.now() >= deadline) return false;
       waitSync(8 + Math.floor(Math.random() * 16));
@@ -113,7 +135,7 @@ export function saveState(conversationId, state) {
   try {
     tmp = `${p}.${process.pid}.${Date.now()}.${Math.floor(Math.random() * 1e6)}.tmp`;
     writeFileSync(tmp, JSON.stringify(state), "utf8");
-    renameSync(tmp, p);
+    renameWithRetry(tmp, p);
     tmp = "";
   } catch {
     // fail-open: never block agent on state persistence error; cleanup orphan tmp

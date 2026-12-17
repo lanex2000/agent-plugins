@@ -21,7 +21,8 @@ export const BATCH_TOOLS = new Set(['ops_batch']);
 export const PATCH_TOOLS = new Set(['apply_patch']);
 
 const TARGET_EXT_RE = /\.(?:md|txt)$/i;
-const EXEMPT_PATH_RE = /(?:^|\/)(?:docs\/归档|01-创作|第三方|dsh-ops|test|spec)(?:\/|$)/i;
+// 2026-12-17(Gemini 4 Neon): v10 P1——增加 dsh-scratch/ 临时缓存目录豁免
+const EXEMPT_PATH_RE = /(?:^|\/)(?:docs\/归档|01-创作|第三方|dsh-ops|dsh-scratch|test|spec)(?:\/|$)/i;
 const EXEMPT_CHAT_ARCHIVE_RE = /(?:私聊会话|会话导出|聊天记录|对话导出|chat[-_]?log|chat[-_]?export|transcript)/i;
 const URL_RE = /https?:\/\/[^\s)>"'`\]]+/gi;
 const INLINE_CODE_RE = /`[^`]*`/g;

@@ -9,6 +9,7 @@
  * 边界:不做IO、不改状态；规则只判文本
  * 变更:2026-12-14: codeHits先剥JS注释/字符串/regex字面量再判(依赖引号文本的规则对去注释文本判);模板字面量插值表达式递归保留进bare防绕过
  * 变更:2026-12-14(终审返工): 取消codeHits无条件塞file-tool;纯文件工具判定移交call-gate,混写fs写盘时不再绕过writeGate
+ * 变更:2026-12-17(Gemini 4 Neon): v10 补 execFile/spawn 数组参数拼接检查、writeSync|symlinkSync|linkSync 与回调版 fs.rm/unlink/rename/mkdir 规则
  * ⚠ 踩过:(暂无)
  */
 
@@ -27,9 +28,10 @@ const SHELL = [
   ['dd-write', /\bdd\s+if=/],
 ];
 const CODE = [
-  ['fs-write', /\b(writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|mkdirSync|rmSync|unlinkSync|renameSync|copyFileSync|cpSync|rmdirSync|truncateSync|chmodSync|chownSync)\b/],
-  ['fs-promise-write', /\b(?:fs\.promises|fsp)\.(writeFile|appendFile|mkdir|rm|rmdir|unlink|rename|copyFile|cp|truncate|chmod|chown|open)\s*\(/],
-  ['fs-promises-fn', /['"](?:node:)?fs\/promises['"][\s\S]{0,2000}?\b(?:writeFile|appendFile|mkdir|rm|rmdir|unlink|rename|copyFile|cp|truncate|chmod|chown|open)\b/],
+  ['fs-write', /\b(writeFileSync|writeFile|writeSync|appendFileSync|appendFile|createWriteStream|mkdirSync|rmSync|unlinkSync|renameSync|copyFileSync|cpSync|rmdirSync|truncateSync|chmodSync|chownSync|symlinkSync|linkSync)\b/],
+  ['fs-cb-write', /\bfs\.(?:rm|rmdir|unlink|rename|mkdir|copyFile|cp|truncate|chmod|chown|symlink|link|write)\s*\(/],
+  ['fs-promise-write', /\b(?:fs\.promises|fsp)\.(writeFile|appendFile|mkdir|rm|rmdir|unlink|rename|copyFile|cp|truncate|chmod|chown|symlink|link|open)\s*\(/],
+  ['fs-promises-fn', /['"](?:node:)?fs\/promises['"][\s\S]{0,2000}?\b(?:writeFile|appendFile|mkdir|rm|rmdir|unlink|rename|copyFile|cp|truncate|chmod|chown|symlink|link|open)\b/],
   ['open-write', /\bopenSync\s*\([^)]*['"][wa]/],
   ['python-write', /\b(open\s*\([^)]*['"][wax]|write_text|write_bytes|json\.dump|pickle\.dump|shutil\.(copy|move|rmtree)|os\.(remove|unlink|rename|mkdir|makedirs|rmdir))\b/],
   ['db-write', /\b(INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|CREATE\s+TABLE|DROP\s+TABLE|ALTER\s+TABLE)\b/i],
@@ -41,6 +43,7 @@ const CODE = [
 ];
 const CMD_FIELD = /\bcommand\s*:\s*([\s\S]{0,4000}?)(?=,\s*\w+\s*:|\}\s*\)|$)/g;
 const EXEC_CALL = /\b(execSync|exec|spawnSync|spawn|execFile|execFileSync)\s*\(\s*(['"`])([\s\S]{0,2000}?)\2/g;
+const EXEC_ARRAY_CALL = /\b(?:spawnSync|spawn|execFile|execFileSync)\s*\(\s*(['"`])([^'"`\r\n]{1,200})\1\s*,\s*\[([\s\S]{0,2000}?)\]/g;
 // 2026-12-02(Gemini 4 Neon):忽略2>$null/2>Nul重定向误报(大小写不敏感且限词尾边界)
 const NULLISH = /(^|[\s;&|])([\d*]?)>>?\s*('?)(\/dev\/null|nul|\$null)\3(?=$|[\s;&|)])/gi;
 const ENCODED_CMD = /\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*?\s-(?:e|ec|enc|encodedcommand)\b/i;
@@ -212,6 +215,15 @@ function codeHits(code) {
   }
   for (const m of noComments.matchAll(CMD_FIELD)) if (shellHits(m[1]).length) out.push('cmd-string');
   for (const m of noComments.matchAll(EXEC_CALL)) if (shellHits(m[3]).length) out.push('exec-string');
+  for (const m of noComments.matchAll(EXEC_ARRAY_CALL)) {
+    const bin = m[2];
+    const items = [];
+    for (const sm of m[3].matchAll(/(['"`])((?:\\.|(?!\1)[^\\])*)\1/g)) {
+      items.push(sm[2]);
+    }
+    const joined = [bin, ...items.map((a) => (/\s/.test(a) ? '"' + a.replace(/"/g, '\\"') + '"' : a))].join(' ');
+    if (shellHits(joined).length) out.push('exec-array');
+  }
   return [...new Set(out)];
 }
 
@@ -245,7 +257,7 @@ export function classifyWrite(tool, rawArgs = {}) {
     return { verdict: 'read', hits: [] };
   }
   // 2026-11-26(D-1):write/edit也是写盘面——原来落到:read，F3整段看不见；只收进识别面，
-  //   拦不拦由call-gate的file-tool分支决定(当前只报不拦,升block需大人点头)。
+  //   拦不拦由call-gate的file-tool分支决定(当前只报不拦,升block需大人点头)
   if (FILE_WRITE_TOOLS.has(shortTn)) return { verdict: 'write', hits: ['file-tool'] };
   return { verdict: 'read', hits: [] };
 }

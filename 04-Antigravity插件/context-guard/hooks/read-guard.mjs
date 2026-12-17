@@ -15,6 +15,7 @@ const MAX_FULL_READ_BYTES = Number(process.env.CONTEXT_GUARD_MAX_BYTES) || 24 * 
 const AUTO_SLICE_END = Number(process.env.CONTEXT_GUARD_SLICE_END) || 200;
 const MAX_SLICE_SPAN = Number(process.env.CONTEXT_GUARD_MAX_SLICE_SPAN) || 250;
 const DUP_GUARD_MIN_LINES = Number(process.env.CONTEXT_GUARD_DUP_MIN_LINES) || 150;
+const LONG_LINE_AVG_BYTES = 4096;
 const MAX_TRACKED_READS = 80;
 
 const BINARY_EXTS = new Set([
@@ -38,6 +39,10 @@ function isLikelyBinary(filePath) {
     const buf = Buffer.allocUnsafe(4096);
     fd = openSync(filePath, "r");
     const n = readSync(fd, buf, 0, 4096, 0);
+    // 先识别 UTF-16LE (FF FE) / UTF-16BE (FE FF) BOM，避免其中的 \0 字节被误判为二进制
+    if (n >= 2 && ((buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff))) {
+      return false;
+    }
     for (let i = 0; i < n; i += 1) {
       if (buf[i] === 0) return true;
     }
@@ -115,23 +120,39 @@ function main() {
   let effStart = reqStart ?? 1;
   // 2026-12-14终审返工: 省略EndLine时从effStart起最多给800行,不再固定夹到800导致StartLine>800时effEnd<effStart绕过Guard1
   let effEnd = reqEnd ?? Math.min(info.lines || 1, effStart + 800 - 1);
-  if (effEnd < effStart) effEnd = effStart; // 归一倒挂区间,避免记录{s:801,e:800}坏区间
   let overwrite = null;
+  if (reqStart !== null && reqEnd !== null && reqEnd < reqStart) {
+    // 倒挂区间主动 overwrite 归一，避免下游工具异常或记录坏区间
+    effEnd = effStart;
+    overwrite = { StartLine: effStart, EndLine: effEnd };
+  } else if (effEnd < effStart) {
+    effEnd = effStart;
+  }
 
   const isOversizedFile = info.lines > MAX_FULL_READ_LINES || info.size > MAX_FULL_READ_BYTES;
   // 单行超长文本(如压缩JSON)按行切片无意义:拒绝行号整读并引导ByteOffset分块或命令行提取
   if (isOversizedFile && info.lines <= 1) {
     return out({
       decision: "deny",
-      reason: `[Context Guard] 该文件为单行超长文本（约 ${Math.round(info.size / 1024)}KB，无法按行号切成有意义的小段）。请改用 ByteOffset 从 0 起分块读取，或先用命令行/检索提取所需片段。`,
+      reason: `[Context Guard] 该文件为单行超长文本（约 ${Math.round(info.size / 1024)}KB，无法按行号切成有意义的小段），请改用 ByteOffset 从 0 起分块读取，或先用命令行/检索提取所需片段`,
     });
   }
+
+  // 平均行长 >4KB 的 2+ 行超大文件按字节预算压缩最大行数
+  const avgLineBytes = info.lines > 0 ? info.size / info.lines : 0;
+  const byteCappedSpan = isOversizedFile && info.lines >= 2 && avgLineBytes > LONG_LINE_AVG_BYTES
+    ? Math.max(1, Math.floor(MAX_FULL_READ_BYTES / avgLineBytes))
+    : null;
 
   // Guard 1: Auto-slice oversized un-sliced reads OR overly wide slices (0 extra turns)
   if (isOversizedFile && isFullRead) {
     effStart = 1;
     // 2026-12-14架构升级: 稀疏大文件(总行数<200但字节>24KB)按真实行数收口,不输出1-200假区间
-    effEnd = Math.min(info.lines || 1, AUTO_SLICE_END);
+    const cap = byteCappedSpan !== null ? Math.min(AUTO_SLICE_END, byteCappedSpan) : AUTO_SLICE_END;
+    effEnd = Math.min(info.lines || 1, cap);
+    overwrite = { StartLine: effStart, EndLine: effEnd };
+  } else if (byteCappedSpan !== null && effEnd - effStart + 1 > byteCappedSpan) {
+    effEnd = Math.max(effStart, Math.min(info.lines || 1, effStart + byteCappedSpan - 1));
     overwrite = { StartLine: effStart, EndLine: effEnd };
   } else if (isOversizedFile && effEnd - effStart + 1 > MAX_SLICE_SPAN) {
     effEnd = Math.max(effStart, Math.min(info.lines || 1, effStart + AUTO_SLICE_END - 1));
@@ -170,8 +191,8 @@ function main() {
         return out({
           decision: "deny",
           reason:
-            `[Context Guard] 该文件第 ${effStart}-${effEnd} 行已在本会话读取过（已读区间 ${dup.s}-${dup.e}）且文件未修改。` +
-            `请直接复用上下文已有信息；若确需复核某段细节，请将范围收窄至 ≤80 行局部片段。`,
+            `[Context Guard] 该文件第 ${effStart}-${effEnd} 行已在本会话读取过（已读区间 ${dup.s}-${dup.e}）且文件未修改，` +
+            `请直接复用上下文已有信息；若确需复核某段细节，请将范围收窄至 ≤80 行局部片段`,
         });
       }
     }
@@ -190,7 +211,7 @@ function main() {
       return out({
         decision: "allow",
         overwrite,
-        reason: `[Context Guard] 目标文件共 ${info.exact ? "" : "~"}${info.lines} 行（${Math.round(info.size / 1024)}KB），已自动收口为 ${effStart}-${effEnd} 行；如需后续段落请按行号分段读取。`,
+        reason: `[Context Guard] 目标文件共 ${info.exact ? "" : "~"}${info.lines} 行（${Math.round(info.size / 1024)}KB），已自动收口为 ${effStart}-${effEnd} 行；如需后续段落请按行号分段读取`,
       });
     }
 

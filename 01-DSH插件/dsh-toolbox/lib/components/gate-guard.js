@@ -5,6 +5,7 @@
  * 变更:2026-12-03(Gemini 4 Neon): 新建DSH重Gate硬闸
  * 2026-12-12: 票据缺失真实sid fail-closed;gate票一次性消费;isWhitelisted拒命令替换;_requireAskTicket默认true;移除子格超限fail-open;补yarn/bun
  * 2026-12-16: 彻底禁止AB/DSH/反重力三仓本地测试与门禁(无任何逃生口,忽略GATE_OK/GATE_RUN_OK/GATE_GUARD_OFF/审批票);新增no-backup-copy禁物理备份与工作克隆(无逃生口);新增gh workflow run/dispatches真审批票拦截;白名单保留node --check、python -m py_compile与gen-persona --write
+ * 2026-12-17(Gemini 4 Neon): v10 P0-4——run_code接入extractRunCodeShellPayloads(支持反引号模板串)与stripCodeLiterals防文档字面量误拦;no-backup-copy豁免dsh-scratch/临时缓存并去除orig裸词误伤
  * ⚠ 踩过:主人开着完全权限时绝不可依赖宿主弹窗,必须由本闸在工具层硬拦并强制经提问工具确认
  */
 import { appendFileSync, mkdirSync } from 'node:fs';
@@ -12,7 +13,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bjTimestamp, dayStamp, resolveRootCallId } from '../../../_shared/core/obs-writer.mjs';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
-import { SHELL_TOOLS, commandSegments, stripComments, stripDocHeredoc, stripSafeQuoted, trimMap } from './shared.js';
+import { SHELL_TOOLS, commandSegments, extractRunCodeShellPayloads, stripCodeLiterals, stripComments, stripDocHeredoc, stripSafeQuoted, trimMap } from './shared.js';
 
 export const NAME = 'gate-guard';
 export const defaultMode = 'block';
@@ -22,6 +23,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const PLUGINS_ROOT = join(HERE, '..', '..', '..');
 
 /** 三仓及临时副本特征:AB / DSH / 反重力 / dsh-scratch 临时副本 */
+const THREE_REPO_ONLY_RE = /(?:astrbot(?:_plugin_[a-z0-9_-]*)?|02-AB侧|DSH-Plugins|01-DSH插件|dsh-toolbox|maid-agent-team-dsh|dsh-ab-plugins|\.gemini|Antigravity|04-Antigravity插件|chief-partner|context-guard|everything-search)/i;
 const THREE_REPO_RE = /(?:astrbot(?:_plugin_[a-z0-9_-]*)?|02-AB侧|DSH-Plugins|01-DSH插件|dsh-toolbox|maid-agent-team-dsh|dsh-ab-plugins|\.gemini|Antigravity|04-Antigravity插件|chief-partner|context-guard|everything-search|dsh-scratch)/i;
 
 /** 三仓专属测试与门禁脚本(无条件硬拦,无逃生口,含通配符与循环批跑) */
@@ -36,6 +38,9 @@ const REPO_TEST_SCRIPT_RE = [
   /(?:^|[\s"'`\\/])verify-sister-persona\.mjs\b/i,
   /(?:^|[\s"'`\\/])maid-check\.mjs\b/i,
   /(?:^|[\s"'`\\/])audit\.mjs\b/i,
+  // 2026-12-17(Gemini 4 Neon): 补齐 AB 冒烟与自检脚本零绕过硬拦
+  /(?:^|[\s"'`\\/])ab-smoke\.py\b/i,
+  /(?:^|[\s"'`\\/])ab-cli\.py\b[^\n;&|]*\bselftest\b/i,
 ];
 
 /** 通用测试/检查/lint运行器(命中三仓路径、cwd或dsh-scratch时硬拦且无逃生口) */
@@ -56,10 +61,12 @@ const SAFE_GIT_SUBCMD_RE = /^\s*(?:[^\s;&|]*[\\/])?git(?:\.exe)?\s+(?:(?:(?:-C|-
 const BACKUP_WRITE_CMD_RE = /^\s*(?:[^\s;&|]*[\\/])?(?:Copy-Item|cpi|cp|Move-Item|mv|robocopy|xcopy|New-Item|ni|mkdir|md|Out-File|Set-Content|sc)\b/i;
 const BACKUP_COPY_CMD_RE = /^\s*(?:[^\s;&|]*[\\/])?(?:Copy-Item|cpi|cp|robocopy|xcopy)\b/i;
 const BACKUP_DEL_CMD_RE = /^\s*(?:[^\s;&|]*[\\/])?(?:Remove-Item|ri|rm|rmdir|rd|del|erase)\b/i;
-const BACKUP_DIR_RE = /(?:^|[\\/\s"'])(?:before|backup|backups|bak|orig|工作克隆)(?:[\\/\s"']|$)/i;
+// 2026-12-17(Gemini 4 Neon): 移除裸词 orig 避免误伤 origin/original 等普通文件名(.orig 后缀仍由 BACKUP_EXT_RE 拦截)
+const BACKUP_DIR_RE = /(?:^|[\\/\s"'])(?:before|backup|backups|bak|工作克隆)(?:[\\/\s"']|$)/i;
 const BACKUP_EXT_RE = /(?:\.bak|\.backup|\.orig|\.old|_bak|-backup)(?:["'\s]|$)/i;
+const SCRATCH_DIR_RE = /(?:^|[\\/\s"'`])dsh-scratch(?:[\\/\s"'`]|$)/i;
 const RECURSIVE_COPY_FLAG_RE = /(?:^|\s)(?:-Recurse|-[a-zA-Z]*[rRa][a-zA-Z]*|\/E|\/MIR|\/S)(?=\s|$)/i;
-const GIT_SHOW_BACKUP_RE = /^\s*(?:[^\s;&|]*[\\/])?git(?:\.exe)?\s+(?:(?:(?:-C|-c|--git-dir|--work-tree)(?:=(?:"[^"]*"|'[^']*'|\S+)|\s+(?:"[^"]*"|'[^']*'|\S+))|--no-pager)\s+)*show\b[^\n;&|]*>>?\s*(?:"[^"]*(?:before|backup|backups|bak|orig|工作克隆|dsh-scratch|\.bak|\.backup|\.orig|\.old|_bak|-backup)[^"]*"|'[^']*(?:before|backup|backups|bak|orig|工作克隆|dsh-scratch|\.bak|\.backup|\.orig|\.old|_bak|-backup)[^']*'|[^\s;&|]*(?:before|backup|backups|bak|orig|工作克隆|dsh-scratch|\.bak|\.backup|\.orig|\.old|_bak|-backup)[^\s;&|]*)/i;
+const GIT_SHOW_BACKUP_RE = /^\s*(?:[^\s;&|]*[\\/])?git(?:\.exe)?\s+(?:(?:(?:-C|-c|--git-dir|--work-tree)(?:=(?:"[^"]*"|'[^']*'|\S+)|\s+(?:"[^"]*"|'[^']*'|\S+))|--no-pager)\s+)*show\b[^\n;&|]*>>?\s*(?:"[^"]*(?:before|backup|backups|bak|工作克隆|\.bak|\.backup|\.orig|\.old|_bak|-backup)[^"]*"|'[^']*(?:before|backup|backups|bak|工作克隆|\.bak|\.backup|\.orig|\.old|_bak|-backup)[^']*'|[^\s;&|]*(?:before|backup|backups|bak|工作克隆|\.bak|\.backup|\.orig|\.old|_bak|-backup)[^\s;&|]*)/i;
 const GIT_CLONE_RE = /^\s*(?:[^\s;&|]*[\\/])?git(?:\.exe)?\s+(?:(?:(?:-C|-c|--git-dir|--work-tree)(?:=(?:"[^"]*"|'[^']*'|\S+)|\s+(?:"[^"]*"|'[^']*'|\S+))|--no-pager)\s+)*clone\b/i;
 const REMOTE_CLONE_URL_RE = /(?:https?:\/\/|ssh:\/\/|git:\/\/|git@)/i;
 
@@ -67,18 +74,37 @@ function stripLeadingEnv(seg) {
   return String(seg || '').trim().replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)+/, '');
 }
 
+/** 2026-12-17(Gemini 4 Neon): 判定递归拷贝命令的源路径是否全部位于 dsh-scratch 内 */
+function isScratchOnlyRecursiveCopy(s) {
+  const rest = s.replace(BACKUP_COPY_CMD_RE, '').trim();
+  const tokens = (rest.match(/(?:"[^"]*"|'[^']*'|[^\s"']+)/g) || [])
+    .map((t) => (/^"[^"]*"$|^'[^']*'$/.test(t) ? t.slice(1, -1) : t))
+    .filter((t) => t && !/^(?:-[A-Za-z][A-Za-z0-9_-]*|\/[A-Za-z]{1,4}(?::\S+)?)$/.test(t));
+  if (tokens.length < 2) return false;
+  const sources = tokens.slice(0, -1);
+  return sources.every((src) => SCRATCH_DIR_RE.test(src));
+}
+
 function isNoBackupCopy(seg, inThreeRepo) {
   const s = stripLeadingEnv(seg);
   if (!s) return false;
-  if (GIT_SHOW_BACKUP_RE.test(s)) return true;
   if (GIT_CLONE_RE.test(s) && !REMOTE_CLONE_URL_RE.test(s)) return true;
+  // 2026-12-17(Gemini 4 Neon): GIT_SHOW_BACKUP_RE 先于 dsh-scratch 豁免,防止 git show 导出备份绕过
+  if (GIT_SHOW_BACKUP_RE.test(s)) return true;
+  const hasScratch = SCRATCH_DIR_RE.test(s);
+  const copiesThreeRepo = THREE_REPO_ONLY_RE.test(s);
+  const isRecursiveCopy = BACKUP_COPY_CMD_RE.test(s) && RECURSIVE_COPY_FLAG_RE.test(s);
+  // 2026-12-17(Gemini 4 Neon): 三仓内递归拷贝到 dsh-scratch 仅在源路径也在 dsh-scratch 内时豁免
+  if (hasScratch && !copiesThreeRepo && !(inThreeRepo && isRecursiveCopy && !isScratchOnlyRecursiveCopy(s))) {
+    return false;
+  }
   const hasRedir = /(?:^|[^>])>>?\s*(?:"[^"]+"|'[^']+'|\S+)/.test(s);
   if (BACKUP_DEL_CMD_RE.test(s) && !hasRedir) return false;
   if (BACKUP_WRITE_CMD_RE.test(s) || hasRedir) {
     if (BACKUP_DIR_RE.test(s) || BACKUP_EXT_RE.test(s)) return true;
   }
-  if (BACKUP_COPY_CMD_RE.test(s) && RECURSIVE_COPY_FLAG_RE.test(s)) {
-    if (inThreeRepo || /(?:dsh-scratch|before|backup|backups|bak|orig|工作克隆)/i.test(s)) return true;
+  if (isRecursiveCopy) {
+    if (copiesThreeRepo || (inThreeRepo && (!hasScratch || !isScratchOnlyRecursiveCopy(s))) || BACKUP_DIR_RE.test(s)) return true;
   }
   return false;
 }
@@ -211,41 +237,9 @@ export function isWhitelisted(seg) {
   return WHITELIST_RE.some((re) => re.test(s));
 }
 
-/** 从 run_code/code 的 spawnSync/execFileSync/execSync 调用中还原虚拟命令段,使子进程与 shell 同等受控 */
+/** 2026-12-17(Gemini 4 Neon): 委托 shared.extractRunCodeShellPayloads 还原 run_code/code 子进程与 tools.bash 虚拟命令段(支持反引号模板串) */
 function extractChildProcSegments(code) {
-  const out = [];
-  const src = String(code || '');
-  const re = /\b(?:spawnSync|execFileSync|execSync|spawn|execFile|exec)\s*\(/g;
-  let m;
-  while ((m = re.exec(src))) {
-    let i = m.index + m[0].length;
-    let depth = 1;
-    let q = '';
-    while (i < src.length && depth > 0) {
-      const c = src[i];
-      if (q) {
-        if (c === '\\') { i += 2; continue; }
-        if (c === q) q = '';
-        i += 1;
-        continue;
-      }
-      if (c === '"' || c === "'" || c === '`') { q = c; i += 1; continue; }
-      if (c === '(') depth += 1;
-      else if (c === ')') depth -= 1;
-      i += 1;
-    }
-    const callBody = src.slice(m.index + m[0].length, depth === 0 ? i - 1 : i);
-    const lits = [...callBody.matchAll(/"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'/g)]
-      .map((x) => x[1] ?? x[2] ?? '')
-      .filter(Boolean);
-    if (!lits.length) continue;
-    if (/exec(?:Sync)?\s*\($/i.test(m[0])) {
-      for (const seg of commandSegments(lits[0])) out.push(seg);
-    } else {
-      out.push(lits.join(' '));
-    }
-  }
-  return out;
+  return extractRunCodeShellPayloads(code);
 }
 
 /** 纯判定(无副作用):返回null或{tool,matched,kind,noBypass,subagent,okToken,envOk,requireTicket,sid} */
@@ -263,7 +257,7 @@ export function decide(exec) {
   let kind = '';
   let matched = '';
   const segs = (tn === 'run_code' || tn === 'code')
-    ? [...commandSegments(scan), ...extractChildProcSegments(uncommented)]
+    ? [...commandSegments(stripSafeQuoted(stripCodeLiterals(uncommented))), ...extractChildProcSegments(uncommented)]
     : commandSegments(scan);
   for (const seg of segs) {
     if (isWhitelisted(seg)) continue;

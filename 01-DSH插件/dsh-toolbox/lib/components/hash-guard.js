@@ -4,10 +4,12 @@
  * 判据:node --check;node test/guards.cases.mjs 末行 CASES PASS;红=裸算哈希漏拦或裸填 HASH_OK=1 绕过
  * 变更:2026-12-12[Neon小姐] 新建
  * 2026-12-12: 复用SHELL_TOOLS;先stripComments再stripDocHeredoc;移除裸填HASH_OK=1改为一次性提问票;补hashlib.new/createHash/.NET
+ * 2026-12-17(Gemini 4 Neon): v10 P0-4——run_code/code 接入 extractRunCodeShellPayloads 与 stripCodeLiterals,恢复 stripSafeQuoted 保护引号/文档字面量
  */
+import { resolveRootCallId } from '../../../_shared/core/obs-writer.mjs';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 import * as gateGuard from './gate-guard.js';
-import { SHELL_TOOLS, stripComments, stripDocHeredoc, stripSafeQuoted } from './shared.js';
+import { SHELL_TOOLS, extractRunCodeShellPayloads, stripCodeLiterals, stripComments, stripDocHeredoc, stripSafeQuoted } from './shared.js';
 
 export const NAME = 'hash-guard';
 export const defaultMode = 'block';
@@ -32,10 +34,12 @@ export function check(normExec) {
   const raw = String(normExec?._cmd || normExec?.arguments?.code || '');
   if (!raw) return null;
   const cleaned = stripDocHeredoc(stripComments(raw));
-  const scan = (tool === 'run_code' || tool === 'code') ? cleaned : stripSafeQuoted(cleaned);
+  const scan = (tool === 'run_code' || tool === 'code')
+    ? [stripSafeQuoted(stripCodeLiterals(cleaned)), ...extractRunCodeShellPayloads(cleaned)].filter(Boolean).join('\n')
+    : stripSafeQuoted(cleaned);
   for (const { tag, re } of HASH_CMD_RE) {
     if (re.test(scan)) {
-      if (gateGuard.consumeAskApproved(resolveSessionId(normExec), 'hash')) return null;
+      if (gateGuard.consumeAskApproved(resolveSessionId(normExec), 'hash', Date.now(), resolveRootCallId(normExec))) return null;
       return {
         source: NAME,
         detail: 'BLOCK hash-self-verify :: ' + tag,

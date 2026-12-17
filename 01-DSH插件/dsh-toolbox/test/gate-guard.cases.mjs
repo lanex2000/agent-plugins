@@ -247,5 +247,30 @@ expect('GG 注释内heredoc不触发吞行仍拦run-gates', Boolean(gate.decide(
 expect('GG 引号内heredoc不触发吞行仍拦run-gates', Boolean(gate.decide(nx({ name: 'ops_bash', arguments: { command: 'echo "cat <<EOF > report.md"\nnode _gates/run-gates.mjs' } }))), true);
 expect('GG 未闭合heredoc fail-closed仍拦run-gates', Boolean(gate.decide(nx({ name: 'ops_bash', arguments: { command: "cat <<'EOF' > report.md\nnode _gates/run-gates.mjs" } }))), true);
 
+// 8.v10 P0-4(Gemini 4 Neon): 反引号模板串、run_code写文档不误拦、tools.bash/ops_bash仍硬拦、dsh-scratch豁免与orig裸词不误伤
+expect('GG v10 反引号execSync cp .bak硬拦', Boolean(gate.check(nx({ name: 'run_code', sessionId: 'lead-v10', arguments: { code: 'cp.execSync(`cp a.js a.js.bak`, { timeout: 5000 })' } }))), true);
+expect('GG v10 反引号spawnSync check.mjs硬拦', Boolean(gate.check(nx({ name: 'run_code', sessionId: 'lead-v10', arguments: { code: 'cp.spawnSync("node", [`dsh-toolbox/check.mjs`], { timeout: 5000 })' } }))), true);
+expect('GG v10 run_code tools.write文档提run-gates与check.mjs放行', gate.decide(nx({ name: 'run_code', sessionId: 'lead-v10', arguments: { code: 'await tools.write({ path: "notes.md", content: "禁止本地运行 node _gates/run-gates.mjs 或 dsh-toolbox/check.mjs" });' } })), null);
+expect('GG v10 run_code tools.edit文档提cp .bak放行', gate.decide(nx({ name: 'run_code', sessionId: 'lead-v10', arguments: { code: 'await tools.edit({ path: "guide.md", old_string: "a", new_string: "不要用 cp a.js a.js.bak" });' } })), null);
+expect('GG v10 run_code tools.bash跑check.mjs硬拦', Boolean(gate.check(nx({ name: 'run_code', sessionId: 'lead-v10', arguments: { code: 'await tools.bash({ command: "node dsh-toolbox/check.mjs" });' } }))), true);
+expect('GG v10 no-backup-copy豁免dsh-scratch临时缓存写与整理', gate.check(nx({ name: 'pwsh', sessionId: 'lead-v10', arguments: { command: 'Copy-Item -Recurse E:\\Dev\\Cache\\dsh-scratch\\s1 E:\\Dev\\Cache\\dsh-scratch\\s2' } })), null);
+expect('GG v10 no-backup-copy豁免dsh-scratch建子目录', gate.check(nx({ name: 'pwsh', sessionId: 'lead-v10', arguments: { command: 'mkdir E:\\Dev\\Cache\\dsh-scratch\\before' } })), null);
+expect('GG v10 no-backup-copy不误伤含orig普通文件名', gate.check(nx({ name: 'bash', sessionId: 'lead-v10', arguments: { command: 'cp src/original.js dist/origin.js' } })), null);
+expect('GG v10 .orig扩展名备份仍硬拦', Boolean(gate.check(nx({ name: 'bash', sessionId: 'lead-v10', arguments: { command: 'cp a.js a.js.orig' } }))), true);
+
+// 9.holistic-review 回归(Gemini 4 Neon): 三引号fail-closed、JS正则字面量、拼接折叠、git show先于scratch、三仓cp -r到scratch、AB脚本硬拦
+expect('GG 未闭合三引号fail-closed仍拦run_code后续命令', Boolean(gate.check(nx({ name: 'run_code', sessionId: 'lead-hr', arguments: { code: 'const x = """unclosed\nnode dsh-toolbox/check.mjs' } }))), true);
+expect("GG JS正则内单引号/don't/g不吞后续命令", Boolean(gate.check(nx({ name: 'run_code', sessionId: 'lead-hr', arguments: { code: 'const re = /don\x27t/g;\nnode dsh-toolbox/check.mjs' } }))), true);
+expect('GG collectSimpleStringBindings支持+拼接折叠', Boolean(gate.check(nx({ name: 'run_code', sessionId: 'lead-hr', arguments: { code: "const a = 'node ' + 'test/guards.cases.mjs'; execSync(a);" } }))), true);
+expect('GG execSync参数+拼接折叠硬拦', Boolean(gate.check(nx({ name: 'run_code', sessionId: 'lead-hr', arguments: { code: "execSync('node ' + 'test/guards.cases.mjs');" } }))), true);
+expect('GG execSync数组.join拼接折叠硬拦', Boolean(gate.check(nx({ name: 'run_code', sessionId: 'lead-hr', arguments: { code: "execSync(['node','test/guards.cases.mjs'].join(' '));" } }))), true);
+expect('GG tools.bash属性+拼接回落表达式折叠硬拦', Boolean(gate.check(nx({ name: 'run_code', sessionId: 'lead-hr', arguments: { code: "const f = 'test/guards.cases.mjs'; await tools.bash({ command: 'node ' + f });" } }))), true);
+expect('GG git show重定向到dsh-scratch备份仍硬拦', Boolean(gate.check(nx({ name: 'bash', sessionId: 'lead-hr', arguments: { command: 'git show HEAD:a.js > E:/Dev/Cache/dsh-scratch/a.bak' } }))), true);
+expect('GG 三仓cwd内cp -r .到dsh-scratch仍硬拦', Boolean(gate.check(nx({ name: 'bash', sessionId: 'lead-hr', cwd: 'E:/Dev/dsh-ab-plugins/01-DSH插件', arguments: { command: 'cp -r . E:/Dev/Cache/dsh-scratch/bak' } }))), true);
+expect('GG 三仓cwd内Copy-Item -Recurse ./lib到dsh-scratch仍硬拦', Boolean(gate.check(nx({ name: 'pwsh', sessionId: 'lead-hr', cwd: 'E:/Dev/dsh-ab-plugins/01-DSH插件', arguments: { command: 'Copy-Item -Recurse ./lib E:/Dev/Cache/dsh-scratch/bak' } }))), true);
+expect('GG 三仓cwd内dsh-scratch内部互拷仍放行', gate.check(nx({ name: 'bash', sessionId: 'lead-hr', cwd: 'E:/Dev/dsh-ab-plugins/01-DSH插件', arguments: { command: 'cp -r E:/Dev/Cache/dsh-scratch/s1 E:/Dev/Cache/dsh-scratch/s2' } })), null);
+expect('GG ab-smoke.py本地执行硬拦', Boolean(gate.check(nx({ name: 'bash', sessionId: 'lead-hr', arguments: { command: 'python3 02-AB侧/运行插件/scripts/ab-smoke.py' } }))), true);
+expect('GG ab-cli.py selftest本地执行硬拦', Boolean(gate.check(nx({ name: 'bash', sessionId: 'lead-hr', arguments: { command: 'python3 02-AB侧/运行插件/scripts/ab-cli.py selftest' } }))), true);
+
 console.log(bad ? 'CASES FAIL bad=' + bad + '/' + total : 'CASES PASS total=' + total);
 process.exit(bad ? 1 : 0);

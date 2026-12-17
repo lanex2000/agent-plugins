@@ -324,12 +324,12 @@ class ComposeMixin:
         return exp
 
     def _build_user_prompt(self, reason, drives, quiet_hours, st, recent, recent_chat, fix_note="", over=None):
-        """拼装 6~8 段动态 user_prompt。"""
+        """拼装 6~8 段动态 user_prompt"""
         dp = _daypart()
         now_dt = _now()
         lines = [
             f"时间与静默：{now_dt.strftime('%m月%d日')} 周{'一二三四五六日'[now_dt.weekday()]} "
-            f"{now_dt.strftime('%H:%M')}（{dp}，{DAYPART_HINT.get(dp, '')}），距大人上次说话 {quiet_hours:.1f} 小时。",
+            f"{now_dt.strftime('%H:%M')}（{dp}，{DAYPART_HINT.get(dp, '')}），距大人上次说话 {quiet_hours:.1f} 小时",
         ]
         _ov = over if over is not None else self._last_over
         _tier = self._last_tier or "daily"
@@ -346,11 +346,11 @@ class ComposeMixin:
             _p2.append(f"心情：{mood}")
         if tone:
             _p2.append(f"语气：{tone}")
-        lines.append("；".join(_p2) + "。")
+        lines.append("；".join(_p2))
         lines.append(CONTENT_RULE)
         prev = (st.get("last_proactive_text") or "").strip()
         if prev and not st.get("last_proactive_replied"):
-            lines.append(f"未接前句：你上次主动说的是「{prev}」，她没回；这次别重复，换个方向或往前推半步。")
+            lines.append(f"未接前句：你上次主动说的是「{prev}」，她没回；这次别重复，换个方向或往前推半步")
         if recent_chat:
             lines.append("最近对话片段（别原样复述，合适再顺带接）：")
             for _role, _frag in recent_chat[-6:]:
@@ -359,24 +359,24 @@ class ComposeMixin:
             lines.append("最近发过（换由头、别复读）：" + " ｜ ".join(t[:40] for t in recent[:5]))
             opens = [k for k in (_open_keys(t) for t in recent[:OPEN_BAN_N]) if k]
             if opens:
-                lines.append("开头三字避开：" + "、".join(opens) + "。")
+                lines.append("开头三字避开：" + "、".join(opens))
         self._abandoned_hint_pending = 0.0
         _ab_ts = self._intimate_abandoned_ts(self._umo)
         if _ab_ts:
-            lines.append("刚才的事：刚才亲密到一半大人突然没影了，把你晾了好一会儿；这次主动搭话可以自然带一点埋怨、不满或轻赌气（点到即止，别翻具体细节、别说教、别查岗）。")
+            lines.append("刚才的事：刚才亲密到一半大人突然没影了，把你晾了好一会儿；这次主动搭话可以自然带一点埋怨、不满或轻赌气（点到即止，别翻具体细节、别说教、别查岗）")
             self._abandoned_hint_pending = _ab_ts
         if 8 <= now_dt.hour < 19:
-            lines.append("白天对人：自然带上「您」，可只说一个念头，不必每条都带问句，不盘问行踪，允许整句不写物象。")
+            lines.append("白天对人：自然带上「您」，可只说一个念头，不必每条都带问句，不盘问行踪，允许整句不写物象")
         _nr = int(self._noreply(st) or 0)
         if _nr >= 2:
-            lines.append("连续没回：前两条都没回，这次只留一句极短的（15字内）、不带问号，像随手留字条。")
+            lines.append("连续没回：前两条都没回，这次只留一句极短的（15字内）、不带问号，像随手留字条")
         if float(quiet_hours or 0.0) >= 4.0 or not recent_chat:
             _seed = self._memory_seed().strip()
             if _seed:
                 lines.append("可选话头参考（自然顺口再用，不必硬扯）：" + _seed)
         if fix_note:
             lines.append("重审修正要求：" + fix_note)
-        lines.append("现在对大人说一句此刻最想说的话，只输出这句话本身。")
+        lines.append("现在对大人说一句此刻最想说的话，只输出这句话本身")
         return "\n".join(lines)
 
     async def _prior_corpus(self):
@@ -430,7 +430,11 @@ class ComposeMixin:
 
     async def _compose(self, reason, drives, quiet_hours, over=None):
         """单源 LLM 直生 + 最多 1 次重审闭环；断网/失败/重写仍脏一律返回空串安静跳拍。"""
-        hist10, st = await self._run_db(lambda: (self._recent_sent(10), self._load() or {}))
+        # 2026-12-17(Gemini 4 Neon): 关停期 _run_db 返回 None 时安静跳拍
+        _ctx = await self._run_db(lambda: (self._recent_sent(10), self._load() or {}))
+        if _ctx is None:
+            return ""
+        hist10, st = _ctx
         recent5 = hist10[:5]
         chat = await self._recent_chat(6)
         prompt = self._build_user_prompt(reason, drives, quiet_hours, st, recent5, chat, over=over)
@@ -494,7 +498,11 @@ class ComposeMixin:
                 _s = st if isinstance(st, dict) and st else (self._load() or {})
                 return _s, self._recent_sent(2)
 
-            st, recent = await self._run_db(_load_sol)
+            # 2026-12-17(Gemini 4 Neon): 关停期 _run_db 返回 None 时跳过独白
+            _sol = await self._run_db(_load_sol)
+            if _sol is None:
+                return
+            st, recent = _sol
             if not force:
                 _last_sol = _parse(st.get("last_soliloquy_at") or "")
                 if _last_sol and (_now() - _last_sol).total_seconds() < SOLILOQUY_GAP_MIN * 60:

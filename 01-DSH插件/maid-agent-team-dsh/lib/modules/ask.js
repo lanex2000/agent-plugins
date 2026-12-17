@@ -10,6 +10,7 @@
  *      2026-12-07(Gemini 4 Neon):dedupeKey加锁防竞态,EEXIST重读磁盘胜出态,严校入参,prune仅删项重写索引并清孤立侧车
  *      2026-12-12 改用 _shared/core/atomic-fs.mjs 的 atomicWriteJson/atomicWriteText；prune 同步按 7 天/500 行截断 _events.jsonl
  *      2026-12-12(小Neon DSH-C): 落盘 sessionId 与非零 openedTurnSeq(缺省 fail-closed)；answer/skip/close 统一校验同会话且 turnSeq > openedTurnSeq；dedupeKey trim 且跳过已全答并刷新 openedTurnSeq；_index.json 损坏隔离重建；writeLocked 失败清侧车；nextSeq 逆序扫末条合法事件
+ *      2026-12-17(Gemini 4 Neon): v10 turnSeq === 0 时落盘 0 而非 Number.MAX_SAFE_INTEGER，防止首轮开卡后永久死卡
  * ⚠ 踩过:宿主ask_user_question的答案只活在一次调用的返回值里,调用被掐就全丢;本件一律落盘
  *      事件流只追加不回改,seq进程内自增,启动时从文件尾恢复,读端只认更大seq
  */
@@ -51,7 +52,7 @@ function read(id) {
   return JSON.parse(readFileSync(fileOf(id), 'utf8'));
 }
 
-/** 调用方必须已持panel锁;索引单独加锁并在锁内重读,两个面板并发开也不会各拿旧索引覆盖。 */
+/** 调用方必须已持panel锁;索引单独加锁并在锁内重读,两个面板并发开也不会各拿旧索引覆盖 */
 function writeLocked(state) {
   mkdirSync(DIR(), { recursive: true });
   atomicWriteJson(fileOf(state.id), state, 1);
@@ -272,9 +273,11 @@ export function openAsk(questions, meta = {}) {
   const dedupeKey = String(meta.dedupeKey || '').trim();
   const sessionId = meta.sessionId != null && String(meta.sessionId).trim() ? String(meta.sessionId).trim() : null;
   const hasTurnCtx = sessionId !== null || meta.turnSeq !== undefined;
-  const rawSeq = Number(meta.turnSeq);
+  const hasExplicitSeq = meta.turnSeq !== undefined && meta.turnSeq !== null && meta.turnSeq !== '' && typeof meta.turnSeq !== 'boolean';
+  const rawSeq = hasExplicitSeq ? Number(meta.turnSeq) : NaN;
+  // 2026-12-17(Gemini 4 Neon): 严校 turnSeq 非空/非null且有限>=0才落盘,否则 fail-closed 落盘 Number.MAX_SAFE_INTEGER
   const openedTurnSeq = hasTurnCtx
-    ? (Number.isFinite(rawSeq) && rawSeq > 0 ? Math.trunc(rawSeq) : Number.MAX_SAFE_INTEGER)
+    ? (Number.isFinite(rawSeq) && rawSeq >= 0 ? Math.trunc(rawSeq) : Number.MAX_SAFE_INTEGER)
     : null;
 
   const createOrReuse = () => {

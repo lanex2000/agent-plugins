@@ -36,7 +36,7 @@ def _forward(cmd: str, extra_args: list[str]) -> int:
     if not os.path.isfile(script):
         sys.stderr.write("MISSING script: %s\n" % script)
         return 2
-    proc = subprocess.run([sys.executable, script, *extra_args], check=False)
+    proc = subprocess.run([sys.executable, "-X", "utf8", script, *extra_args], check=False)
     return int(proc.returncode)
 
 
@@ -50,6 +50,9 @@ def _install_astrbot_stub() -> None:
     star = types.ModuleType("astrbot.api.star")
     event = types.ModuleType("astrbot.api.event")
     mc = types.ModuleType("astrbot.api.message_components")
+
+    class Context:
+        pass
 
     class Star:
         def __init__(self, context=None, config=None):
@@ -82,6 +85,7 @@ def _install_astrbot_stub() -> None:
             return self._noop
 
     flt = _Filter("astrbot.api.event.filter")
+    star.Context = Context
     star.Star = Star
     event.AstrMessageEvent = AstrMessageEvent
     event.MessageChain = MessageChain
@@ -322,9 +326,9 @@ async def _case3_run_db_lifecycle(tmp_dir: str) -> None:
         assert pulse._terminated is True
         assert pulse._db_executor is None
 
-        # terminate 后调用 _run_db 不得重建执行器且无死锁
+        # terminate 后调用 _run_db 不得重建执行器、不得回退主线程重开 SQLite 且无死锁
         st_post = await asyncio.wait_for(pulse._run_db(pulse._load), timeout=3.0)
-        assert st_post is not None
+        assert st_post is None
         assert pulse._db_executor is None
     finally:
         if pulse is not None and not pulse._terminated:
@@ -882,12 +886,19 @@ def run_selftest() -> int:
     pulse_data_before = set(os.listdir(real_pulse_data)) if had_pulse_data_before else set()
 
     tmp_dir = tempfile.mkdtemp(prefix="ab-cli-selftest-")
-    env_keys = ("AB_TURN_INJECTS_FILE", "AB_DATA_DIR", "AB_PLUGIN_LOG_ROOT", "PULSE_ARCHIVE_DB")
+    env_keys = (
+        "AB_TURN_INJECTS_FILE", "AB_DATA_DIR", "AB_PLUGIN_LOG_ROOT", "PULSE_ARCHIVE_DB",
+        "AB_GUARD_OFF", "AB_MEMORY_WRITE_OFF", "AB_ARCHIVE_DB", "AST_CORE_INTIMATE_STATE",
+    )
     saved_env = {k: os.environ.get(k) for k in env_keys}
     os.environ["AB_TURN_INJECTS_FILE"] = ""
     os.environ["AB_DATA_DIR"] = tmp_dir
     os.environ["AB_PLUGIN_LOG_ROOT"] = os.path.join(tmp_dir, "logs")
     os.environ["PULSE_ARCHIVE_DB"] = os.path.join(tmp_dir, "archive.db")
+    os.environ["AB_GUARD_OFF"] = "0"
+    os.environ["AB_MEMORY_WRITE_OFF"] = "0"
+    os.environ["AB_ARCHIVE_DB"] = os.path.join(tmp_dir, "archive.db")
+    os.environ["AST_CORE_INTIMATE_STATE"] = os.path.join(tmp_dir, "intimate_state.json")
 
     cases = [
         ("case1_reply_guard", lambda: _case1_reply_guard()),

@@ -6,6 +6,7 @@
  * 2026-12-03(大人令): 白名单化——判定改为“分段取程序名”:特殊用途命令整类放行,包装器剥壳递归,搜索程序按注册表拦
  * 2026-12-03(Gemini 4 Neon): 4层防绕过收口——抽出公共scanInlineCode同挂cmd/code两路、unwrap支持引号内多段命令递归、先stripSafeQuoted消git commit误杀、补临时脚本/本会话写入脚本(<=64KB)读盘扫描
  * 2026-12-09(Gemini 4 Neon): 拦 ops_load_sdk 动态加载 glob/grep/ops_glob/ops_grep 防止禁用搜索工具回流工具面
+ * 2026-12-17(Gemini 4 Neon): v10 P1——detectSpawnSearch补反引号提取并把bash/pwsh/cmd包装器lits交给classifyCommand;splitTop/tokenize不误拦rg=赋值;Get-ChildItem Env:白名单跳过-Filter/-Include/-Exclude值参数;EXEC_WORD_RE同检folded
  * ⚠ 踩过:前缀式字符类会误伤参数(ls规则曾误拦mkdir dir与git ls-files);只认命令位+注册表才治得住
  */
 
@@ -72,8 +73,8 @@ function detectSpawnSearch(clean) {
   while ((m = SPAWN_CALL_RE.exec(clean))) {
     const openIdx = m.index + m[0].length - 1;
     const body = extractCallBody(clean, openIdx);
-    const lits = [...body.matchAll(/(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)')/g)]
-      .map((x) => (x[1] ?? x[2] ?? "").trim())
+    const lits = [...body.matchAll(/(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|`([^`\\]*(?:\\.[^`\\]*)*)`)/g)]
+      .map((x) => (x[1] ?? x[2] ?? x[3] ?? "").trim())
       .filter(Boolean);
     if (!lits.length) continue;
     const first = lits[0];
@@ -82,7 +83,13 @@ function detectSpawnSearch(clean) {
     if (ES_BIN_RE.test(first)) return "代码内调起Everything ES.exe/es.exe(禁全盘检索,请走dsh_find并限定path)";
     const firstBase = (first.split(/[\\/]/).pop() || first).replace(/\.exe$/i, "");
     if (SPAWN_SEARCH_BIN_RE.test(firstBase)) return "代码内调起搜索命令(禁调Everything ES.exe/es.exe或全盘content:检索,请走dsh_find并限定path)";
-    const cmdHit = classifyCommand(first, 1, null);
+    const firstLower = firstBase.toLowerCase();
+    const isWrapperBin = SHELL_WRAPPERS.has(firstLower) || firstLower === "cmd";
+    const wrapperJoined = isWrapperBin
+      ? lits.map((a, idx) => (idx > 0 && /\s/.test(a) ? JSON.stringify(a) : a)).join(" ")
+      : first;
+    const cmdHit = classifyCommand(wrapperJoined, 1, null)
+      || (isWrapperBin ? classifyCommand(lits.join(" "), 1, null) : null);
     if (cmdHit) return "代码内调起搜索命令(" + cmdHit.reason + ",禁调Everything ES.exe/es.exe或全盘content:检索,请走dsh_find并限定path)";
   }
   return "";
@@ -115,7 +122,7 @@ function progName(tok) {
 
 /** 按引号切词;引号内空格不拆 */
 function tokenize(seg) {
-  return (seg.match(/"[^"]*"|'[^']*'|\S+/g) || []).map((x) => x.replace(/^["']|["']$/g, ""));
+  return (seg.match(/(?:[^\s"']|"[^"]*"|'[^']*')+/g) || []).map((x) => (/^"[^"]*"$|^'[^']*'$/.test(x) ? x.slice(1, -1) : x));
 }
 
 /** 顶层分段:; & | 换行 括号 之外不切,并标记是否处于单管道下游 */
@@ -134,7 +141,10 @@ function splitTop(text) {
     }
     if (ch === '"' || ch === "'") { q = ch; cur += ch; continue; }
     if (";|&\n()".includes(ch)) {
-      if (cur.trim()) out.push({ text: cur, piped, prevSeg: piped && out.length ? out[out.length - 1].text : "" });
+      const trimmedCur = cur.trim();
+      if (trimmedCur && !/^[A-Za-z_$][A-Za-z0-9_$]*=$/.test(trimmedCur)) {
+        out.push({ text: cur, piped, prevSeg: piped && out.length ? out[out.length - 1].text : "" });
+      }
       cur = "";
       piped = ch === "|" && text[i - 1] !== "|" && text[i + 1] !== "|";
       continue;
@@ -265,7 +275,7 @@ export function scanInlineCode(text) {
   const clean = stripSafeQuoted(stripComments(stripDocHeredoc(text)));
   if (!clean) return null;
   const folded = foldConcatStrings(clean);
-  if (EXEC_WORD_RE.test(clean)) return { reason: "执行词调用" };
+  if (EXEC_WORD_RE.test(clean) || EXEC_WORD_RE.test(folded)) return { reason: "执行词调用" };
   if (API_CALL.test(clean) || API_CALL.test(folded)) return { reason: "代码内遍历目录API" };
   for (const [re, label] of TRAVERSAL) {
     if (re.test(clean) || re.test(folded)) return { reason: label };
@@ -344,6 +354,8 @@ function classifySegment(seg, depth = 0, writtenScripts = null, piped = false, p
     hops += 1;
     while (tokens.length && ENV_ASSIGN_RE.test(tokens[0])) tokens.shift();
     if (!tokens.length) return null;
+    // 2026-12-17(Gemini 4 Neon): 跳过带空格的变量赋值(如 rg = 1 / $rg = "x"),不误判为命令位 rg
+    if (tokens.length >= 2 && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(tokens[0]) && /^=/.test(tokens[1])) return null;
     const program = progName(tokens[0]);
     if (SPECIAL_PURPOSE.has(program)) return null;
     if (SHELL_WRAPPERS.has(program)) {
@@ -405,9 +417,13 @@ function classifySegment(seg, depth = 0, writtenScripts = null, piped = false, p
     if (SEARCH_PROGRAMS.has(program)) {
       if (["get-childitem", "gci", "ls", "dir"].includes(program)) {
         const providerArgs = [];
-        for (const a of args) {
+        for (let ai = 0; ai < args.length; ai += 1) {
+          const a = args[ai];
           if (!a) continue;
           const cleanA = a.replace(/^['"]|['"]$/g, "");
+          // 2026-12-17(Gemini 4 Neon): 跳过 -Filter/-Include/-Exclude/-Depth/-Attributes 值参数,避免误伤 Get-ChildItem Env: -Filter "PATH*"
+          if (/^-(?:filter|include|exclude|depth|attributes)$/i.test(cleanA)) { ai += 1; continue; }
+          if (/^-(?:filter|include|exclude|depth|attributes):/i.test(cleanA)) continue;
           const mPref = /^-(?:path|literalpath|lp):(.+)$/i.exec(cleanA);
           if (mPref) { providerArgs.push(mPref[1].replace(/^['"]|['"]$/g, "")); continue; }
           if (cleanA.startsWith("-")) continue;

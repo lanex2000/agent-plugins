@@ -74,6 +74,8 @@ function scopeOfKey(id) {
   if (/^(?:maid_)?blocking(?:$|[_-])/.test(k)) return "blocking";
   if (/^(?:maid_)?hash(?:$|[_-])/.test(k)) return "hash";
   if (/^(?:maid_)?period(?:$|[_-])/.test(k)) return "period";
+  // 2026-12-17(Gemini 4 Neon): 支持 archive 归档写入审批作用域
+  if (/^(?:maid_)?archive(?:$|[_-])/.test(k)) return "archive";
   return "gate";
 }
 

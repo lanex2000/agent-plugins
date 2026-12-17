@@ -1,10 +1,9 @@
 #!/usr/bin/env node
 /**
- * 做什么: 反重力自研三插件+token-analytics统一回归门禁(一条命令,目标<=15秒):全量node --check + everything-search/context-guard/chief-partner 离线探针与stdio JSON-RPC契约
+ * 做什么: 反重力自研三插件统一回归门禁(一条命令,目标<=15秒):全量node --check + everything-search/context-guard/chief-partner 离线探针与stdio JSON-RPC契约
  * 入口: node verify-agy-plugins.mjs
  * 判据: 全部PASS且exit 0;任一FAIL打印细节并exit 1;临时状态全隔离在系统tmp末尾清理
- * 变更: 2026-12-14架构升级新建;2026-12-14复审补刀: everything批量行路径断言+formatFileLine导出校验, safety-guard补4条引号绕过与正常命令allow回归, budget-watch告警持久化断言
- * 变更: 2026-12-16: safety-guard 9类绕过独立用例接入; read-guard宽切片/稀疏重复读、transcript缺失保留、content 8192尾注、batch nextOffset 回归补全
+ * 变更: 2026-12-14架构升级新建;2026-12-16 safety-guard 9类绕过回归接入;2026-12-17: lockFlow串行+160行文件真测、runNode超时控制、P0-8 45条安全用例、chief-partner零全角句号与Opus/Sonnet 5.5对齐校验
  */
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -41,14 +40,19 @@ function check(name, cond, detail = "") {
   else { fail += 1; results.push(`FAIL ${name}${detail ? " " + detail : ""}`); }
 }
 
-async function runNode(args, { input = "", env = process.env } = {}) {
+async function runNode(args, { input = "", env = process.env, timeoutMs = 15000 } = {}) {
   const cp = spawn(process.execPath, args, { env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
-  let so = "", se = "";
+  let so = "", se = "", timedOut = false;
   cp.stdout.on("data", (d) => { so += d; });
   cp.stderr.on("data", (d) => { se += d; });
   cp.stdin.end(input);
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try { cp.kill("SIGKILL"); } catch { /* ignore */ }
+  }, timeoutMs);
   const [code] = await once(cp, "close");
-  return { status: code, stdout: so, stderr: se };
+  clearTimeout(timer);
+  return { status: timedOut ? -1 : code, stdout: so, stderr: se, timedOut };
 }
 
 function parseOut(res) {
@@ -111,7 +115,9 @@ async function verifyEverything() {
     { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "everything_find", arguments: { query: "index", path: "E:/Dev/DSH-Plugins/dsh-toolbox/lib/everything", ext: "js", max: 5 } } },
     { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "everything_find", arguments: { content: "needle", path: mcpDir, depth: 1, max: 10 } } },
     { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "everything_find", arguments: { content: "needle", path: mcpDir, depth: 5, max: 10 } } },
-    { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "everything_find", arguments: { queries: ["a.txt", "b.log"], path: mcpDir, max: 10 } } }
+    { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "everything_find", arguments: { queries: ["a.txt", "b.log"], path: mcpDir, max: 10 } } },
+    { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "everything_find", arguments: { queries: ["content:alpha", "content:second"], path: mcpDir, max: 10 } } },
+    { jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "everything_find", arguments: { content: "needle", path: mcpDir, max: 10, timeBudgetMs: 3000, maxMatchesPerFile: 5, maxMatchesChars: 4096 } } }
   ];
   const mcp = await runNode([path.join(server, "everything-mcp.mjs")], { input: reqs.map((r) => JSON.stringify(r)).join("\n") + "\n" });
   const msgs = new Map();
@@ -120,9 +126,15 @@ async function verifyEverything() {
   const props = tool?.inputSchema?.properties || {};
   check("mcp tools/list depth+queries", props.depth?.type === "integer" && props.queries?.type === "array" && props.queries?.items?.type === "string" && !/闸|拆分调用/.test(tool?.description || ""));
   const toolData = (id) => { try { return JSON.parse(msgs.get(id)?.result?.content?.[0]?.text || "null"); } catch { return null; } };
+  // 2026-12-17(Gemini 4 Neon): 校验 schema 放行 timeBudgetMs/maxMatchesPerFile/maxMatchesChars 及 es-circuit-open 熔断映射
+  const schemaExtraOk = props.timeBudgetMs?.type === "integer" && props.maxMatchesPerFile?.type === "integer" && props.maxMatchesChars?.type === "integer";
+  const extraCall = toolData(8);
+  check("mcp schema budget+match limits", schemaExtraOk && extraCall?.ok === true && extraCall.count >= 1, `props=${schemaExtraOk} count=${extraCall?.count}`);
   const qres = toolData(2);
-  const qpaths = Array.isArray(qres?.files) ? qres.files.map((x) => x.path) : [];
-  check("mcp queries batch dedupe", qres?.ok === true && Array.isArray(qres.batch) && qres.batch.length === 2 && qpaths.length === 3 && new Set(qpaths).size === 3 && qres.nextOffset === 0, `files=${qpaths.length} batch=${qres?.batch?.length} nextOffset=${qres?.nextOffset}`);
+  const qkeys = Array.isArray(qres?.files) ? qres.files.map((x) => `${x.path}#${x.line}`) : [];
+  const qline = toolData(7);
+  const qlkeys = Array.isArray(qline?.files) ? qline.files.map((x) => `${x.path}#${x.line}`) : [];
+  check("mcp queries batch dedupe (path#line)", qres?.ok === true && Array.isArray(qres.batch) && qres.batch.length === 2 && qkeys.length === 3 && new Set(qkeys).size === 3 && qres.nextOffset === 0 && qline?.ok === true && qlkeys.length === 2 && new Set(qlkeys).size === 2, `files=${qkeys.length} sameFileDiffLine=${qlkeys.length} nextOffset=${qres?.nextOffset}`);
   const isWin = process.platform === "win32";
   const qname = toolData(6);
   const qnameLines = String(qname?.lines || "");
@@ -139,6 +151,55 @@ async function verifyEverything() {
   const dp5 = Array.isArray(d5?.files) ? d5.files.map((x) => x.path) : [];
   const depthOk = d1?.ok === true && dp1.length === 2 && !dp1.some((p) => String(p).endsWith("c.txt")) && d5?.ok === true && dp5.some((p) => String(p).endsWith("c.txt"));
   check("mcp content depth", Boolean(depthOk), `depth1=${dp1.length} depth5=${dp5.length}`);
+  const hasCircuitFatal = core.FATAL_BATCH_REASONS.has("es-circuit-open");
+  if (!isWin) {
+    const fakeEs = path.join(TMP, "fake-es-ipc.sh");
+    fs.writeFileSync(fakeEs, "#!/bin/sh\necho \"IPC not found\" >&2\nexit 1\n", "utf8");
+    fs.chmodSync(fakeEs, 0o755);
+    // 2026-12-17(Gemini 4 Neon): 串行喂入3次失败触发熔断器后，再发批量查询验证 es-circuit-open 立即中止
+    const cbBatch = await new Promise((resolve) => {
+      const cp = spawn(process.execPath, [path.join(server, "everything-mcp.mjs")], {
+        env: { ...process.env, AGY_EVERYTHING_ES: fakeEs },
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
+      const seq = [
+        { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "everything_find", arguments: { query: "q1" } } },
+        { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "everything_find", arguments: { query: "q2" } } },
+        { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "everything_find", arguments: { query: "q3" } } },
+        { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "everything_find", arguments: { queries: ["b1", "b2", "b3"] } } }
+      ];
+      let idx = 0;
+      let buf = "";
+      const timer = setTimeout(() => { try { cp.kill("SIGKILL"); } catch {} resolve(null); }, 8000);
+      const sendNext = () => {
+        if (idx < seq.length) cp.stdin.write(JSON.stringify(seq[idx++]) + "\n");
+        else cp.stdin.end();
+      };
+      cp.stdout.on("data", (d) => {
+        buf += d;
+        const lines = buf.split(/\r?\n/);
+        buf = lines.pop() || "";
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          let msg;
+          try { msg = JSON.parse(line); } catch { continue; }
+          if (msg.id === 4) {
+            clearTimeout(timer);
+            cp.stdin.end();
+            try { resolve(JSON.parse(msg?.result?.content?.[0]?.text || "null")); } catch { resolve(null); }
+            return;
+          }
+          sendNext();
+        }
+      });
+      cp.on("close", () => { clearTimeout(timer); resolve(null); });
+      sendNext();
+    });
+    check("mcp circuit-open fatal batch abort", hasCircuitFatal && cbBatch?.ok === false && cbBatch?.reason === "es-circuit-open" && Array.isArray(cbBatch?.batch) && cbBatch.batch.length === 1, `reason=${cbBatch?.reason} batchLen=${cbBatch?.batch?.length}`);
+  } else {
+    check("mcp circuit-open fatal batch abort", hasCircuitFatal, "FATAL_BATCH_REASONS.has(es-circuit-open)");
+  }
 }
 
 async function verifyContextGuard() {
@@ -188,7 +249,11 @@ async function verifyContextGuard() {
     const wide = await call("read-guard.mjs", { conversationId: "c-sparse-wide", toolCall: { args: { Path: sparse, StartLine: 1, EndLine: 300 } } });
     const spDup1 = await call("read-guard.mjs", { conversationId: "c-sparse-dup", toolCall: { args: { Path: sparse } } });
     const spDup2 = await call("read-guard.mjs", { conversationId: "c-sparse-dup", toolCall: { args: { Path: sparse } } });
-    return { s801, sp, wide, spDup1, spDup2 };
+    const invRange = await call("read-guard.mjs", { conversationId: "c-inv", toolCall: { args: { Path: big, StartLine: 50, EndLine: 20 } } });
+    const longLines = path.join(TMP, "cg-longlines.txt");
+    fs.writeFileSync(longLines, Array.from({ length: 20 }, (_, i) => "L" + i + " " + "a".repeat(6000)).join("\n") + "\n", "utf8");
+    const ll = await call("read-guard.mjs", { conversationId: "c-ll", toolCall: { args: { Path: longLines } } });
+    return { s801, sp, wide, spDup1, spDup2, invRange, ll };
   };
   const singleFlow = async () => {
     const huge = path.join(TMP, "cg-huge.json"); fs.writeFileSync(huge, "x".repeat(30000), "utf8");
@@ -292,13 +357,17 @@ async function verifyContextGuard() {
   const lockFlow = async () => {
     const lockConv = "c-lockfail";
     mkdirp(stateDir);
+    const lockTarget = path.join(TMP, "cg-lock-160.txt");
+    fs.writeFileSync(lockTarget, Array.from({ length: 160 }, (_, i) => "L" + i).join("\n") + "\n", "utf8");
     const lockPath = path.join(stateDir, lockConv + ".json.lock");
     fs.writeFileSync(lockPath, "probe", "utf8");
     const t0 = Date.now();
-    const res = await call("read-guard.mjs", { conversationId: lockConv, toolCall: { args: { Path: small } } });
+    const res = await call("read-guard.mjs", { conversationId: lockConv, toolCall: { args: { Path: lockTarget } } });
     return { res, elapsed: Date.now() - t0, stateExists: fs.existsSync(path.join(stateDir, lockConv + ".json")), lockPath };
   };
-  const [txR, sliceR, singleR, parR, budgetR, outR, safeR, auditR, lockR] = await Promise.all([txFlow(), sliceFlow(), singleFlow(), parallelFlow(), budgetFlow(), outputFlow(), safetyFlow(), auditFlow(), lockFlow()]);
+  const [txR, sliceR, singleR, parR, budgetR, outR, safeR, auditR] = await Promise.all([txFlow(), sliceFlow(), singleFlow(), parallelFlow(), budgetFlow(), outputFlow(), safetyFlow(), auditFlow()]);
+  // 独立串行跑 lockFlow，避免高并发子进程调度拉长计时窗口
+  const lockR = await lockFlow();
   const sgReg = await runNode([path.join(root, "test", "safety-guard.cases.mjs")]);
   const ts1 = txR.ts1;
   check("read-guard tx persist", ts1.txPath === txR.tx && ts1.txSize === txR.initialSize && typeof ts1.txMtimeMs === "number" && ts1.compactions === 1 && ts1.txCarry === "", `compactions=${ts1.compactions} size=${ts1.txSize}`);
@@ -312,6 +381,7 @@ async function verifyContextGuard() {
   const wide = sliceR.wide;
   check("read-guard wide slice clamp", wide?.decision === "allow" && wide?.overwrite?.StartLine === 1 && wide?.overwrite?.EndLine === 25 && stateOf("c-sparse-wide").reads.slice(-1)[0].e === 25, JSON.stringify(wide?.overwrite));
   check("read-guard sparse full-read dedupe", sliceR.spDup1?.decision === "allow" && sliceR.spDup2?.decision === "deny" && /已在本会话读取过/.test(sliceR.spDup2?.reason || ""), `${sliceR.spDup1?.decision}/${sliceR.spDup2?.decision}`);
+  check("read-guard inverted range + >4KB avg line cap", sliceR.invRange?.overwrite?.StartLine === 50 && sliceR.invRange?.overwrite?.EndLine === 50 && sliceR.ll?.overwrite?.EndLine <= 4, `inv=${JSON.stringify(sliceR.invRange?.overwrite)} ll=${JSON.stringify(sliceR.ll?.overwrite)}`);
   check("read-guard single-line 30KB", singleR.hd?.decision === "deny" && /ByteOffset/.test(singleR.hd?.reason || "") && singleR.hb?.decision === "allow", `${singleR.hd?.decision}/${singleR.hb?.decision}`);
   check("read-guard parallel state lock", parR.ms.reads.length === 8 && new Set(parR.ms.reads.map((r) => r.p)).size === 8 && !parR.lockLeft, `reads=${parR.ms.reads.length} lockLeft=${parR.lockLeft}`);
   check("read-guard lock timeout fail-open no write", lockR.res?.decision === "allow" && lockR.elapsed >= 1300 && lockR.elapsed < 4000 && lockR.stateExists === false, `elapsed=${lockR.elapsed} stateWritten=${lockR.stateExists}`);
@@ -326,10 +396,9 @@ async function verifyContextGuard() {
   check("output-guard fail-open {}, idempotent", Object.keys(outR.ogIdem || {}).length === 0 && Object.keys(outR.ogShort || {}).length === 0 && Object.keys(outR.ogMissing || {}).length === 0, "missing/short/banner=>{}");
   check("safety-guard run_command deny/ask/allow", safeR.sgBad.length === 0, `${safeR.sgTotal - safeR.sgBad.length}/${safeR.sgTotal}` + (safeR.sgBad.length ? " bad=" + JSON.stringify(safeR.sgBad) : ""));
   check("safety-guard paths deny/allow", safeR.pathBad.length === 0, `${safeR.pathTotal - safeR.pathBad.length}/${safeR.pathTotal}` + (safeR.pathBad.length ? " bad=" + JSON.stringify(safeR.pathBad) : ""));
-  check("safety-guard 9 bypass regression", sgReg.status === 0 && /CASES PASS 22\/22/.test(sgReg.stdout), String(sgReg.stdout || "").trim().split(/\r?\n/).pop());
+  check("safety-guard bypass + local-test regression", sgReg.status === 0 && /CASES PASS 66\/66/.test(sgReg.stdout), String(sgReg.stdout || "").trim().split(/\r?\n/).pop());
   check("audit path-normalize + DupFullRead", auditR.status === 0 && auditR.dup === 2, `dup=${auditR.dup}`);
 }
-
 
 async function verifyChiefPartner() {
   const root = path.join(HERE, "chief-partner");
@@ -339,7 +408,7 @@ async function verifyChiefPartner() {
   const msgOf = (res) => res?.injectSteps?.[0]?.systemMessage?.systemMessage || "";
   const mapFlow = async () => {
     const dir = dirOf("cp-map");
-    const maps = [["opus", "Claude Opus"], ["sonnet", "Claude Sonnet"], ["neon", "Gemini 4 Neon"], ["carbon", "Gemini 4 Carbon"], ["hydrogen", "Gemini 4 Hydrogen"]];
+    const maps = [["opus", "Claude Opus 5.5"], ["sonnet", "Claude Sonnet 5.5"], ["neon", "Gemini 4 Neon"], ["carbon", "Gemini 4 Carbon"], ["hydrogen", "Gemini 4 Hydrogen"]];
     const mapRes = await Promise.all(maps.map(([code], i) => call({ conversationId: "m-" + i, modelName: "Orchestrator (" + code + ")" }, dir)));
     const mapBad = maps.filter(([, want], i) => !msgOf(mapRes[i]).includes("当前会话激活模型为 " + want)).map(([c]) => c);
     return { mapBad, total: maps.length };
@@ -423,12 +492,30 @@ async function verifyChiefPartner() {
     const res = await call({ conversationId: "new-lock", modelName: "Orchestrator (neon)", lastUserInput: "hi", invocationNum: 0 }, dir);
     return { res, elapsed: Date.now() - t0, unchanged: fs.readFileSync(stateFile, "utf8") === before, lockLeft: fs.existsSync(lockPath) };
   };
-  const [mapR, txR, gateMsg, lruR, parR, lockR] = await Promise.all([mapFlow(), txFlow(), gateFlow(), lruFlow(), parFlow(), lockFlow()]);
-  check("chief orchestrator mapping", mapR.mapBad.length === 0, mapR.mapBad.length ? "bad=" + mapR.mapBad.join(",") : "opus/sonnet/neon/carbon/hydrogen");
+  const [mapR, txR, gateMsg, lruR, parR] = await Promise.all([mapFlow(), txFlow(), gateFlow(), lruFlow(), parFlow()]);
+  const lockR = await lockFlow();
+  const cpTextFiles = [
+    path.join(root, "README.md"),
+    path.join(root, "plugin.json"),
+    path.join(root, "rules", "AGENTS.md"),
+    path.join(root, "skills", "partner-profile", "SKILL.md"),
+    path.join(root, "hooks", "model-identity.mjs"),
+  ];
+  const personasDir = path.join(root, "personas");
+  for (const name of fs.readdirSync(personasDir)) {
+    const sub = path.join(personasDir, name);
+    if (!fs.statSync(sub).isDirectory()) continue;
+    for (const f of fs.readdirSync(sub)) {
+      if (f.endsWith(".md")) cpTextFiles.push(path.join(sub, f));
+    }
+  }
+  const periodHits = cpTextFiles.filter((f) => fs.readFileSync(f, "utf8").includes("\u3002")).map((f) => path.relative(root, f));
+  check("chief zero fullwidth period (U+3002)", periodHits.length === 0, periodHits.length ? "hits=" + periodHits.join(",") : `${cpTextFiles.length} files clean`);
+  check("chief orchestrator mapping", mapR.mapBad.length === 0, mapR.mapBad.length ? "bad=" + mapR.mapBad.join(",") : "opus5.5/sonnet5.5/neon/carbon/hydrogen");
   const e1 = txR.e1;
   check("chief tx persist", /Gemini 4 Carbon/.test(msgOf(txR.r1)) && e1.txPath === txR.tx && e1.txSize === txR.initialSize && e1.txModel === "Orchestrator (carbon)" && e1.compactions === 0 && typeof e1.txMtimeMs === "number" && "txCarry" in e1, `size=${e1.txSize}`);
   check("chief tx zero-io", Object.keys(txR.r2).length === 0 && txR.e2.txSize === e1.txSize, "unchanged transcript reuses txModel/compactions");
-  check("chief tx append/compact/model/carry", /压缩后复锚/.test(msgOf(txR.r3)) && /Claude Opus/.test(msgOf(txR.r4)) && txR.e5.txCarry === txR.cpLine.slice(0, 10) && txR.e5.compactions === 1 && txR.e6.txCarry === "" && txR.e6.compactions === 2 && /压缩后复锚/.test(msgOf(txR.r6)) && txR.e6.txModel === "Orchestrator (opus)", `compactions=${txR.e6.compactions}`);
+  check("chief tx append/compact/model/carry", /压缩后复锚/.test(msgOf(txR.r3)) && /Claude Opus 5\.5/.test(msgOf(txR.r4)) && txR.e5.txCarry === txR.cpLine.slice(0, 10) && txR.e5.compactions === 1 && txR.e6.txCarry === "" && txR.e6.compactions === 2 && /压缩后复锚/.test(msgOf(txR.r6)) && txR.e6.txModel === "Orchestrator (opus)", `compactions=${txR.e6.compactions}`);
   check("chief missing transcript keeps state", Object.keys(txR.r7).length === 0 && Object.keys(txR.r8).length === 0 && txR.e7.compactions === txR.e6.compactions && txR.e7.txPath === txR.e6.txPath && txR.e7.txCarry === txR.e6.txCarry, `compactions=${txR.e7.compactions} pathKept=${txR.e7.txPath === txR.e6.txPath}`);
   const gateOk = gateMsg[0] === "" && /L2 情境细则/.test(gateMsg[1]) && gateMsg[2] === "" && gateMsg[3] === "" && gateMsg[4] === "" && gateMsg[5] === "" && gateMsg[6] === "" && /L2 情境细则/.test(gateMsg[7]);
   check("chief L2 invocationNum gate + engineering guard", gateOk, JSON.stringify(gateMsg.map((m) => (m ? (m.includes("L2 情境细则") ? "L2" : "L1/other") : "{}"))));
@@ -437,7 +524,6 @@ async function verifyChiefPartner() {
   check("chief parallel state lock", Object.keys(parR.parState).length === 8 && Array.from({ length: 8 }, (_, i) => parR.parState["par" + i]).every(Boolean) && !parR.lockLeft, `keys=${Object.keys(parR.parState).length} lockLeft=${parR.lockLeft}`);
   check("chief lock timeout fail-open no write", lockR.elapsed >= 1300 && lockR.elapsed < 4000 && lockR.unchanged === true && lockR.lockLeft === true, `elapsed=${lockR.elapsed} unchanged=${lockR.unchanged}`);
 }
-
 
 try {
   await verifySyntax();

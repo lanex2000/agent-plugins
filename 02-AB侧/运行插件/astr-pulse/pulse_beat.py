@@ -197,7 +197,11 @@ class BeatMixin:
             _d2 = self._beat_penalize_ignored(st, _d1, _prev_drives, _dth)
             return _d2, _qh, _dth
 
-        drives, quiet_hours, dt_hours = await self._run_db(_step_and_penalize)
+        # 2026-12-17(Gemini 4 Neon): 关停期 _run_db 返回 None 时直接收拍
+        _stepped = await self._run_db(_step_and_penalize)
+        if _stepped is None:
+            return
+        drives, quiet_hours, dt_hours = _stepped
         win = _window()
         if await self._beat_night_gate(st, drives, win, force, quiet_hours):
             return
@@ -297,7 +301,10 @@ class BeatMixin:
 
     async def _beat_preempt(self, st, drives):
         """到点提醒优先于一切：四态分别结算；取消时先标 uncertain 防 600s stale 重发。"""
+        # 2026-12-17(Gemini 4 Neon): 关停期 _run_db 返回 None 时跳过提醒抢占
         due_rows = await self._run_db(self._due_reminders)
+        if not due_rows:
+            return False
         for _rid, _txt, _umo, _tok in due_rows:
             self._last_reason_src = "reminder"
             try:
@@ -307,16 +314,16 @@ class BeatMixin:
                 warn("[astr-pulse] 到点提醒发送被取消，已挂账待对账（不重发）：%s" % str(_txt)[:24])
                 raise
             if _res is SEND_OK:
-                await self._run_db(self._done_reminder, _rid, _tok)
+                await asyncio.shield(self._run_db(self._done_reminder, _rid, _tok))
                 info("[astr-pulse] 到点提醒已发：%s" % str(_txt)[:24])
             elif _res is SEND_SUPPRESS:
-                await self._run_db(self._suppress_reminder, _rid, _tok)
+                await asyncio.shield(self._run_db(self._suppress_reminder, _rid, _tok))
                 warn("[astr-pulse] 到点提醒被出口闸判为不发，置终态不再重试：%s" % str(_txt)[:24])
             elif _res is SEND_FAIL:
                 await self._run_db(self._release_reminder, _rid, _tok)
                 info("[astr-pulse] 到点提醒未发成，已退回待重试：%s" % str(_txt)[:24])
             else:
-                await self._run_db(self._mark_reminder_unknown, _rid, _tok)
+                await asyncio.shield(self._run_db(self._mark_reminder_unknown, _rid, _tok))
                 warn("[astr-pulse] 到点提醒结果不明，已挂账待对账（不重发）：%s" % str(_txt)[:24])
             return True
         return False
@@ -431,10 +438,14 @@ class BeatMixin:
         return False, reason, _mark_over
 
     async def _beat_allowed_gate(self, st, drives, reason, _over, force, quiet_hours):
-        ok, why = await self._run_db(
+        # 2026-12-17(Gemini 4 Neon): 关停期 _run_db 返回 None 时 fail-closed 拒放行
+        _allow = await self._run_db(
             self._allowed, st, quiet_hours,
             relax_presence=bool(_over and _over.get("key") == "over_taste"),
         )
+        if _allow is None:
+            return False
+        ok, why = _allow
         if not ok and not force:
             _now2 = time.monotonic()
             _key = str(why)
@@ -484,10 +495,12 @@ class BeatMixin:
                     and 0.0 <= (_now() - _prev_at).total_seconds() < FLOOR_TOPIC_GAP_SEC):
                 debug("[astr-pulse] 保底同话题去重：%s 刚说过，跳过本拍" % reason)
                 return
-        if await self._run_db(
+        # 2026-12-17(Gemini 4 Neon): 关停期 _run_db 返回 None 时必须 fail-closed 拦截，不得绕过早闸
+        _gate = await self._run_db(
             self._beat_early_send_gate, st, force=force,
             relax_presence=bool(_over and _over.get("key") == "over_taste"),
-        ):
+        )
+        if _gate is None or _gate:
             return
         await self._run_db(self.save_fields, st, last_try=_now().isoformat(timespec="seconds"))
         if not force and not floor and not _over and top < URGENCY_BYPASS and veto < BACKLOG_BYPASS:

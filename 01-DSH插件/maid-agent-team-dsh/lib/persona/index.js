@@ -10,6 +10,7 @@
  * 2026-12-07(Gemini 4 Neon): currentModel按sessionId隔离限容Map,syncSisterSections命中即透传保KV缓存,清全角句号
  * 2026-12-12: __sisterModePatched 改为记录包装实例状态(卸载必清自身标记、失活可重包);仅在明确观测到 deepseek 模型时追加 DEEPSEEK_THINKING_LINE
  * 2026-12-14: 修桌面端子格语态卡漂移——按context.agent经subagents.namesOf动态识别slug,子格取各自voiceCardFor与本窗名册标签;主格solo/team及识别不出一律回落原head/headSolo逻辑(判据:scripts/persona-role-stub.cases.mjs)
+ * 2026-12-17(Gemini 4 Neon): v10 兼容 context.scope 对象形态;移除顶层 detectRole() 全进程冻结并按会话/parentSessionId 统一固化 nameSetIndex 传给主/子格;Cordis 钩子改 { prepend: true } 并加事件防重入标记
  * ⚠ 踩过:见文内带 ⚠ 的段落(逐条都在注释里)
  */
 /**
@@ -21,13 +22,16 @@
  * - 环境变量DSH_TUI_SISTER=auto|s(`e`已停用：代码按`s`处理并记一条弃用日志，见resolveSister)
  * - 文件 ~/.dsh/sister-mode.json：{ "mode": "auto" | "s" }(写`e`同样按s处理)
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { readFileSync, writeFileSync, mkdirSync, appendFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { PERSONA_RULES, MODE_SYNERGY, CHAIN_RULES, SCENE_ENGINEERING, NAME_COLOR_RULES, MAID_PERSONA, VOICE_LAYER, LANGUAGE_LINE } from './persona.js'
 import { BMPT_RULES } from './bmpt-rules.js'
 import { DSH_HOME } from '../../../_shared/core/dsh-paths.mjs'
 import { bjTimestamp } from '../../../_shared/core/obs-writer.mjs'
-import { resolveSessionId } from '../../../_shared/core/session-id.mjs'
+import { resolveSessionId, resolveParentSessionId } from '../../../_shared/core/session-id.mjs'
+import { DATA_ROOT } from '../core/paths.js'
+import * as division from '../modules/division.js'
 import { resolvePost, assignName, formatLabel, resolveRole, ROLE_VOICE_CARDS, voiceCardFor, rosterForWindow } from './naming.js'
 
 const STATE_FILE = join(DSH_HOME, 'sister-mode.json')
@@ -38,6 +42,10 @@ const PERSONA_ORDER = 0
 const BMPT_PRESET_ID = 'bmpt'
 const BMPT_SECTION_NAME = 'bmpt-rules'
 const DEEPSEEK_THINKING_LINE = '推理(DeepSeek模型补丁):内部思考用英文电报体短语(中间工具步≤3行,禁成段展开与复述),正文仍用简体中文'
+/** 按 ctx 维度记录事件监听防重入/防重复注册状态 */
+const CTX_EVENT_STATE = new WeakMap()
+/** 2026-12-17(Gemini 4 Neon): 按异步上下文隔离 system-prompt/assemble 防重入，避免主/子格并发装配互相吞人设 */
+const IN_EVENT = new AsyncLocalStorage()
 
 function logLine(line) {
   if (process.env.DSH_TUI_SISTER_DEBUG !== '1') return
@@ -105,11 +113,12 @@ export function resolveSister(modelId, override) {
 export { resolvePost, assignName, formatLabel, resolveRole, ROLE_VOICE_CARDS, voiceCardFor }
 let APPLY_COUNT = 0
 
-function detectRole() {
-  return resolveRole({ paneId: null, paneIds: [], override: process.env.DSH_MAID_ROLE || '' })
-}
-
 const TEAMMATE_SLUG_RE = /^(?:assistant|support|maid[1-9]\d*)$/
+
+/** 统一提取当前活跃 Agent 对象(兼容 context.agent 与宿主对象形态 context.scope) */
+function resolveAgent(context) {
+  return context?.agent ?? (context?.scope && typeof context.scope === 'object' ? context.scope : null)
+}
 
 /** 归一化子格slug:namesOf可能给嵌套路径,只认末段;主格lead/head与陌生名返null,回落原head逻辑 */
 function normalizeTeammateSlug(value) {
@@ -121,9 +130,9 @@ function normalizeTeammateSlug(value) {
   return TEAMMATE_SLUG_RE.test(raw) ? raw : null
 }
 
-/** 桌面端context.agent是活跃Agent,其名册名在subagents.namesOf(agent).self;字段兜底供离线桩/旧宿主 */
+/** 桌面端context.agent/context.scope是活跃Agent,其名册名在subagents.namesOf(agent).self;字段兜底供离线桩/旧宿主 */
 function detectTeammateSlug(context, subagents) {
-  const agent = context?.agent
+  const agent = resolveAgent(context)
   if (agent && subagents && typeof subagents.namesOf === 'function') {
     try {
       const names = subagents.namesOf(agent)
@@ -164,15 +173,11 @@ export const name = 'sister-mode-dsh'
 /** 需要systemPrompt服务来替换persona段 */
 export const inject = ['systemPrompt']
 
-export function apply(ctx) {
-  // 职分判定：**只在会话启动时定一次**；此后加减窗格不改身份(免得漂移)
+export function apply(ctx, config = {}) {
   APPLY_COUNT += 1
   const applyNo = APPLY_COUNT
-  const sessionRole = detectRole()
-  const sessionVoiceCard = voiceCardFor(sessionRole.role)
-  const paneMeta = sessionRole.count > 0 ? ('｜启动时窗格数' + sessionRole.count) : ''
-  const sessionRoleLine = '【本格职分】' + sessionRole.label + '(' + sessionRole.role + paneMeta + ')\n【职分语态卡】' + sessionVoiceCard
-  logLine(`[Sister-Mode-DSH] apply#` + String(applyNo) + ` pane=` + String(sessionRole.paneId) + ` role=` + sessionRole.role + ` label=` + sessionRole.label + ` panes=` + String(sessionRole.count))
+  const dataRoot = config?.dataRoot || DATA_ROOT
+  logLine('[Sister-Mode-DSH] apply#' + String(applyNo))
 
   const service = {
     resolve: resolveSister,
@@ -225,7 +230,8 @@ export function apply(ctx) {
 
   function readAgentPreset(context) {
     try {
-      const session = context?.agent?.session
+      const agent = resolveAgent(context)
+      const session = agent?.session ?? context?.session
       if (session == null) return undefined
       const projections = ctx.get('sessionProjections')
       if (typeof projections?.stateOf !== 'function') return undefined
@@ -241,8 +247,9 @@ export function apply(ctx) {
       logLine('[Sister-Mode-DSH] assemble 形状异常（无 sections 数组）⇒ 本次不改写，人设段可能缺失：' + (assembly === null ? 'null' : typeof assembly))
       return assembly
     }
+    const agent = resolveAgent(context)
     const sessionKey = resolveSessionKey(context)
-    const modelId = context?.agent?.options?.model ?? assembly?.model
+    const modelId = agent?.options?.model ?? assembly?.model
     if (typeof modelId === 'string' && modelId.length > 0) rememberSessionModel(sessionKey, modelId)
     // 仅在明确观测到 deepseek 模型时才追加 DEEPSEEK_THINKING_LINE,避免未知模型首轮误拼后次轮前缀翻转
     const observedModel = sessionModels.get(sessionKey) ?? ''
@@ -250,7 +257,34 @@ export function apply(ctx) {
     let subagents = null
     try { subagents = typeof ctx.get === 'function' ? ctx.get('subagents') : ctx.subagents } catch { subagents = null /* 可吞:子格名册服务不可用就按主格原逻辑 */ }
     const teammateSlug = detectTeammateSlug(context, subagents)
-    const teammateLine = teammateSlug ? buildTeammateRoleLine(teammateSlug, { sessionId: sessionKey }) : ''
+    const parentSid = resolveParentSessionId(context)
+    let modeSid = sessionKey
+    if (parentSid) {
+      if (teammateSlug) {
+        modeSid = parentSid
+      } else {
+        try {
+          const parentSt = division.readMode(dataRoot, parentSid)
+          if (parentSt && parentSt.mode !== 'solo') modeSid = parentSid
+        } catch { /* 可吞:父会话读取失败沿用本会话 */ }
+      }
+    }
+    let setIndex
+    try {
+      let modeSt = division.readMode(dataRoot, modeSid)
+      if (modeSt && modeSt.mode !== 'solo' && modeSt.nameSetIndex == null) {
+        modeSt = division.ensureNameSetIndex(dataRoot, modeSid)
+      }
+      if (modeSt && Number.isInteger(modeSt.nameSetIndex) && modeSt.nameSetIndex >= 0) {
+        setIndex = modeSt.nameSetIndex
+      }
+    } catch { /* 可吞:division状态读取失败时按 sessionId 稳定派生 */ }
+    const nameInput = { setIndex, sessionId: modeSid }
+    const sessionRole = resolveRole({ paneId: null, paneIds: [], override: process.env.DSH_MAID_ROLE || '', ...nameInput })
+    const sessionVoiceCard = voiceCardFor(sessionRole.role)
+    const paneMeta = sessionRole.count > 0 ? ('｜启动时窗格数' + sessionRole.count) : ''
+    const sessionRoleLine = '【本格职分】' + sessionRole.label + '(' + sessionRole.role + paneMeta + ')\n【职分语态卡】' + sessionVoiceCard
+    const teammateLine = teammateSlug ? buildTeammateRoleLine(teammateSlug, nameInput) : ''
     const isSolo = assembly.sections.some((x) => x?.name === 'maid-agent-team:solo')
     const soloCard = sessionRole.role === 'head' ? voiceCardFor('headSolo') : sessionVoiceCard
     const roleLine = teammateLine || (isSolo
@@ -307,7 +341,7 @@ export function apply(ctx) {
     return assembly
   }
 
-  // 2026-12-17(v9): 单一钩子优先级反转——优先注册 system-prompt/assemble 事件监听(order=1000),
+  // 2026-12-17(Gemini 4 Neon): v10 单一钩子——优先注册 system-prompt/assemble 事件监听({ prepend: true } + 防重入标记),
   // 仅在 ctx.on 不可用时才降级 monkey-patch systemPrompt.assemble,避免被宿主包装顺序绕过导致 MAID_PERSONA/VOICE_LAYER 注入失效
   let firstHitLogged = false
   const runSyncWithMarker = (assembly, context, hookKind) => {
@@ -322,14 +356,34 @@ export function apply(ctx) {
   }
   const systemPrompt = ctx.get('systemPrompt')
   if (typeof ctx.on === 'function') {
-    const offAssemble = ctx.on('system-prompt/assemble', async (assembly, context, next) => {
-      const result = typeof next === 'function' ? await next() : assembly
-      return runSyncWithMarker(result, context, 'event')
-    }, 1000)
-    if (typeof ctx.effect === 'function' && typeof offAssemble === 'function') {
-      ctx.effect(() => offAssemble, 'sister-mode-dsh: system-prompt/assemble listener')
+    const prevEv = CTX_EVENT_STATE.get(ctx)
+    if (prevEv && prevEv.active === true) {
+      logLine('[Sister-Mode-DSH] event listener already registered')
+    } else {
+      // 2026-12-17(Gemini 4 Neon): 使用 AsyncLocalStorage 隔离并发 system-prompt/assemble 防重入
+      const evState = { active: true, off: null }
+      const offAssemble = ctx.on('system-prompt/assemble', async (assembly, context, next) => {
+        if (!evState.active || IN_EVENT.getStore()) {
+          return typeof next === 'function' ? await next() : assembly
+        }
+        return IN_EVENT.run(true, async () => {
+          const result = typeof next === 'function' ? await next() : assembly
+          return runSyncWithMarker(result, context, 'event')
+        })
+      }, { prepend: true })
+      evState.off = offAssemble
+      CTX_EVENT_STATE.set(ctx, evState)
+      if (typeof ctx.effect === 'function') {
+        ctx.effect(() => () => {
+          evState.active = false
+          if (CTX_EVENT_STATE.get(ctx) === evState) CTX_EVENT_STATE.delete(ctx)
+          if (typeof offAssemble === 'function') {
+            try { offAssemble() } catch { /* 可吞:卸载事件监听失败不影响释放 */ }
+          }
+        }, 'sister-mode-dsh: system-prompt/assemble listener')
+      }
+      console.info('[Sister-Mode-DSH] hook=event registered (prepend=true)')
     }
-    console.info('[Sister-Mode-DSH] hook=event registered (priority=1000)')
   } else if (systemPrompt != null && typeof systemPrompt.assemble === 'function') {
     const prevPatch = systemPrompt.__sisterModePatched
     if (prevPatch && typeof prevPatch === 'object' && prevPatch.active === true) {

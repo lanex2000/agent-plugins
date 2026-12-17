@@ -13,6 +13,7 @@
  * 变更:2026-12-02(Gemini 4 Neon): 接入一次性拉人票(spawnTickets>0才放行,归零自动回摘;保留MAID_NEW_SLOT=1应急逃生与n>=6硬封顶)
  * 变更:2026-12-14: 修P0-2死码——ensureSearchRestricted不再等after<before,每次装配无条件幂等调用,成功才记完成;restrict dispose仍入ctx.effect
  * 变更:2026-12-12(小Neon DSH-C): restrictSearchTools 幂等单次调用并挂 dispose 入 ctx.effect；root 平面同步摘除通用子代理工具
+ * 变更:2026-12-17(Gemini 4 Neon): v10 P0-5 restrictSearchTools 摘除宿主 glob/grep 前先检查 t.definitions() 是否存在 dsh_find，缺失则暂不摘除并记告警防死锁
  * ⚠ 2026-10-27 实测:两个strip都是**未命中即原样返回**(零行为分叉)，别改成总是拷贝——
  * 宿主会拿引用比对新旧，恒拷贝等于「装配每次都被改过」
  * ⚠ 踩过:两个strip未命中必须原样返回；改成恒拷贝会让宿主认为「装配每次都被改过」(引用比对)
@@ -37,12 +38,12 @@ export const SUBAGENT_TOOL_NAMES = ['subagent', 'subagent_check', 'subagent_fork
 
 /**
  * 搜索类工具(2026-12-03 大人令「各种禁用的搜索方式连工具一起禁」):装配边界直接摘掉,
- * 模型连名字都看不到,只剩dsh_find与宿主read/write。
- * 与dsh-toolbox的search-guard分工:那边拦调用并给替代写法,这边让它根本不出现在工具面。
+ * 模型连名字都看不到,只剩dsh_find与宿主read/write
+ * 与dsh-toolbox的search-guard分工:那边拦调用并给替代写法,这边让它根本不出现在工具面
  */
 const SEARCH_TOOL_NAMES = ['glob', 'grep', 'ops_glob', 'ops_grep', 'search_files', 'find_files', 'grep_search', 'file_search'];
 
-/** 开关:桌面档摘搜索类工具(默认开；MAID_GATE_NOSEARCH=0 关)。 */
+/** 开关:桌面档摘搜索类工具(默认开；MAID_GATE_NOSEARCH=0 关) */
 export function noSearchGateEnabled() {
   return String(process.env.MAID_GATE_NOSEARCH ?? '') !== '0';
 }
@@ -52,15 +53,15 @@ export function stripSearchTools(assembly) {
   return stripByNames(assembly, SEARCH_TOOL_NAMES);
 }
 
-/** 人数闸要摘的那件(2026-10-29 task-32:全体 ≤6 的机制落点)。 */
+/** 人数闸要摘的那件(2026-10-29 task-32:全体 ≤6 的机制落点) */
 const SPAWN_TOOL_NAME = 'spawn_teammate';
 
-/** 开关:桌面档禁子代理(默认开；MAID_GATE_NOSUBAGENT=0 关)。 */
+/** 开关:桌面档禁子代理(默认开；MAID_GATE_NOSUBAGENT=0 关) */
 export function noSubagentGateEnabled() {
   return String(process.env.MAID_GATE_NOSUBAGENT ?? '') !== '0';
 }
 
-/** 开关:桌面档人数闸(默认开；MAID_GATE_MAX6=0 关)。 */
+/** 开关:桌面档人数闸(默认开；MAID_GATE_MAX6=0 关) */
 export function spawnGateEnabled() {
   return String(process.env.MAID_GATE_MAX6 ?? '') !== '0';
 }
@@ -83,18 +84,31 @@ export function newSlotRequested() {
  * 为什么不用装配钩子:实测`system-prompt/assemble`的`assembly.tools`不含宿主工具,
  * 钩子日志「无改动」而`glob`/`grep`仍在工具表 ⇒ 只有`tools.restrict`真改可见面
  * 只提交真实存在的名字:`restrict`遇未知名字会整体失败
+ * 2026-12-17(Gemini 4 Neon): 摘除前先确认 t.definitions() 中真实存在 dsh_find，缺失时暂不摘除并告警，防无搜索工具死锁
  */
-export function restrictSearchTools(ctx) {
+export function restrictSearchTools(ctx, logger = console) {
   if (!noSearchGateEnabled()) return { ok: false, why: 'MAID_GATE_NOSEARCH=0' };
   let t = null;
   try { t = typeof ctx?.get === 'function' ? (ctx.get('tools') || ctx?.tools) : ctx?.tools; } catch { t = ctx?.tools; }
   if (!t || typeof t.restrict !== 'function') return { ok: false, why: 'tools.restrict 不可用' };
   let present = [];
   try {
-    const defs = typeof t.definitions === 'function' ? t.definitions() : [];
+    if (typeof t.definitions !== 'function') {
+      logger?.warn?.('[maid-agent-team-dsh] restrictSearchTools: tools.definitions 不可用，无法确认 dsh_find 存在，暂不摘除宿主 glob/grep');
+      return { ok: false, why: 'no-dsh-find' };
+    }
+    const defs = t.definitions();
+    const hasDshFind = Array.isArray(defs) && defs.some((d) => d?.name === 'dsh_find');
+    if (!hasDshFind) {
+      logger?.warn?.('[maid-agent-team-dsh] restrictSearchTools: 工具面未见 dsh_find，暂不摘除宿主 glob/grep 防搜索死锁');
+      return { ok: false, why: 'no-dsh-find' };
+    }
     const names = new Set(SEARCH_TOOL_NAMES);
-    present = (defs || []).map((d) => d?.name).filter((n) => names.has(n));
-  } catch { present = []; }
+    present = defs.map((d) => d?.name).filter((n) => names.has(n));
+  } catch (e) {
+    logger?.warn?.('[maid-agent-team-dsh] restrictSearchTools: 读取 tools.definitions 失败，暂不摘除宿主搜索工具：' + String((e && e.message) || e));
+    return { ok: false, why: 'no-dsh-find' };
+  }
   if (present.length === 0) present = SEARCH_TOOL_NAMES.filter((n) => n === 'glob' || n === 'grep');
   try {
     const dispose = t.restrict({ deny: present });
@@ -147,14 +161,17 @@ export function wireDesktopStrips(ctx, opts = {}) {
   };
   let searchRestricted = false;
   let restrictDispose = null;
+  let warnedNoDshFind = false;
   const ensureSearchRestricted = () => {
     if (searchRestricted || !noSearchGateEnabled()) return;
     try {
-      const r = restrictSearchTools(ctx);
+      const r = restrictSearchTools(ctx, warnedNoDshFind ? null : logger);
       // 仅在restrict真成功后才记单次完成;失败留待下次装配重试(否则tools尚未就绪会永久静默失效)
       if (r && r.ok) {
         searchRestricted = true;
         if (typeof r.dispose === 'function') restrictDispose = r.dispose;
+      } else if (r && r.why === 'no-dsh-find') {
+        warnedNoDshFind = true;
       }
     } catch { /* 可吞:宿主restrict不可用时不阻断装配 */ }
   };
@@ -172,13 +189,13 @@ export function wireDesktopStrips(ctx, opts = {}) {
       const after = Array.isArray(out && out.tools) ? out.tools.length : 0;
       if (after < before) steps.push('摘子代理 ' + (before - after) + ' 件');
     }
-    if (noSearchGateEnabled()) {
+    // 2026-12-17(Gemini 4 Neon): 仅在 searchRestricted 确认 dsh_find 存在且已 restrict 后才摘 assembly.tools 搜索工具，防无 dsh_find 死锁
+    if (noSearchGateEnabled() && searchRestricted) {
       const before = Array.isArray(out && out.tools) ? out.tools.length : 0;
       out = stripSearchTools(out);
       const after = Array.isArray(out && out.tools) ? out.tools.length : 0;
       if (after < before) {
         steps.push('摘搜索工具 ' + (before - after) + ' 件(只留dsh_find)');
-        ensureSearchRestricted();
       }
     }
     if (spawnGateEnabled()) {

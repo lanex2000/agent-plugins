@@ -274,7 +274,8 @@ export function apply(ctx, config = {}) {
     const ts = Date.now();
     const abort = new AbortController();
     enqueuePendingRequest(sessionId, request.requestId, mode, ts);
-    const pending = withTimeout(Promise.resolve(ctl.prompt(request, abort.signal)), promptTimeoutMs, 'ctl.prompt')
+    // 2026-12-17(Gemini 4 Neon): v10 P1——延迟到 Promise 链中调用 ctl.prompt,防同步异常跳过 try/catch 泄漏 pendingRequestsBySession
+    const pending = withTimeout(Promise.resolve().then(() => ctl.prompt(request, abort.signal)), promptTimeoutMs, 'ctl.prompt')
       .catch((e) => { abort.abort(); throw e; });
     setSentKey(key, { at: new Date(ts).toISOString(), ts, key, sessionId, mode, requestId: request.requestId, pending });
     let res;

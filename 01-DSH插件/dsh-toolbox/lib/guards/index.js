@@ -6,6 +6,7 @@
  * 变更:2026-12-12[Neon小姐](方案3): 纯编排器化——拆出 team-gate、resident-process-guard、ask-lifecycle、ptc-monitor、guard-state，复用 _shared/core/{session-id,obs-writer}.mjs
  * 2026-12-12: 透传 emit 给 noteAskApproval 记录同轮自答拒绝日志，并在卸载清理回调中调用 askLifecycle.reset()
  * 变更:2026-12-14: 修P1-9冻结arguments时浅拷贝回写exec.arguments;修P1-6 guardBlockStreaks按rootCallId去重计数;卸载时清periodGuard审批复用表
+ * 2026-12-17(Gemini 4 Neon): v10 P0-3——repeatGuard.noteOutcome移至appendHintToRes之前防告警文案污染指纹;warnHints去重且限最多2条、每条<=120字
  * ⚠ 踩过:textGuard.mount(ctx 必须先于 ctx.on("tools/execute" 注册，否则 check-tool-hook-order.mjs 判红
  */
 import { appendFileSync, mkdirSync } from "node:fs";
@@ -63,6 +64,20 @@ function emit(hit) {
     const tail = extras.length ? (" | " + extras.join(" ")) : "";
     appendFileSync(p, bjTimestamp() + " [" + hit.source + "] " + hit.detail + tail + "\n");
   } catch { /* 可吞:留痕失败不许反过来挡住拦截 */ }
+}
+
+/** 2026-12-17(Gemini 4 Neon): warnHints 去重并限制单次最多 2 条、每条 <=120 字 */
+function compactWarnHints(hints, maxCount = 2, maxLen = 120) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of hints || []) {
+    const s = String(raw || "").trim();
+    if (!s || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s.length > maxLen ? (s.slice(0, maxLen - 1) + "…") : s);
+    if (out.length >= maxCount) break;
+  }
+  return out;
 }
 
 function toolResultFailed(res) {
@@ -267,9 +282,13 @@ export function apply(ctx, config = {}) {
       }
     }
 
+    // 2026-12-17(Gemini 4 Neon): 先于 appendHintToRes 记录结果指纹,防止警告文案污染非信封返回值 digest
+    repeatGuard.noteOutcome?.(normExec, res);
+
     warnHints.push(...collectPostExecHints(normExec, res, emit));
+    const compactHints = compactWarnHints(warnHints);
     const isHostEnvelope = res && typeof res === "object" && !Array.isArray(res) && "isError" in res && "value" in res;
-    if (!isHostEnvelope && warnHints.length) res = appendHintToRes(res, warnHints.join("\n"));
+    if (!isHostEnvelope && compactHints.length) res = appendHintToRes(res, compactHints.join("\n"));
 
     const writtenPaths = extractWritePaths(normExec);
     if (writtenPaths.length) {
@@ -277,13 +296,12 @@ export function apply(ctx, config = {}) {
       for (const wp of writtenPaths) addBoundedSet(wset, wp, 128);
     }
     if (WRITE_INVALIDATE_TOOLS.has(normExec._tool)) readCache.invalidateWrite(sid, normExec);
-    repeatGuard.noteOutcome?.(normExec, res);
 
     const savedPartial = saveAskPartial(normExec, res, null);
     noteAskApproval(normExec, res, sid, savedPartial, emit);
 
     if (isHostEnvelope) {
-      const hints = [...warnHints, savedPartial?.hint].filter(Boolean);
+      const hints = [...compactHints, savedPartial?.hint].filter(Boolean);
       if (hints.length) state.setPendingHints(exec, hints);
       return res;
     }

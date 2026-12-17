@@ -7,13 +7,14 @@
  * 逃生口:env REPO_GUARD_OFF=1
  * 判据:node --check;node test/guards.cases.mjs全PASS;红=危险git漏拦或正常提交误拦
  * 变更:2026-12-14: 删.git判定改用REMOVE_TOOLS,补拦宿主remove/delete_file/ops_delete_file
+ * 2026-12-17(Gemini 4 Neon): v10 P0-4——run_code/code 接入 extractRunCodeShellPayloads 与 stripCodeLiterals,防写文档/纯数据字面量误拦
  * 变更:2026-12-12: normalizeGit循环剥离通用git全局开关;纳run_code与script_path文件内容检测;子命令忽略大小写并补./与:/;ops_remove经resolveAnyPath解析后再判.git
  * ⚠ 踩过:(暂无)
  */
 
 import { closeSync, openSync, readSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
-import { SHELL_TOOLS, REMOVE_TOOLS, commandSegments, resolveAnyPath, stripComments, stripSafeQuoted } from './shared.js';
+import { SHELL_TOOLS, REMOVE_TOOLS, commandSegments, extractRunCodeShellPayloads, resolveAnyPath, stripCodeLiterals, stripComments, stripSafeQuoted } from './shared.js';
 
 const WHOLE_TREE_TARGET = `(?:--\\s+)?["']?(?:\\.|\\.[\\\\/]|:\\/)["']?(?=\\s|$|;|&&|\\|\\|)`;
 
@@ -124,7 +125,10 @@ export function check(exec) {
     body = body ? (body + "\n" + res.content) : res.content;
   }
   if (!body) return null;
-  const risky = classifyShell(body);
+  const scanBody = (key === 'run_code' || key === 'code')
+    ? [stripCodeLiterals(stripComments(body)), ...extractRunCodeShellPayloads(body)].filter(Boolean).join('\n')
+    : body;
+  const risky = classifyShell(scanBody);
   if (risky) {
     return { source: "repo-guard", detail: "BLOCK risky " + tn + " :: " + String(body).slice(0, 200),
       message: "[repo-guard]危险git：" + risky.why + "，" + risky.fix };

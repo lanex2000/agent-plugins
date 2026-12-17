@@ -9,6 +9,7 @@
  * 2026-12-01(Gemini 4 Neon): 重写8张职分语态卡，还原女仆脾气与管家气质(均<=25字)
  * 2026-12-07(Gemini 4 Neon): 清除 ROLE_VOICE_CARDS 里的全角句号
  * 2026-12-08(Gemini 4 Neon): 调整 head/headSolo/assistant 语态卡为克制语态,不诱导越权也不诱导过度刹车(判据:node --check)
+ * 2026-12-17(Gemini 4 Neon): v10 drawSetIndex 优先使用传入 sessionId 而非 WEZTERM_UNIX_SOCKET,消除花名 pid- 回退与桌面端跨会话撞套
  * ⚠ 踩过：2026-10-28 拆出时**漏搬`node:fs`导入**——`rotateSetIndex`里三个fs符号未定义，
  * 运行期ReferenceError被catch吞掉，表现为「名号恒第 0 套、游标文件永不更新」，`node --check`抓不到
  * 复核(B组)揪出后已补,教训:**拆件时按「整件用到的模块」重列import,别只搬看起来相关的**
@@ -86,8 +87,8 @@ function nameSeed(ids) {
 }
 
 /** 抽套下标(成套抽·名号与色**同源同套**)
- * 种子优先取窗口标识(WEZTERM_UNIX_SOCKET里的GUI PID)——
- * 同一窗口六格算出一套、换窗口就换套；无该变量时回退窗格集合、再回退当日 */
+ * 种子优先取持久化的 setIndex，其次传入 sessionId，再其次窗口标识(WEZTERM_UNIX_SOCKET)——
+ * 同一会话/窗口六格算出一套、换会话/窗口就换套；无上述标识时回退窗格集合或 DSH_SESSION_ID */
 /** 轮转游标(2026-10-24):窗口 → 套号,落盘保证「新窗口就换下一套」
  * 为什么不再用哈希取模:当时只有 4 套,两个窗口 25% 概率撞同一套(实测 106088/106228 都撞到「妃色」;现为十六套,概率降到 1/16) */
 function rotateSetIndex(key) {
@@ -124,17 +125,14 @@ function drawSetIndex(ids, opts = {}) {
   if (Number.isInteger(opts.setIndex) && opts.setIndex >= 0) {
     return opts.setIndex % MAID_NAME_SETS.length
   }
-  const m = /gui-sock-(\d+)/.exec(process.env.WEZTERM_UNIX_SOCKET || '')
-  // 2026-10-07(大人令)：回退用**本地日期**——原`toISOString()`是UTC日，
-  // 北京时间 0–8 点会差一天(名号抽套会跟前一日相同)
-  // 2026-10-24 修:原回退是「窗格集合 || 当天日期」——
-  // TUI里ids恒为 0-1-2-3-4-5(窗口重建也一样)⇒ 永远同一套；
-  // 桌面/web没有窗格 ⇒ 落到「当天日期」⇒ 一整天所有会话同一套，看着就是"没轮转"
-  // 2026-12-17(v9): 优先使用持久化的 setIndex,其次 sessionId,仅在完全缺失时才回退 pid- 防重启换名
+  // 2026-12-17(Gemini 4 Neon): v10 优先使用传入 sessionId 而非 WEZTERM_UNIX_SOCKET,防桌面端与终端共用 GUI 套接字撞套或回退 pid-
   const sid = opts.sessionId != null ? String(opts.sessionId).trim() : ''
-  const key = m ? ('gui-' + m[1]) : (ids.length ? ids.join('-') : (sid ? ('sid-' + sid) : (process.env.DSH_SESSION_ID || ('pid-' + process.pid))))
-  if (m || !ids.length) return rotateSetIndex(key)
-  return nameSeed([key]) % MAID_NAME_SETS.length
+  if (sid) return rotateSetIndex('sid-' + sid)
+  const m = /gui-sock-(\d+)/.exec(process.env.WEZTERM_UNIX_SOCKET || '')
+  if (m) return rotateSetIndex('gui-' + m[1])
+  if (ids.length) return nameSeed([ids.join('-')]) % MAID_NAME_SETS.length
+  const envSid = String(process.env.DSH_SESSION_ID || '').trim()
+  return rotateSetIndex(envSid ? ('sid-' + envSid) : ('pid-' + process.pid))
 }
 
 

@@ -209,13 +209,12 @@ class StoreMixin:
 
     async def _run_db(self, fn, *args, **kwargs):
         """将单个同步 DB 业务闭包提交至单线程执行器；严禁在闭包内嵌套调用 _run_db。"""
+        if getattr(self, "_closing", False) or getattr(self, "_terminated", False):
+            return None
         loop = asyncio.get_running_loop()
         ex = self._get_db_executor()
         if ex is None:
-            try:
-                return fn(*args, **kwargs)
-            finally:
-                _close_conn()
+            return None
         if kwargs:
             return await loop.run_in_executor(ex, functools.partial(fn, *args, **kwargs))
         return await loop.run_in_executor(ex, fn, *args)

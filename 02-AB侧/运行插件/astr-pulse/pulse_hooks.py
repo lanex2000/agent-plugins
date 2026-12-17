@@ -146,7 +146,11 @@ async def check_state(self, event: AstrMessageEvent, mode: str = "feel"):
             _m, _h = self._mood_now(_d, _s)
             return _s, _d, _m, _h
 
-        st, drives, mood, hint = await self._run_db(_read_state)
+        # 2026-12-17(Gemini 4 Neon): 关停期 _run_db 返回 None 时优雅返回
+        _res = await self._run_db(_read_state)
+        if _res is None:
+            return "状态库正在关闭，稍后再查."
+        st, drives, mood, hint = _res
         publish_mood(mood, hint, str(st.get("mood_until") or ""), drives)
         _mode = str(mode or "feel").strip().lower()
         if _mode not in ("feel", "full"):
@@ -255,7 +259,11 @@ async def inject_mood(self, event: AstrMessageEvent, req) -> None:
         if _is_task:
             mood, hints = _mood_of(drives)
         else:
-            mood, hints = await self._run_db(self._mood_now, drives, st)
+            # 2026-12-17(Gemini 4 Neon): 关停期 _run_db 返回 None 时跳过心情注入
+            _mood_res = await self._run_db(self._mood_now, drives, st)
+            if _mood_res is None:
+                return
+            mood, hints = _mood_res
             publish_mood(mood, hints, str(st.get("mood_until") or ""), drives)
     except Exception as e:  # noqa: BLE001
         exc("inject_mood.mood", e)

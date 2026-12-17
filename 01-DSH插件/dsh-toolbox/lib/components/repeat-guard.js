@@ -10,6 +10,7 @@
  * 2026-12-07(Gemini 4 Neon): analyzeJobOutcome先解包宿主信封res.value;decide防Track B warn吞Track A block;READ_TOOLS/EDIT_TOOLS补齐ops族
  * 2026-12-08(Gemini 4 Neon): Track B 的 find-fragment/read-narrow/edit-fragment 改为 warn 不再硬拦多步重构;hasRepeatOk 兼容 args.REPEAT_OK/repeat_ok
  * 2026-12-12(Gemini 4 Neon): 复用shared.js的READ_TOOLS/WRITE_INVALIDATE_TOOLS/hasOkFlag并合并重复warn分支
+ * 2026-12-17(Gemini 4 Neon): v10 P0-3——新指纹分支改samePolls:0消除Track B首轮误报;maid_session(read)按requestId/会话分桶;BOARD_RESET_TOOLS补maid_session(send);outcomeDigest剔除ts/timestamp/requestId/durationMs等易变元字段
  * ⚠ 踩过:计累计会把正常反复读文件误伤,故A轨只计连续同参,B轨严格区分模型轮次与阶段穿插重置
  */
 import { createHash } from 'node:crypto';
@@ -38,8 +39,22 @@ const READONLY_BIN = new Set([
   'echo', 'env', 'printenv', 'ps', 'df', 'free', 'uname', 'whoami', 'id', 'hostname', 'date', 'test', '[',
 ]);
 const GIT_READONLY_SUB = new Set(['status', 'diff', 'log', 'show', 'branch', 'rev-parse', 'describe', 'ls-files', 'remote']);
-const BOARD_RESET_TOOLS = new Set(['spawn_teammate', 'team_task_create', 'team_task_update', 'send_message']);
+const BOARD_RESET_TOOLS = new Set(['spawn_teammate', 'team_task_create', 'team_task_update', 'send_message', 'maid_session:send']);
+const VOLATILE_DIGEST_KEYS = new Set([
+  'ts', 'timestamp', 'requestId', 'request_id', 'durationMs', 'duration_ms',
+  'elapsedMs', 'elapsed_ms', 'fetchedAt', 'fetched_at', 'serverTime', 'server_time',
+  'traceId', 'trace_id', 'callId', 'call_id',
+]);
 const STATES = new Map();
+
+function isBoardResetCall(name, args) {
+  if (BOARD_RESET_TOOLS.has(name)) return true;
+  if (name === 'maid_session') {
+    const act = String(args?.action ?? '').trim().toLowerCase();
+    return act === 'send' && BOARD_RESET_TOOLS.has('maid_session:send');
+  }
+  return false;
+}
 
 function boardPollKind(name, args) {
   if (name === 'team_task_list') return 'team_task_list';
@@ -49,17 +64,41 @@ function boardPollKind(name, args) {
   }
   if (name === 'maid_session') {
     const act = String(args?.action ?? '').trim().toLowerCase();
-    return act === 'read' ? 'maid_session:read' : null;
+    if (act !== 'read') return null;
+    // 2026-12-17(Gemini 4 Neon): 按 requestId/会话标识分桶,避免不同会话或请求读回执互相串台
+    const bucket = String(
+      args?.requestId ?? args?.request_id ?? args?.sessionId ?? args?.session_id ?? args?.target ?? args?.id ?? '',
+    ).trim();
+    return bucket ? ('maid_session:read:' + bucket) : 'maid_session:read';
   }
   return null;
+}
+
+/** 2026-12-17(Gemini 4 Neon): 递归序列化并剔除 ts/timestamp/requestId/durationMs 等易变元字段 */
+function stableDigestJson(v, seen = new WeakSet()) {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v) ?? 'null';
+  if (seen.has(v)) return '"[Circular]"';
+  seen.add(v);
+  if (Array.isArray(v)) return '[' + v.map((item) => stableDigestJson(item, seen)).join(',') + ']';
+  const keys = Object.keys(v).filter((k) => !VOLATILE_DIGEST_KEYS.has(k)).sort();
+  return '{' + keys.map((k) => JSON.stringify(k) + ':' + stableDigestJson(v[k], seen)).join(',') + '}';
 }
 
 function outcomeDigest(res) {
   let raw = '';
   try {
-    if (typeof res === 'string') raw = res;
-    else if (res && typeof res === 'object') raw = stableJson(res);
-    else raw = String(res ?? '');
+    if (typeof res === 'string') {
+      const trimmed = res.trim();
+      if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+        try { raw = stableDigestJson(JSON.parse(trimmed)); } catch { raw = res; }
+      } else {
+        raw = res;
+      }
+    } else if (res && typeof res === 'object') {
+      raw = stableDigestJson(res);
+    } else {
+      raw = String(res ?? '');
+    }
   } catch {
     raw = String(res ?? '');
   }
@@ -285,7 +324,7 @@ function checkTrackB(st, exec, name, turnId, now) {
     }
     return null;
   }
-  if (BOARD_RESET_TOOLS.has(name)) {
+  if (isBoardResetCall(name, args)) {
     st.boards.clear();
   }
 
@@ -565,12 +604,12 @@ export function noteOutcome(exec, res) {
       prev.samePolls += 1;
       prev.lastTs = now;
     } else {
-      st.boards.set(boardKind, { lastDigest: digest, samePolls: 1, lastTs: now });
+      st.boards.set(boardKind, { lastDigest: digest, samePolls: 0, lastTs: now });
     }
     trimMap(st.boards, 32);
     return;
   }
-  if (BOARD_RESET_TOOLS.has(name)) {
+  if (isBoardResetCall(name, exec?.arguments)) {
     st.boards.clear();
   }
 

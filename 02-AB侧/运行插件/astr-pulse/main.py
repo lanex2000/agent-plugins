@@ -129,16 +129,18 @@ Args:
 
     async def _loop(self):
         while True:
+            _cancelled = False
             try:
                 await asyncio.sleep(TICK_SECONDS)
                 await self._beat()
                 await self._run_db(_weekly.weekly_tick, self)
             except asyncio.CancelledError:
+                _cancelled = True
                 return
             except Exception as e:  # noqa: BLE001
                 exc("_loop", e)
             finally:
-                if not self._terminated and not self._stopping:
+                if not _cancelled and not self._terminated and not self._stopping:
                     try:
                         await self._run_db(self._snapshot)
                     except Exception as e:  # noqa: BLE001
@@ -419,9 +421,14 @@ Args:
             await event.send(MessageChain([Plain("撤了." if _ok else "没撤成：" + _why)]))
             return
         if a in ("unknown", "待对账"):
-            _rows_u, _rows_r = await self._run_db(
+            # 2026-12-17(Gemini 4 Neon): 关停期 _run_db 返回 None 时优雅返回
+            _res_u = await self._run_db(
                 lambda: (self._list_unknown(only_pending=True), self._list_reminder_unknown(limit=200))
             )
+            if _res_u is None:
+                await event.send(MessageChain([Plain("状态库正在关闭，稍后再试.")]))
+                return
+            _rows_u, _rows_r = _res_u
             if not _rows_u and not _rows_r:
                 await event.send(MessageChain([Plain(
                     "没有待对账记录（主动/开机 unknown 与提醒都为空）.")]))
@@ -433,6 +440,9 @@ Args:
             return
         if a in ("ack", "清账"):
             _n = await self._run_db(self._ack_unknowns)
+            if _n is None:
+                await event.send(MessageChain([Plain("状态库正在关闭，稍后再试.")]))
+                return
             await event.send(MessageChain([Plain(
                 "已忽略 %d 条主动/开机挂账（只是不再跟，不代表核对过送达）；提醒仍需 got/miss."
                 % int(_n))]))
@@ -447,11 +457,17 @@ Args:
                 return
             if _kind == "unknown":
                 _hit = await self._run_db(self._resolve_unknown, _num, _got)
+                if _hit is None:
+                    await event.send(MessageChain([Plain("状态库正在关闭，稍后再试.")]))
+                    return
                 await event.send(MessageChain([Plain(
                     ("记下了：U#%d 已到达." if _got else "记下了：U#%d 未到达.") % _num
                     if _hit else "没这条待对账的主动/开机记录：U#%d." % _num)]))
                 return
             _hit = await self._run_db(self._resolve_reminder, _num, _got)
+            if _hit is None:
+                await event.send(MessageChain([Plain("状态库正在关闭，稍后再试.")]))
+                return
             await event.send(MessageChain([Plain(
                 ("记下了：提醒 #%d 已到达." if _got else "记下了：提醒 #%d 未到达，已放回待发队列.") % _num
                 if _hit else "没这条待对账提醒：#%d." % _num)]))
@@ -461,10 +477,17 @@ Args:
                 _weekly.build_weekly,
                 umo=str(getattr(event, "unified_msg_origin", "") or ""),
             )
+            if _lines is None:
+                await event.send(MessageChain([Plain("状态库正在关闭，稍后再试.")]))
+                return
             _txt = _weekly.weekly_text(_lines)
             await event.send(MessageChain([Plain(_txt or "这周你说过的话还不满三条.")]))
             return
-        mood, _hint = await self._run_db(self._mood_now, drives, st)
+        _mood_res = await self._run_db(self._mood_now, drives, st)
+        if _mood_res is None:
+            await event.send(MessageChain([Plain("状态库正在关闭，稍后再试.")]))
+            return
+        mood, _hint = _mood_res
         await event.send(MessageChain([Plain("%s\n心情：%s\n开关：%s" % (
             _scene(st, drives), mood, "开" if st.get("enabled") else "关"))]))
 

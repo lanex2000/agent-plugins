@@ -607,7 +607,11 @@ class SendMixin:
                         return st, None, False
                 return st, _resv, None
 
-            st, _reserved, _early_ret = await self._run_db(_pre_send)
+            # 2026-12-17(Gemini 4 Neon): 关停期 _run_db 返回 None 时直接 fail-closed 退出外发
+            _pre = await self._run_db(_pre_send)
+            if _pre is None:
+                return SEND_FAIL
+            st, _reserved, _early_ret = _pre
             if _early_ret is not None:
                 return _early_ret
             _sent_ok = False
@@ -726,7 +730,7 @@ class SendMixin:
                         uncertain=_uncertain, msg_id=_msg_id, via_context=_via_context,
                     )
 
-                await self._run_db(_post_send)
+                await asyncio.shield(self._run_db(_post_send))
                 if not _uncertain:
                     try:
                         await asyncio.to_thread(

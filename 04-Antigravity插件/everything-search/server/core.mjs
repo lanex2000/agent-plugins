@@ -2,7 +2,7 @@
  * 做什么:Antigravity everything-search 查询核心(自DSH dsh-toolbox/lib/everything/index.js同步裁剪,只保留查询/解码/缓存纯核心)
  * 入口:buildArgs、parseRows、formatRows、formatFileLine、renderRows、normalizeQueries、runEsWithRevive、decode、esPath、cacheGet、cacheSet
  * 判据:node --check server/core.mjs;离线探针 buildArgs ext注入校验/renderRows结构化files/decode多编码;红=import失败或查询参数异常
- * 变更:2026-12-14 自DSH 94b8f63后正本同步: buildArgs补ext:a;b(校验注入)、parseRows/formatRows结构化files、UTF-16/UTF-8 BOM+GBK兜底、8MB上限/自拉重试;删除原L316-504 Cordis apply()及runFilenameQuery/runBatch死代码;2026-12-14复审补刀:导出formatFileLine供批量结果直接渲染结构化item(formatRows本体保持与DSH正本一致)
+ * 变更:2026-12-14 自DSH 94b8f63后正本同步: buildArgs补ext:a;b(校验注入)、parseRows/formatRows结构化files、UTF-16/UTF-8 BOM+GBK兜底、8MB上限/自拉重试;2026-12-17 P0-9:新增launchEverythingOnce 2000ms互斥、连续失败3次8s熔断器与deadline剩余预算透传
  * ⚠ 踩过:es.exe只认紧跟-regex后的参数为表达式;UTF-8 BOM切完仍要GBK兜底;绑定端口/用户名等硬编码旧坐标已随DSH正本刷新
  */
 
@@ -20,16 +20,27 @@ const EVERYTHING_CANDIDATES = [
   'C:\\Program Files (x86)\\Everything\\Everything.exe',
 ];
 const RE_ES_IPC = /IPC not found|Error 8/i;
+const RE_ES_TRANSIENT = /IPC not found|Error 8|检索超时|ETIMEDOUT|timed out/i;
 const FILETIME_EPOCH = 116444736000000000n;
 const NUM_DEFAULT = 20;
 const NUM_MAX = 128;
 export const BATCH_QUERIES_MAX = 10;
 export const BATCH_TIME_BUDGET_MS = 10_000;
 const TIMEOUT_MS = 8000;
+const LAUNCH_COOLDOWN_MS = 2000;
+const BREAKER_THRESHOLD = 3;
+const BREAKER_COOLDOWN_MS = 8000;
 const OUT_MAX = 8192;
 const CACHE_TTL = 3000;
 const CACHE = new Map();
-export const FATAL_BATCH_REASONS = new Set(['es-missing', 'es-ipc', 'path-required', 'path-missing']);
+// 2026-12-17(Gemini 4 Neon): 补齐 es-circuit-open，使熔断冷却中时批量查询立即中止
+export const FATAL_BATCH_REASONS = new Set(['es-missing', 'es-ipc', 'es-circuit-open', 'path-required', 'path-missing']);
+
+let lastLaunchAt = 0;
+let launchInFlight = false;
+let lastLaunchOk = false;
+let consecutiveFailures = 0;
+let breakerOpenUntil = 0;
 
 export function cacheGet(key) {
   const v = CACHE.get(key);
@@ -55,10 +66,11 @@ export function esPath(config = {}) {
   return '';
 }
 
-/** 跑一次es:参数走数组不过shell；返回stdout Buffer。 */
-function runEs(es, args) {
+/** 跑一次es:参数走数组不过shell；支持动态剩余预算 timeoutMs；返回stdout Buffer。 */
+function runEs(es, args, timeoutMs = TIMEOUT_MS) {
+  const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : TIMEOUT_MS;
   return new Promise((resolve, reject) => {
-    execFile(es, args, { timeout: TIMEOUT_MS, windowsHide: true, maxBuffer: 8 * 1024 * 1024, encoding: 'buffer' },
+    execFile(es, args, { timeout: effectiveTimeout, windowsHide: true, maxBuffer: 8 * 1024 * 1024, encoding: 'buffer' },
       (err, stdout, stderr) => {
         const errText = stderr ? String(decode(stderr)).trim() : '';
         const outEmpty = !stdout || stdout.length === 0;
@@ -98,21 +110,76 @@ function launchEverything() {
   return false;
 }
 
-/** 跑es；若报IPC连不上(Everything不在本会话)，自拉一次再重试。 */
-export async function runEsWithRevive(es, argv) {
+/** 2000ms 并发互斥自拉，避免并发请求重复拉起多个 Everything.exe 实例 */
+function launchEverythingOnce() {
+  const now = Date.now();
+  if (launchInFlight) return true;
+  if (now - lastLaunchAt < LAUNCH_COOLDOWN_MS) return lastLaunchOk;
+  launchInFlight = true;
+  lastLaunchAt = now;
   try {
-    return await runEs(es, argv);
+    lastLaunchOk = launchEverything();
+    return lastLaunchOk;
+  } finally {
+    launchInFlight = false;
+  }
+}
+
+function recordEsSuccess() {
+  consecutiveFailures = 0;
+  breakerOpenUntil = 0;
+}
+
+function recordEsFailure(err) {
+  if (RE_ES_TRANSIENT.test(String(err?.message || err))) {
+    consecutiveFailures += 1;
+    if (consecutiveFailures >= BREAKER_THRESHOLD) {
+      breakerOpenUntil = Date.now() + BREAKER_COOLDOWN_MS;
+    }
+  }
+}
+
+/** 跑es；带8s熔断器、2000ms自拉互斥与deadline剩余预算透传；若报IPC连不上，自拉一次再重试。 */
+export async function runEsWithRevive(es, argv, deadline) {
+  if (breakerOpenUntil > Date.now()) {
+    throw new Error('Everything IPC/超时连续失败，熔断冷却中（8s）');
+  }
+  const nextTimeout = () => (Number.isFinite(deadline)
+    ? Math.min(TIMEOUT_MS, Math.max(100, deadline - Date.now()))
+    : TIMEOUT_MS);
+  try {
+    const res = await runEs(es, argv, nextTimeout());
+    recordEsSuccess();
+    return res;
   } catch (first) {
-    if (!RE_ES_IPC.test(String(first?.message || first))) throw first;
-    if (!launchEverything()) throw first;
+    if (!RE_ES_IPC.test(String(first?.message || first))) {
+      recordEsFailure(first);
+      throw first;
+    }
+    if (Number.isFinite(deadline) && deadline - Date.now() <= 200) {
+      recordEsFailure(first);
+      throw first;
+    }
+    if (!launchEverythingOnce()) {
+      recordEsFailure(first);
+      throw first;
+    }
     for (let i = 0; i < 8; i += 1) {
+      if (Number.isFinite(deadline) && deadline - Date.now() <= 150) break;
       await new Promise((r) => setTimeout(r, 150));
+      if (Number.isFinite(deadline) && deadline - Date.now() <= 50) break;
       try {
-        return await runEs(es, argv);
+        const res = await runEs(es, argv, nextTimeout());
+        recordEsSuccess();
+        return res;
       } catch (again) {
-        if (!RE_ES_IPC.test(String(again?.message || again))) throw again;
+        if (!RE_ES_IPC.test(String(again?.message || again))) {
+          recordEsFailure(again);
+          throw again;
+        }
       }
     }
+    recordEsFailure(first);
     throw first;
   }
 }
@@ -342,5 +409,3 @@ export function renderRows(raw, limit) {
   if (!parsed.ok) return { count: -1, lines: [parsed.raw], files: [] };
   return formatRows(parsed.rows, limit);
 }
-
-

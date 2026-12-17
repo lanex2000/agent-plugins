@@ -65,6 +65,7 @@ def _strip_stage_parens(text: str) -> str:
     cleaned = _FENCE_CODE_RE.sub(" ", cleaned)
     cleaned = re.sub(r"\[([^\[\]\n]+)\]\(https?://[^)\s]+\)", r"\1", cleaned)
     cleaned = _BARE_URL_RE.sub(" ", cleaned)
+    cleaned = cleaned.replace("**", "").replace("~~", "")
 
     def _repl(m):
         inner = (m.group(1) if m.group(1) is not None else m.group(2)).strip()
@@ -85,7 +86,44 @@ def _strip_stage_parens(text: str) -> str:
     cleaned = re.sub(r"[ \t\f\v]+", " ", cleaned)
     cleaned = re.sub(r"[ \t\f\v]*\n[ \t\f\v]*", "\n", cleaned)
     cleaned = re.sub(r"([\u4e00-\u9fff，。！？；：、])[ \t\f\v]+(?=[\u4e00-\u9fff，。！？；：、])", r"\1", cleaned)
+    cleaned = re.sub(r"(?m)^[，。、；：！？,.!?;:]+", "", cleaned)
     return cleaned.strip()
+
+
+SOFT_TRUNCATE_MAX_CHARS = 360
+
+
+def _soft_truncate_tts(spoken: str, max_chars: int = 220, hard_skip: int = SOFT_TRUNCATE_MAX_CHARS) -> str:
+    """220-360 字区间按最后句界(。！？…\n)软截断至 <=max_chars；句界过早时回退逗号/顿号/分号，仅超 hard_skip 才跳过"""
+    s = str(spoken or "").strip()
+    if not s:
+        return ""
+    if len(s) <= max_chars:
+        return s
+    if len(s) > hard_skip:
+        return ""
+    head = s[:max_chars]
+    min_cut = max_chars // 3
+    # 2026-12-17(Gemini 4 Neon): 补全句号句界并要求 cut>=max_chars//3，过早时回退逗号/顿号/分号再回退硬截
+    cut = -1
+    for ch in ("。", "！", "？", "…", "\n"):
+        pos = head.rfind(ch)
+        if pos > cut:
+            cut = pos
+    if cut >= min_cut:
+        out = head[:cut + 1].strip()
+        if out:
+            return out
+    cut2 = -1
+    for ch in ("，", "、", "；"):
+        pos = head.rfind(ch)
+        if pos > cut2:
+            cut2 = pos
+    if cut2 >= min_cut:
+        out = head[:cut2 + 1].strip()
+        if out:
+            return out
+    return head.strip()
 
 
 async def _read_bounded(content, limit: int, chunk_size: int = 65536) -> bytes:
@@ -140,7 +178,6 @@ def _write_wav_atomic(audio, final_path):
         with open(tmp, "wb") as file:
             file.write(audio)
             file.flush()
-            os.fsync(file.fileno())
         os.replace(tmp, final_path)
         _cleanup_old_wavs(temp_dir)
     except Exception:
@@ -212,11 +249,13 @@ class ProviderDeepSeekTTS(TTSProvider):
             raise ValueError("DeepSeek TTS 空文本不合成")
         if "```" in raw_text or _MD_TABLE_RE.search(raw_text):
             return ""
-        spoken = _strip_stage_parens(raw_text)
-        if not spoken or len(spoken) > self.max_tts_chars:
+        spoken = _soft_truncate_tts(
+            _strip_stage_parens(raw_text),
+            max_chars=self.max_tts_chars,
+            hard_skip=max(self.max_tts_chars, SOFT_TRUNCATE_MAX_CHARS),
+        )
+        if not spoken:
             return ""
-        if len(spoken) > MAX_TEXT_CHARS:
-            spoken = spoken[:MAX_TEXT_CHARS]
         if not self.api_key:
             raise RuntimeError("DeepSeek TTS api_key 为空，已跳过请求")
         body = {
@@ -233,6 +272,11 @@ class ProviderDeepSeekTTS(TTSProvider):
         audio = b""
         # 复用 abnet 引用计数共享连接池（无 acquire 时回退 get_http_session，独立运行时回落局部 ClientSession）
         _abnet = _get_abnet()
+        _brk_chk = getattr(_abnet, "_breaker_check", None) if _abnet is not None else None
+        _brk_ok = getattr(_abnet, "_breaker_note_ok", None) if _abnet is not None else None
+        _brk_fail = getattr(_abnet, "_breaker_note_fail", None) if _abnet is not None else None
+        _brk_rel = getattr(_abnet, "_breaker_release_probe", None) if _abnet is not None else None
+        _is_probe = _brk_chk("deepseek_tts") if callable(_brk_chk) else False
         _shared_sess = None
         _acquired = False
         if _abnet is not None:
@@ -243,11 +287,6 @@ class ProviderDeepSeekTTS(TTSProvider):
                     _acquired = True
                 else:
                     _shared_sess = _abnet.get_http_session()
-        _brk_chk = getattr(_abnet, "_breaker_check", None) if _abnet is not None else None
-        _brk_ok = getattr(_abnet, "_breaker_note_ok", None) if _abnet is not None else None
-        _brk_fail = getattr(_abnet, "_breaker_note_fail", None) if _abnet is not None else None
-        _brk_rel = getattr(_abnet, "_breaker_release_probe", None) if _abnet is not None else None
-        _is_probe = _brk_chk("deepseek_tts") if callable(_brk_chk) else False
         try:
             async with contextlib.AsyncExitStack() as _stack:
                 session = (
@@ -292,7 +331,7 @@ class ProviderDeepSeekTTS(TTSProvider):
                             if callable(_brk_ok):
                                 _brk_ok("deepseek_tts")
                             break
-                    except (getattr(aiohttp, "ClientError", OSError), asyncio.TimeoutError):
+                    except (getattr(aiohttp, "ClientError", OSError), OSError, asyncio.TimeoutError):
                         if _attempt == 0:
                             await asyncio.sleep(0.3)
                             continue

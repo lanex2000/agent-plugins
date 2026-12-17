@@ -299,7 +299,8 @@ function allocateBudgets(entries, isCmd) {
   const order = [];
   for (let idx = 0; idx < entries.length; idx += 1) {
     const t = entries[idx].text;
-    if (!isCmd && isValidJsonString(t)) {
+    // 2026-12-17(Gemini 4 Neon): v10 P1——对齐 L224 补 t.length <= 65536 上限,防超大 JSON 跳过预算分配
+    if (!isCmd && t.length <= 65536 && isValidJsonString(t)) {
       budgets[idx] = t.length;
       remaining = Math.max(0, remaining - t.length);
     } else {

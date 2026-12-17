@@ -203,6 +203,16 @@ try {
   expect("ERRSLOT 极窄hardCap下preserveHeadTail仍保首尾不塌缩",
     tinyErr.changed && tinyErr.text !== "[输出已截断]" && tinyErr.text.includes("CRITICAL_HEAD_MSG") && tinyErr.text.includes("CRITICAL_TAIL_MSG"));
 
+  // v10 P1(Gemini 4 Neon): 非命令工具多块中 >64KB 超大 JSON 不再跳过预算分配
+  const hugeJson = JSON.stringify({ data: "x".repeat(70000) });
+  const multiHuge = og.guardResult(
+    { _tool: "custom_tool", arguments: {} },
+    [{ type: "text", text: hugeJson }, { type: "text", text: "tail-info" }],
+    { mode: "block", spillDir: tmpRoot },
+  );
+  expect("JSON v10 多块中>64KB超大JSON按预算截断不豁免",
+    Array.isArray(multiHuge) && multiHuge[0].text.length <= 6800 && multiHuge[0].text.includes("完整输出已落盘"), true);
+
   if (typeof effectDispose === "function") effectDispose();
   expect("INTEGRATION ctx.effect卸载清除监听", handler === null && postHandler === null);
 } finally {

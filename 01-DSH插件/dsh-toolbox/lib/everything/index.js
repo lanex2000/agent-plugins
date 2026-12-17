@@ -11,6 +11,7 @@
  * 2026-12-12: 删除死壳defineTool与var补丁,拆parseRows/formatRows消除多目录二次JSON编解码与重复IPC正则
  * 2026-12-12: 新增queries[]批量检索(上限10条/去重/batch[]统计)与统一结构化files[]输出,直喂ops_read_files
  * 2026-12-12: queries[]批量模式共享总时间预算(默认10_000ms),透传剩余预算给每次searchContent防止长阻塞
+ * 2026-12-17(Gemini 4 Neon): v10 P1——单查模式 OUT_MAX=8192 截断联动 truncated:true;dsh_find Schema补齐depth/maxMatchesPerFile/maxMatchesChars/timeBudgetMs;runBatch 将 remainingBatchMs 透传给 runEs 超时
  * ⚠ 踩过:es.exe输出编码随系统区域变化(UTF-8 / GBK都见过)——解码要两级兜底，不许只写一种
  *
  * 只读边界:不删、不改、不打开、不起GUI、不重建索引。查询失败只回错误，不动文件系统。
@@ -75,10 +76,13 @@ function esPath(config = {}) {
   return '';
 }
 
-/** 跑一次es:参数走数组不过shell；返回stdout Buffer。 */
-function runEs(es, args) {
+/** 跑一次es:参数走数组不过shell；返回stdout Buffer。支持透传 timeoutMs 剩余预算(Gemini 4 Neon) */
+function runEs(es, args, timeoutMs = TIMEOUT_MS) {
+  const effTimeout = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+    ? Math.max(100, Math.min(TIMEOUT_MS, Math.trunc(Number(timeoutMs))))
+    : TIMEOUT_MS;
   return new Promise((resolve, reject) => {
-    execFile(es, args, { timeout: TIMEOUT_MS, windowsHide: true, maxBuffer: 8 * 1024 * 1024, encoding: 'buffer' },
+    execFile(es, args, { timeout: effTimeout, windowsHide: true, maxBuffer: 8 * 1024 * 1024, encoding: 'buffer' },
       (err, stdout, stderr) => {
         const errText = stderr ? String(decode(stderr)).trim() : '';
         const outEmpty = !stdout || stdout.length === 0;
@@ -128,17 +132,23 @@ function launchEverythingOnce() {
   return reviveInFlight;
 }
 
-/** 跑es；若报IPC连不上(Everything不在本会话)，自拉一次再重试(带并发互斥)。 */
-async function runEsWithRevive(es, argv) {
+/** 跑es；若报IPC连不上(Everything不在本会话)，自拉一次再重试(带并发互斥与绝对截止时间对齐,Gemini 4 Neon) */
+async function runEsWithRevive(es, argv, timeoutMs = TIMEOUT_MS) {
+  const budgetMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+    ? Math.max(100, Math.min(TIMEOUT_MS, Math.trunc(Number(timeoutMs))))
+    : TIMEOUT_MS;
+  const deadline = Date.now() + budgetMs;
   try {
-    return await runEs(es, argv);
+    return await runEs(es, argv, budgetMs);
   } catch (first) {
     if (!RE_ES_IPC.test(String(first?.message || first))) throw first;
     if (!(await launchEverythingOnce())) throw first;
     for (let i = 0; i < 8; i += 1) {
-      await new Promise((r) => setTimeout(r, 150));
+      if (Date.now() >= deadline) break;
+      await new Promise((r) => setTimeout(r, Math.min(150, Math.max(1, deadline - Date.now()))));
+      if (Date.now() >= deadline) break;
       try {
-        return await runEs(es, argv);
+        return await runEs(es, argv, Math.max(1000, deadline - Date.now()));
       } catch (again) {
         if (!RE_ES_IPC.test(String(again?.message || again))) throw again;
       }
@@ -410,7 +420,7 @@ export function apply(ctx, config = {}) {
   const execEs = customRunEs || runEsWithRevive;
   if (!es) logger.warn?.('[dsh-everything] 没找到 es.exe，dsh_find 会在调用时报错（可用 config.esPath 或 DSH_EVERYTHING_ES 指定）');
 
-  async function runFilenameQuery(safeArgs) {
+  async function runFilenameQuery(safeArgs, timeoutMs) {
     let built;
     try {
       built = buildArgs(safeArgs);
@@ -428,16 +438,29 @@ export function apply(ctx, config = {}) {
     const cached = cacheGet(cacheKey);
     if (cached) return cached;
     try {
+      const rawBudget = timeoutMs !== undefined ? Number(timeoutMs) : Number(safeArgs.timeBudgetMs);
+      const hasExplicitBudget = Number.isFinite(rawBudget) && rawBudget > 0;
+      const budgetMs = hasExplicitBudget
+        ? Math.max(1, Math.min(BATCH_TIME_BUDGET_CAP_MS, Math.trunc(rawBudget)))
+        : TIMEOUT_MS;
+      const deadline = Date.now() + budgetMs;
       let rendered;
       let multiTotal = null;
       let multiSubCapped = false;
+      let multiTimedOut = false;
       if (Array.isArray(paths) && paths.length > 1) {
         const merged = [];
         const seenFile = new Set();
         const subCap = Math.min(NUM_MAX, offset + limit);
+        // 2026-12-17(Gemini 4 Neon): 多目录循环使用绝对截止时间 deadline 递减剩余预算,超时平滑截断返回部分结果
         for (const dir of paths) {
+          if (Date.now() >= deadline) {
+            multiTimedOut = true;
+            break;
+          }
+          const remMs = Math.max(1000, deadline - Date.now());
           const sub = buildArgs({ ...safeArgs, path: dir, paths: undefined, offset: 0, max: subCap });
-          const buf = await execEs(es, sub.argv);
+          const buf = await execEs(es, sub.argv, remMs);
           const parsed = parseRows(decode(buf));
           if (!parsed.ok) {
             return { ok: false, count: 0, lines: parsed.raw, files: [], note: 'es输出不是JSON，原文截一段', reason: 'es-bad-json' };
@@ -460,7 +483,7 @@ export function apply(ctx, config = {}) {
         multiTotal = merged.length;
         rendered = formatRows(merged.slice(offset, offset + limit), limit);
       } else {
-        const buf = await execEs(es, argv);
+        const buf = hasExplicitBudget ? await execEs(es, argv, budgetMs) : await execEs(es, argv);
         const parsed = parseRows(decode(buf));
         if (!parsed.ok) {
           return { ok: false, count: 0, lines: parsed.raw, files: [], note: 'es输出不是JSON，原文截一段', reason: 'es-bad-json' };
@@ -468,19 +491,32 @@ export function apply(ctx, config = {}) {
         rendered = formatRows(parsed.rows, limit);
       }
       const { count, lines, files } = rendered;
+      const rawBody = lines.join('\n');
+      const bodyTruncated = rawBody.length > OUT_MAX;
+      const timeoutSuffix = multiTimedOut ? `｜已达时间预算(${budgetMs}ms)提前停止，返回部分目录结果` : '';
+      // 2026-12-17(Gemini 4 Neon): 单查模式 OUT_MAX=8192 正文截断联动 truncated: true
       const done = count
         ? {
             ok: true,
             count,
-            lines: (() => { const body = lines.join('\n'); return body.length > OUT_MAX ? body.slice(0, OUT_MAX) + '\n……（截断）' : body; })(),
+            lines: bodyTruncated ? rawBody.slice(0, OUT_MAX) + '\n……（截断）' : rawBody,
             files,
-            note: count >= limit ? `es=${es}｜已到上限 ${limit} 条，可能还有更多（收窄 query 或加更准的片段）` : `es=${es}`,
+            note: (count >= limit ? `es=${es}｜已到上限 ${limit} 条，可能还有更多（收窄 query 或加更准的片段）` : `es=${es}`) + timeoutSuffix,
             total: multiTotal ?? count,
-            truncated: multiTotal !== null ? (offset + count < multiTotal || multiSubCapped) : (count >= limit),
+            truncated: bodyTruncated || multiTimedOut || (multiTotal !== null ? (offset + count < multiTotal || multiSubCapped) : (count >= limit)),
             nextOffset: count >= limit ? offset + limit : offset + count,
           }
-        : { ok: true, count: 0, lines: '', files: [], note: '没找到', total: 0, truncated: false, nextOffset: 0 };
-      if (done.ok) cacheSet(cacheKey, done);
+        : {
+            ok: true,
+            count: 0,
+            lines: '',
+            files: [],
+            note: multiTimedOut ? `已达时间预算(${budgetMs}ms)提前停止，未找到` : '没找到',
+            total: 0,
+            truncated: multiTimedOut,
+            nextOffset: 0,
+          };
+      if (done.ok && !multiTimedOut) cacheSet(cacheKey, done);
       return done;
     } catch (err) {
       const msg = String(err?.message || err);
@@ -532,7 +568,8 @@ export function apply(ctx, config = {}) {
         const remainingMs = Math.max(1, batchDeadline - Date.now());
         subRes = customSearchContent({ ...safeArgs, queries: undefined, query: undefined, content: q, offset: 0, max: limit, timeBudgetMs: remainingMs });
       } else {
-        subRes = await runFilenameQuery({ ...safeArgs, queries: undefined, content: undefined, query: q, offset: 0, max: limit });
+        const remainingMs = Math.max(1, batchDeadline - Date.now());
+        subRes = await runFilenameQuery({ ...safeArgs, queries: undefined, content: undefined, query: q, offset: 0, max: limit }, remainingMs);
       }
 
       if (!subRes.ok) {
@@ -641,6 +678,10 @@ export function apply(ctx, config = {}) {
         maxBytesPerFile: { type: 'number', description: '单文件最大字节，默认 1MB，上限 8MB' },
         caseSensitive: { type: 'boolean', description: '内容检索区分大小写，默认否' },
         literal: { type: 'boolean', description: '内容检索按定串匹配，默认是；false 走正则' },
+        depth: { type: 'number', description: '内容检索最大递归目录深度' },
+        maxMatchesPerFile: { type: 'number', description: '内容检索单文件最多返回命中行数' },
+        maxMatchesChars: { type: 'number', description: '内容检索命中片段总字符上限' },
+        timeBudgetMs: { type: 'number', description: '内容检索或批量检索的总时间预算（毫秒）' },
       },
     },
     output: {
@@ -715,7 +756,8 @@ export function apply(ctx, config = {}) {
         return customSearchContent({ ...safeArgs, content: contentQuery });
       }
       if (contentQuery) return customSearchContent({ ...safeArgs, content: contentQuery });
-      return runFilenameQuery(safeArgs);
+      // 2026-12-17(Gemini 4 Neon): 单查路径透传 timeBudgetMs 给 runFilenameQuery
+      return runFilenameQuery(safeArgs, safeArgs.timeBudgetMs);
     },
     presentCall: (args) => ({ card: 'generic', title: 'dsh_find 检索', kind: 'other', rawInput: args }),
   });

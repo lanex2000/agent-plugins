@@ -4,6 +4,7 @@
  * 判据:node --check;探针test/guards.cases.mjs(rm/Remove-Item/find -delete/xargs拦,回收站写法与临时区放行);红=拦截/放行与用例不符
  * 变更:2026-11-01 大人令新建(AGENTS第三条「删除一律走回收站」的机器化)
  * 变更:2026-12-14: 删文件分支改用REMOVE_TOOLS,补拦宿主remove/delete_file/ops_delete_file
+ * 2026-12-17(Gemini 4 Neon): v10 P0-4——run_code/code 接入 extractRunCodeShellPayloads 与 stripCodeLiterals 防文档字面量误拦;排除 Python del obj[...] 语句
  * 2026-12-12: 复用SHELL_TOOLS纳run_code/code;RECYCLE_HINT仅在段内无直删动词时豁免;补find -delete/xargs与PS逗号多路径逐一校验inTemp;导出targetsOf/trackCdBase供approval-gate复用
  * ⚠ 踩过:不拦会静默直删;拦太死会挡住临时件清理,所以scratch与 %TEMP% 放行
  */
@@ -11,7 +12,7 @@
 import { isAbsolute, posix, resolve, win32 } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { DSH_SCRATCH, getDshScratch } from '../../../_shared/core/dsh-paths.mjs';
-import { SHELL_TOOLS, REMOVE_TOOLS, resolveAnyPath, splitKeepingDelims, stripComments, stripSafeQuoted } from './shared.js';
+import { SHELL_TOOLS, REMOVE_TOOLS, extractRunCodeShellPayloads, resolveAnyPath, splitKeepingDelims, stripCodeLiterals, stripComments, stripSafeQuoted } from './shared.js';
 
 export const NAME = 'delete-guard';
 
@@ -192,7 +193,10 @@ export function decide(exec) {
     };
   }
   if (!SHELL_TOOLS.has(tn)) return null;
-  const cleanCmd = stripSafeQuoted(exec._cmd);
+  const isCodeTool = tn === 'run_code' || tn === 'code';
+  const cleanCmd = isCodeTool
+    ? [stripSafeQuoted(stripCodeLiterals(stripComments(exec._cmd))), ...extractRunCodeShellPayloads(exec._cmd)].filter(Boolean).join('\n')
+    : stripSafeQuoted(exec._cmd);
   if (!cleanCmd) return null;
   let curBase = baseDir;
   const tokens = splitKeepingDelims(cleanCmd);
@@ -204,6 +208,8 @@ export function decide(exec) {
     const nextBase = trackCdBase(seg, tokens, i, curBase);
     if (nextBase !== null) { curBase = nextBase; continue; }
     if (/^\s*git(?:\.exe)?\s+rm\b/i.test(seg) && /--cached\b/i.test(seg)) continue;
+    // 2026-12-17(Gemini 4 Neon): 排除 Python 切片/字典项删除语句 del obj[...]
+    if (/^\s*del\s+[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*\[[^\n\\]*\]\s*(?:,.*)?$/.test(seg)) continue;
     const hasDelVerb = DELETE_VERB.test(seg);
     const hasFindDel = FIND_DELETE_RE.test(seg);
     const hasXargsDel = XARGS_DELETE_RE.test(seg);

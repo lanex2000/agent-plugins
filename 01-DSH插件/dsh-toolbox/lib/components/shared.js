@@ -1,6 +1,6 @@
 /**
  * 做什么:components/shared.js —— 拦截链共用的工具名口径、路径提取、OK标志判定、命令提取、安全引号剥离与Map限容
- * 入口:COMMAND_TOOLS、SHELL_TOOLS、JOB_TOOLS、READ_TOOLS、WRITE_INVALIDATE_TOOLS、REMOVE_TOOLS、shortName、toolName、cmdText、splitKeepingDelims、commandSegments、resolveAnyPath、normPath、extractReadPaths、extractWritePaths、hasOkFlag、stripComments、stripSafeQuoted、trimMap、stripDocHeredoc
+ * 入口:COMMAND_TOOLS、SHELL_TOOLS、JOB_TOOLS、READ_TOOLS、WRITE_INVALIDATE_TOOLS、REMOVE_TOOLS、shortName、toolName、cmdText、splitKeepingDelims、commandSegments、resolveAnyPath、normPath、extractReadPaths、extractWritePaths、hasOkFlag、stripComments、stripSafeQuoted、trimMap、stripDocHeredoc、stripCodeLiterals、extractRunCodeShellPayloads
  * 判据:node --check本文件；各闸探针用例读数不变(名单逐值同旧实现)
  * 变更:2026-11-23 建:命令工具集与作业结果集原来在四件里各写一份，抽成单一真源
  * 2026-11-30(Gemini 4 Neon): 统一抽出toolName/cmdText/stripSafeQuoted/trimMap供各闸复用,消除工具名漏读、引号误拦与Map泄漏
@@ -8,6 +8,7 @@
  * 2026-12-12(Gemini 4 Neon): 收口READ_TOOLS/WRITE_INVALIDATE_TOOLS/SHELL_TOOLS、extractReadPaths/extractWritePaths与hasOkFlag单一真源
  * 2026-12-12: 重写stripDocHeredoc防注释/引号误触发吞行,未闭合定界符fail-closed回退原文
  * 变更:2026-12-14: REMOVE_TOOLS上提为单一真源(补宿主remove/delete_file/ops_delete_file),repo-guard/delete-guard/ptc-monitor共用
+ * 2026-12-17(Gemini 4 Neon): v10 P0-4——新增 extractRunCodeShellPayloads 与 stripCodeLiterals,提取 run_code/code 真正进入 exec* / spawn* / tools.bash/tools.ops_bash 的命令载荷并跳过 tools.write/tools.edit 等文档字面量
  * ⚠ 踩过:名单只许加不许改语义——删错一个名字就是某类工具整片漏拦
  */
 
@@ -449,4 +450,329 @@ export function stripDocHeredoc(src) {
     '$1""',
   );
   return s;
+}
+
+const REGEX_PREV_CHAR_RE = /[(\[{,;:=!&|?+\-*%~^<>\n]$/;
+const REGEX_PREV_KW_RE = /(?:^|[^\w$])(?:return|case|throw|typeof|in|of|void|delete|new|yield|await|else|do)$/;
+
+/** 2026-12-17(Gemini 4 Neon): 剥离代码中的字符串/模板/正则字面量(未闭合三引号 fail-closed,跳过表达式位置 JS 正则防引号吞码) */
+export function stripCodeLiterals(code) {
+  const src = String(code ?? '');
+  let out = '';
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    if ((ch === '"' || ch === "'") && src[i + 1] === ch && src[i + 2] === ch) {
+      const triple = ch + ch + ch;
+      const end = src.indexOf(triple, i + 3);
+      if (end >= 0) {
+        out += '""';
+        i = end + 3;
+        continue;
+      }
+      out += src.slice(i);
+      break;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      let j = i + 1;
+      let closed = false;
+      while (j < src.length) {
+        if (src[j] === '\\' && j + 1 < src.length) { j += 2; continue; }
+        if (src[j] === ch) { closed = true; j += 1; break; }
+        j += 1;
+      }
+      if (closed) {
+        out += '""';
+        i = j;
+        continue;
+      }
+      out += src.slice(i);
+      break;
+    }
+    if (ch === '/' && src[i + 1] !== '/' && src[i + 1] !== '*') {
+      const prev = out.trimEnd();
+      if (!prev || REGEX_PREV_CHAR_RE.test(prev) || REGEX_PREV_KW_RE.test(prev)) {
+        let j = i + 1;
+        let inClass = false;
+        let closed = false;
+        while (j < src.length) {
+          const rc = src[j];
+          if (rc === '\n' || rc === '\r') break;
+          if (rc === '\\' && j + 1 < src.length && src[j + 1] !== '\n' && src[j + 1] !== '\r') {
+            j += 2;
+            continue;
+          }
+          if (inClass) {
+            if (rc === ']') inClass = false;
+            j += 1;
+            continue;
+          }
+          if (rc === '[') { inClass = true; j += 1; continue; }
+          if (rc === '/') { closed = true; j += 1; break; }
+          j += 1;
+        }
+        if (closed) {
+          while (j < src.length && /[a-zA-Z]/.test(src[j])) j += 1;
+          out += '/_/';
+          i = j;
+          continue;
+        }
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function resolveTemplateText(raw, bindings) {
+  return String(raw ?? '').replace(/\$\{\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\}/g, (m, name) => (
+    bindings.has(name) ? bindings.get(name) : m
+  ));
+}
+
+function readStringTerm(src, pos, bindings) {
+  let i = pos;
+  while (i < src.length && /[ \t\r\n]/.test(src[i])) i += 1;
+  if (i >= src.length) return null;
+  const ch = src[i];
+  if (ch === '"' || ch === "'" || ch === '`') {
+    let j = i + 1;
+    while (j < src.length) {
+      if (src[j] === '\\' && j + 1 < src.length) { j += 2; continue; }
+      if (src[j] === ch) {
+        const inner = src.slice(i + 1, j);
+        const val = ch === '`' ? resolveTemplateText(inner, bindings) : inner;
+        return { val, next: j + 1 };
+      }
+      j += 1;
+    }
+    return null;
+  }
+  const idMatch = /^([A-Za-z_$][A-Za-z0-9_$]*)/.exec(src.slice(i));
+  if (idMatch && bindings.has(idMatch[1])) {
+    const afterPos = i + idMatch[0].length;
+    const after = src.slice(afterPos).trimStart();
+    if (!after.startsWith('.') && !after.startsWith('(') && !after.startsWith('[')) {
+      return { val: bindings.get(idMatch[1]), next: afterPos };
+    }
+  }
+  return null;
+}
+
+/** 2026-12-17(Gemini 4 Neon): 收集简单字符串常量绑定,支持 + 拼接链与已绑定变量折叠 */
+function collectSimpleStringBindings(src) {
+  const bindings = new Map();
+  const re = /\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*/g;
+  let m;
+  while ((m = re.exec(src))) {
+    const first = readStringTerm(src, m.index + m[0].length, bindings);
+    if (!first) continue;
+    let acc = first.val;
+    let cursor = first.next;
+    while (cursor < src.length) {
+      let k = cursor;
+      while (k < src.length && /[ \t\r\n]/.test(src[k])) k += 1;
+      if (src[k] !== '+') break;
+      const nextTerm = readStringTerm(src, k + 1, bindings);
+      if (!nextTerm) break;
+      acc += nextTerm.val;
+      cursor = nextTerm.next;
+    }
+    if (acc) bindings.set(m[1], acc);
+  }
+  return bindings;
+}
+
+function extractBalancedParenBody(src, openIdx) {
+  let depth = 1;
+  let q = '';
+  let i = openIdx + 1;
+  while (i < src.length && depth > 0) {
+    const c = src[i];
+    if (q) {
+      if (c === '\\' && i + 1 < src.length) { i += 2; continue; }
+      if (c === q) q = '';
+      i += 1;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === '`') { q = c; i += 1; continue; }
+    if (c === '(') depth += 1;
+    else if (c === ')') depth -= 1;
+    i += 1;
+  }
+  return {
+    body: src.slice(openIdx + 1, depth === 0 ? i - 1 : i),
+    endIdx: i,
+  };
+}
+
+function firstTopLevelArg(body) {
+  let depth = 0;
+  let q = '';
+  for (let i = 0; i < body.length; i += 1) {
+    const c = body[i];
+    if (q) {
+      if (c === '\\' && i + 1 < body.length) { i += 1; continue; }
+      if (c === q) q = '';
+      continue;
+    }
+    if (c === '"' || c === "'" || c === '`') { q = c; continue; }
+    if (c === '(' || c === '[' || c === '{') depth += 1;
+    else if (c === ')' || c === ']' || c === '}') depth = Math.max(0, depth - 1);
+    else if (c === ',' && depth === 0) return body.slice(0, i);
+  }
+  return body;
+}
+
+function extractRawArgPieces(expr, bindings) {
+  const out = [];
+  const re = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|`([^`\\]*(?:\\.[^`\\]*)*)`|\b([A-Za-z_$][A-Za-z0-9_$]*)\b/g;
+  let m;
+  while ((m = re.exec(expr))) {
+    if (m[1] !== undefined || m[2] !== undefined || m[3] !== undefined) {
+      const raw = m[3] !== undefined ? resolveTemplateText(m[3], bindings) : (m[1] ?? m[2] ?? '');
+      if (raw.length > 0) out.push(raw);
+    } else if (m[4] && bindings.has(m[4])) {
+      // 跳过对象键名(后紧跟冒号)
+      const tail = expr.slice(m.index + m[0].length).trimStart();
+      if (tail.startsWith(':')) continue;
+      const bv = bindings.get(m[4]);
+      if (bv.length > 0) out.push(bv);
+    }
+  }
+  return out;
+}
+
+function extractArgStrings(callBody, bindings) {
+  return extractRawArgPieces(callBody, bindings).map((s) => s.trim()).filter(Boolean);
+}
+
+function isSingleStaticExpr(expr) {
+  const t = String(expr || '').trim();
+  if (!t) return false;
+  if (/^"(?:[^"\\]|\\.)*"$/.test(t) || /^'(?:[^'\\]|\\.)*'$/.test(t)) return true;
+  if (/^`(?:[^`\\]|\\.)*`$/.test(t) && !t.includes('${')) return true;
+  return false;
+}
+
+/** 2026-12-17(Gemini 4 Neon): 折叠表达式中的字符串字面量与已绑定变量,多段时同时产出空串拼接与空格拼接载荷 */
+function pushFoldedShellExpr(expr, bindings, out) {
+  const rawPieces = extractRawArgPieces(expr, bindings);
+  if (!rawPieces.length) return;
+  if (rawPieces.length === 1 && isSingleStaticExpr(expr)) {
+    for (const seg of commandSegments(rawPieces[0])) out.push(seg);
+    return;
+  }
+  const candidates = new Set();
+  const concatJoined = rawPieces.join('').trim();
+  if (concatJoined) candidates.add(concatJoined);
+  const spaceJoined = rawPieces.map((p) => p.trim()).filter(Boolean).join(' ');
+  if (spaceJoined) candidates.add(spaceJoined);
+  for (const cand of candidates) {
+    for (const seg of commandSegments(cand)) out.push(seg);
+  }
+}
+
+function extractToolsPropExpr(body) {
+  const m = /\b(?:command|cmd|script|text)\s*:\s*/.exec(body);
+  if (!m) return '';
+  const start = m.index + m[0].length;
+  let depth = 0;
+  let q = '';
+  for (let i = start; i < body.length; i += 1) {
+    const c = body[i];
+    if (q) {
+      if (c === '\\' && i + 1 < body.length) { i += 1; continue; }
+      if (c === q) q = '';
+      continue;
+    }
+    if (c === '"' || c === "'" || c === '`') { q = c; continue; }
+    if (c === '(' || c === '[' || c === '{') depth += 1;
+    else if (c === ')' || c === ']') depth = Math.max(0, depth - 1);
+    else if (c === '}') {
+      if (depth === 0) return body.slice(start, i);
+      depth -= 1;
+    } else if (c === ',' && depth === 0) {
+      return body.slice(start, i);
+    }
+  }
+  return body.slice(start);
+}
+
+const RUN_CODE_SHELL_CALL_RE = /(?:\btools\s*(?:\.\s*(bash|ops_bash|pwsh|pwsh_local|shell|run_command|terminal_send|ops_run_background|cmd|exec)|\[\s*['"`](bash|ops_bash|pwsh|pwsh_local|shell|run_command|terminal_send|ops_run_background|cmd|exec)['"`]\s*\])|(?:\b(?:cp|child_process|childProcess)\s*\[\s*['"`](spawnSync|execFileSync|execSync|spawn|execFile|exec)['"`]\s*\]|\b(spawnSync|execFileSync|execSync|spawn|execFile|exec))|\bsubprocess\s*\.\s*(run|Popen|call|check_call|check_output)|\bos\s*\.\s*(system|popen))\s*\(/g;
+
+const TOOLS_SHELL_OBJ_PROP_RE = /\b(?:command|cmd|script|text)\s*:\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|`([^`\\]*(?:\\.[^`\\]*)*)`|([A-Za-z_$][A-Za-z0-9_$]*))/g;
+
+/**
+ * 2026-12-17(Gemini 4 Neon): 提取 run_code/code 中真正进入 exec* / spawn* / tools.bash / tools.ops_bash / subprocess / os.system 的命令载荷,
+ * 跳过 tools.write / tools.edit 文本参数与纯数据/注释字面量,支持反引号模板串、+ 拼接折叠与简单常量绑定
+ */
+export function extractRunCodeShellPayloads(code) {
+  const out = [];
+  const src = stripComments(String(code || ''));
+  if (!src) return out;
+  const bindings = collectSimpleStringBindings(src);
+  RUN_CODE_SHELL_CALL_RE.lastIndex = 0;
+  let m;
+  while ((m = RUN_CODE_SHELL_CALL_RE.exec(src))) {
+    const toolsKind = m[1] || m[2] || '';
+    const cpKind = m[3] || m[4] || '';
+    const pySub = m[5] || '';
+    const pyOs = m[6] || '';
+    // 跳过正则字面量 .exec(...)
+    if (cpKind === 'exec' && !toolsKind) {
+      const prefix = src.slice(Math.max(0, m.index - 16), m.index);
+      if (/\/[gimsuyd]*\s*\.\s*$/.test(prefix)) continue;
+    }
+    const openIdx = m.index + m[0].length - 1;
+    const { body } = extractBalancedParenBody(src, openIdx);
+    if (!body.trim()) continue;
+
+    if (toolsKind) {
+      let foundProp = false;
+      TOOLS_SHELL_OBJ_PROP_RE.lastIndex = 0;
+      let pm;
+      while ((pm = TOOLS_SHELL_OBJ_PROP_RE.exec(body))) {
+        const after = body.slice(pm.index + pm[0].length);
+        if (!/^[ \t]*(?:[,}\r\n]|$)/.test(after)) continue;
+        if (pm[3] !== undefined) {
+          const resolvedTpl = resolveTemplateText(pm[3], bindings);
+          if (resolvedTpl.includes('${')) continue;
+          if (resolvedTpl) {
+            foundProp = true;
+            for (const seg of commandSegments(resolvedTpl)) out.push(seg);
+          }
+          continue;
+        }
+        const val = pm[1] ?? pm[2] ?? (pm[4] && bindings.has(pm[4]) ? bindings.get(pm[4]) : '');
+        if (val) {
+          foundProp = true;
+          for (const seg of commandSegments(val)) out.push(seg);
+        }
+      }
+      if (!foundProp) {
+        const propExpr = extractToolsPropExpr(body);
+        pushFoldedShellExpr(propExpr || firstTopLevelArg(body), bindings, out);
+      }
+      continue;
+    }
+
+    if (/^exec(?:Sync)?$/i.test(cpKind) || pyOs) {
+      pushFoldedShellExpr(firstTopLevelArg(body), bindings, out);
+    } else {
+      const lits = extractArgStrings(body, bindings);
+      if (!lits.length) continue;
+      const joined = lits.join(' ');
+      out.push(joined);
+      const bin = (lits[0].split(/[\\/]/).pop() || lits[0]).replace(/\.exe$/i, '').toLowerCase();
+      if (['bash', 'sh', 'zsh', 'dash', 'pwsh', 'powershell', 'cmd'].includes(bin)) {
+        const ci = lits.findIndex((t, idx) => idx > 0 && /^(?:-c|\/c|-command)$/i.test(t));
+        if (ci >= 0 && lits[ci + 1]) {
+          for (const seg of commandSegments(lits[ci + 1])) out.push(seg);
+        }
+      }
+    }
+  }
+  return out;
 }

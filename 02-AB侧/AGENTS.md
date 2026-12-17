@@ -1,6 +1,6 @@
 # AGENTS.md — AB 插件活源
 
-> 2026-12-16 建｜适用于 `C:\Users\LANE\.astrbot\data\plugins`；全局环境事实见 `C:\Users\LANE\.dsh\AGENTS.md`
+> 2026-12-17 更新｜适用于 `C:\Users\LANE\.astrbot\data\plugins`；全局环境事实见 `C:\Users\LANE\.dsh\AGENTS.md`
 
 ## 仓范围
 
@@ -12,9 +12,9 @@
 
 ## 判据与常用命令
 
-- 全量 CI: 快照仓库 `lanex2000/dsh-ab-plugins` 的 `.github/workflows/checks.yml`（手动触发），`ab` 作业做语法检查、未定义名检查、core_const 边界、shared-sync 同源、prune-logs 与 ab-cli 自检
-- 本地不留旧门禁脚本与各包旧 self-test 目录；改代码至少做目标目录语法检查
-- 共享原语真源在 `astr-core/abshared.py` 与 `pluginlog.py`，由 `scripts/shared-sync.py` 单向同步，改后做同源校验
+- 全量 CI: 快照仓库 `lanex2000/dsh-ab-plugins` 的 `.github/workflows/checks.yml`（`workflow_dispatch` 手动触发，支持 `inputs.scope=all/ab`），`ab` 作业做 `compileall` 与 `flake8 F821`（覆盖运行插件、`scripts/` 与 `工具/`）、`core_const` 边界、`shared-sync --check`、`prune-logs --selftest`、`ab-cli.py selftest` 与 `ab-smoke.py`
+- 本地严禁跑测试与门禁套件，仅允许单文件 `python -m py_compile` 语法检查
+- 共享原语真源在 `astr-core/abshared.py`、`pluginlog.py` 与 `abnet.py`（五端同源），由 `scripts/shared-sync.py` 单向同步，同源校验走 CI
 - 重启: 结束后端进程树后走 `D:\AstrBot\.run-backend.cmd`；就绪判据=6185 返 200 且 6199 在听（2026-12-02 实测约 13 秒）
 
 ## 存放与卫生

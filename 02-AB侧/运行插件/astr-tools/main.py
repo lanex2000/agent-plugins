@@ -1,4 +1,4 @@
-# main.py —— astr-tools 单类插件壳:注册 11 个生产工具 + 1 个 S12 钩子
+# main.py —— astr-tools 单类插件壳:注册 7 个暴露工具 + 1 个 S12 钩子
 # 做什么:单类插件壳，收口为唯一 AstrToolsPlugin(star.Star)，方法体一律委托给职责模块
 # 入口:AstrToolsPlugin(唯一 star.Star 子类，位于文件末尾)
 # 判据:python3 -m compileall -q astr-tools 通过；重启后 Loading plugin astr-tools 无 ERROR
@@ -37,7 +37,7 @@ def _meta_gate_config():
 
 
 class AstrToolsPlugin(star.Star):
-    """astr-tools 单一插件类：11 个生产 llm_tool + 1 个 S12 on_llm_request 钩子。"""
+    """astr-tools 单一插件类：7 个暴露 llm_tool + 1 个 S12 on_llm_request 钩子。"""
 
     def __init__(self, context, config=None):
         super().__init__(context, config)
@@ -67,23 +67,23 @@ class AstrToolsPlugin(star.Star):
 
     @filter.llm_tool(name="web_search")
     async def web_search(self, event: AstrMessageEvent, query: str,
-                         num_results: int = 8, time_range: str = "all",
+                         num_results: int = 5, time_range: str = "all",
                          site: str = "") -> str:
         """联网搜索，返回链接与摘要。
 Args:
  query(string): 搜索词
- num_results(number): 条数（默认 8）
+ num_results(number): 条数（默认 5）
  time_range(string): day/week/month/all
  site(string): 域名"""
         return await se.web_search(self, event, query, num_results, time_range, site)
 
     @filter.llm_tool(name="web_fetch")
     async def web_fetch(self, event: AstrMessageEvent, url: str,
-                        max_chars: int = 4000) -> str:
+                        max_chars: int = 2000) -> str:
         """抓取网页正文并返回紧凑 Markdown。
 Args:
  url(string): http/https 链接
- max_chars(number): 正文上限，500~20000"""
+ max_chars(number): 正文上限，默认 2000（500~20000）"""
         return await se.web_fetch(self, event, url, max_chars)
 
     @filter.llm_tool(name="recall_messages")
@@ -112,19 +112,19 @@ Args:
         """给当前会话内的指定消息贴 QQ 表情回应。
 Args:
  message_id(string): 消息 ID
- emoji_id(string): QQ 表情 ID"""
+ emoji_id(string): QQ 表情 ID 或常用中文别名"""
         return await nc.qq_react(self, event, message_id, emoji_id)
 
     @filter.llm_tool(name="find_files")
     async def find_files(self, event: AstrMessageEvent, query: str, path: str = "",
-                         max_results: int = 20, mode: str = "name",
+                         max_results: int = 10, mode: str = "name",
                          dirs: str = "no", sort: str = "path",
                          newest_first: bool = False) -> str:
         """按名字或正则在本机找文件（Everything 只读索引）。
 Args:
  query(string): 搜索词（支持 Everything 语法）
  path(string): 可选根目录，留空默认搜工作根目录
- max_results(number): 返回条数，上限 100
+ max_results(number): 返回条数，默认 10，上限 100
  mode(string): name/path/regex
  dirs(string): no/only/both
  sort(string): path/date/size

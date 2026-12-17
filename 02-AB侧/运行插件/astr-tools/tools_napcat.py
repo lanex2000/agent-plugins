@@ -558,7 +558,7 @@ async def recall_messages(self, event: AstrMessageEvent,
             bits.append("指定的 %d 条里一条也没撤到" % len(want))
         if missing:
             bits.append("%d 条不在最近 %d 条历史里（id=%s）"
-                        % (len(missing), HIST_COUNT, "、".join(str(x) for x in missing[:6])))
+                        % (len(missing), _pull_cnt, "、".join(str(x) for x in missing[:6])))
         if expired:
             bits.append("%d 条已超过 %d 秒（QQ 不认）" % (expired, win))
         if _bad:
@@ -651,7 +651,7 @@ async def recall_messages(self, event: AstrMessageEvent,
         msg += "\n因超预算未执行 %d 条（已释放认领锁，可重试）：%s" % (
             len(unrun), "、".join("id=%s" % x[1] for x in unrun[:8]) + ("…" if len(unrun) > 8 else ""))
     if missing:
-        msg += "\n找不到（不在最近 %d 条里）：%s" % (HIST_COUNT, "、".join(str(x) for x in missing[:6]))
+        msg += "\n找不到（不在最近 %d 条里）：%s" % (_pull_cnt, "、".join(str(x) for x in missing[:6]))
     if _bad_note:
         msg += "\n" + _bad_note
     if detail:
@@ -797,7 +797,14 @@ async def onebot_action(self, event: AstrMessageEvent,
                  err="%s:%s" % (type(e).__name__, str(e)[:80]))
             return "调用失败：%s（%s: %s）" % (act, type(e).__name__, e)
     _ms = int((time.perf_counter() - t0) * 1000)
-    _ok = str(res.get("status") or "").lower() == "ok" and int(res.get("retcode") or 0) == 0
+    if isinstance(res, dict):
+        try:
+            _rc = int(res.get("retcode") or 0)
+        except (TypeError, ValueError):
+            _rc = -1
+        _ok = str(res.get("status") or "").lower() == "ok" and _rc == 0
+    else:
+        _ok = False
     if _ok:
         info("tool", name="onebot_action", ok=1, ms=_ms, err="")
         if act in _WRITE_ACTS:
@@ -810,8 +817,11 @@ async def onebot_action(self, event: AstrMessageEvent,
                 "ab-tools-onebot",
             )
     else:
-        warn("tool", name="onebot_action", ok=0, ms=_ms,
-             err=str(res.get("retcode") or res.get("message") or "status!=ok")[:80])
+        _err_s = (
+            str(res.get("retcode") or res.get("message") or "status!=ok")
+            if isinstance(res, dict) else ("non-dict:" + type(res).__name__)
+        )
+        warn("tool", name="onebot_action", ok=0, ms=_ms, err=_err_s[:80])
     if _ok and act in _CACHE_TTL:
         out = json.dumps(project_onebot_response(act, res), ensure_ascii=False, separators=(",", ":"))
         out = out[:TOOL_OUT_MSG_MAX] + ("…（已截断）" if len(out) > TOOL_OUT_MSG_MAX else "")
@@ -854,8 +864,24 @@ async def qq_list_groups(self, event: AstrMessageEvent) -> str:
     return await onebot_action(self, event, "get_group_list", "{}")
 
 
+_QQ_EMOJI_ALIASES = {
+    "赞": "76",
+    "爱心": "66",
+    "笑哭": "182",
+    "捂脸": "264",
+    "狗头": "277",
+    "抱抱": "49",
+    "摸头": "289",
+    "加油": "30",
+    "庆祝": "144",
+    "惊讶": "0",
+    "偷笑": "20",
+    "害羞": "6",
+}
+
+
 async def qq_react(self, event: AstrMessageEvent, message_id: str, emoji_id: str) -> str:
-    """给当前会话内指定消息贴表情回应（复用 S4 校验，写后自动失效会话缓存）"""
+    """给当前会话内指定消息贴表情回应（支持 12 个常用中文表情别名与数字 ID，复用 S4 校验）"""
     try:
         mid_i = int(str(message_id).strip())
     except (TypeError, ValueError):
@@ -863,6 +889,7 @@ async def qq_react(self, event: AstrMessageEvent, message_id: str, emoji_id: str
     eid = ("" if emoji_id is None else str(emoji_id)).strip()
     if not eid:
         return "参数不合法：emoji_id 不能为空"
+    eid = _QQ_EMOJI_ALIASES.get(eid, eid)
     return await onebot_action(
         self, event, "set_msg_emoji_like",
         json.dumps({"message_id": mid_i, "emoji_id": eid}),

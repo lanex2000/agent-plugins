@@ -17,7 +17,8 @@ import { getDshHome, getDshScratch } from '../../../_shared/core/dsh-paths.mjs';
 import { dirname, join } from 'node:path';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 import { fileURLToPath } from 'node:url';
-import { bjTimestamp } from '../../../_shared/core/obs-writer.mjs';
+import { bjTimestamp, resolveRootCallId } from '../../../_shared/core/obs-writer.mjs';
+import * as gateGuard from './gate-guard.js';
 import { WRITE_INVALIDATE_TOOLS, extractWritePaths, resolveAnyPath } from './shared.js';
 
 export const NAME = 'text-guard';
@@ -181,8 +182,16 @@ export function mount(ctx, config = {}) {
       if (scopeOn) {
         const hit = classifyPath(target);
         if (hit) {
-          if (!shouldWarnOnly(exec, 'scope', target)) throw new Error('[text-guard]拒绝写入:' + hit.why + '｜' + target);
-          warnLog('would-block ' + hit.why + '｜' + target);
+          // 2026-12-17(Gemini 4 Neon): v10 P1——归档目录写入接入一次性审批票逃生口(同rootCallId幂等)
+          if (hit.kind === 'archive' && gateGuard.consumeAskApproved(resolveSessionId(exec), 'archive', Date.now(), resolveRootCallId(exec))) {
+            warnLog('ask-approved archive write｜' + target);
+          } else if (!shouldWarnOnly(exec, 'scope', target)) {
+            // 2026-12-17(Gemini 4 Neon): 仅在 hit.kind === 'archive' 时附加归档审批提示
+            const archiveHint = hit.kind === 'archive' ? '；确需写入归档目录请先经提问工具获批' : '';
+            throw new Error('[text-guard]拒绝写入:' + hit.why + '｜' + target + archiveHint);
+          } else {
+            warnLog('would-block ' + hit.why + '｜' + target);
+          }
         }
       }
       if (config.pathWarn !== false) pathWarn(target);

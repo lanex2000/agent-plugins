@@ -31,6 +31,16 @@ from .pluginlog import exc, warn
 
 _ARCH_READY_PATHS: set[str] = set()
 _ARCH_CONNS: dict[str, sqlite3.Connection] = {}
+# 2026-12-17(Gemini 4 Neon): 代际计数器替代布尔 _ARCH_CLOSING，防热重载交叠时旧 close 踩坏新代际状态
+_ARCH_GEN: int = 0
+_ARCH_CLOSED_GEN: int = 0
+
+
+def _is_arch_closed(gen: int | None = None) -> bool:
+    """判断当前归档代际（或指定任务代际）是否已关闭或已过时"""
+    if gen is not None and gen != _ARCH_GEN:
+        return True
+    return _ARCH_GEN > 0 and _ARCH_CLOSED_GEN >= _ARCH_GEN
 _MEDIA_DL_SEM = threading.BoundedSemaphore(2)
 _IMG_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 _IMG_MAX_BYTES = 10 * 1024 * 1024
@@ -113,7 +123,7 @@ def _arch_connect():
             exc("_arch_connect", e)
         con.commit()
         _ARCH_READY_PATHS.add(key)
-    if not is_tmp:
+    if not is_tmp and not _is_arch_closed():
         _ARCH_CONNS[key] = con
     return con
 
@@ -122,7 +132,7 @@ def _arch_release(con, *, force_close: bool = False) -> None:
     if con is None:
         return
     key = os.path.abspath(archive_db_path())
-    if force_close or _is_temp_db(key) or _ARCH_CONNS.get(key) is not con:
+    if force_close or _is_arch_closed() or _is_temp_db(key) or _ARCH_CONNS.get(key) is not con:
         if _ARCH_CONNS.get(key) is con:
             _ARCH_CONNS.pop(key, None)
         with contextlib.suppress(Exception):
@@ -220,13 +230,16 @@ def _arch_media_save(url: str, fname: str) -> str:
 
 def _arch_backfill_media_local(
     row_id: int | None, umo: str, msg_id: str, idx: int | None, url: str, local: str,
+    gen: int | None = None,
 ) -> None:
-    """图片落盘成功后，回填归档行 media JSON 中对应条目的 local 字段。"""
-    if not local or (row_id is None and not msg_id):
+    """图片落盘成功后，回填归档行 media JSON 中对应条目的 local 字段"""
+    if _is_arch_closed(gen) or not local or (row_id is None and not msg_id):
         return
     lock, _ready = _archive_state()
     con = None
     with lock:
+        if _is_arch_closed(gen):
+            return
         _bad = False
         try:
             con = _arch_connect()
@@ -269,10 +282,13 @@ def _arch_backfill_media_local(
 
 def _arch_media_save_and_backfill(
     url: str, fname: str, row_id: int | None = None, umo: str = "", msg_id: str = "", idx: int | None = None,
+    gen: int | None = None,
 ) -> str:
+    if _is_arch_closed(gen):
+        return ""
     local = _arch_media_save(url, fname)
-    if local and (row_id is not None or msg_id):
-        _arch_backfill_media_local(row_id, umo, msg_id, idx, url, local)
+    if not _is_arch_closed(gen) and local and (row_id is not None or msg_id):
+        _arch_backfill_media_local(row_id, umo, msg_id, idx, url, local, gen=gen)
     return local
 
 
@@ -362,18 +378,21 @@ def _arch_write(umo: str, role: str, text: str, msg_id: str = "", sender: str = 
 
 class ChatArchive:
     def __init__(self, context, config=None) -> None:
+        global _ARCH_GEN
+        _ARCH_GEN += 1
+        self._gen: int = _ARCH_GEN
         self.context = context
         self._media_tasks: set[asyncio.Task] = set()
 
     def _spawn_media_save(
         self, url: str, fname: str, *, row_id: int | None = None, umo: str = "", msg_id: str = "", idx: int | None = None,
     ) -> None:
-        """后台异步落盘图片并回填归档行的 media.local，完成后自动移除任务，不阻塞收发主链。"""
+        """后台异步落盘图片并回填归档行的 media.local，完成后自动移除任务，不阻塞收发主链"""
         if not url.startswith("http"):
             return
         try:
             task = asyncio.create_task(
-                asyncio.to_thread(_arch_media_save_and_backfill, url, fname, row_id, umo, msg_id, idx)
+                asyncio.to_thread(_arch_media_save_and_backfill, url, fname, row_id, umo, msg_id, idx, self._gen)
             )
             self._media_tasks.add(task)
             task.add_done_callback(self._media_tasks.discard)
@@ -396,7 +415,10 @@ class ChatArchive:
             self._spawn_media_save(item["url"], item["file"], row_id=row_id, umo=umo, msg_id=msg_id, idx=idx)
 
     async def close(self) -> None:
-        """取消并回收全部后台图片落盘任务。"""
+        """按代际置位停止标记并取消回收后台图片落盘任务；仅当前活跃代际才关闭归档长连接"""
+        global _ARCH_CLOSED_GEN
+        if self._gen > _ARCH_CLOSED_GEN:
+            _ARCH_CLOSED_GEN = self._gen
         tasks = list(self._media_tasks)
         self._media_tasks.clear()
         for t in tasks:
@@ -404,7 +426,8 @@ class ChatArchive:
                 t.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        _arch_close_all()
+        if self._gen == _ARCH_GEN:
+            _arch_close_all()
 
     async def archive_in(self, event: AstrMessageEvent) -> None:
         """入站归档：文本 + 图片异步落盘并回填 media.local。"""

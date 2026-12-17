@@ -17,8 +17,8 @@ SEARCH_URL = BASE_URL + "/v1/tools/search"
 FETCH_URL = BASE_URL + "/v1/tools/fetch"
 HTTP_TIMEOUT = 25          # seconds：单次 HTTP 请求超时
 
-NUM_DEFAULT, NUM_MIN, NUM_MAX = 8, 1, 50    # count：搜索结果条数默认/下限/上限
-CHARS_DEFAULT, CHARS_MIN, CHARS_MAX = 4000, 500, 20000   # chars：抓正文长度默认/下限/上限
+NUM_DEFAULT, NUM_MIN, NUM_MAX = 5, 1, 50    # count：搜索结果条数默认/下限/上限
+CHARS_DEFAULT, CHARS_MIN, CHARS_MAX = 2000, 500, 20000   # chars：抓正文长度默认/下限/上限
 OUT_MAX = 7000             # chars：单次工具输出上限(超了截断)
 
 ERROR_HINTS = {

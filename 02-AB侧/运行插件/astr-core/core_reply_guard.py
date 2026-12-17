@@ -73,6 +73,8 @@ _TILDE_RE = re.compile(
 )
 _ASCII_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
 _RG_FENCE_RE = re.compile(r"```[\s\S]*?```")
+_RG_FENCE_OPEN_RE = re.compile(r"```[\s\S]*$")
+_RG_INLINE_CODE_RE = re.compile(r"`[^`]*`")
 
 
 def _has_third_party_she(utxt: str, is_reply: bool = False) -> bool:
@@ -136,11 +138,15 @@ def reply_guard(text, ctx=None):
     if not _GUARD_ON or not src.strip():
         return src, []
     _rg_fences = []
+    def _rg_hold(m):
+        _rg_fences.append(m.group(0))
+        return "\x00RGFENCE%d\x00" % (len(_rg_fences) - 1)
     if "```" in src:
-        def _rg_hold(m):
-            _rg_fences.append(m.group(0))
-            return "\x00RGFENCE%d\x00" % (len(_rg_fences) - 1)
         src = _RG_FENCE_RE.sub(_rg_hold, src)
+        if "```" in src:
+            src = _RG_FENCE_OPEN_RE.sub(_rg_hold, src)
+    if "`" in src:
+        src = _RG_INLINE_CODE_RE.sub(_rg_hold, src)
     kind = str(ctx.get("umo_kind") or "friend")
     friend = kind != "group"
     _utxt = str(ctx.get("user_text") or "")
@@ -319,6 +325,6 @@ def reply_guard(text, ctx=None):
     if friend and _TIME_RE.search(out):
         mark_time_tell(umo=_umo)
     if _rg_fences:
-        for _fi, _fb in enumerate(_rg_fences):
-            out = out.replace("\x00RGFENCE%d\x00" % _fi, _fb)
+        for _fi in range(len(_rg_fences) - 1, -1, -1):
+            out = out.replace("\x00RGFENCE%d\x00" % _fi, _rg_fences[_fi])
     return out, marks

@@ -5,7 +5,7 @@
  * 判据:tools/call query 能回 ok:true;content 检索带 path 能回命中;es 缺失回 reason=es-missing
  * 变更:2026-12-04 由女仆长 棠·竹青按 DSH 版同步:补 content/paths/ext/offset/maxFiles/maxBytesPerFile/caseSensitive/literal
  * 变更:2026-12-14 终审返工: 同步DSH正本core/content(ext/结构化files/预编译正则等);补depth声明;描述删过时闸口径;多目录逐目录分页修offset>=128断页;path的desc在单/多目录统一忽略;OUT_MAX截断同步置truncated
- * 变更:2026-12-14 架构升级: 新增queries[]批量检索(normalizeQueries/BATCH_TIME_BUDGET_MS/按归一化路径去重/batch统计/OUT_MAX与truncated统一);2026-12-14复审补刀: 批量行改用core.formatFileLine直接渲染结构化item(修非内容批量只余尺寸丢路径)
+ * 变更:2026-12-17 P0-9: deadline透传runEsWithRevive + 5处漂移修复(findBatch内容去重键path#line、允许ext-only、多目录先合并再break、单目录正常返回不误标budgetHit、UNC pathKey小写)
  */
 import { existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
@@ -42,6 +42,10 @@ const TOOL_DEF = {
       caseSensitive: { type: 'boolean', description: '内容检索区分大小写，默认否' },
       literal: { type: 'boolean', description: '内容检索按定串匹配，默认是；false 走正则' },
       depth: { type: 'integer', description: '内容检索目录递归深度，默认 8，上限 32' },
+      // 2026-12-17(Gemini 4 Neon): 补齐时间预算与内容匹配上限入参，避免 additionalProperties:false 拒收
+      timeBudgetMs: { type: 'integer', description: '单次检索时间预算（毫秒），默认 6000，上限 30000' },
+      maxMatchesPerFile: { type: 'integer', description: '内容检索单文件最多返回命中行数，默认 50，上限 200' },
+      maxMatchesChars: { type: 'integer', description: '内容检索所有命中预览总字符上限，默认 16000，上限 64000' },
     },
   },
 };
@@ -64,7 +68,7 @@ function cmpNum(x, y) {
 
 function pathKey(p) {
   let s = String(p || '').replace(/\\/g, '/');
-  if (/^[A-Za-z]:\//.test(s)) s = s.toLowerCase();
+  if (/^(?:[A-Za-z]:\/|\/\/)/.test(s)) s = s.toLowerCase();
   return s;
 }
 
@@ -114,7 +118,8 @@ async function findBatch(safe) {
     let dupAdded = 0;
     for (const f of subFiles) {
       if (!f || !f.path) continue;
-      const key = pathKey(f.path);
+      const baseKey = pathKey(f.path);
+      const key = f.line !== undefined ? `${baseKey}#${f.line}` : baseKey;
       const existing = seen.get(key);
       if (existing) {
         if (existing.line === undefined && f.line !== undefined) {
@@ -165,8 +170,8 @@ async function find(args) {
   try { built = buildArgs(safe); } catch (e) {
     return { ok: false, count: 0, lines: '', note: String(e?.message ?? e), reason: 'invalid-args' };
   }
-  const { argv, limit, offset, query, paths } = built;
-  if (!query) return { ok: false, count: 0, lines: '', note: '搜索词为空（名字检索给 query，内容检索给 content+path/paths）' };
+  const { argv, limit, offset, query, paths, exts } = built;
+  if (!query && !exts.length) return { ok: false, count: 0, lines: '', note: '搜索词为空（名字检索给 query 或 ext，内容检索给 content+path/paths）' };
   const es = resolveEs();
   if (!es) return { ok: false, count: 0, lines: '', note: '没找到 es.exe；用 AGY_EVERYTHING_ES / DSH_EVERYTHING_ES 指定', reason: 'es-missing' };
 
@@ -190,7 +195,7 @@ async function find(args) {
           if (Date.now() >= deadline) { budgetHit = true; break; }
           const chunk = Math.min(NUM_MAX, want - dirRows.length);
           const sub = buildArgs({ ...safe, path: dir, paths: undefined, offset: subOffset, max: chunk });
-          const rawText = decode(await runEsWithRevive(es, sub.argv)).trim();
+          const rawText = decode(await runEsWithRevive(es, sub.argv, deadline)).trim();
           if (!rawText) break;
           let parsed;
           try { parsed = JSON.parse(rawText); } catch { return { ok: false, count: 0, lines: rawText.slice(0, OUT_MAX), note: 'es 输出不是 JSON，原文截一段', reason: 'es-bad-json' }; }
@@ -200,7 +205,6 @@ async function find(args) {
           subOffset += parsed.length;
           if (subOffset >= INTERNAL_MULTI_FETCH_MAX) break;
         }
-        if (budgetHit) break;
         if (dirRows.length >= want) multiSubCapped = true;
         for (const row of dirRows) {
           const fn = String(row?.filename || '');
@@ -209,6 +213,7 @@ async function find(args) {
           if (fnKey) seenFile.add(fnKey);
           merged.push(row);
         }
+        if (budgetHit) break;
       }
       const sortMode = String(safe.sort || 'path').toLowerCase();
       // 与单目录/DSH正本对齐: schema约定desc只作用于size/date;path排序在单/多目录都保持升序
@@ -227,11 +232,10 @@ async function find(args) {
       if (Date.now() >= deadline) {
         return { ok: true, count: 0, lines: '', files: [], total: 0, truncated: true, nextOffset: 0, note: `已达查询时间预算(${budgetMs}ms)提前停止;可收窄path/ext/query` };
       }
-      const rendered = renderRows(decode(await runEsWithRevive(es, argv)), limit);
+      const rendered = renderRows(decode(await runEsWithRevive(es, argv, deadline)), limit);
       count = rendered.count;
       lines = rendered.lines;
       files = rendered.files || [];
-      if (Date.now() >= deadline) budgetHit = true;
     }
     if (count < 0) return { ok: false, count: 0, lines: lines[0] ?? '', files: [], note: 'es 输出不是 JSON，原文截一段', reason: 'es-bad-json' };
     const body = lines.join('\n');
@@ -252,7 +256,10 @@ async function find(args) {
     return done;
   } catch (err) {
     const msg = String(err?.message || err);
-    const reason = /IPC not found|Error 8/i.test(msg) ? 'es-ipc' : 'es-error';
+    // 2026-12-17(Gemini 4 Neon): 熔断冷却中映射为 es-circuit-open，命中 FATAL_BATCH_REASONS 立即中止批量查询
+    const reason = /熔断冷却中/.test(msg)
+      ? 'es-circuit-open'
+      : (/IPC not found|Error 8/i.test(msg) ? 'es-ipc' : 'es-error');
     return { ok: false, count: 0, lines: '', note: msg, reason };
   }
 }

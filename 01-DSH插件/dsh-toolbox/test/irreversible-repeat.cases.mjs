@@ -137,32 +137,51 @@ expect('IRR v8 team_task_update写VACUUM与.db说明放行', irr.decide(nx({ nam
 expect('IRR v8 pwsh真VACUUM仍硬拦', irr.decide(cmd('sqlite3 app.db "VACUUM;"')), true);
 expect('IRR v8 run_code真删.db仍硬拦', irr.decide(nx({ name: 'run_code', arguments: { code: 'fs.rmSync("/data/app.db")' } })), true);
 
-// v9: repeat-guard Track B board/session 无变化 2-warn / 3-block
-rep.reset('board-poll-v9');
-const b1 = nx({ name: 'team_task_list', sessionId: 'board-poll-v9', _ts: 1000, arguments: {} });
-const b2 = nx({ name: 'team_task_list', sessionId: 'board-poll-v9', _ts: 2000, arguments: {} });
-const b3 = nx({ name: 'team_task_list', sessionId: 'board-poll-v9', _ts: 3000, arguments: {} });
-const b4 = nx({ name: 'team_task_list', sessionId: 'board-poll-v9', _ts: 4000, arguments: { repeat_ok: true } });
-expect('REP v9 team_task_list 首次放行', rep.decide(b1), false);
-rep.noteOutcome(b1, { tasks: [{ id: 't1', status: 'in_progress' }] });
-const bh2 = rep.decide(b2);
-expect('REP v9 team_task_list 无变化第2次warn', bh2?.track === 'B' && bh2?.action === 'warn' && bh2?.kind === 'board-unchanged-poll', true);
-rep.noteOutcome(b2, { tasks: [{ id: 't1', status: 'in_progress' }] });
+// v10 P0-3(Gemini 4 Neon): repeat-guard Track B 新指纹 samePolls:0(第1/2次放行,连续无变化后第3次warn、第4次block),分桶/重置/易变字段剔除
+rep.reset('board-poll-v10');
+const b1 = nx({ name: 'team_task_list', sessionId: 'board-poll-v10', _ts: 1000, arguments: {} });
+const b2 = nx({ name: 'team_task_list', sessionId: 'board-poll-v10', _ts: 2000, arguments: {} });
+const b3 = nx({ name: 'team_task_list', sessionId: 'board-poll-v10', _ts: 3000, arguments: {} });
+const b4 = nx({ name: 'team_task_list', sessionId: 'board-poll-v10', _ts: 4000, arguments: {} });
+const b5 = nx({ name: 'team_task_list', sessionId: 'board-poll-v10', _ts: 5000, arguments: { repeat_ok: true } });
+expect('REP v10 team_task_list 首次放行', rep.decide(b1), false);
+rep.noteOutcome(b1, { tasks: [{ id: 't1', status: 'in_progress' }], ts: 1000, requestId: 'req-1', durationMs: 12 });
+expect('REP v10 team_task_list 第2次查板放行(samePolls=0不提前误报)', rep.decide(b2), false);
+// 易变字段 ts/requestId/durationMs 变化不影响业务指纹一致
+rep.noteOutcome(b2, { tasks: [{ id: 't1', status: 'in_progress' }], ts: 2000, requestId: 'req-2', durationMs: 99 });
 const bh3 = rep.decide(b3);
-expect('REP v9 team_task_list 无变化第3次block', bh3?.track === 'B' && bh3?.action === 'block' && bh3?.kind === 'board-unchanged-poll', true);
-expect('REP v9 team_task_list repeat_ok逃生放行', rep.decide(b4), false);
+expect('REP v10 team_task_list 确认无变化后第3次warn', bh3?.track === 'B' && bh3?.action === 'warn' && bh3?.kind === 'board-unchanged-poll', true);
+rep.noteOutcome(b3, { tasks: [{ id: 't1', status: 'in_progress' }], timestamp: 3000 });
+const bh4 = rep.decide(b4);
+expect('REP v10 team_task_list 连续无变化第4次block', bh4?.track === 'B' && bh4?.action === 'block' && bh4?.kind === 'board-unchanged-poll', true);
+expect('REP v10 team_task_list repeat_ok逃生放行', rep.decide(b5), false);
 
-const mb1 = nx({ name: 'maid_team', sessionId: 'board-poll-v9', _ts: 5000, arguments: { action: 'board' } });
-const mb2 = nx({ name: 'maid_team', sessionId: 'board-poll-v9', _ts: 6000, arguments: { action: 'board' } });
-expect('REP v9 maid_team(board) 首次放行', rep.decide(mb1), false);
+// maid_team(board) + maid_session(send) 重置查板计数
+const mb1 = nx({ name: 'maid_team', sessionId: 'board-poll-v10', _ts: 6000, arguments: { action: 'board' } });
+const mb2 = nx({ name: 'maid_team', sessionId: 'board-poll-v10', _ts: 7000, arguments: { action: 'board' } });
+const mb3 = nx({ name: 'maid_team', sessionId: 'board-poll-v10', _ts: 8000, arguments: { action: 'board' } });
+expect('REP v10 maid_team(board) 首次放行', rep.decide(mb1), false);
 rep.noteOutcome(mb1, { text: 'same' });
-expect('REP v9 maid_team(board) 无变化第2次warn', rep.decide(mb2)?.action === 'warn', true);
+expect('REP v10 maid_team(board) 第2次放行', rep.decide(mb2), false);
+rep.noteOutcome(mb2, { text: 'same' });
+expect('REP v10 maid_team(board) 连续无变化第3次warn', rep.decide(mb3)?.action === 'warn', true);
+const mSend = nx({ name: 'maid_session', sessionId: 'board-poll-v10', _ts: 8500, arguments: { action: 'send', target: 's1', text: 'go' } });
+rep.decide(mSend);
+rep.noteOutcome(mSend, { ok: true });
+const mb4 = nx({ name: 'maid_team', sessionId: 'board-poll-v10', _ts: 9000, arguments: { action: 'board' } });
+expect('REP v10 maid_session(send)重置后maid_team(board)放行', rep.decide(mb4), false);
 
-const ms1 = nx({ name: 'maid_session', sessionId: 'board-poll-v9', _ts: 7000, arguments: { action: 'read', target: 's1' } });
-const ms2 = nx({ name: 'maid_session', sessionId: 'board-poll-v9', _ts: 8000, arguments: { action: 'read', target: 's1' } });
-expect('REP v9 maid_session(read) 首次放行', rep.decide(ms1), false);
-rep.noteOutcome(ms1, { text: 'same' });
-expect('REP v9 maid_session(read) 无变化第2次warn', rep.decide(ms2)?.action === 'warn', true);
+// maid_session(read) 按 requestId / 会话标识分桶不串台
+const msA1 = nx({ name: 'maid_session', sessionId: 'board-poll-v10', _ts: 10000, arguments: { action: 'read', requestId: 'req-A' } });
+const msA2 = nx({ name: 'maid_session', sessionId: 'board-poll-v10', _ts: 11000, arguments: { action: 'read', requestId: 'req-A' } });
+const msA3 = nx({ name: 'maid_session', sessionId: 'board-poll-v10', _ts: 12000, arguments: { action: 'read', requestId: 'req-A' } });
+const msB1 = nx({ name: 'maid_session', sessionId: 'board-poll-v10', _ts: 12500, arguments: { action: 'read', requestId: 'req-B' } });
+expect('REP v10 maid_session(read) req-A 首次放行', rep.decide(msA1), false);
+rep.noteOutcome(msA1, { text: 'same' });
+expect('REP v10 maid_session(read) req-A 第2次放行', rep.decide(msA2), false);
+rep.noteOutcome(msA2, { text: 'same' });
+expect('REP v10 maid_session(read) req-A 连续无变化第3次warn', rep.decide(msA3)?.action === 'warn', true);
+expect('REP v10 maid_session(read) 不同requestId分桶放行不串台', rep.decide(msB1), false);
 
 console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);
 process.exit(bad === 0 ? 0 : 1);

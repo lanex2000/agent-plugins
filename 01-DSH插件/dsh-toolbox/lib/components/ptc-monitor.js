@@ -4,11 +4,12 @@
  * 判据:node --check;test/guards.cases.mjs 与 test/output-guard.cases.mjs 全绿
  * 变更:2026-12-12[Neon小姐] 自 lib/guards/index.js 拆出
  * 变更:2026-12-14: REMOVE_TOOLS改用shared单一真源;读截断提示限READ_TOOLS且看结构化字段/文本块;run_code收口先按toolName判定再清rootSubCalls
+ * 2026-12-17(Gemini 4 Neon): v10 P1——[poll-hint]接入trackInnerPostExecute写入rootHintStash;hasLongJsSleepWithPoll先stripComments并全局扫全部setTimeout(含逗号回调/数字分隔符/maid_team/maid_session);0-inner>=4次纯脚本碎步加[ptc-hint];30步重置清ptcHintedPaths;FALLBACK_POLL_HISTORY改boundedMap(128);修list_agents重复文案
  * ⚠ 踩过:内层写失效必须覆盖 ops_batch/apply_patch,避免 PTC 重复读误报
  */
 import { resolveRootCallId } from "../../../_shared/core/obs-writer.mjs";
 import { resolveSessionId } from "../../../_shared/core/session-id.mjs";
-import { addBoundedSet } from "./guard-state.js";
+import { addBoundedSet, boundedMap } from "./guard-state.js";
 import * as outputGuard from "./output-guard.js";
 import * as readCache from "./read-cache.js";
 import * as searchGuard from "./search-guard.js";
@@ -19,6 +20,7 @@ import {
   extractReadPaths,
   extractWritePaths,
   normPath,
+  stripComments,
   toolName,
   trimMap,
 } from "./shared.js";
@@ -32,18 +34,71 @@ const POLL_TOOLS = new Set(["list_agents", "team_task_list"]);
 const POLL_RESET_TOOLS = new Set(["spawn_teammate", "team_task_create", "team_task_update", "send_message"]);
 const SINGLE_SHOT_EXEMPT = new Set(["maid_ask", "ask_user_question", "exit_plan_mode", "maid_session"]);
 const SEARCH_LEGIT_TOOLS = new Set(["dsh_find", "read_image", ...READ_TOOLS]);
-const FALLBACK_POLL_HISTORY = new Map();
+const FALLBACK_POLL_HISTORY = boundedMap(128);
+
+/** 2026-12-17(Gemini 4 Neon): 括号/引号感知提取 setTimeout 第 2 个顶层参数,支持含逗号回调与数字分隔符 */
+function splitTopArgs(body) {
+  const args = [];
+  let cur = "";
+  let depth = 0;
+  let q = "";
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (q) {
+      cur += ch;
+      if (ch === "\\" && i + 1 < body.length) { i += 1; cur += body[i]; continue; }
+      if (ch === q) q = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") { q = ch; cur += ch; continue; }
+    if (ch === "(" || ch === "{" || ch === "[") { depth += 1; cur += ch; continue; }
+    if (ch === ")" || ch === "}" || ch === "]") { depth = Math.max(0, depth - 1); cur += ch; continue; }
+    if (ch === "," && depth === 0) {
+      args.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) args.push(cur.trim());
+  return args;
+}
 
 function hasLongJsSleepWithPoll(exec) {
-  const code = String(exec?.arguments?.code ?? exec?.arguments?.script ?? "");
-  if (!code) return false;
-  if (!/(?:list_agents|team_task_list|statSync)/.test(code)) return false;
-  const m = /setTimeout\s*\([^,]+,\s*(\d+(?:\s*\*\s*\d+)*)\s*\)/.exec(code);
-  if (!m) return false;
-  const nums = m[1].split("*").map((s) => Number(s.trim()));
-  if (nums.some((n) => !Number.isFinite(n))) return false;
-  const ms = nums.reduce((acc, n) => acc * n, 1);
-  return ms >= 5000;
+  const raw = String(exec?.arguments?.code ?? exec?.arguments?.script ?? "");
+  if (!raw) return false;
+  const code = stripComments(raw);
+  if (!/(?:list_agents|team_task_list|statSync|maid_team|maid_session)/.test(code)) return false;
+  const re = /\bsetTimeout\s*\(/g;
+  let m;
+  while ((m = re.exec(code))) {
+    let i = m.index + m[0].length;
+    let depth = 1;
+    let q = "";
+    while (i < code.length && depth > 0) {
+      const ch = code[i];
+      if (q) {
+        if (ch === "\\" && i + 1 < code.length) { i += 2; continue; }
+        if (ch === q) q = "";
+        i += 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") { q = ch; i += 1; continue; }
+      if (ch === "(") depth += 1;
+      else if (ch === ")") depth -= 1;
+      i += 1;
+    }
+    const callBody = code.slice(m.index + m[0].length, depth === 0 ? i - 1 : i);
+    const topArgs = splitTopArgs(callBody);
+    if (topArgs.length < 2) continue;
+    const delayExpr = topArgs[1].replace(/_/g, "").trim();
+    if (!/^\d+(?:\s*\*\s*\d+)*$/.test(delayExpr)) continue;
+    const nums = delayExpr.split("*").map((s) => Number(s.trim()));
+    if (nums.some((n) => !Number.isFinite(n))) continue;
+    const ms = nums.reduce((acc, n) => acc * n, 1);
+    if (ms >= 5000) return true;
+  }
+  return false;
 }
 
 function notePollHint(tn, postSid, state, nowMs) {
@@ -59,7 +114,7 @@ function notePollHint(tn, postSid, state, nowMs) {
   recent.push(nowMs);
   store.set(postSid, recent);
   if (recent.length >= 3) {
-    return "[poll-hint] 同会话 60s 内已连续 " + recent.length + " 次 " + tn + "/list_agents 且期间无派单或改卡;建议先等子格汇报或合并检查";
+    return "[poll-hint] 同会话 60s 内已连续 " + recent.length + " 次 " + tn + " 轮询且期间无派单或改卡;建议先等子格汇报或合并检查";
   }
   return null;
 }
@@ -179,9 +234,12 @@ export function trackInnerPostExecute(exec, rootKey, ownHints, state) {
     state.rootSubCalls.set(rootKey, (state.rootSubCalls.get(rootKey) || 0) + 1);
     if (SINGLE_SHOT_EXEMPT.has(innerTool)) state.rootInteractive.set(rootKey, 1);
   }
-  if (ownHints.length && rootKey) {
+  // 2026-12-17(Gemini 4 Neon): 内层 PTC 调用同步接入 [poll-hint] 与重置,写入 rootHintStash 随外层回传
+  const innerPollHint = notePollHint(innerTool, innerSid, state, typeof exec?._ts === "number" ? exec._ts : Date.now());
+  const stashed = innerPollHint ? [...ownHints, innerPollHint] : ownHints;
+  if (stashed.length && rootKey) {
     const cur = state.rootHintStash.get(rootKey) || [];
-    state.rootHintStash.set(rootKey, [...cur, ...ownHints].slice(-8));
+    state.rootHintStash.set(rootKey, [...cur, ...stashed].slice(-8));
   }
 }
 
@@ -210,6 +268,7 @@ export function finishRunCodePostExecute(exec, rootKey, postSid, state, emit) {
     usedHints = 0;
     state.ptcHintCounts.set(postSid, 0);
     state.ptcHintCounts.set(postSid + "|reset", curTurn);
+    state.ptcHintedPaths.delete(postSid);
   }
   const ptcHints = [];
   const repSet = rootKey ? state.rootPtcReadRepeats.get(rootKey) : null;
@@ -222,14 +281,24 @@ export function finishRunCodePostExecute(exec, rootKey, postSid, state, emit) {
       ptcHints.push("重复读:" + fresh.join(", "));
     }
   }
-  // 2026-12-17(v9): 0-inner 纯 Node 计算不计入违规也不清零单发连续计数
-  if (sawInteractive || subCalls > 1) state.shellStreaks.set(postSid, 0);
-  else if (subCalls === 1) {
+  // 2026-12-17(Gemini 4 Neon): 0-inner 纯 Node 计算不清零单发连续计数,但连续 >=4 次纯脚本碎步加轻量 [ptc-hint]
+  if (sawInteractive || subCalls > 1) {
+    state.shellStreaks.set(postSid, 0);
+    state.ptcHintCounts.set(postSid + "|zeroInner", 0);
+  } else if (subCalls === 1) {
+    state.ptcHintCounts.set(postSid + "|zeroInner", 0);
     const n = (state.shellStreaks.get(postSid) || 0) + 1;
     state.shellStreaks.set(postSid, n);
     if (n >= 2) {
       state.shellStreaks.set(postSid, 0);
       if (usedHints < MAX_PTC_HINTS_PER_WINDOW) ptcHints.push("连续2次run_code仅1个子调用,只读探测/解压比对/多步检查请用Promise.all或单脚本合并");
+    }
+  } else if (subCalls === 0) {
+    const z = (state.ptcHintCounts.get(postSid + "|zeroInner") || 0) + 1;
+    state.ptcHintCounts.set(postSid + "|zeroInner", z);
+    if (z >= 4) {
+      state.ptcHintCounts.set(postSid + "|zeroInner", 0);
+      if (usedHints < MAX_PTC_HINTS_PER_WINDOW) ptcHints.push("连续4次run_code纯脚本碎步(0子调用),建议合并为单次脚本一次算完");
     }
   }
   const softLines = [];

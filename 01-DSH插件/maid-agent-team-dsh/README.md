@@ -31,21 +31,14 @@
 
 ## 判据
 
-四条核心结构命令 + 三套业务自检,全绿即收口:
+本地仅允许单文件 `node --check <file>` 与人设生成 `node scripts/gen-persona.mjs --write`;三仓严禁在本地跑测试与门禁套件
 
-```bash
-npm run check
-node scripts/maid-check.mjs
-node scripts/check-section-owners.mjs
-node scripts/check-tool-hook-order.mjs
-node scripts/mode-gate-selftest.mjs
-node scripts/ask-selftest.mjs
-node scripts/review-selftest.mjs
-```
+全量 10 项门禁统一由 GitHub Actions `checks.yml`(`workflow_dispatch` 手动触发,`scope=dsh` 或 `all`)执行,全绿即收口:
 
-远端全仓体检见 GitHub Actions `checks.yml`(手动触发)
+- 结构与契约:`check-surface.mjs`(`npm run check`)、`gen-persona.mjs --check`、`verify-sister-persona.mjs`、`check-section-owners.mjs`、`check-tool-hook-order.mjs`、`check-chain-pointer.mjs`
+- 业务自检:`mode-gate-selftest.mjs`、`ask-selftest.mjs`、`review-selftest.mjs`、`merged-tools-selftest.mjs`
 
-`npm run check` 打印实时面读数(lib 文件数、工具数、注入段数),并静态校验 exports 简式与目标存在、头块五键、README 节口径、patch 三注与 entry id 前缀、scripts/files 目标存在
+`check-surface.mjs` 打印实时面读数(lib 文件数、工具数、注入段数),并静态校验 exports 简式与目标存在、头块五键、README 节口径、patch 三注与 entry id 前缀、scripts/files 目标存在
 
 ## 踩过
 
@@ -119,7 +112,7 @@ node scripts/review-selftest.mjs
 
 ## 自检
 
-改件后最低自检:`npm run check`、`node scripts/maid-check.mjs`、`node scripts/verify-sister-persona.mjs`、`node scripts/mode-gate-selftest.mjs`、`node scripts/ask-selftest.mjs` 与 `node scripts/review-selftest.mjs`
+改件后本地仅做目标文件 `node --check`(改人设真源则补跑 `node scripts/gen-persona.mjs --write`),推送后在 GitHub Actions 手动触发 `checks.yml`(`scope=dsh` 或 `all`)跑全量 10 项门禁
 
 ## 链路指针
 

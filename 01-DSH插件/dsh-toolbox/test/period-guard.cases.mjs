@@ -101,5 +101,10 @@ expect('PG v8 chatlog归档txt豁免', pg.check(wr('logs/chatlog.txt', 'raw log'
 expect('PG v8 项目正文md仍严拦', Boolean(pg.check(wr('docs/guide.md', '项目正文' + P))), true);
 expect('PG v8 normPath消解..防私聊会话/../../README.md绕过', Boolean(pg.check(wr('docs/私聊会话/../../README.md', '穿越' + P))), true);
 
+// 9.v10 P1(Gemini 4 Neon): dsh-scratch/ 临时缓存目录豁免
+expect('PG v10 dsh-scratch目录md豁免', pg.check(wr('E:/Dev/Cache/dsh-scratch/tmp-note.md', '临时记录' + P)), null);
+expect('PG v10 dsh-scratch目录txt豁免', pg.check(wr('dsh-scratch/out.txt', '临时输出' + P)), null);
+expect('PG v10 normPath消解..防dsh-scratch/../../README.md绕过', Boolean(pg.check(wr('dsh-scratch/../../README.md', '穿越' + P))), true);
+
 console.log(bad ? 'CASES FAIL bad=' + bad + '/' + total : 'CASES PASS total=' + total);
 process.exit(bad ? 1 : 0);

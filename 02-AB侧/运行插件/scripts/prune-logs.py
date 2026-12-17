@@ -92,6 +92,9 @@ def main():
     a = ap.parse_args()
     if a.selftest:
         return selftest()
+    if not os.path.isdir(a.root):
+        print("PRUNE_LOGS: 根目录不存在 %s" % a.root, file=sys.stderr)
+        return 2
     dead, alive = pick(a.root, a.keep_days, a.archive_days)
     print("日志根 %s｜待删 %d｜保留 %d｜模式 %s" % (a.root, len(dead), len(alive), "apply" if a.apply else "dry-run"))
     for p in dead:
@@ -99,9 +102,20 @@ def main():
     if not a.apply:
         print("PRUNE_LOGS: DRY-RUN（未删任何文件）")
         return 0
+    deleted = 0
+    errors = []
     for p in dead:
-        os.remove(p)
-    print("PRUNE_LOGS: APPLIED %d" % len(dead))
+        try:
+            os.remove(p)
+            deleted += 1
+        except OSError as e:
+            errors.append((p, e))
+    if errors:
+        for p, e in errors:
+            print("PRUNE_ERR %s: %s" % (p, e), file=sys.stderr)
+        print("PRUNE_LOGS: APPLIED %d FAILED %d" % (deleted, len(errors)))
+        return 1
+    print("PRUNE_LOGS: APPLIED %d" % deleted)
     return 0
 
 

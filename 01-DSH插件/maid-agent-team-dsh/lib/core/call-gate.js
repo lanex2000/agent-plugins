@@ -11,6 +11,7 @@
  * 2026-12-12 统一改用 resolveSessionId；主格角色白名单补 'head'；将 suspect 纳入子格待命硬拦
  * 2026-12-12(小Neon DSH-C): team_task_update 进待命派发锁；standby 同步拦主格非 read 写盘；全格硬拦 SUBAGENT_TOOL_NAMES 及子格 spawn；slug 满员硬拒且回滚落盘
  * 变更:2026-12-14: 修P0-4否定词(不开团/否/稍后/延后/defer);修P1-8已占用slug先拒不耗票、宿主isError/ok:false错误信封按失败退票回滚slug;终审返工:writeGate纯文件工具判定改逐hit核对,混写fs-write不再绕过
+ * 变更:2026-12-17(Gemini 4 Neon): v10 P0-1/P1 isMaidSubagent与isAssistantAgent兼容exec.scope(对象形态)并补查agent.id/slug/subagents.namesOf;助理复用完整ASSISTANT_SRC_EXT_RE、硬拦apply_patch/ops_batch/maid_git(commit)/终审approved/串联命令,收窄git branch为只读并支持git -C/--no-pager;ASSISTANT_WARNED_ONCE改有界Set并随dispose清理
  * ⚠ 踩过:钩子里的日志/审计失败可以吞，但不许反过来拦活；只有「工序闸·拦」与「待命只读锁」向外抛
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -20,7 +21,7 @@ import * as anchors from '../modules/anchors.js';
 import * as gitx from '../modules/gitx.js';
 import * as division from '../modules/division.js';
 import { classifyWrite } from '../modules/write-scan.js';
-import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
+import { resolveSessionId, resolveParentSessionId } from '../../../_shared/core/session-id.mjs';
 import { SUBAGENT_TOOL_NAMES } from './tool-strip.js';
 
 const SUBAGENT_NAME_RE = /(?:^|[\s:/_-])(?:assistant|maid[-_]?\d+|subagent|worker)(?:$|[\s:/_-])|女仆助理|女仆\d+|支援\d+/i;
@@ -31,12 +32,44 @@ const STANDBY_BLOCK_MSG = '[待命只读锁] 当前团队处于待命/分工阶�
 const STANDBY_DISPATCH_BLOCK_MSG = '[待命只读锁] 当前团队处于待命/分工阶段(standby=true),严禁向子格派发任何任务(含只读摸底/盘点/改盘);请只做纸面分工并报「人齐待命」,等大人下开工令并由女仆长调 maid_mode({ standby: false }) 解锁后再派活';
 const STANDBY_LEAD_WRITE_BLOCK_MSG = '[待命只读锁] 当前团队处于待命/分工阶段(standby=true),严禁主格执行写盘/可疑脚本/git提交;请只做纸面分工并报「人齐待命」,等大人下开工令并由女仆长调 maid_mode({ standby: false }) 解锁后再动手';
 const ASSISTANT_NAME_RE = /(?:^|[\s:/_-])assistant(?:$|[\s:/_-])|女仆助理/i;
-const ASSISTANT_SRC_EXT_RE = /\.(?:js|mjs|cjs|ts|tsx|jsx|py|go|rs|java|cs|cpp|c|h|vue|svelte|css|scss|html|json|ya?ml|toml)$/i;
-const ASSISTANT_ALLOW_CMD_RE = /^(?:git\s+(?:status|diff|log|show|branch|rev-parse|describe|ls-files)\b|node\s+--check\b|python3?\s+-m\s+py_compile\b)/i;
+const ASSISTANT_SRC_EXT_RE = /\.(?:js|mjs|cjs|ts|tsx|jsx|py|go|rs|java|cs|cpp|c|h|vue|svelte|css|scss|html|json|ya?ml|toml)(?=$|[\s"'`),;:|&>])/i;
+const ASSISTANT_CHAIN_CMD_RE = /[;&|\r\n`]|(?:\$\()/;
+const GIT_GLOBAL_OPTS = '(?:\\s+(?:-[Cc]\\s+(?:"[^"]+"|\'[^\']+\'|\\S+)|--no-pager|--paginate|--bare|--git-dir=\\S+|--work-tree=\\S+))*';
+const GIT_BRANCH_READONLY = 'branch(?:\\s+(?:--show-current|--all|--remotes|--list|--verbose|--merged|--no-merged|--contains|--sort=\\S+|-[arlv]+))*\\s*$';
+const ASSISTANT_ALLOW_CMD_RE = new RegExp(
+  '^(?:git(?:\\.exe)?' + GIT_GLOBAL_OPTS + '\\s+(?:(?:status|diff|log|show|rev-parse|describe|ls-files)(?:\\s|$)|' + GIT_BRANCH_READONLY + ')|node(?:\\.exe)?\\s+--check\\b|python3?(?:\\.exe)?\\s+-m\\s+py_compile\\b)',
+  'i'
+);
 
-function isAssistantAgent(exec) {
+/** 统一提取工具执行上下文中的 Agent 对象(兼容 exec.agent 与对象形态 exec.scope) */
+function resolveExecAgent(exec) {
+  return exec?.agent ?? (exec?.scope && typeof exec.scope === 'object' ? exec.scope : null);
+}
+
+function isAssistantAgent(exec, ctx = null) {
   if (!exec || typeof exec !== 'object') return false;
-  const fields = [exec.agent?.preset, exec.agent?.name, exec.agent?.role, exec.preset, exec.agentName, exec.role];
+  const agent = resolveExecAgent(exec);
+  if (agent && ctx) {
+    try {
+      const subagents = typeof ctx.get === 'function' ? ctx.get('subagents') : ctx.subagents;
+      if (subagents && typeof subagents.namesOf === 'function') {
+        const names = subagents.namesOf(agent);
+        const self = names && typeof names.self === 'string' ? names.self : '';
+        if (self && ASSISTANT_NAME_RE.test(self)) return true;
+      }
+    } catch { /* 可吞:subagents名册不可用时退回字段匹配 */ }
+  }
+  const fields = [
+    agent?.preset,
+    agent?.name,
+    agent?.role,
+    agent?.id,
+    agent?.slug,
+    exec.preset,
+    exec.agentName,
+    exec.role,
+    exec.slug,
+  ];
   return fields.some((v) => v && ASSISTANT_NAME_RE.test(String(v)));
 }
 
@@ -69,22 +102,38 @@ function maybeGrantFromAskUserQuestion(toolName, res, sid) {
   if (teamYes) division.noteStructuredGrant(sid, 1);
 }
 
-/** 识别女仆子格(非主格),供待命只读锁精准拦截 */
-export function isMaidSubagent(exec) {
+/** 识别女仆子格(非主格),供待命只读锁精准拦截(2026-12-17 Gemini 4 Neon: 复用 resolveParentSessionId 并查 subagents.namesOf) */
+export function isMaidSubagent(exec, ctx = null) {
   if (!exec || typeof exec !== 'object') return false;
-  if (exec.isMaidSubagent === true || exec.isSubagent === true || exec.agent?.isSubagent === true) return true;
-  if (exec.agent?.parentId || exec.agent?.parentSessionId || exec.parentSessionId) return true;
+  const agent = resolveExecAgent(exec);
+  if (exec.isMaidSubagent === true || exec.isSubagent === true || agent?.isSubagent === true) return true;
+  if (resolveParentSessionId(exec)) return true;
+  if (agent && ctx) {
+    try {
+      const subagents = typeof ctx.get === 'function' ? ctx.get('subagents') : ctx.subagents;
+      if (subagents && typeof subagents.namesOf === 'function') {
+        const names = subagents.namesOf(agent);
+        const self = names && typeof names.self === 'string' ? names.self.trim().toLowerCase() : '';
+        if (self) {
+          const slug = self.slice(Math.max(self.lastIndexOf('/'), self.lastIndexOf(':')) + 1);
+          if (slug && (SUBAGENT_NAME_RE.test(slug) || slug === 'support' || !LEAD_ROLES.has(slug))) return true;
+        }
+      }
+    } catch { /* 可吞:subagents名册不可用时退回字段匹配 */ }
+  }
   const fields = [
-    exec.agent?.preset,
-    exec.agent?.name,
-    exec.agent?.role,
-    exec.agent?.id,
+    agent?.preset,
+    agent?.name,
+    agent?.role,
+    agent?.id,
+    agent?.slug,
     exec.preset,
     exec.agentName,
     exec.role,
+    exec.slug,
   ];
   if (fields.some((v) => v && SUBAGENT_NAME_RE.test(String(v)))) return true;
-  const role = String(exec.agent?.role || exec.role || '').trim().toLowerCase();
+  const role = String(agent?.role || exec.role || '').trim().toLowerCase();
   if (role && !LEAD_ROLES.has(role)) return true;
   return false;
 }
@@ -122,7 +171,18 @@ function sharedMaidModes() {
 }
 
 const TOUCHED_STORE = new AsyncLocalStorage();
+const MAX_ASSISTANT_WARNED = 128;
 const ASSISTANT_WARNED_ONCE = new Set();
+
+function markAssistantWarned(key) {
+  if (ASSISTANT_WARNED_ONCE.has(key)) return false;
+  if (ASSISTANT_WARNED_ONCE.size >= MAX_ASSISTANT_WARNED) {
+    const oldest = ASSISTANT_WARNED_ONCE.values().next().value;
+    if (oldest !== undefined) ASSISTANT_WARNED_ONCE.delete(oldest);
+  }
+  ASSISTANT_WARNED_ONCE.add(key);
+  return true;
+}
 
 /** 单一来源:改件路径由本钩子局部上下文写,审计侧只读 */
 export function touchedPath() { return TOUCHED_STORE.getStore()?.path ?? null; }
@@ -138,9 +198,8 @@ export function mountCallGate(ctx, config, deps) {
         const tn = exec?.name ?? exec?.tool?.name ?? 'unknown';
         const args = exec?.arguments ?? {};
         const execSid = resolveSessionId(exec, { fallback: null });
-        const modeSid = isMaidSubagent(exec)
-          ? (exec?.parentSessionId || exec?.rootSessionId || exec?.agent?.parentSessionId || exec?.agent?.rootSessionId || exec?.session?.parentId || execSid)
-          : execSid;
+        const isSub = isMaidSubagent(exec, ctx);
+        const modeSid = isSub ? (resolveParentSessionId(exec) || execSid) : execSid;
         let lfBefore = null;
         let gatePath = null;
         let gatePaths = [];
@@ -151,7 +210,6 @@ export function mountCallGate(ctx, config, deps) {
         let spawnSlot = null;
         const isSpawnCall = /(?:^|[:/.])spawn_teammate$/i.test(String(tn));
         try {
-          const isSub = isMaidSubagent(exec);
           // 全格永久硬拦通用子代理工具，且严禁子格拉人
           if (SUBAGENT_TOOL_RE.test(String(tn))) {
             safeNote(`工序闸｜block｜subagent-tool｜${tn}`);
@@ -208,22 +266,39 @@ export function mountCallGate(ctx, config, deps) {
               throw new Error(msg);
             }
           }
-          // 2026-12-17(v9): assistant 轻分层——硬拦源码写入,白名单放行只读 git/node --check/py_compile,其余 pwsh 仅附一次性 warn
-          if (isAssistantAgent(exec)) {
-            const isSrcWrite = (isFileTool && gatePaths.some((p) => ASSISTANT_SRC_EXT_RE.test(String(p))))
-              || (wr.verdict === 'write' && /\.(?:js|mjs|cjs|ts|tsx|jsx|py|go|rs|java|cs|cpp|c|h)\b/i.test(String(cmd || gatePath || '')));
+          // 2026-12-17(Gemini 4 Neon): v10 assistant 轻分层与闭环——硬拦源码写入/apply_patch/ops_batch/maid_git(commit)/终审approved/串联命令;白名单放行只读 git/node --check/py_compile
+          if (isAssistantAgent(exec, ctx)) {
+            const shortTn = String(tn || '').split(/[:/.]/).pop().toLowerCase();
+            const rawVerdict = String(args.verdict ?? '').trim().toLowerCase();
+            if ((shortTn === 'maid_review' || shortTn === 'maid_flow') && (rawVerdict === 'approved' || rawVerdict === 'approve')) {
+              safeNote(`工序闸｜block｜assistant-final-approve｜${tn}`);
+              CALLS?.tool(tn, '拦下', 'assistant-final-approve ' + summarizeArgs(args));
+              throw new Error('[工序闸·拦] 女仆助理仅做初验与退回(changes_requested),禁止代落最终 approved,终审裁决须由女仆长执行');
+            }
+            const isForbiddenWriteTool = shortTn === 'apply_patch'
+              || shortTn === 'ops_batch'
+              || (shortTn === 'maid_git' && String(args.action ?? '').trim().toLowerCase() === 'commit');
+            const isSrcWrite = isForbiddenWriteTool
+              || (isFileTool && gatePaths.some((p) => ASSISTANT_SRC_EXT_RE.test(String(p))))
+              || (wr.verdict === 'write' && ASSISTANT_SRC_EXT_RE.test(String(cmd || gatePath || '')));
             if (isSrcWrite) {
               safeNote(`工序闸｜block｜assistant-src-write｜${tn}`);
               CALLS?.tool(tn, '拦下', 'assistant-src-write ' + summarizeArgs(args));
-              throw new Error('[工序闸·拦] 女仆助理禁写源码,请派女仆(maid1~4)在对应写域内修改');
+              throw new Error('[工序闸·拦] 女仆助理禁写源码或提交代码,请派女仆(maid1~4)在对应写域内修改');
             }
             const trimmedCmd = String(cmd || '').trim();
-            if (trimmedCmd && /(?:pwsh|bash|sh|exec|shell|command)/i.test(String(tn)) && !ASSISTANT_ALLOW_CMD_RE.test(trimmedCmd)) {
-              const warnKey = 'asst-pwsh:' + String(execSid || 'global');
-              if (!ASSISTANT_WARNED_ONCE.has(warnKey)) {
-                ASSISTANT_WARNED_ONCE.add(warnKey);
-                safeNote(`工序闸｜warn｜assistant-heavy-cmd｜${tn}`);
-                LOGGER?.warn?.('[assistant-hint] 助理轻分层:重 pwsh/命令执行建议交女仆(maid1~4),助理仅保留只读 git / node --check / py_compile');
+            if (trimmedCmd && /(?:pwsh|bash|sh|exec|shell|command)/i.test(String(tn))) {
+              if (ASSISTANT_CHAIN_CMD_RE.test(trimmedCmd)) {
+                safeNote(`工序闸｜block｜assistant-chain-cmd｜${tn}`);
+                CALLS?.tool(tn, '拦下', 'assistant-chain-cmd ' + summarizeArgs(args));
+                throw new Error('[工序闸·拦] 女仆助理禁执行多命令串联/管道/命令替换(含 ; & | 换行 反引号 $()),请拆为单条只读命令或交女仆执行');
+              }
+              if (!ASSISTANT_ALLOW_CMD_RE.test(trimmedCmd)) {
+                const warnKey = 'asst-pwsh:' + String(execSid || 'global');
+                if (markAssistantWarned(warnKey)) {
+                  safeNote(`工序闸｜warn｜assistant-heavy-cmd｜${tn}`);
+                  LOGGER?.warn?.('[assistant-hint] 助理轻分层:重 pwsh/命令执行建议交女仆(maid1~4),助理仅保留只读 git / node --check / py_compile');
+                }
               }
             }
           }
@@ -443,7 +518,14 @@ export function mountCallGate(ctx, config, deps) {
         }
       }));
       LOGGER.info(`工具调用钩子已挂：tools/execute（dispose=${typeof dispose === 'function' ? 'ok' : '无'}）`);
-      safeRun(() => { if (typeof ctx.effect === 'function' && typeof dispose === 'function') ctx.effect(() => dispose); });
+      safeRun(() => {
+        if (typeof ctx.effect === 'function') {
+          ctx.effect(() => () => {
+            ASSISTANT_WARNED_ONCE.clear();
+            if (typeof dispose === 'function') dispose();
+          });
+        }
+      });
     } else {
       LOGGER.warn('工具调用钩子未挂：ctx.on 不可用（不影响工具）');
     }
