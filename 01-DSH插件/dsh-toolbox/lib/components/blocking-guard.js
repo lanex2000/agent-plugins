@@ -6,6 +6,7 @@
  * 2026-12-12: 移除自填BLOCKING_OK=1改为一次性提问票;补多参sleep求和、无/t timeout、cat -Wait与Python while True+sleep
  * 变更:2026-12-14: 修P1-9——for里做下载改为解析for循环体后只判循环体内是否含下载调用,无关片段不再同现即误判
  * 变更:2026-12-14(终审返工): 括号/花括号深度扫描跳过引号字面量(含转义与模板串),循环体内字符串带}不再截断漏拦
+ * 变更:2026-12-16: 抽出extractLoopBodies,封堵for/while/forEach循环内串行调用spawnSync/execFileSync/execSync,收紧timeout字面量正则防60*1000绕过,并兼容方括号属性调用
  * ⚠ 踩过:wait-agent-guard曾对sleep>1s一刀切导致与本闸互锁,现两闸统一>=60s口径
  */
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
@@ -69,9 +70,9 @@ function skipQuotedLiteral(s, i) {
   return j;
 }
 
-/** 2026-12-14: 原实现只要文本里同时出现两个无关片段就判下载循环造成误杀;改为定位for循环体本身再看是否含下载调用;终审返工:扫括号/花括号时跳过引号字面量防字符串里的括号截断 */
-function loopBodyHasLongWait(t) {
-  const re = /\b(?:while|for)\s*\(/g;
+/** 2026-12-16: 共享循环体提取(跳过引号字面量防字符串里的括号/花括号截断) */
+function extractLoopBodies(t, re) {
+  const bodies = [];
   let m;
   while ((m = re.exec(t))) {
     let i = m.index + m[0].length;
@@ -86,7 +87,6 @@ function loopBodyHasLongWait(t) {
     if (depth !== 0) continue;
     let j = i;
     while (j < t.length && /\s/.test(t[j])) j += 1;
-    let body = '';
     if (t[j] === '{') {
       let d = 0;
       let k = j;
@@ -97,15 +97,41 @@ function loopBodyHasLongWait(t) {
         else if (c === '}') { d -= 1; if (d === 0) { k += 1; break; } }
         k += 1;
       }
-      body = t.slice(j, k);
+      bodies.push(t.slice(j, k));
     } else {
       let k = j;
       while (k < t.length && t[k] !== ';' && t[k] !== '\n') {
         if (t[k] === '"' || t[k] === "'" || t[k] === '`') { k = skipQuotedLiteral(t, k); continue; }
         k += 1;
       }
-      body = t.slice(j, k);
+      bodies.push(t.slice(j, k));
     }
+  }
+  return bodies;
+}
+
+/** 提取 .forEach(...) 回调参数体(跳过引号字面量) */
+function extractForEachBodies(t) {
+  const re = /\.forEach\s*\(/g;
+  const bodies = [];
+  let m;
+  while ((m = re.exec(t))) {
+    let i = m.index + m[0].length;
+    let depth = 1;
+    while (i < t.length && depth > 0) {
+      const c = t[i];
+      if (c === '"' || c === "'" || c === '`') { i = skipQuotedLiteral(t, i); continue; }
+      if (c === '(') depth += 1;
+      else if (c === ')') depth -= 1;
+      i += 1;
+    }
+    bodies.push(t.slice(m.index + m[0].length, depth === 0 ? i - 1 : i));
+  }
+  return bodies;
+}
+
+function loopBodyHasLongWait(t) {
+  for (const body of extractLoopBodies(t, /\b(?:while|for)\s*\(/g)) {
     if (/(await\s+new\s+Promise|setTimeout|setInterval|Start-Sleep|sleep)/i.test(body) && !isShortPollLoop(body)) {
       return true;
     }
@@ -114,50 +140,30 @@ function loopBodyHasLongWait(t) {
 }
 
 function forLoopHasDownload(t) {
-  const re = /\bfor\s*\(/g;
-  let m;
-  while ((m = re.exec(t))) {
-    let i = m.index + m[0].length;
-    let depth = 1;
-    while (i < t.length && depth > 0) {
-      const c = t[i];
-      if (c === '"' || c === "'" || c === '`') { i = skipQuotedLiteral(t, i); continue; }
-      if (c === '(') depth += 1;
-      else if (c === ')') depth -= 1;
-      i += 1;
-    }
-    if (depth !== 0) continue;
-    let j = i;
-    while (j < t.length && /\s/.test(t[j])) j += 1;
-    let body = '';
-    if (t[j] === '{') {
-      let d = 0;
-      let k = j;
-      while (k < t.length) {
-        const c = t[k];
-        if (c === '"' || c === "'" || c === '`') { k = skipQuotedLiteral(t, k); continue; }
-        if (c === '{') d += 1;
-        else if (c === '}') { d -= 1; if (d === 0) { k += 1; break; } }
-        k += 1;
-      }
-      body = t.slice(j, k);
-    } else {
-      let k = j;
-      while (k < t.length && t[k] !== ';' && t[k] !== '\n') {
-        if (t[k] === '"' || t[k] === "'" || t[k] === '`') { k = skipQuotedLiteral(t, k); continue; }
-        k += 1;
-      }
-      body = t.slice(j, k);
-    }
+  for (const body of extractLoopBodies(t, /\bfor\s*\(/g)) {
     if (/(https?\.(get|request)|curl\.exe|Invoke-WebRequest|Start-BitsTransfer)/i.test(body)) return true;
   }
   return false;
 }
 
-/** 2026-12-16: run_code内同步子进程(spawnSync/execFileSync/execSync)必须显式设置timeout<=30000 */
+/** 2026-12-16: run_code内同步子进程(spawnSync/execFileSync/execSync,含方括号属性调用)禁止在循环内串行调,且单次必须显式设置timeout<=30000字面量 */
 const SYNC_PROC_MAX_MS = 30000;
+const SYNC_PROC_NAMES = 'spawnSync|execFileSync|execSync';
+const SYNC_PROC_CALL_SOURCE = '(?:\\b(?:' + SYNC_PROC_NAMES + ')|\\[\\s*[\'\"`](?:' + SYNC_PROC_NAMES + ')[\'\"`]\\s*\\])\\s*\\(';
+const SYNC_PROC_TEST_RE = new RegExp(SYNC_PROC_CALL_SOURCE);
+
+function loopBodyHasSyncChildProcess(t) {
+  const bodies = extractLoopBodies(t, /\b(?:while|for)\s*\(/g).concat(extractForEachBodies(t));
+  for (const body of bodies) {
+    if (SYNC_PROC_TEST_RE.test(body)) {
+      return { why: '循环内串行调用同步子进程', syncProcLoop: true };
+    }
+  }
+  return null;
+}
+
 function checkSyncChildProcessTimeout(t) {
-  const re = /\b(?:spawnSync|execFileSync|execSync)\s*\(/g;
+  const re = new RegExp(SYNC_PROC_CALL_SOURCE, 'g');
   let m;
   while ((m = re.exec(t))) {
     let i = m.index + m[0].length;
@@ -170,11 +176,11 @@ function checkSyncChildProcessTimeout(t) {
       i += 1;
     }
     const argsText = t.slice(m.index + m[0].length, depth === 0 ? i - 1 : i);
-    const tm = /\btimeout\s*:\s*(\d+)\b/.exec(argsText);
+    const tm = /\btimeout\s*:\s*(\d+)\s*(?=[,}])/.exec(argsText);
     const ms = tm ? Number(tm[1]) : NaN;
     if (!Number.isFinite(ms) || ms <= 0 || ms > SYNC_PROC_MAX_MS) {
       return {
-        why: tm ? ('同步子进程timeout=' + ms + 'ms超限(>30000ms)') : '同步子进程未设置timeout',
+        why: tm ? ('同步子进程timeout=' + ms + 'ms超限(>30000ms)') : '同步子进程未设置timeout或非字面量',
         syncProc: true,
       };
     }
@@ -231,6 +237,8 @@ function findHit(exec) {
   if (!text) return null;
   const clean = stripSafeQuoted(stripComments(text));
   if (name === 'run_code' || name === 'code') {
+    const loopSyncHit = loopBodyHasSyncChildProcess(clean);
+    if (loopSyncHit) return { reason: loopSyncHit.why, syncProcLoop: true, sample: text.replace(/\s+/g, ' ').slice(0, 90) };
     const syncHit = checkSyncChildProcessTimeout(clean);
     if (syncHit) return { reason: syncHit.why, syncProc: true, sample: text.replace(/\s+/g, ' ').slice(0, 90) };
   }
@@ -254,9 +262,11 @@ export function check(exec) {
   return {
     source: NAME,
     detail: 'BLOCK wait ' + hit.reason + ' :: ' + hit.sample,
-    message: hit.syncProc
-      ? '[长等待闸]run_code 内同步子进程必须显式设置 timeout <= 30000（如 { timeout: 15000 }），严禁无限阻塞干等，或改用 tools.pwsh'
-      : '[长等待闸]拦下:' + hit.reason + ';长任务走宿主后台作业(pwsh 带 run_in_background:true 或 terminal_send run_in_background),确需同步等请先调ask_user_question(GUI点选)或maid_ask(纯文本落盘贴正文)获批后一次性放行(自填BLOCKING_OK=1无效)',
+    message: hit.syncProcLoop
+      ? '[长等待闸]禁止在循环内串行反复调同步子进程（易叠加超时卡死），请改在单个脚本内批量处理/复用连接，或改用异步并发'
+      : (hit.syncProc
+        ? '[长等待闸]run_code 内同步子进程必须显式设置 timeout <= 30000（如 { timeout: 15000 }），严禁无限阻塞干等，或改用 tools.pwsh'
+        : '[长等待闸]拦下:' + hit.reason + ';长任务走宿主后台作业(pwsh 带 run_in_background:true 或 terminal_send run_in_background),确需同步等请先调ask_user_question(GUI点选)或maid_ask(纯文本落盘贴正文)获批后一次性放行(自填BLOCKING_OK=1无效)'),
   };
 }
 

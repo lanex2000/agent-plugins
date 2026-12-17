@@ -831,7 +831,16 @@ expect('SG run_code直接spawnSync es.exe拦', Boolean(sg.check(code('spawnSync(
   expect('BLK run_code无timeout execSync拦', Boolean(blk.check(code('execSync("7z l a.zip")'))), true);
   expect('BLK run_code timeout>30000 execFileSync拦', Boolean(blk.check(code('execFileSync("node", ["-v"], { timeout: 60000 })'))), true);
   expect('BLK run_code timeout<=30000 spawnSync放行', Boolean(blk.check(code('cp.spawnSync("git", ["status"], { timeout: 15000 })'))), false);
+  expect('BLK run_code timeout=28500 循环外spawnSync放行', Boolean(blk.check(code('cp.spawnSync("git", ["status"], { timeout: 28500 })'))), false);
   expect('BLK run_code timeout<=30000 execSync放行', Boolean(blk.check(code('execSync("7z l a.zip", { timeout: 10000 })'))), false);
+  const loopSpawnHit = blk.check(code('for (const j of jobs) { cp.spawnSync("python", [j], { timeout: 28500 }); }'));
+  expect('BLK for循环内spawnSync(28500)拦', Boolean(loopSpawnHit && String(loopSpawnHit.message).includes('禁止在循环内串行反复调同步子进程')), true);
+  const forEachExecHit = blk.check(code('jobs.forEach((j) => { execFileSync("node", [j], { timeout: 15000 }); });'));
+  expect('BLK forEach回调内execFileSync拦', Boolean(forEachExecHit && String(forEachExecHit.message).includes('禁止在循环内串行反复调同步子进程')), true);
+  expect('BLK timeout表达式60*1000 fail-closed拦', Boolean(blk.check(code('cp.spawnSync("git", ["status"], { timeout: 60 * 1000 })'))), true);
+  expect('BLK 方括号属性cp["spawnSync"]无timeout拦', Boolean(blk.check(code('cp["spawnSync"]("git", ["status"])'))), true);
+  expect('BLK spawnSync换行注释后无timeout拦', Boolean(blk.check(code('child_process.spawnSync /* note */\n("git", ["status"])'))), true);
+  expect('SG Python glob.iglob拦', Boolean(sg.decide(code('import glob; list(glob.iglob("**/*.py"))'))), true);
 }
 
 console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);

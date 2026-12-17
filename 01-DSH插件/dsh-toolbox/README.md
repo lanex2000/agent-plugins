@@ -44,7 +44,7 @@
 | `foreground` | 长耗时黑名单(包安装/容器构建/长驻 server 命令位/watch/heavy-build) | 日常短命令(`node`/`npm test`/`pytest`/`git`/`2>&1`/`vite build` 等)或后台开关/`FG_BAN_OFF=1` |
 | `repo-guard` | 6 条危险 git(`push -f`/`reset --hard`/`clean -f`/`branch -D`/`checkout .`/删 `.git`) | 普通 commit 直接放行 |
 | `irreversible-guard` | `DELETE FROM`/`VACUUM`/`DROP`/`TRUNCATE`/`format`/`diskpart`/`mkfs`/`dd`/删 `.db` | `IRREVERSIBLE_OK` |
-| `blocking-guard` | 一次调用里 `sleep` 或定时器 >=60 秒、`while` 轮询、`for` 循环下载,以及 `run_code` 内未设 `timeout <= 30000` 的 `spawnSync`/`execFileSync`/`execSync` | 显式设置 `timeout <= 30000` 或 `BLOCKING_OK` |
+| `blocking-guard` | 一次调用里 `sleep` 或定时器 >=60 秒、`while` 轮询、`for` 循环下载,`run_code` 内 `for`/`while`/`forEach` 循环串行调用 `spawnSync`/`execFileSync`/`execSync`,以及单次未设字面量 `timeout <= 30000` 的同步子进程(含方括号调用与防 `60 * 1000` 绕过) | 循环外显式设置字面量 `timeout <= 30000` 或 `BLOCKING_OK` |
 | `repeat-guard` | 同一会话内同一工具同一参数连续第 5 次及小步碎读提醒 | `REPEAT_OK` 或取结果类豁免 |
 | `approval-gate` | 跨批高风险变更/写盘需审批确认 | 审批票或 `APPROVAL_GATE_OFF=1` |
 | `delete-guard` | 直删命令(`rm`/`Remove-Item` 等) | 回收站写法或 scratch 与 Temp |

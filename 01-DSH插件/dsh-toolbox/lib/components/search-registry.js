@@ -75,7 +75,7 @@ export function traversalPatterns() {
     [/\b(?:os\.walk|os\.scandir|os\.listdir|scandir|listdir)\s*\(/, '代码内遍历目录'],
     [/\.rglob\s*\(|\.glob\s*\(/, '代码内通配遍历'],
     [/\bDeno\.readDir\b|\bfdir\s*\(|\bwalk\s*\(/, '代码内遍历目录'],
-    [/\bglob\s*\(/, '裸glob调用'],
+    [/\b(?:glob|iglob)\s*\(/, '裸glob调用'],
     [/(?:from|require\s*\()\s*['"](?:fast-glob|globby|tinyglobby|node-glob|glob)['"]/, 'glob库导包'],
     // 2026-12-03(Gemini 4 Neon):补cmd for /r、PowerShell [IO.Directory]::Enumerate*与Python subprocess调搜索
     [/(?:^|[;&|\n]\s*)for\s+\/r\b/i, 'cmd递归遍历(for /r)'],
