@@ -1,6 +1,6 @@
 /**
  * 做什么:deskassist.js —— 桌面端的「助理」职责(2026-10-23 大人令:把TUI那套分工搬到没有窗格的一侧)
- * 入口:NAME、STALE_MINUTES、shapeCheck、summarize
+ * 入口:NAME、STALE_MINUTES、shapeCheck、scopeHeaderCheck、summarize
  * 判据:node --check本文件；红＝node --check失败或导出契约不符
  * 变更:2026-10-28 样式梳理(task-28):补五段头与「可吞:」注释；行为未改
  * ⚠ 踩过:(暂无)
@@ -28,6 +28,16 @@ export function shapeCheck(t = {}) {
   if (!/(验收|判据|怎么验)/.test(desc)) fails.push('缺验收标准');
   if (!scopes.length) fails.push('缺写作用域（write_scopes）');
   if (!/(分支|branch|worktree|工作树)/i.test(desc)) fails.push('缺分支/worktree 口径');
+  return { ok: fails.length === 0, fails, why: fails.join('；') };
+}
+
+/** 进门 3 行口径结构校验:范围上限 / 明确不动区 / 完工判据 */
+export function scopeHeaderCheck(text = '') {
+  const s = String(text || '');
+  const fails = [];
+  if (!/(范围上限|范围)/.test(s)) fails.push('缺「范围上限」行');
+  if (!/(明确不动区|不动区|禁碰|不动)/.test(s)) fails.push('缺「明确不动区」行');
+  if (!/(完工判据|验收判据|验收标准)/.test(s)) fails.push('缺「完工判据」行');
   return { ok: fails.length === 0, fails, why: fails.join('；') };
 }
 
@@ -62,7 +72,7 @@ export function summarize(tasks = [], opt = {}) {
       id: t.id || '?',
       subject: String(t.subject || '(无标题)').slice(0, 60),
       status: String(t.status || 'pending'),
-      owner: t.ownerName || '未指派',
+      owner: t.owner || t.ownerName || '未指派',
       blocked: Array.isArray(t.blockedBy) ? t.blockedBy.length : 0,
       scopes: Array.isArray(t.writeScopes) ? t.writeScopes.length : 0,
       age: mins,
@@ -72,12 +82,15 @@ export function summarize(tasks = [], opt = {}) {
   const byStatus = { pending: 0, in_progress: 0, completed: 0 };
   for (const r of rows) if (r.status in byStatus) byStatus[r.status] += 1;
   const nudge = rows.filter((r) => r.stale);
+  const dangling = rows.filter((r) => r.status !== 'completed' && r.status !== 'closed' && r.status !== 'cancelled');
   return {
     total: rows.length,
     byStatus,
     rows,
     nudge: nudge.map((r) => ({ id: r.id, subject: r.subject, owner: r.owner, age: r.age })),
-    text: buildText(rows, byStatus, nudge),
+    danglingCount: dangling.length,
+    danglingIds: dangling.map((r) => r.id),
+    text: buildText(rows, byStatus, nudge) + (dangling.length ? '｜悬空未结 ' + dangling.length + ' 条' : ''),
   };
 }
 

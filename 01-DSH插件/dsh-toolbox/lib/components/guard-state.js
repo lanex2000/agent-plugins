@@ -54,6 +54,7 @@ export function createGuardState() {
     rootPtcReadRepeats: boundedMap(64),
     sessionWrittenScripts: boundedMap(256),
     lastSearchBlock: boundedMap(256),
+    pollHistory: boundedMap(128),
   };
   let pendingHintsByObj = new WeakMap();
   const warnedOnce = new Set();

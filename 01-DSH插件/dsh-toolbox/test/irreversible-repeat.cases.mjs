@@ -137,5 +137,32 @@ expect('IRR v8 team_task_update写VACUUM与.db说明放行', irr.decide(nx({ nam
 expect('IRR v8 pwsh真VACUUM仍硬拦', irr.decide(cmd('sqlite3 app.db "VACUUM;"')), true);
 expect('IRR v8 run_code真删.db仍硬拦', irr.decide(nx({ name: 'run_code', arguments: { code: 'fs.rmSync("/data/app.db")' } })), true);
 
+// v9: repeat-guard Track B board/session 无变化 2-warn / 3-block
+rep.reset('board-poll-v9');
+const b1 = nx({ name: 'team_task_list', sessionId: 'board-poll-v9', _ts: 1000, arguments: {} });
+const b2 = nx({ name: 'team_task_list', sessionId: 'board-poll-v9', _ts: 2000, arguments: {} });
+const b3 = nx({ name: 'team_task_list', sessionId: 'board-poll-v9', _ts: 3000, arguments: {} });
+const b4 = nx({ name: 'team_task_list', sessionId: 'board-poll-v9', _ts: 4000, arguments: { repeat_ok: true } });
+expect('REP v9 team_task_list 首次放行', rep.decide(b1), false);
+rep.noteOutcome(b1, { tasks: [{ id: 't1', status: 'in_progress' }] });
+const bh2 = rep.decide(b2);
+expect('REP v9 team_task_list 无变化第2次warn', bh2?.track === 'B' && bh2?.action === 'warn' && bh2?.kind === 'board-unchanged-poll', true);
+rep.noteOutcome(b2, { tasks: [{ id: 't1', status: 'in_progress' }] });
+const bh3 = rep.decide(b3);
+expect('REP v9 team_task_list 无变化第3次block', bh3?.track === 'B' && bh3?.action === 'block' && bh3?.kind === 'board-unchanged-poll', true);
+expect('REP v9 team_task_list repeat_ok逃生放行', rep.decide(b4), false);
+
+const mb1 = nx({ name: 'maid_team', sessionId: 'board-poll-v9', _ts: 5000, arguments: { action: 'board' } });
+const mb2 = nx({ name: 'maid_team', sessionId: 'board-poll-v9', _ts: 6000, arguments: { action: 'board' } });
+expect('REP v9 maid_team(board) 首次放行', rep.decide(mb1), false);
+rep.noteOutcome(mb1, { text: 'same' });
+expect('REP v9 maid_team(board) 无变化第2次warn', rep.decide(mb2)?.action === 'warn', true);
+
+const ms1 = nx({ name: 'maid_session', sessionId: 'board-poll-v9', _ts: 7000, arguments: { action: 'read', target: 's1' } });
+const ms2 = nx({ name: 'maid_session', sessionId: 'board-poll-v9', _ts: 8000, arguments: { action: 'read', target: 's1' } });
+expect('REP v9 maid_session(read) 首次放行', rep.decide(ms1), false);
+rep.noteOutcome(ms1, { text: 'same' });
+expect('REP v9 maid_session(read) 无变化第2次warn', rep.decide(ms2)?.action === 'warn', true);
+
 console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);
 process.exit(bad === 0 ? 0 : 1);

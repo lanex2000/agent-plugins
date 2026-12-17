@@ -38,7 +38,33 @@ const READONLY_BIN = new Set([
   'echo', 'env', 'printenv', 'ps', 'df', 'free', 'uname', 'whoami', 'id', 'hostname', 'date', 'test', '[',
 ]);
 const GIT_READONLY_SUB = new Set(['status', 'diff', 'log', 'show', 'branch', 'rev-parse', 'describe', 'ls-files', 'remote']);
+const BOARD_RESET_TOOLS = new Set(['spawn_teammate', 'team_task_create', 'team_task_update', 'send_message']);
 const STATES = new Map();
+
+function boardPollKind(name, args) {
+  if (name === 'team_task_list') return 'team_task_list';
+  if (name === 'maid_team') {
+    const act = String(args?.action ?? 'board').trim().toLowerCase();
+    return act === 'board' ? 'maid_team:board' : null;
+  }
+  if (name === 'maid_session') {
+    const act = String(args?.action ?? '').trim().toLowerCase();
+    return act === 'read' ? 'maid_session:read' : null;
+  }
+  return null;
+}
+
+function outcomeDigest(res) {
+  let raw = '';
+  try {
+    if (typeof res === 'string') raw = res;
+    else if (res && typeof res === 'object') raw = stableJson(res);
+    else raw = String(res ?? '');
+  } catch {
+    raw = String(res ?? '');
+  }
+  return createHash('sha256').update(raw).digest('hex').slice(0, 16);
+}
 
 function sessionOf(exec) {
   return resolveSessionId(exec);
@@ -81,6 +107,7 @@ function freshState() {
     read: null,
     edit: null,
     jobs: new Map(),
+    boards: new Map(),
     undos: new Map(),
     undoByExec: new WeakMap(),
     bucketSeq: { find: 0, cmd: 0, read: 0, edit: 0 },
@@ -235,6 +262,31 @@ function checkTrackB(st, exec, name, turnId, now) {
           : '暂缓轮询作业 ' + jid + ',等待产生新输出或结束后再查',
       },
     );
+  }
+
+  // 1b. 任务板/会话回读无变化去重: team_task_list / maid_team(board) / maid_session(read) 连续无变化第2次warn,第3次block
+  const boardKind = boardPollKind(name, args);
+  if (boardKind) {
+    const rec = st.boards.get(boardKind);
+    if (rec && (now - rec.lastTs) <= DECAY_MS && rec.samePolls >= 1) {
+      const attempt = rec.samePolls + 1;
+      const isBlock = rec.samePolls >= 2;
+      return trackBHit(
+        isBlock ? 'block' : 'warn',
+        'board-unchanged-poll',
+        name,
+        attempt,
+        (isBlock ? 'BLOCK' : 'WARN') + ' board-unchanged-poll ' + boardKind + ' x' + attempt,
+        isBlock
+          ? '[重复闸] ' + boardKind + ' 连续第' + attempt + '次结果无变化;请停止重复查板,等状态变化后再查;确需强查请传 repeat_ok:true'
+          : '[重复闸] ' + boardKind + ' 第' + attempt + '次结果无变化;第3次将拦截,建议暂缓查板或先推动在办项',
+        { fixHint: '等待派单/改卡或新消息后再调用 ' + boardKind + ',确需强查传 repeat_ok:true' },
+      );
+    }
+    return null;
+  }
+  if (BOARD_RESET_TOOLS.has(name)) {
+    st.boards.clear();
   }
 
   // 2. dsh_find:同path同模式非翻页,连续换词第2次起warn;含|的合并查询立即放行并重置
@@ -503,6 +555,24 @@ export function noteOutcome(exec, res) {
   const sid = sessionOf(exec);
   const st = STATES.get(sid);
   if (!st) return;
+
+  const boardKind = boardPollKind(name, exec?.arguments);
+  if (boardKind) {
+    const now = tsOf(exec);
+    const digest = outcomeDigest(res);
+    const prev = st.boards.get(boardKind);
+    if (prev && prev.lastDigest === digest && (now - prev.lastTs) <= DECAY_MS) {
+      prev.samePolls += 1;
+      prev.lastTs = now;
+    } else {
+      st.boards.set(boardKind, { lastDigest: digest, samePolls: 1, lastTs: now });
+    }
+    trimMap(st.boards, 32);
+    return;
+  }
+  if (BOARD_RESET_TOOLS.has(name)) {
+    st.boards.clear();
+  }
 
   if (JOB_TOOLS.has(name)) {
     const jid = jobIdOf(exec?.arguments);

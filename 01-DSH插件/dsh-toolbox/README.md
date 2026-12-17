@@ -39,7 +39,7 @@
 
 | 闸/组件 | 拦什么或管什么 | 放行口 |
 | --- | --- | --- |
-| `team-gate` | 切 `duo`/`team` 且无近期 team 同意票时,未带 `confirm=true` 硬拦 | `confirm=true`(记 warn)或已有近期 team 票;仅切 `standby=false` 不拦 |
+| `team-gate` | 切 `duo`/`team` 且无近期 team 同意票时硬拦(已收紧为硬拦) | 已有近期 team 审批票;仅切 `standby=false` 不拦 |
 | `resident-process-guard` | 禁从工具层以 `Start-Process`/`cmd start`/`nohup`/`setsid`/`Start-Job` 挂常驻子进程 | `RESIDENT_PROC_OK=1`;只读查询(`Get-Process`/`tasklist`)不拦 |
 | `foreground` | 长耗时黑名单(包安装/容器构建/长驻 server 命令位/watch/heavy-build) | 日常短命令(`node`/`npm test`/`pytest`/`git`/`2>&1`/`vite build` 等)或后台开关/`FG_BAN_OFF=1` |
 | `repo-guard` | 6 条危险 git(`push -f`/`reset --hard`/`clean -f`/`branch -D`/`checkout .`/删 `.git`) | 普通 commit 直接放行 |

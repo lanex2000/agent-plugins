@@ -224,7 +224,10 @@ export async function apply(ctx, config = {}) {
         const drop = st.mode === 'solo' ? 'maid-division' : 'maid-agent-team:solo';
         const wantName = st.mode === 'solo' ? 'maid-agent-team:solo' : 'maid-division';
         const wantOrder = st.mode === 'solo' ? 1 : 2;
-        const wantText = st.mode === 'solo' ? SOLO_HEAD : (division.renderSection(st) + '\n· ' + host.describe());
+        if (st.mode !== 'solo' && st.nameSetIndex == null) {
+          st = division.ensureNameSetIndex(DATA_ROOT, sid);
+        }
+        const wantText = st.mode === 'solo' ? SOLO_HEAD : (division.renderSection({ ...st, sessionId: sid }) + '\n· ' + host.describe());
         const curSec = out.sections.find((s) => s?.name === wantName);
         const staleSec = out.sections.some((s) => s?.name === drop);
         if (curSec && !staleSec && curSec.text === wantText && (curSec.order ?? 0) === wantOrder) return out;
@@ -300,7 +303,7 @@ export async function apply(ctx, config = {}) {
     if (typeof ctx.tools?.register === 'function') {
       const offModeTool = ctx.tools.register(defineTool({
         name: 'maid_mode',
-        description: '桌面端分工模式:读或切 solo(单格,默认)/duo(长1+助理1+女仆1)/team(长1+助理1+女仆4,全体<=6);切入 duo/team 默认开启待命双端锁(standby=true:物理禁主格派活与非只读写盘/git提交、禁子格一切读写与执行工具,仅做纸面分工),首次进团强制 standby=true(硬拒同次传 standby=false),大人下开工令后再单独调 maid_mode({ standby: false }) 解锁(不消耗额外拉人票也不清空已占名册);不传 mode 与 standby 时只读;返回 ok/mode/standby/updatedAt/reason/spawnTickets/note',
+        description: '桌面端分工模式:读或切 solo(单格,默认,0票)/duo(长1+助理1+女仆1,默认2票一次起assistant+maid1)/team(长1+助理1+女仆4,固定4工位maid1~4,全体<=6,默认1票);切入 duo/team 默认开启待命双端锁(standby=true:物理禁主格派活与非只读写盘/git提交、禁子格一切读写与执行工具,仅做纸面分工),首次进团强制 standby=true(硬拒同次传 standby=false),大人下开工令后再单独调 maid_mode({ standby: false }) 解锁(不消耗额外拉人票也不清空已占名册);不传 mode 与 standby 时只读;返回 ok/mode/standby/updatedAt/reason/spawnTickets/note',
         parameters: {
           mode: { type: 'string', description: 'solo / duo / team;不传且不传 standby=只读;切换后动态刷新生效' },
           standby: { type: 'boolean', description: '待命双端锁开关:切入 duo/team 默认 true(禁主格派活与写盘/git提交、禁子格一切工具);大人下开工令后传 false 解锁(不消耗拉人票也不清空 usedSlugs),solo 恒为 false' },

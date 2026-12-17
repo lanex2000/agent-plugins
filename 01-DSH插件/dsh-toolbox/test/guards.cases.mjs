@@ -863,5 +863,48 @@ expect('SG run_code直接spawnSync es.exe拦', Boolean(sg.check(code('spawnSync(
   expect('SG v8 报错文案明确禁止Everything ES.exe', v8SgMsg.includes('禁') && v8SgMsg.includes('Everything ES.exe'), true);
 }
 
+// ── v9 回归: ptc-monitor 0-inner 不清零连发、30步配额冷却、[wait-hint]、[poll-hint] ──
+{
+  const { createGuardState } = await import('../lib/components/guard-state.js');
+  const { finishRunCodePostExecute, runPostExecute } = await import('../lib/components/ptc-monitor.js');
+  const st = createGuardState();
+  const sid = 'ptc-v9-test';
+  const noopEmit = () => {};
+  const baseDeps = { state: st, outCfg: { enabled: false }, rcCfg: { enabled: false }, getModes: () => ({}), emit: noopEmit };
+
+  // 1) 1-inner -> 0-inner (纯 Node) -> 1-inner 应触发 [ptc-hint] (证明 0-inner 不清零也不计入)
+  st.rootSubCalls.set('r1', 1);
+  expect('PTC v9 第1次1-inner不提示', Boolean(finishRunCodePostExecute({ name: 'run_code', arguments: {} }, 'r1', sid, st, noopEmit)), false);
+  st.rootSubCalls.set('r2', 0);
+  expect('PTC v9 中间0-inner不提示且不清零', Boolean(finishRunCodePostExecute({ name: 'run_code', arguments: {} }, 'r2', sid, st, noopEmit)), false);
+  st.rootSubCalls.set('r3', 1);
+  const h3 = finishRunCodePostExecute({ name: 'run_code', arguments: {} }, 'r3', sid, st, noopEmit);
+  expect('PTC v9 0-inner后第2次1-inner触发ptc-hint', Boolean(h3 && h3.includes('[ptc-hint]')), true);
+
+  // 2) [wait-hint]: setTimeout >= 5000 + list_agents/team_task_list/statSync
+  st.rootSubCalls.set('r4', 0);
+  const hw = finishRunCodePostExecute(
+    { name: 'run_code', arguments: { code: 'await new Promise(r => setTimeout(r, 6000)); fs.statSync("a");' } },
+    'r4', sid, st, noopEmit,
+  );
+  expect('PTC v9 长JS睡等+轮询触发[wait-hint]', Boolean(hw && hw.includes('[wait-hint]')), true);
+
+  // 3) [poll-hint]: 同会话 60s 内连续 >=3 次 list_agents/team_task_list
+  const pOut1 = runPostExecute({ name: 'list_agents', sessionId: sid, _ts: 1000, arguments: {} }, { content: [{ type: 'text', text: 'ok' }] }, undefined, baseDeps);
+  const pOut2 = runPostExecute({ name: 'team_task_list', sessionId: sid, _ts: 10000, arguments: {} }, { content: [{ type: 'text', text: 'ok' }] }, undefined, baseDeps);
+  const pOut3 = runPostExecute({ name: 'list_agents', sessionId: sid, _ts: 20000, arguments: {} }, { content: [{ type: 'text', text: 'ok' }] }, undefined, baseDeps);
+  const hasPollHint = Boolean(pOut3?.content?.some((b) => String(b?.text || '').includes('[poll-hint]')));
+  expect('PTC v9 60s内前2次不触发poll-hint', Boolean(pOut1 || pOut2), false);
+  expect('PTC v9 60s内第3次触发[poll-hint]', hasPollHint, true);
+
+  // 4) 30步冷却窗口重置配额
+  st.ptcHintCounts.set(sid, 8);
+  st.ptcHintCounts.set(sid + '|turn', 30);
+  st.ptcHintCounts.set(sid + '|reset', 0);
+  st.rootSubCalls.set('r5', 1);
+  finishRunCodePostExecute({ name: 'run_code', arguments: {} }, 'r5', sid, st, noopEmit);
+  expect('PTC v9 满30步冷却重置配额为0', st.ptcHintCounts.get(sid) === 0, true);
+}
+
 console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);
 process.exit(bad === 0 ? 0 : 1);

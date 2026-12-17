@@ -13,6 +13,10 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import * as division from '../lib/modules/division.js';
+import * as deskassist from '../lib/modules/deskassist.js';
+import { apply as applyPersona } from '../lib/persona/index.js';
+import { ROLE_VOICE_CARDS, rosterLine } from '../lib/persona/naming.js';
+import { ensureSectionsOnAssemble, __peekFoldFallback, releaseFoldFallback } from '../../_shared/fold-fallback.mjs';
 import { isMaidSubagent, mountCallGate } from '../lib/core/call-gate.js';
 import { resolveSessionId } from '../../_shared/core/session-id.mjs';
 
@@ -211,7 +215,78 @@ try {
   assert.equal(g6b.ok, false, '纯注入块无真实授权仍应硬拒');
   assert.ok(!g6b.note.includes('Time sampled'), '拒信原话提示不得捕获 system-reminder 里的 Time sampled');
 
-  console.log('MODE GATE SELFTEST PASS', JSON.stringify({ cases: 7, soloStandbyBlocked: true, sameTurnBypassBlocked: true, negExcluded: true, suspectStandbyBlocked: true }));
+  // 用例 7(v9): duo=2票、blocks>4、nameSetIndex持久化固化、renderSection硬断言
+  assert.equal(division.DEFAULT_SLOTS.duo, 2, 'duo 默认票数应为 2');
+  const j5 = division.judge({ blocks: 5, allWrite: true, serialSlower: true, sameFile: false });
+  assert.equal(j5.mode, 'hold', 'blocks=5 必须被固定4工位拦下');
+  const j4 = division.judge({ blocks: 4, allWrite: true, serialSlower: true, sameFile: false });
+  assert.equal(j4.mode, 'team', 'blocks=4 应放行 team');
+  const sidPin = sid + '-namepin';
+  const pinned1 = division.writeMode(tempRoot, 'duo', 'v9', 'model', [], true, sidPin);
+  assert.equal(Number.isInteger(pinned1.nameSetIndex) && pinned1.nameSetIndex >= 0, true, '切 duo 应固化 nameSetIndex');
+  const pinned2 = division.ensureNameSetIndex(tempRoot, sidPin);
+  assert.equal(pinned2.nameSetIndex, pinned1.nameSetIndex, '重复 ensureNameSetIndex 必须保持同一套');
+  const secText = division.renderSection({ ...pinned1, sessionId: sidPin });
+  assert.ok(secText.includes('硬规则H0'), 'renderSection 必须保留 硬规则H0');
+  assert.ok(secText.includes('待命只读锁'), 'renderSection 必须保留 待命只读锁');
+  assert.ok(secText.includes('approved'), 'renderSection 必须写明不代落 approved');
+  assert.ok(secText.includes(rosterLine({ setIndex: pinned1.nameSetIndex })), 'renderSection 名册必须与固化 nameSetIndex 一致');
+  assert.ok(ROLE_VOICE_CARDS.assistant.length <= 25, 'assistant 语态卡必须 <= 25 字');
+
+  // 用例 8(v9): persona & fold-fallback 优先走 ctx.on('system-prompt/assemble', ..., 1000)
+  let assemblePatched = false;
+  const spMock = { async assemble() { return { sections: [] }; } };
+  const origSpAssemble = spMock.assemble;
+  const pListeners = [];
+  const pCtx = {
+    get(k) { return k === 'systemPrompt' ? spMock : null; },
+    provide() {},
+    emit() {},
+    effect() {},
+    on(ev, fn, order) { if (ev === 'system-prompt/assemble') pListeners.push({ fn, order }); return () => {}; },
+  };
+  applyPersona(pCtx);
+  assert.equal(spMock.assemble, origSpAssemble, '有 ctx.on 时 persona 不得 monkey-patch systemPrompt.assemble');
+  assert.equal(pListeners.length, 1, 'persona 应注册 1 个 system-prompt/assemble 事件监听器');
+  assert.equal(pListeners[0].order, 1000, 'persona 事件监听器优先级应为 1000');
+  const pOut = await pListeners[0].fn({ sections: [] }, { agent: { session: { id: sidPin } } }, async () => ({ sections: [] }));
+  assert.ok(pOut.sections.some((s) => s.name === 'sister-persona' && s.text.includes('对话语气层')), 'persona 事件应注入 MAID_PERSONA/VOICE_LAYER');
+
+  const fbCtx = {
+    systemPrompt: spMock,
+    effect() {},
+    on(ev, fn, order) { if (ev === 'system-prompt/assemble') assemblePatched = order === 1000; return () => {}; },
+  };
+  const fbRes = ensureSectionsOnAssemble(fbCtx, { marker: 'v9-test', guardNames: ['g'], hint: { name: 'h', order: 9, text: 'hi' } });
+  assert.equal(fbRes.hook, 'event', 'fold-fallback 应优先走 event');
+  assert.equal(assemblePatched, true, 'fold-fallback 事件优先级应为 1000');
+  assert.equal(__peekFoldFallback(fbCtx)?.hook, 'event');
+  releaseFoldFallback(fbCtx, 'v9-test');
+
+  // 用例 9(v9): deskassist owner 兼容、3 行口径校验、悬空子卡统计
+  const sum = deskassist.summarize([
+    { id: 't1', subject: '主任务', status: 'completed', owner: 'maid1' },
+    { id: 't2', subject: '子任务', status: 'pending', ownerName: 'maid2' },
+  ]);
+  assert.equal(sum.rows[0].owner, 'maid1', 'deskassist 应优先读 t.owner');
+  assert.equal(sum.rows[1].owner, 'maid2', 'deskassist 应兼容回退 t.ownerName');
+  assert.equal(sum.danglingCount, 1, 'deskassist 应统计悬空未结任务数');
+  assert.equal(deskassist.scopeHeaderCheck('范围上限: 仅改A\n明确不动区: B\n完工判据: PASS').ok, true, '完整 3 行口径应通过');
+  assert.equal(deskassist.scopeHeaderCheck('随便写点啥').ok, false, '缺 3 行口径应判不通过');
+
+  // 用例 10(v9): assistant 轻分层——硬拦源码写入,放行只读 git/node --check
+  division.writeMode(tempRoot, 'duo', 'unlock', 'model', [], false, sid);
+  let asstWriteBlocked = false;
+  try {
+    await fireToolExec('write', { file_path: 'src/app.js', content: 'x' }, { agent: { session: { id: sid }, name: 'assistant', isSubagent: true } });
+  } catch (e) {
+    asstWriteBlocked = String(e?.message || e).includes('女仆助理禁写源码');
+  }
+  assert.equal(asstWriteBlocked, true, 'assistant 写源码必须被硬拦');
+  const asstGitRes = await fireToolExec('pwsh', { command: 'git status' }, { agent: { session: { id: sid }, name: 'assistant', isSubagent: true } });
+  assert.equal(asstGitRes.ok, true, 'assistant 只读 git 应放行');
+
+  console.log('MODE GATE SELFTEST PASS', JSON.stringify({ cases: 11, soloStandbyBlocked: true, sameTurnBypassBlocked: true, negExcluded: true, suspectStandbyBlocked: true, v9Regressions: true }));
 } finally {
   division.resetTurnAuth();
   try { rmSync(tempRoot, { recursive: true, force: true }); } catch { /* 可吞:清理临时目录失败不影响测试结果 */ }

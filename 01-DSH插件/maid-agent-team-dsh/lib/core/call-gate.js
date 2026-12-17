@@ -30,6 +30,15 @@ const STANDBY_DISPATCH_RE = /(?:^|[:/.])(?:team_task_create|team_task_update|sen
 const STANDBY_BLOCK_MSG = '[待命只读锁] 当前团队处于待命/分工阶段(standby=true),严禁子格执行任何读写/摸底/改盘工具;请只回纯文本报到「人齐待命」,等大人下开工令并由女仆长调 maid_mode(standby=false) 解锁后再干活';
 const STANDBY_DISPATCH_BLOCK_MSG = '[待命只读锁] 当前团队处于待命/分工阶段(standby=true),严禁向子格派发任何任务(含只读摸底/盘点/改盘);请只做纸面分工并报「人齐待命」,等大人下开工令并由女仆长调 maid_mode({ standby: false }) 解锁后再派活';
 const STANDBY_LEAD_WRITE_BLOCK_MSG = '[待命只读锁] 当前团队处于待命/分工阶段(standby=true),严禁主格执行写盘/可疑脚本/git提交;请只做纸面分工并报「人齐待命」,等大人下开工令并由女仆长调 maid_mode({ standby: false }) 解锁后再动手';
+const ASSISTANT_NAME_RE = /(?:^|[\s:/_-])assistant(?:$|[\s:/_-])|女仆助理/i;
+const ASSISTANT_SRC_EXT_RE = /\.(?:js|mjs|cjs|ts|tsx|jsx|py|go|rs|java|cs|cpp|c|h|vue|svelte|css|scss|html|json|ya?ml|toml)$/i;
+const ASSISTANT_ALLOW_CMD_RE = /^(?:git\s+(?:status|diff|log|show|branch|rev-parse|describe|ls-files)\b|node\s+--check\b|python3?\s+-m\s+py_compile\b)/i;
+
+function isAssistantAgent(exec) {
+  if (!exec || typeof exec !== 'object') return false;
+  const fields = [exec.agent?.preset, exec.agent?.name, exec.agent?.role, exec.preset, exec.agentName, exec.role];
+  return fields.some((v) => v && ASSISTANT_NAME_RE.test(String(v)));
+}
 
 
 const AUQ_NO_RE = /(?:不同意|不要|不批准|不确认|不通过|没同意|未同意|不开团|别开团|不想开团|暂不开团|拒绝|取消|否决|延后|稍后|暂缓|先缓|再等等|\b(?:no|deny|reject|cancel|nope|defer|later)\b|^\s*否(?:\s|[，,。.;；]|$)|[，,。.;；]\s*否(?:\s|[，,。.;；]|$))/i;
@@ -113,6 +122,7 @@ function sharedMaidModes() {
 }
 
 const TOUCHED_STORE = new AsyncLocalStorage();
+const ASSISTANT_WARNED_ONCE = new Set();
 
 /** 单一来源:改件路径由本钩子局部上下文写,审计侧只读 */
 export function touchedPath() { return TOUCHED_STORE.getStore()?.path ?? null; }
@@ -198,6 +208,25 @@ export function mountCallGate(ctx, config, deps) {
               throw new Error(msg);
             }
           }
+          // 2026-12-17(v9): assistant 轻分层——硬拦源码写入,白名单放行只读 git/node --check/py_compile,其余 pwsh 仅附一次性 warn
+          if (isAssistantAgent(exec)) {
+            const isSrcWrite = (isFileTool && gatePaths.some((p) => ASSISTANT_SRC_EXT_RE.test(String(p))))
+              || (wr.verdict === 'write' && /\.(?:js|mjs|cjs|ts|tsx|jsx|py|go|rs|java|cs|cpp|c|h)\b/i.test(String(cmd || gatePath || '')));
+            if (isSrcWrite) {
+              safeNote(`工序闸｜block｜assistant-src-write｜${tn}`);
+              CALLS?.tool(tn, '拦下', 'assistant-src-write ' + summarizeArgs(args));
+              throw new Error('[工序闸·拦] 女仆助理禁写源码,请派女仆(maid1~4)在对应写域内修改');
+            }
+            const trimmedCmd = String(cmd || '').trim();
+            if (trimmedCmd && /(?:pwsh|bash|sh|exec|shell|command)/i.test(String(tn)) && !ASSISTANT_ALLOW_CMD_RE.test(trimmedCmd)) {
+              const warnKey = 'asst-pwsh:' + String(execSid || 'global');
+              if (!ASSISTANT_WARNED_ONCE.has(warnKey)) {
+                ASSISTANT_WARNED_ONCE.add(warnKey);
+                safeNote(`工序闸｜warn｜assistant-heavy-cmd｜${tn}`);
+                LOGGER?.warn?.('[assistant-hint] 助理轻分层:重 pwsh/命令执行建议交女仆(maid1~4),助理仅保留只读 git / node --check / py_compile');
+              }
+            }
+          }
           if (wr.verdict === 'write') {
             const why = 'F3写盘：' + wr.hits.join(',');
             // 2026-12-14终审返工: 仅当命中全部是纯文件工具(宿主file-tool或run_code内tools.write/edit)才免告警;混入fs-write等仍按writeGate warn/block
@@ -232,7 +261,8 @@ export function mountCallGate(ctx, config, deps) {
         }
         let pendingSlot = null;
         if (isSpawnCall && spawnGate && typeof spawnGate.reserve === 'function') {
-          const roster = rosterForWindow();
+          const modeForRoster = division.readMode(DATA_ROOT, modeSid || execSid);
+          const roster = rosterForWindow({ setIndex: modeForRoster.nameSetIndex, sessionId: modeSid || execSid });
           const rawName = String(args.name ?? '').trim().toLowerCase();
           const sessionSlugs = typeof spawnGate.getSlugs === 'function'
             ? spawnGate.getSlugs(execSid)

@@ -120,16 +120,19 @@ function rotateSetIndex(key) {
   return st.map[key]
 }
 
-function drawSetIndex(ids) {
+function drawSetIndex(ids, opts = {}) {
+  if (Number.isInteger(opts.setIndex) && opts.setIndex >= 0) {
+    return opts.setIndex % MAID_NAME_SETS.length
+  }
   const m = /gui-sock-(\d+)/.exec(process.env.WEZTERM_UNIX_SOCKET || '')
   // 2026-10-07(大人令)：回退用**本地日期**——原`toISOString()`是UTC日，
   // 北京时间 0–8 点会差一天(名号抽套会跟前一日相同)
   // 2026-10-24 修:原回退是「窗格集合 || 当天日期」——
   // TUI里ids恒为 0-1-2-3-4-5(窗口重建也一样)⇒ 永远同一套；
   // 桌面/web没有窗格 ⇒ 落到「当天日期」⇒ 一整天所有会话同一套，看着就是"没轮转"
-  // 现:有窗格仍按集合；没窗格按会话进程(同会话内稳定，换会话即换套)
-  // 2026-12-01(Gemini 4 Neon): GUI PID加非数字前缀gui-,确保Object.keys严格按插入顺序淘汰
-  const key = m ? ('gui-' + m[1]) : (ids.length ? ids.join('-') : (process.env.DSH_SESSION_ID || ('pid-' + process.pid)))
+  // 2026-12-17(v9): 优先使用持久化的 setIndex,其次 sessionId,仅在完全缺失时才回退 pid- 防重启换名
+  const sid = opts.sessionId != null ? String(opts.sessionId).trim() : ''
+  const key = m ? ('gui-' + m[1]) : (ids.length ? ids.join('-') : (sid ? ('sid-' + sid) : (process.env.DSH_SESSION_ID || ('pid-' + process.pid))))
   if (m || !ids.length) return rotateSetIndex(key)
   return nameSeed([key]) % MAID_NAME_SETS.length
 }
@@ -165,7 +168,7 @@ export function assignName(input) {
     ? src.paneIds.map(Number).filter(function (x) { return Number.isFinite(x) }).sort(function (a, b) { return a - b })
     : []
   const mine = (src.paneId === null || src.paneId === undefined) ? null : Number(src.paneId)
-  const setIdx = drawSetIndex(ids)
+  const setIdx = drawSetIndex(ids, { setIndex: src.setIndex, sessionId: src.sessionId })
   const nameSet = MAID_NAME_SETS[setIdx]
   const colorSet = MAID_COLOR_SETS[setIdx] ?? []
   const hit = ids.indexOf(mine)
@@ -213,7 +216,7 @@ export function resolveRole(input) {
 export const ROLE_VOICE_CARDS = {
   head: '稳重护短、统筹收口，对大人带轻敬语，按令把关不越界',
   headSolo: '温和利落、称大人带轻敬语，按令收口把分内事办妥',
-  assistant: '细心会看脸色、核准口径，替人留台阶圆场，理账不漏',
+  assistant: '钉三行口径、初验清悬卡，不代落终审，禁改码留账',
   maid1: '嘴硬手稳、不服软，接活痛快，报账爱直接甩实锤',
   maid2: '细心耐性、按步抠边角，说话轻慢但有隐患直点不藏',
   maid3: '死认规矩、先复述口径再动，出错干脆认账不讨价',

@@ -15,15 +15,15 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { atomicWriteJson, atomicWriteText } from '../../../_shared/core/atomic-fs.mjs';
 import { withLock } from '../flow/lock.js';
-import { rosterLine } from '../persona/naming.js';
+import { assignName, rosterLine } from '../persona/naming.js';
 import { join } from 'node:path';
 
 export const NAME = 'division';
 
 export const MODES = {
   solo: { label: '单格', who: '只有长一格', rule: '默认自己动手,规划写码跑判据交付都由本人完成;唯一例外是大人点名开团' },
-  duo: { label: '小组', who: '女仆长1+女仆助理1+女仆1', rule: '长做计划、助理拆解直派、女仆执行报账、长与助理共验' },
-  team: { label: '女仆组', who: '女仆长1+女仆助理1+女仆4(全体6)', rule: '同小组三级链路,女仆扩至4位,按写域切块并在派前建共享任务' },
+  duo: { label: '小组', who: '女仆长1+女仆助理1+女仆1', rule: '长定计划并终审、助理钉3行口径与初验清卡(不代落approved)、女仆执行报账' },
+  team: { label: '女仆组', who: '女仆长1+女仆助理1+女仆4(全体6)', rule: '同小组三级链路,固定maid1~4四工位,按写域切块并在派前建共享任务' },
 };
 
 export const MODE_NAMES = Object.keys(MODES);
@@ -31,8 +31,8 @@ export const MODE_NAMES = Object.keys(MODES);
 /** 硬约束:全体(长＋助理＋女仆)≤6;2026-10-29 task-32 起有真闸(memberGate) */
 export const MAX_MEMBERS = 6;
 
-/** 各模式默认发放的一次性拉人票张数(solo清零、duo=1、team=1) */
-export const DEFAULT_SLOTS = { solo: 0, duo: 1, team: 1 };
+/** 各模式默认发放的一次性拉人票张数(solo清零、duo=2一次起assistant+maid1、team=1) */
+export const DEFAULT_SLOTS = { solo: 0, duo: 2, team: 1 };
 
 /** 开关:写作用域重叠判据(默认开；MAID_GATE_SCOPES=0 退回「只看sameFile」) */
 export function scopesGateEnabled() {
@@ -260,8 +260,12 @@ function modeLockKey(dataRoot) {
   return join(dataRoot, STATE_DIR, STATE_FILE);
 }
 
+function normNameSetIndex(val) {
+  return Number.isInteger(val) && val >= 0 ? val : null;
+}
+
 function defaultModeState() {
-  return { mode: 'solo', standby: false, updatedAt: null, reason: '', by: '', usedSlugs: [] };
+  return { mode: 'solo', standby: false, updatedAt: null, reason: '', by: '', usedSlugs: [], nameSetIndex: null };
 }
 
 function normModeEntry(j) {
@@ -274,6 +278,7 @@ function normModeEntry(j) {
     reason: j.reason || '',
     by: j.by || '',
     usedSlugs: normUsedSlugs(j.usedSlugs),
+    nameSetIndex: normNameSetIndex(j.nameSetIndex),
   };
 }
 
@@ -331,6 +336,7 @@ function patchModeState(dataRoot, patch = {}, sessionId = null) {
       reason: 'reason' in patch ? String(patch.reason || '') : cur.reason,
       by: 'by' in patch ? String(patch.by || '') : cur.by,
       usedSlugs: 'usedSlugs' in patch ? normUsedSlugs(patch.usedSlugs) : normUsedSlugs(cur.usedSlugs),
+      nameSetIndex: 'nameSetIndex' in patch ? normNameSetIndex(patch.nameSetIndex) : normNameSetIndex(cur.nameSetIndex),
     };
     sessions[key] = nextEntry;
     const pruned = pruneModeSessions(sessions);
@@ -341,9 +347,23 @@ function patchModeState(dataRoot, patch = {}, sessionId = null) {
   });
 }
 
+export function ensureNameSetIndex(dataRoot, sessionId = null) {
+  const cur = readMode(dataRoot, sessionId);
+  if (normNameSetIndex(cur.nameSetIndex) !== null) return cur;
+  const idx = assignName({ sessionId }).setIndex;
+  return patchModeState(dataRoot, { nameSetIndex: idx, preserveUpdatedAt: true }, sessionId);
+}
+
 export function writeMode(dataRoot, mode, reason = '', by = '', usedSlugs = [], standby = undefined, sessionId = null) {
   const nextStandby = mode === 'solo' ? false : (typeof standby === 'boolean' ? standby : true);
-  return patchModeState(dataRoot, { mode, standby: nextStandby, reason, by, usedSlugs }, sessionId);
+  const patch = { mode, standby: nextStandby, reason, by, usedSlugs };
+  if (mode !== 'solo') {
+    const cur = readMode(dataRoot, sessionId);
+    if (normNameSetIndex(cur.nameSetIndex) === null) {
+      patch.nameSetIndex = assignName({ sessionId }).setIndex;
+    }
+  }
+  return patchModeState(dataRoot, patch, sessionId);
 }
 
 /** 单独切换待命只读锁(standby),保留现行 mode/usedSlugs 与元数据;solo 恒为 false */
@@ -439,7 +459,7 @@ export function judge(v = {}) {
   } else if (sameFile) {
     fails.push('有块要写同一个文件（同文件禁双写）');
   }
-  if (blocks > 5) fails.push('桌面端最多 5 名女仆（现在要 ' + blocks + ' 块）');
+  if (blocks > 4) fails.push('桌面端固定 4 个女仆工位 maid1~4（现在要 ' + blocks + ' 块）');
   if (memberGateEnabled() && v && v.members != null) {
     const mg = memberGate(v.members);
     if (!mg.ok) fails.push(mg.text);
@@ -471,9 +491,9 @@ export function renderSection(state) {
     isStandby ? '· [待命只读锁] standby=true(待命/分工期):物理禁主格派活与写盘/git提交、禁子格一切读写/执行工具,仅做纸面分工并报「人齐待命」;等大人下开工令并由女仆长调 `maid_mode({ standby: false })` 解锁后再派活' : '',
     (isTeam && !isStandby) ? '· [执行态禁早退] 子格吐纯文本即刻休眠;收到派单后把单内能修的项一次性改完验绿再汇报,严禁每改一点就写「下一步…」停步交权;女仆长见一次骂一次' : '',
     '· 叫人三判据(**同时**成立才叫):①可切互不依赖的块 ②每块都改盘 ③单人串行明显更慢;全体≤6,**同文件禁双写**,缺验收标准不派',
-    '· 三级链路:长定计划→助理拆解直派→女仆执行报账→长与助理共验;**长不直连女仆**,女仆不直报长',
-    '· 桌面分工:`spawn_teammate`由长调;`team_task_create`/`send_message`可由助理执行;任务板为唯一进度真源;助理用`maid_team(action=board)`汇总催办、派前核作用域与验收并做初验,不改源码且不对用户开口',
-    '· 本窗名册(name仅用英文slug,中文名号进任务描述,禁自造代号):' + rosterLine() + '',
+    '· 三级链路:长定计划与终审→助理进门钉3行口径(范围上限/明确不动区/完工判据)→女仆执行报账→助理出门初验打回或关悬空子卡(**不代落最终 `approved`**);女仆长紧急纠偏可直插点名叫停女仆',
+    '· 桌面分工:`spawn_teammate`由长调(固定4工位`maid1~4`,duo=长1+助理1+女仆1默认2票);`team_task_create`/`send_message`可由助理执行;任务板为唯一进度真源;助理禁写源码/禁重`pwsh`/禁高频轮询且不对用户开口',
+    '· 本窗名册(name仅用英文slug,中文名号进任务描述,禁自造代号):' + rosterLine({ setIndex: state.nameSetIndex, sessionId: state.sessionId }) + '',
     '· 切换与拉人票:`maid_mode`(读=无参,写=带mode;切duo/team须`confirm=true`并默认进待命只读锁,开工调`maid_mode({ standby: false })`解锁;应急`MAID_NEW_SLOT=1`);可选:' + others + '',
     (state.reason || state.by === 'model') ? '· 切换说明:' + (state.reason || '已切换') + (state.by === 'model' ? '｜**本模式由模型自授,非大人点名**' : '') : '',
   ].filter(Boolean).join('\n');

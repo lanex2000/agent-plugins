@@ -144,9 +144,9 @@ function detectTeammateSlug(context, subagents) {
 }
 
 /** 子格roleLine=本窗名册标签+该slug专属语态卡;maid5+/support走支援线 */
-function buildTeammateRoleLine(slug) {
+function buildTeammateRoleLine(slug, rosterInput = {}) {
   let label = ''
-  for (const row of rosterForWindow()) {
+  for (const row of rosterForWindow(rosterInput)) {
     if (row && row.slug === slug) { label = row.label; break }
   }
   if (!label) {
@@ -250,7 +250,7 @@ export function apply(ctx) {
     let subagents = null
     try { subagents = typeof ctx.get === 'function' ? ctx.get('subagents') : ctx.subagents } catch { subagents = null /* 可吞:子格名册服务不可用就按主格原逻辑 */ }
     const teammateSlug = detectTeammateSlug(context, subagents)
-    const teammateLine = teammateSlug ? buildTeammateRoleLine(teammateSlug) : ''
+    const teammateLine = teammateSlug ? buildTeammateRoleLine(teammateSlug, { sessionId: sessionKey }) : ''
     const isSolo = assembly.sections.some((x) => x?.name === 'maid-agent-team:solo')
     const soloCard = sessionRole.role === 'head' ? voiceCardFor('headSolo') : sessionVoiceCard
     const roleLine = teammateLine || (isSolo
@@ -307,19 +307,40 @@ export function apply(ctx) {
     return assembly
   }
 
-  // 单一钩子:优先包装systemPrompt.assemble,仅在不可用时回退事件监听,避免双跑与卸载泄漏
+  // 2026-12-17(v9): 单一钩子优先级反转——优先注册 system-prompt/assemble 事件监听(order=1000),
+  // 仅在 ctx.on 不可用时才降级 monkey-patch systemPrompt.assemble,避免被宿主包装顺序绕过导致 MAID_PERSONA/VOICE_LAYER 注入失效
+  let firstHitLogged = false
+  const runSyncWithMarker = (assembly, context, hookKind) => {
+    const out = syncSisterSections(assembly, context)
+    if (!firstHitLogged) {
+      firstHitLogged = true
+      const hasPersona = Array.isArray(out?.sections) && out.sections.some((s) => s?.name === 'sister-persona')
+      logLine(`[Sister-Mode-DSH] first-hit hook=${hookKind} injected=${hasPersona}`)
+      console.info(`[Sister-Mode-DSH] first-hit hook=${hookKind} injected=${hasPersona}`)
+    }
+    return out
+  }
   const systemPrompt = ctx.get('systemPrompt')
-  if (systemPrompt != null && typeof systemPrompt.assemble === 'function') {
+  if (typeof ctx.on === 'function') {
+    const offAssemble = ctx.on('system-prompt/assemble', async (assembly, context, next) => {
+      const result = typeof next === 'function' ? await next() : assembly
+      return runSyncWithMarker(result, context, 'event')
+    }, 1000)
+    if (typeof ctx.effect === 'function' && typeof offAssemble === 'function') {
+      ctx.effect(() => offAssemble, 'sister-mode-dsh: system-prompt/assemble listener')
+    }
+    console.info('[Sister-Mode-DSH] hook=event registered (priority=1000)')
+  } else if (systemPrompt != null && typeof systemPrompt.assemble === 'function') {
     const prevPatch = systemPrompt.__sisterModePatched
     if (prevPatch && typeof prevPatch === 'object' && prevPatch.active === true) {
       logLine('[Sister-Mode-DSH] already patched')
     } else {
-      logLine('[Sister-Mode-DSH] patching')
+      logLine('[Sister-Mode-DSH] patching fallback')
       const originalAssemble = systemPrompt.assemble
       const patchState = { active: true, patched: null, original: originalAssemble }
       const patchedAssemble = async function (...args) {
         const assembly = await Reflect.apply(originalAssemble, this, args)
-        return patchState.active ? syncSisterSections(assembly, args[0]) : assembly
+        return patchState.active ? runSyncWithMarker(assembly, args[0], 'patch') : assembly
       }
       patchState.patched = patchedAssemble
       systemPrompt.assemble = patchedAssemble
@@ -337,14 +358,7 @@ export function apply(ctx) {
       } else {
         console.warn('[Sister-Mode-DSH] ctx.effect 不可用 ⇒ assemble wrapper 清理未登记（宿主 API 变更？）')
       }
-    }
-  } else if (typeof ctx.on === 'function') {
-    const offAssemble = ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
-      const result = await next()
-      return syncSisterSections(result, context)
-    }, 1000)
-    if (typeof ctx.effect === 'function' && typeof offAssemble === 'function') {
-      ctx.effect(() => offAssemble, 'sister-mode-dsh: system-prompt/assemble fallback')
+      console.info('[Sister-Mode-DSH] hook=patch fallback registered')
     }
   } else {
     console.warn('[Sister-Mode-DSH] systemPrompt.assemble不可用')

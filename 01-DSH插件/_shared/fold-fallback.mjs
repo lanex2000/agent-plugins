@@ -14,6 +14,9 @@ export const FOLD_FALLBACK_MARK = '__dshFoldFallback';
 
 /** 按 ctx 维度记录已挂 effect 的 marker 槽位,防同 marker 重复挂 ctx.effect */
 const CTX_EFFECTS = new WeakMap();
+/** 按 ctx 维度记录事件监听注册表(优先走 ctx.on('system-prompt/assemble')) */
+const CTX_EVENT_REGISTRIES = new WeakMap();
+let FIRST_EVENT_HIT_LOGGED = false;
 
 function sectionsOf(assembly) {
   return assembly !== null && typeof assembly === 'object' && Array.isArray(assembly.sections)
@@ -55,6 +58,74 @@ export function ensureSectionsOnAssemble(ctx, spec = {}) {
     return { installed: false, reason: 'bad-spec', dispose: noopDispose };
   }
 
+  const applySpecsToAssembly = (specs, assembly, args) => {
+    try {
+      const sections = sectionsOf(assembly);
+      if (sections !== null) {
+        for (const item of [...specs]) {
+          if (typeof item.apply === 'function') {
+            try { item.apply(assembly, args); } catch { /* 可吞:兜底失败不影响组装 */ }
+            continue;
+          }
+          if (item.guardNames.some((n) => hasSection(sections, n))) continue;
+          if (hasSection(sections, item.hint.name)) continue;
+          const text = typeof item.hint.text === 'function' ? item.hint.text() : item.hint.text;
+          sections.push({ name: item.hint.name, order: item.hint.order, text });
+        }
+      }
+    } catch {
+      // 可吞:注入失败不影响组装
+    }
+    return assembly;
+  };
+
+  const registerMarkerAndEffect = (registry, hook) => {
+    const idx = registry.specs.findIndex((s) => s.marker === marker);
+    const entry = { marker, guardNames, hint, apply: applyFn };
+    if (idx >= 0) registry.specs[idx] = entry;
+    else registry.specs.push(entry);
+
+    const dispose = () => releaseFoldFallback(ctx, marker, entry);
+    if (typeof ctx.effect === 'function') {
+      let slots = CTX_EFFECTS.get(ctx);
+      if (!slots) {
+        slots = new Map();
+        CTX_EFFECTS.set(ctx, slots);
+      }
+      const existing = slots.get(marker);
+      if (existing) {
+        existing.entry = entry;
+      } else {
+        const slot = { entry };
+        slots.set(marker, slot);
+        ctx.effect(() => () => {
+          slots.delete(marker);
+          releaseFoldFallback(ctx, marker, slot.entry);
+        }, 'dsh-plugins:折叠兜底(' + marker + ')');
+      }
+    }
+    return { installed: true, reason: 'ok', hook, dispose };
+  };
+
+  // 2026-12-17(v9): 优先注册 ctx.on('system-prompt/assemble', ..., 1000),仅在 ctx.on 不可用时降级 monkey-patch
+  if (typeof ctx?.on === 'function') {
+    let registry = CTX_EVENT_REGISTRIES.get(ctx);
+    if (!registry) {
+      const specs = [];
+      const off = ctx.on('system-prompt/assemble', async (assembly, context, next) => {
+        const out = typeof next === 'function' ? await next() : assembly;
+        if (!FIRST_EVENT_HIT_LOGGED) {
+          FIRST_EVENT_HIT_LOGGED = true;
+          console.info('[dsh-fold-fallback] first-hit hook=event');
+        }
+        return applySpecsToAssembly(specs, out, [context]);
+      }, 1000);
+      registry = { specs, off, hook: 'event' };
+      CTX_EVENT_REGISTRIES.set(ctx, registry);
+    }
+    return registerMarkerAndEffect(registry, 'event');
+  }
+
   const systemPrompt = resolveSystemPrompt(ctx);
   if (systemPrompt === null || systemPrompt === undefined || typeof systemPrompt.assemble !== 'function') {
     return { installed: false, reason: 'no-assemble', dispose: noopDispose };
@@ -66,60 +137,33 @@ export function ensureSectionsOnAssemble(ctx, spec = {}) {
     const original = systemPrompt.assemble;
     const patched = async function (...args) {
       const assembly = await Reflect.apply(original, this, args);
-      try {
-        const sections = sectionsOf(assembly);
-        if (sections !== null) {
-          for (const item of [...registry.specs]) {
-            if (typeof item.apply === 'function') {
-              try { item.apply(assembly, args); } catch { /* 可吞:兜底失败不影响组装 */ }
-              continue;
-            }
-            if (item.guardNames.some((n) => hasSection(sections, n))) continue;
-            if (hasSection(sections, item.hint.name)) continue;
-            const text = typeof item.hint.text === 'function' ? item.hint.text() : item.hint.text;
-            sections.push({ name: item.hint.name, order: item.hint.order, text });
-          }
-        }
-      } catch {
-        // 可吞:注入失败不影响组装
-      }
-      return assembly;
+      return applySpecsToAssembly(registry.specs, assembly, args);
     };
-    registry = { specs, original, patched };
+    registry = { specs, original, patched, hook: 'patch' };
     systemPrompt.assemble = patched;
     systemPrompt[FOLD_FALLBACK_MARK] = registry;
   }
 
-  // 幂等:同marker只登记一次,若重复调用则刷新配置
-  const idx = registry.specs.findIndex((s) => s.marker === marker);
-  const entry = { marker, guardNames, hint, apply: applyFn };
-  if (idx >= 0) registry.specs[idx] = entry;
-  else registry.specs.push(entry);
-
-  const dispose = () => releaseFoldFallback(ctx, marker, entry);
-  if (typeof ctx.effect === 'function') {
-    let slots = CTX_EFFECTS.get(ctx);
-    if (!slots) {
-      slots = new Map();
-      CTX_EFFECTS.set(ctx, slots);
-    }
-    const existing = slots.get(marker);
-    if (existing) {
-      existing.entry = entry;
-    } else {
-      const slot = { entry };
-      slots.set(marker, slot);
-      ctx.effect(() => () => {
-        slots.delete(marker);
-        releaseFoldFallback(ctx, marker, slot.entry);
-      }, 'dsh-plugins:折叠兜底(' + marker + ')');
-    }
-  }
-  return { installed: true, reason: 'ok', dispose };
+  return registerMarkerAndEffect(registry, 'patch');
 }
 
-/** 撤掉某marker的登记(传入 targetEntry 时按引用精确匹配);全部撤空且外层未覆写时还原 systemPrompt.assemble */
+/** 撤掉某marker的登记(传入 targetEntry 时按引用精确匹配);全部撤空且外层未覆写时还原 systemPrompt.assemble 或注销事件 */
 export function releaseFoldFallback(ctx, marker, targetEntry) {
+  const evReg = ctx && typeof ctx === 'object' ? CTX_EVENT_REGISTRIES.get(ctx) : null;
+  if (evReg) {
+    const before = evReg.specs.length;
+    const idx = targetEntry !== undefined
+      ? evReg.specs.indexOf(targetEntry)
+      : evReg.specs.findIndex((s) => s.marker === marker);
+    if (idx >= 0) evReg.specs.splice(idx, 1);
+    if (evReg.specs.length === 0) {
+      if (typeof evReg.off === 'function') {
+        try { evReg.off(); } catch { /* 可吞:卸载失败不影响调用方 */ }
+      }
+      CTX_EVENT_REGISTRIES.delete(ctx);
+    }
+    return evReg.specs.length !== before;
+  }
   const systemPrompt = resolveSystemPrompt(ctx);
   const registry = systemPrompt?.[FOLD_FALLBACK_MARK];
   if (!registry) return false;
@@ -133,7 +177,11 @@ export function releaseFoldFallback(ctx, marker, targetEntry) {
 }
 
 /** 仅供测试读内部态 */
-export function __peekFoldFallback(systemPrompt) {
-  const r = systemPrompt?.[FOLD_FALLBACK_MARK];
-  return r ? { wrapped: systemPrompt.assemble === r.patched, specCount: r.specs.length, markers: r.specs.map((s) => s.marker) } : null;
+export function __peekFoldFallback(target) {
+  const evReg = target && typeof target === 'object' ? CTX_EVENT_REGISTRIES.get(target) : null;
+  if (evReg) {
+    return { wrapped: false, hook: 'event', specCount: evReg.specs.length, markers: evReg.specs.map((s) => s.marker) };
+  }
+  const r = target?.[FOLD_FALLBACK_MARK];
+  return r ? { wrapped: target.assemble === r.patched, hook: 'patch', specCount: r.specs.length, markers: r.specs.map((s) => s.marker) } : null;
 }

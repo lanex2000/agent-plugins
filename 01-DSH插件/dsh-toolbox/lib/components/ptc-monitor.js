@@ -23,11 +23,46 @@ import {
   trimMap,
 } from "./shared.js";
 
-const MAX_PTC_HINTS_PER_SESSION = 8;
+const MAX_PTC_HINTS_PER_WINDOW = 8;
+const PTC_HINT_RESET_TURNS = 30;
 const PTC_READ_HOT_TURNS = 12;
 const EVASION_WINDOW_MS = 90_000;
+const POLL_WINDOW_MS = 60_000;
+const POLL_TOOLS = new Set(["list_agents", "team_task_list"]);
+const POLL_RESET_TOOLS = new Set(["spawn_teammate", "team_task_create", "team_task_update", "send_message"]);
 const SINGLE_SHOT_EXEMPT = new Set(["maid_ask", "ask_user_question", "exit_plan_mode", "maid_session"]);
 const SEARCH_LEGIT_TOOLS = new Set(["dsh_find", "read_image", ...READ_TOOLS]);
+const FALLBACK_POLL_HISTORY = new Map();
+
+function hasLongJsSleepWithPoll(exec) {
+  const code = String(exec?.arguments?.code ?? exec?.arguments?.script ?? "");
+  if (!code) return false;
+  if (!/(?:list_agents|team_task_list|statSync)/.test(code)) return false;
+  const m = /setTimeout\s*\([^,]+,\s*(\d+(?:\s*\*\s*\d+)*)\s*\)/.exec(code);
+  if (!m) return false;
+  const nums = m[1].split("*").map((s) => Number(s.trim()));
+  if (nums.some((n) => !Number.isFinite(n))) return false;
+  const ms = nums.reduce((acc, n) => acc * n, 1);
+  return ms >= 5000;
+}
+
+function notePollHint(tn, postSid, state, nowMs) {
+  const store = state?.pollHistory || FALLBACK_POLL_HISTORY;
+  if (POLL_RESET_TOOLS.has(tn)) {
+    store.delete(postSid);
+    return null;
+  }
+  if (!POLL_TOOLS.has(tn)) return null;
+  const prev = store.get(postSid);
+  const cutoff = nowMs - POLL_WINDOW_MS;
+  const recent = (Array.isArray(prev) ? prev : []).filter((t) => t >= cutoff);
+  recent.push(nowMs);
+  store.set(postSid, recent);
+  if (recent.length >= 3) {
+    return "[poll-hint] 同会话 60s 内已连续 " + recent.length + " 次 " + tn + "/list_agents 且期间无派单或改卡;建议先等子格汇报或合并检查";
+  }
+  return null;
+}
 
 /** 顶层 run_code 的内层读操作按 rootCallId 归组计次 */
 export function noteInnerReadRepeat(exec, normExec, state) {
@@ -168,11 +203,18 @@ export function finishRunCodePostExecute(exec, rootKey, postSid, state, emit) {
   if (rootKey) state.rootInteractive.delete(rootKey);
   const curTurn = (state.ptcHintCounts.get(postSid + "|turn") || 0) + 1;
   state.ptcHintCounts.set(postSid + "|turn", curTurn);
+  // 2026-12-17(v9): 改为每 30 步冷却窗口重置配额,避免长会话早期耗尽后静默失效
+  const lastReset = state.ptcHintCounts.get(postSid + "|reset") || 0;
+  let usedHints = state.ptcHintCounts.get(postSid) || 0;
+  if (curTurn - lastReset >= PTC_HINT_RESET_TURNS) {
+    usedHints = 0;
+    state.ptcHintCounts.set(postSid, 0);
+    state.ptcHintCounts.set(postSid + "|reset", curTurn);
+  }
   const ptcHints = [];
-  const usedHints = state.ptcHintCounts.get(postSid) || 0;
   const repSet = rootKey ? state.rootPtcReadRepeats.get(rootKey) : null;
   if (rootKey) state.rootPtcReadRepeats.delete(rootKey);
-  if (repSet && repSet.size > 0 && usedHints < MAX_PTC_HINTS_PER_SESSION) {
+  if (repSet && repSet.size > 0 && usedHints < MAX_PTC_HINTS_PER_WINDOW) {
     const hintedSet = state.ptcHintedPaths.ensure(postSid, () => new Set());
     const fresh = [...repSet].filter((p) => !hintedSet.has(p)).slice(0, 2);
     if (fresh.length) {
@@ -180,20 +222,25 @@ export function finishRunCodePostExecute(exec, rootKey, postSid, state, emit) {
       ptcHints.push("重复读:" + fresh.join(", "));
     }
   }
-  if (sawInteractive || subCalls !== 1) state.shellStreaks.set(postSid, 0);
-  else {
+  // 2026-12-17(v9): 0-inner 纯 Node 计算不计入违规也不清零单发连续计数
+  if (sawInteractive || subCalls > 1) state.shellStreaks.set(postSid, 0);
+  else if (subCalls === 1) {
     const n = (state.shellStreaks.get(postSid) || 0) + 1;
     state.shellStreaks.set(postSid, n);
     if (n >= 2) {
       state.shellStreaks.set(postSid, 0);
-      if (usedHints < MAX_PTC_HINTS_PER_SESSION) ptcHints.push("连续2次run_code仅1个子调用,只读探测/解压比对/多步检查请用Promise.all或单脚本合并");
+      if (usedHints < MAX_PTC_HINTS_PER_WINDOW) ptcHints.push("连续2次run_code仅1个子调用,只读探测/解压比对/多步检查请用Promise.all或单脚本合并");
     }
   }
-  if (ptcHints.length && usedHints < MAX_PTC_HINTS_PER_SESSION) {
-    state.ptcHintCounts.set(postSid, usedHints + 1);
-    return "[ptc-hint] " + ptcHints.join("｜");
+  const softLines = [];
+  if (hasLongJsSleepWithPoll(exec)) {
+    softLines.push("[wait-hint] 检测到 run_code 内 setTimeout(>=5000ms) 伴随状态轮询;建议改事件驱动或合并单次检查");
   }
-  return null;
+  if (ptcHints.length && usedHints < MAX_PTC_HINTS_PER_WINDOW) {
+    state.ptcHintCounts.set(postSid, usedHints + 1);
+    softLines.unshift("[ptc-hint] " + ptcHints.join("｜"));
+  }
+  return softLines.length ? softLines.join("\n") : null;
 }
 
 /** post-execute 顶层主处理:串联 output-guard、read-cache 与 PTC/提示回填 */
@@ -238,6 +285,8 @@ export function runPostExecute(exec, result, downstream, { state, outCfg, rcCfg,
   const hints = [...(state.rootHintStash.get(rootKey) || []), ...ownHints];
   if (rootKey) state.rootHintStash.delete(rootKey);
   if (hints.length) trailingTexts.push(hints.join("\n"));
+  const pollHint = notePollHint(tn, postSid, state, typeof exec?._ts === "number" ? exec._ts : Date.now());
+  if (pollHint) trailingTexts.push(pollHint);
   const ptcLine = finishRunCodePostExecute(exec, rootKey, postSid, state, scopedEmit);
   if (ptcLine) trailingTexts.push(ptcLine);
   if (trailingTexts.length) blocks = [...blocks, ...trailingTexts.map((text) => ({ type: "text", text }))];
