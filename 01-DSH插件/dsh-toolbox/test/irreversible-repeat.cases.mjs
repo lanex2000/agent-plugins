@@ -130,5 +130,12 @@ const c4 = nx({ name: 'dsh_find', callId: 'call-4', sessionId: 'concurrent-undo'
 const hit4 = rep.decide(c4);
 expect('REP 并发最新调用c3失败正确回滚(c4仍计第3次)', hit4?.action === 'warn' && hit4?.count === 3, true);
 
+// v8: 任务卡纯文本工具跳过 VACUUM / .db 扫描,真实 shell/pwsh/run_code 仍硬拦
+expect('IRR v8 timeline_tasks写VACUUM与.db说明放行', irr.decide(nx({ name: 'timeline_tasks', arguments: { title: '清理会话库', description: '检查 app.db 中的 VACUUM 说明,不删数据' } })), false);
+expect('IRR v8 team_task_create写VACUUM与.db说明放行', irr.decide(nx({ name: 'team_task_create', arguments: { title: '审计 .db 文件', description: '复核历史 VACUUM 与 DELETE FROM 记录' } })), false);
+expect('IRR v8 team_task_update写VACUUM与.db说明放行', irr.decide(nx({ name: 'team_task_update', arguments: { id: 't1', description: '已完成 app.db 与 VACUUM 方案文档' } })), false);
+expect('IRR v8 pwsh真VACUUM仍硬拦', irr.decide(cmd('sqlite3 app.db "VACUUM;"')), true);
+expect('IRR v8 run_code真删.db仍硬拦', irr.decide(nx({ name: 'run_code', arguments: { code: 'fs.rmSync("/data/app.db")' } })), true);
+
 console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);
 process.exit(bad === 0 ? 0 : 1);

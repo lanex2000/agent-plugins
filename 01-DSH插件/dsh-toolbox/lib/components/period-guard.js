@@ -22,6 +22,7 @@ export const PATCH_TOOLS = new Set(['apply_patch']);
 
 const TARGET_EXT_RE = /\.(?:md|txt)$/i;
 const EXEMPT_PATH_RE = /(?:^|\/)(?:docs\/归档|01-创作|第三方|dsh-ops|test|spec)(?:\/|$)/i;
+const EXEMPT_CHAT_ARCHIVE_RE = /(?:私聊会话|会话导出|聊天记录|对话导出|chat[-_]?log|chat[-_]?export|transcript)/i;
 const URL_RE = /https?:\/\/[^\s)>"'`\]]+/gi;
 const INLINE_CODE_RE = /`[^`]*`/g;
 const PERIOD = '\u3002';
@@ -38,7 +39,7 @@ export function isExemptPath(filePath) {
   const p = normPath(filePath);
   if (!p) return true;
   if (!TARGET_EXT_RE.test(p)) return true;
-  return EXEMPT_PATH_RE.test(p);
+  return EXEMPT_PATH_RE.test(p) || EXEMPT_CHAT_ARCHIVE_RE.test(p);
 }
 
 /** 剥离围栏代码块、Markdown引用行、URL与行内代码,同时保留原始行号对应关系 */

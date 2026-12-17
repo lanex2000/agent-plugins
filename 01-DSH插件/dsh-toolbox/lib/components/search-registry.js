@@ -77,9 +77,8 @@ export function traversalPatterns() {
     [/\bDeno\.readDir\b|\bfdir\s*\(|\bwalk\s*\(/, '代码内遍历目录'],
     [/\b(?:glob|iglob)\s*\(/, '裸glob调用'],
     [/(?:from|require\s*\()\s*['"](?:fast-glob|globby|tinyglobby|node-glob|glob)['"]/, 'glob库导包'],
-    // 2026-12-03(Gemini 4 Neon):补cmd for /r、PowerShell [IO.Directory]::Enumerate*与Python subprocess调搜索
+    // 2026-12-03(Gemini 4 Neon):补cmd for /r、PowerShell [IO.Directory]::Enumerate*(subprocess调搜索移入search-guard.js参数解析防git/dir误杀)
     [/(?:^|[;&|\n]\s*)for\s+\/r\b/i, 'cmd递归遍历(for /r)'],
     [/\[(?:System\.)?IO\.Directory\]::Enumerate\w*\s*\(/i, 'PowerShell目录枚举'],
-    [/\b(?:subprocess\.(?:run|Popen|call|check_output|check_call)|os\.popen|os\.system)\s*\([^)]{0,240}?(?<!git\s)\b(?:grep|egrep|fgrep|rg|find|findstr|forfiles|ls|dir|tree|du|fd|fdfind|ag|ack|locate|es)\b/i, '代码内subprocess调起搜索命令'],
   ];
 }

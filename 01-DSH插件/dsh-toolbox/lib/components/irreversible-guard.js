@@ -16,6 +16,16 @@ import { SHELL_TOOLS, stripComments, stripDocHeredoc, stripSafeQuoted } from './
 export const NAME = 'irreversible-guard';
 export const defaultMode = 'block';
 
+/** 任务卡纯文本工具:跳过标题/描述等纯文本字段扫描,避免 VACUUM / .db 等说明文字误拦 */
+export const TASK_CARD_TEXT_TOOLS = new Set([
+  'timeline_tasks',
+  'team_task_create',
+  'team_task_update',
+  'team_task_edit',
+  'maid_task_create',
+  'maid_task_update',
+]);
+
 /** 不可逆模式:命中即拦(仅守真事故:SQL删库、删库文件、清盘格式化) */
 const HARD = [
   [/\bDELETE\s+FROM\b/i, 'DELETE FROM 删行不可恢复'],
@@ -41,6 +51,7 @@ function foldLineContinuations(s) {
 
 function findHit(exec) {
   const tn = exec._tool;
+  if (TASK_CARD_TEXT_TOOLS.has(tn)) return null;
   if (!SHELL_TOOLS.has(tn)) return null;
   const args = exec.arguments;
   const text = exec._cmd;

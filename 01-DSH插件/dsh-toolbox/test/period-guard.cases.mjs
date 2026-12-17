@@ -93,5 +93,13 @@ expect('PG apply_patch跟踪Move to从豁免目录移出仍拦', Boolean(pg.deci
 
 const hMulti = pg.check(wr('docs/multi.md', '第一行' + P + '\n第二行\n第三行' + P));
 expect('PG 多行命中一次报齐行号', Boolean(hMulti && hMulti.message.includes('第1、3行')), true);
+// 8.v8 原始聊天记录/会话导出归档豁免,项目正文与..穿越仍严拦
+expect('PG v8 私聊会话归档md豁免', pg.check(wr('docs/私聊会话-20261217.md', '原始对话' + P)), null);
+expect('PG v8 会话导出归档txt豁免', pg.check(wr('exports/会话导出/log-01.txt', '导出原文' + P)), null);
+expect('PG v8 chat-log归档md豁免', pg.check(wr('archive/chat-log-20261217.md', 'raw log' + P)), null);
+expect('PG v8 chatlog归档txt豁免', pg.check(wr('logs/chatlog.txt', 'raw log' + P)), null);
+expect('PG v8 项目正文md仍严拦', Boolean(pg.check(wr('docs/guide.md', '项目正文' + P))), true);
+expect('PG v8 normPath消解..防私聊会话/../../README.md绕过', Boolean(pg.check(wr('docs/私聊会话/../../README.md', '穿越' + P))), true);
+
 console.log(bad ? 'CASES FAIL bad=' + bad + '/' + total : 'CASES PASS total=' + total);
 process.exit(bad ? 1 : 0);

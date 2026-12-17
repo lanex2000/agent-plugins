@@ -191,6 +191,26 @@ try {
   const g5b = division.checkMaidModeGate({ curMode: 'team', want: 'team', hasStandbyArg: false, standby: undefined, sessionId: sid });
   assert.equal(g5b.ok, true, '新用户消息后重发拉人票应放行');
 
+  // 用例 6(v8): system-reminder 注入块含 Time sampled 不误拒真实用户开工放行
+  const sidRem = sid + '-reminder';
+  division.resetTurnAuth(sidRem);
+  const remMsgs = [
+    { role: 'user', content: '<system-reminder>Time sampled: 2026-12-17 09:00:00</system-reminder>\n开工' },
+  ];
+  const extRem = division.extractLastUser(remMsgs);
+  assert.equal(extRem.text, '开工', 'extractLastUser 应剔除 system-reminder 注入块');
+  division.noteUserTurn(sidRem, 'fp-rem-1', '<system-reminder>Time sampled: 2026-12-17 09:00:00</system-reminder>\n开工');
+  assert.equal(division.getUserGrantLevel(sidRem), 2, 'noteUserTurn 应剔除 system-reminder 后正确识别 level 2 开工');
+  const g6 = division.checkMaidModeGate({ curMode: 'team', want: '', hasStandbyArg: true, standby: false, sessionId: sidRem });
+  assert.equal(g6.ok, true, '含 system-reminder 的真实开工消息应放行 maid_mode(standby:false)');
+  assert.equal(division.getGrantLevel('<system-reminder>Time sampled: 开工 解锁</system-reminder>'), 0, '仅注入块内的授权词不得放行');
+  const sidRemOnly = sid + '-remonly';
+  division.resetTurnAuth(sidRemOnly);
+  division.noteUserTurn(sidRemOnly, 'fp-rem-2', '<system-reminder>Time sampled: 2026-12-17</system-reminder>');
+  const g6b = division.checkMaidModeGate({ curMode: 'team', want: '', hasStandbyArg: true, standby: false, sessionId: sidRemOnly });
+  assert.equal(g6b.ok, false, '纯注入块无真实授权仍应硬拒');
+  assert.ok(!g6b.note.includes('Time sampled'), '拒信原话提示不得捕获 system-reminder 里的 Time sampled');
+
   console.log('MODE GATE SELFTEST PASS', JSON.stringify({ cases: 7, soloStandbyBlocked: true, sameTurnBypassBlocked: true, negExcluded: true, suspectStandbyBlocked: true }));
 } finally {
   division.resetTurnAuth();

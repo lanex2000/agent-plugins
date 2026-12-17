@@ -843,5 +843,25 @@ expect('SG run_code直接spawnSync es.exe拦', Boolean(sg.check(code('spawnSync(
   expect('SG Python glob.iglob拦', Boolean(sg.decide(code('import glob; list(glob.iglob("**/*.py"))'))), true);
 }
 
+// ── v8 回归: git 子进程与变量名 dir 不误拦、字符串拼接/方括号遍历绕过闭合、Get-ChildItem Env: 放行、报错文案禁诱导 ES.exe ──
+{
+  expect('SG v8 function git(dir, args) execFileSync git ls-files放行', sg.decide(code("function git(dir, args) { return execFileSync('git', args, { cwd: dir }); } git('/repo', ['ls-files']);")), false);
+  expect('SG v8 execFileSync git ls-tree/cat-file/status/ls-remote/commit/push放行', sg.decide(code("execFileSync('git', ['ls-tree', '-r', 'HEAD'], { cwd: dir }); execFileSync('git', ['cat-file', '-p', sha], { cwd: dir }); execFileSync('git', ['status', '-s'], { cwd: dir }); execFileSync('git', ['ls-remote', 'origin'], { cwd: dir }); execFileSync('git', ['commit', '-m', 'fix dir'], { cwd: dir }); execFileSync('git', ['push', 'origin', 'main'], { cwd: dir });")), false);
+  expect('SG v8 subprocess.run git ls-files cwd=dir放行', sg.decide(code("import subprocess\nsubprocess.run(['git', 'ls-files'], cwd=dir)")), false);
+  expect('SG v8 exec git -C repo ls-tree放行', sg.decide(code("exec('git -C repo ls-tree HEAD', { cwd: dir })")), false);
+  expect('SG v8 exec dir /s仍拦', sg.decide(code("exec('dir /s /b *.log')")), true);
+  expect('SG v8 spawnSync dir <path>仍拦', sg.decide(code("spawnSync('dir', ['E:\\Dev'])")), true);
+  expect('SG v8 cmd dir /s与dir <path>仍拦', sg.decide(cmd('dir /s *.js')) && sg.decide(cmd('dir E:\\Dev')), true);
+  expect('SG v8 fs["read"+"dirSync"]拼接绕过拦', sg.decide(code('fs["read"+"dirSync"](".")')), true);
+  expect('SG v8 fs单引号read+dir+Sync多段拼接拦', sg.decide(code("fs['read' + 'dir' + 'Sync']('.')")), true);
+  expect('SG v8 fs["readdirSync"]方括号访问拦', sg.decide(code('fs["readdirSync"](".")')), true);
+  expect('SG v8 fs["open"+"dirSync"]拼接绕过拦', sg.decide(code('fs["open"+"dirSync"](".")')), true);
+  expect('SG v8 require("fast-"+"glob")拼接绕过拦', sg.decide(code('const fg = require("fast-" + "glob");')), true);
+  expect('SG v8 Get-ChildItem Env:放行', sg.decide(cmd('Get-ChildItem Env:')), false);
+  expect('SG v8 Get-ChildItem -Path Env:与-Path:Env:放行', !sg.decide(cmd('Get-ChildItem -Path Env:')) && !sg.decide(cmd('Get-ChildItem -Path:Env:')), true);
+  const v8SgMsg = sg.check(code('fs["read"+"dirSync"](".")'))?.message || '';
+  expect('SG v8 报错文案明确禁止Everything ES.exe', v8SgMsg.includes('禁') && v8SgMsg.includes('Everything ES.exe'), true);
+}
+
 console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);
 process.exit(bad === 0 ? 0 : 1);

@@ -518,7 +518,7 @@ function isToolResultOnlyUserMsg(msg) {
   return msg.content.every((b) => b && typeof b === 'object' && (b.type === 'tool_result' || b.type === 'tool-result'));
 }
 
-const INJECTED_TAG_RE = /<(system-reminder|time-context)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const INJECTED_TAG_RE = /<(system-reminder|time-context)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
 const DEPRECIATED_THINK_RE = /〔思考已折旧〕/g;
 
 function stripInjectedTags(s) {
@@ -583,7 +583,7 @@ export function extractLastUserText(messages) {
 
 /** 判定用户原话的授权等级: 0=无授权, 1=进团待命/开票, 2=开工写盘(含1) */
 export function getGrantLevel(text) {
-  const raw = String(text || '');
+  const raw = stripInjectedTags(text);
   const holdStandby = STANDBY_HOLD_RE.test(raw);
   const cleaned = raw.replace(GRANT_NEG_RE, ' ').trim();
   if (!cleaned) return 0;
@@ -619,10 +619,11 @@ export function noteUserTurn(sessionId, fp = '', text = '') {
   const st = getTurnAuth(sessionId);
   const cleanFp = String(fp || '').trim();
   if (!cleanFp || cleanFp !== st.userFp) {
+    const cleanText = stripInjectedTags(text);
     st.userTurnSeq += 1;
     st.userFp = cleanFp || ('manual:' + st.userTurnSeq);
-    st.lastUserText = String(text || '').trim().slice(0, 60);
-    st.grantLevel = getGrantLevel(text);
+    st.lastUserText = cleanText.slice(0, 60);
+    st.grantLevel = getGrantLevel(cleanText);
     return { advanced: true, userTurnSeq: st.userTurnSeq, userFp: st.userFp, grant: st.grantLevel >= 1, grantLevel: st.grantLevel };
   }
   return { advanced: false, userTurnSeq: st.userTurnSeq, userFp: st.userFp, grant: st.grantLevel >= 1, grantLevel: st.grantLevel };

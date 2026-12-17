@@ -23,10 +23,70 @@ const SAMPLE = "dsh_find({ query: '<名字片段>', path: '<目录>', content: '
 const API_CALL = apiCallPattern();
 const TRAVERSAL = traversalPatterns();
 const EXEC_WORD_RE = new RegExp("\\b" + EXEC_WORD + "\\b");
-const SPAWN_SEARCH_RE = new RegExp(
-  "\\b(?:" + EXEC_WORD + "|exec|execFile|execFileSync|spawnSync|spawn)\\s*\\([^)]{0,240}?(?<!git\\s)\\b(?:grep|egrep|fgrep|rg|find|findstr|forfiles|ls|dir|tree|du|fd|fdfind|ag|ack|es(?:\\.exe)?|everything\\s*es(?:\\.exe)?)\\b",
-  "i",
-);
+const SPAWN_CALL_RE = /\b(?:execSync|exec|execFile|execFileSync|spawnSync|spawn|subprocess\.(?:run|Popen|call|check_output|check_call)|os\.popen|os\.system)\s*\(/gi;
+const SPAWN_SEARCH_BIN_RE = /^(?:grep|egrep|fgrep|rg|find|findstr|forfiles|ls|dir|vdir|tree|du|fd|fdfind|ag|ack|locate|plocate|es(?:\.exe)?|everything\s*es(?:\.exe)?)$/i;
+const SAFE_VCS_BIN_RE = /^(?:git|hg|svn)(?:\.exe)?$/i;
+
+/** 2026-12-17(Gemini 4 Neon): 折叠字符串字面量拼接与方括号属性访问,闭合 fs["read"+"dirSync"] 等遍历绕过 */
+function foldConcatStrings(text) {
+  let s = String(text || "");
+  for (let i = 0; i < 6; i += 1) {
+    const next = s.replace(/(['"`])([^'"`\\]{0,80})\1\s*\+\s*(['"`])([^'"`\\]{0,80})\3/g, "$1$2$4$1");
+    if (next === s) break;
+    s = next;
+  }
+  return s.replace(/\[\s*(['"`])([A-Za-z_$][A-Za-z0-9_$]*)\1\s*\]/g, ".$2");
+}
+
+function extractCallBody(src, openIdx) {
+  let depth = 1;
+  let q = "";
+  let i = openIdx + 1;
+  while (i < src.length && depth > 0) {
+    const ch = src[i];
+    if (q) {
+      if (ch === "\\" && i + 1 < src.length) { i += 2; continue; }
+      if (ch === q) q = "";
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "\x60") { q = ch; i += 1; continue; }
+    if (ch === "(") depth += 1;
+    else if (ch === ")") depth -= 1;
+    i += 1;
+  }
+  return depth === 0 ? src.slice(openIdx + 1, i - 1) : src.slice(openIdx + 1);
+}
+
+function isSafeVcsBin(s) {
+  const t = String(s || "").trim();
+  if (!t) return false;
+  const base = t.split(/[\\/]/).pop() || t;
+  return SAFE_VCS_BIN_RE.test(base);
+}
+
+/** 2026-12-17(Gemini 4 Neon): 按调用参数判定 spawn/exec/subprocess,放行 git/hg/svn 与变量名 dir,不漏拦真实搜索命令 */
+function detectSpawnSearch(clean) {
+  SPAWN_CALL_RE.lastIndex = 0;
+  let m;
+  while ((m = SPAWN_CALL_RE.exec(clean))) {
+    const openIdx = m.index + m[0].length - 1;
+    const body = extractCallBody(clean, openIdx);
+    const lits = [...body.matchAll(/(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)')/g)]
+      .map((x) => (x[1] ?? x[2] ?? "").trim())
+      .filter(Boolean);
+    if (!lits.length) continue;
+    const first = lits[0];
+    if (isSafeVcsBin(first)) continue;
+    if (/^(?:[^\s;&|]*[\\/])?(?:git|hg|svn)(?:\.exe)?\s+/i.test(first) && !/(?:&&|\|\||[;|\n\x60]|\$\()/.test(first)) continue;
+    if (ES_BIN_RE.test(first)) return "代码内调起Everything ES.exe/es.exe(禁全盘检索,请走dsh_find并限定path)";
+    const firstBase = (first.split(/[\\/]/).pop() || first).replace(/\.exe$/i, "");
+    if (SPAWN_SEARCH_BIN_RE.test(firstBase)) return "代码内调起搜索命令(禁调Everything ES.exe/es.exe或全盘content:检索,请走dsh_find并限定path)";
+    const cmdHit = classifyCommand(first, 1, null);
+    if (cmdHit) return "代码内调起搜索命令(" + cmdHit.reason + ",禁调Everything ES.exe/es.exe或全盘content:检索,请走dsh_find并限定path)";
+  }
+  return "";
+}
 const ES_BIN_RE = /(?:everything\s*es(?:\.exe)?|\bes\.exe)\b/i;
 const ES_SPAWN_CTX_RE = /\b(?:exec(?:File)?(?:Sync)?|spawn(?:Sync)?|Popen|subprocess|Start-Process|run|call)\b/i;
 const SHELL_WRAPPERS = new Set(["sh", "bash", "zsh", "dash", "pwsh", "powershell", "iex", "eval"]);
@@ -204,12 +264,14 @@ export function scanInlineCode(text) {
   if (!text) return null;
   const clean = stripSafeQuoted(stripComments(stripDocHeredoc(text)));
   if (!clean) return null;
+  const folded = foldConcatStrings(clean);
   if (EXEC_WORD_RE.test(clean)) return { reason: "执行词调用" };
-  if (API_CALL.test(clean)) return { reason: "代码内遍历目录API" };
+  if (API_CALL.test(clean) || API_CALL.test(folded)) return { reason: "代码内遍历目录API" };
   for (const [re, label] of TRAVERSAL) {
-    if (re.test(clean)) return { reason: label };
+    if (re.test(clean) || re.test(folded)) return { reason: label };
   }
-  if (SPAWN_SEARCH_RE.test(clean)) return { reason: "代码内调起搜索命令(禁调Everything ES.exe/es.exe或全盘content:检索,请走dsh_find并限定path)" };
+  const spawnHit = detectSpawnSearch(clean) || (folded !== clean ? detectSpawnSearch(folded) : "");
+  if (spawnHit) return { reason: spawnHit };
   if (ES_BIN_RE.test(clean) && ES_SPAWN_CTX_RE.test(clean)) return { reason: "代码内调起Everything ES.exe/es.exe(禁全盘检索,请走dsh_find并限定path)" };
   return null;
 }
@@ -342,8 +404,16 @@ function classifySegment(seg, depth = 0, writtenScripts = null, piped = false, p
     if (piped && hops === 1 && isPurePipeFilter(program, tokens, prevSeg)) return null;
     if (SEARCH_PROGRAMS.has(program)) {
       if (["get-childitem", "gci", "ls", "dir"].includes(program)) {
-        const nonFlagArgs = args.filter((a) => a && !a.startsWith("-"));
-        const isPsProviderOnly = nonFlagArgs.length > 0 && nonFlagArgs.every((a) => /^(?:env|alias|function|variable|cert|hklm|hkcu|wsman):/i.test(a.replace(/^['"]|['"]$/g, "")));
+        const providerArgs = [];
+        for (const a of args) {
+          if (!a) continue;
+          const cleanA = a.replace(/^['"]|['"]$/g, "");
+          const mPref = /^-(?:path|literalpath|lp):(.+)$/i.exec(cleanA);
+          if (mPref) { providerArgs.push(mPref[1].replace(/^['"]|['"]$/g, "")); continue; }
+          if (cleanA.startsWith("-")) continue;
+          providerArgs.push(cleanA);
+        }
+        const isPsProviderOnly = providerArgs.length > 0 && providerArgs.every((a) => /^(?:env|alias|function|variable|cert|hklm|hkcu|wsman):/i.test(a));
         if (isPsProviderOnly) return null;
       }
       return { reason: SEARCH_PROGRAMS.get(program) + "(" + program + ")" };
