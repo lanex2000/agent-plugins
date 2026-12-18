@@ -131,6 +131,14 @@ def _rhythm_nudges(recent_hist, *, intimate=False):
             nudge.append("这轮换个句式起头，不用复读动词加「就」的结构")
         if a.get("sit_tired") and b.get("sit_tired"):
             nudge.append("前两轮已提过坐着或犯乏，这轮换别的神态或反应，不再提坐着与乏")
+        _pet_cnt = {}
+        for _h in recent_hist[-4:]:
+            for _pw in (_h.get("pet_hits") or ()):
+                _pet_cnt[_pw] = _pet_cnt.get(_pw, 0) + 1
+        for _pw, _cn in _pet_cnt.items():
+            if _cn >= 2:
+                nudge.append("近几轮重复用了「%s」，这轮换个说法" % _pw)
+                break
     return nudge[:2]
 
 
@@ -416,6 +424,7 @@ async def scene_shape_on_reply(self, event: AstrMessageEvent, response) -> None:
         "has_bie": bool(re.search(r"别[\u4e00-\u9fff]{1,4}", _ts)),
         "has_jiu": bool(re.search(r"([\u4e00-\u9fff]{1,2})[^\n，。！？]{0,2}就\1", _ts)),
         "sit_tired": bool(re.search(r"坐着|坐下来|乏|没劲|提不起劲", _ts)),
+        "pet_hits": list(dict.fromkeys(re.findall(r"受用|我不客气|您倒是|你倒是|说归说|看归看", _ts))),
     }
     _hist = list(_shapes.get(_umo_r) or [])
     _hist.append(_rec)

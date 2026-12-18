@@ -44,6 +44,12 @@ _HARD_OPS_EXIT_RE = re.compile(
     re.IGNORECASE,
 )
 _DAILY_SHIFT_RE = re.compile(r"吃什么|买菜|点外卖|去上班|开会了|拿快递|做饭|写方案|开始干活")
+_INTIMATE_HINT_RE = re.compile(
+    r"(?:自己脱|脱一半|脱掉|脱下来|脱了吧|露出来|解开.{0,3}(?:扣|带|衣))"
+    r"|(?:(?:摸|捏|揉|碰|舔|吻|亲|按|掐|戳).{0,5}(?:胸|乳|腰|腿|臀|屁股|脖子|耳垂|下面|那里))"
+    r"|(?:(?:胸|胸部|胸口).{0,6}(?:也行|露出来|多大|怎么样|手感|给你|让我看))"
+)
+_WARM_STRIP_CMD_RE = re.compile(r"^\s*脱[啊吧呀嘛呢!！.。]*\s*$")
 _SLEEP_ROUTINE_RE = re.compile(
     r"(?:(?:关灯|回房|回房间|进卧室|进房间|上床|关上门)[^。！？；]{0,12}(?:准备睡|要睡|去睡|先睡|睡了|睡觉|歇了|休息|躺着刷|看手机|晚安|困了))"
     r"|(?:(?:准备睡|要睡|去睡|先睡|睡了|睡觉|歇了|休息|躺着刷|看手机|晚安|困了)[^。！？；]{0,12}(?:关灯|回房|回房间|进卧室|进房间|上床|关上门))"
@@ -213,6 +219,19 @@ def _hit(text: str, words) -> bool:
     return bool(_matched_words(text, words))
 
 
+def _hit_intimate(text: str) -> bool:
+    """亲密信号判定:兼顾字面词表与口语变体正则，均走否定与引用窗校验。"""
+    if _hit(text, INTIMATE_HINTS):
+        return True
+    raw = str(text or "")
+    for m in _INTIMATE_HINT_RE.finditer(raw):
+        at = m.start()
+        head = raw[:at]
+        if not _is_negated(head) and not _quoted(raw, at):
+            return True
+    return False
+
+
 def _update_role_locked(rec: dict, text: str) -> None:
     """亲密段内轻量角色锁更新（dom / default）。"""
     if _hit(text, _ROLE_DOM_WORDS):
@@ -280,7 +299,7 @@ def mark(event) -> bool:
             rec is not None
             and (rec.get("state", 0) > now or rec.get("afterglow", 0) > now)
             and _HARD_OPS_EXIT_RE.search(text) is not None
-            and not _hit(text, INTIMATE_HINTS)
+            and not _hit_intimate(text)
         ):
             for _fld in ("state", "afterglow", "start", "role", "abandoned", "quiet_turns", "glow_turns"):
                 rec.pop(_fld, None)
@@ -312,7 +331,7 @@ def mark(event) -> bool:
                 _save()
             return False
         if rec is not None and rec.get("state", 0) > now:
-            if _hit(text, INTIMATE_HINTS) or _hit(text, INTIMATE_WARM_HINTS):
+            if _hit_intimate(text) or _hit(text, INTIMATE_WARM_HINTS):
                 rec["quiet_turns"] = 0
                 rec["state"] = now + _WIN
                 _update_role_locked(rec, text)
@@ -333,9 +352,14 @@ def mark(event) -> bool:
             _update_role_locked(rec, text)
             _save()
             return True
-        if _hit(text, INTIMATE_HINTS):
+        if _hit_intimate(text):
             _enter(key, now, text)
             return True
+        if _WARM_STRIP_CMD_RE.match(text):
+            prev_w = [(ts, w) for ts, w in (_warm.get(key) or []) if now - ts <= _WARM_WIN]
+            if prev_w:
+                _enter(key, now, text)
+                return True
         if not _SLEEP_ROUTINE_RE.search(text):
             whits = _matched_words(text, INTIMATE_WARM_HINTS)
             if whits:

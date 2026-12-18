@@ -157,7 +157,7 @@ def reply_guard(text, ctx=None):
     recent = [str(x) for x in recent if x]
     marks = []
 
-    if kind == "group" and "您" in src:
+    if kind in ("group", "friend") and "您" in src:
         marks.append("respect:you")
         src = src.replace("您", "你")
 
@@ -179,8 +179,7 @@ def reply_guard(text, ctx=None):
     _reply_cur = "".join(clauses)
     if friend and not (_has_third_party_she(_utxt) or _has_third_party_she(_prev) or _has_third_party_she(_reply_cur, is_reply=True)):
         n_chg = n_keep = 0
-        _ph_p = str(ctx.get("intimate_phase") or ("intimate" if ctx.get("intimate") else "off"))
-        _target_p = "你" if (_ph_p in ("intimate", "afterglow") or ("你" in _reply_cur and "您" not in _reply_cur)) else "您"
+        _target_p = "你"
         for i, c in enumerate(clauses):
             if "她" not in c:
                 continue

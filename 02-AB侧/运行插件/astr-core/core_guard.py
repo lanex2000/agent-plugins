@@ -508,6 +508,9 @@ def normalize(text: str, intimate: bool = False) -> tuple[str, list[str]]:
     if "（" in body or "）" in body:
         hits.append("全角括号")
     body = body.replace("／", "/").replace("（", "(").replace("）", ")")
+    body, _n_pg = re.subn(r"\(([a-z]{3,16})(?=[\u4e00-\u9fff])", "(", body)
+    if _n_pg:
+        hits.append("括号乱码词")
 
     # 波浪号剥离置于句号剥离前，确保 ~。 与 ~。。。 均能命中
     body, n_te = _TILDE_END_RE.subn(r"\1", body)
