@@ -508,7 +508,11 @@ def normalize(text: str, intimate: bool = False) -> tuple[str, list[str]]:
     if "（" in body or "）" in body:
         hits.append("全角括号")
     body = body.replace("／", "/").replace("（", "(").replace("）", ")")
-    body, _n_pg = re.subn(r"\(([a-z]{3,16})(?=[\u4e00-\u9fff])", "(", body)
+    body, _n_pg = re.subn(
+        r"\((?!(?:tts|api|pdf|url|git|json|css|html|xml|sql|http|https|ssh|mcp|cli|gui|log|cmd|bat|exe|dll|png|jpg|gif|mp3|wav|zip|tar|rar|iso|csv|txt|doc|xls|ppt|lua|py|js|mjs|ts|tsx|jsx|md|yml|yaml|ini|cfg|env|utf|gbk|cpu|gpu|ram|ssd|hdd|usb|lan|wan|dns|tcp|udp|ssl|tls|jwt|sdk|ide|app|bot|llm|ocr|asr|rgb|hex|fps|dpi|pid|uid|gid|umo|cid|sha|md5|crc|eof|eol|crlf|wal|shm|bak|tmp|dev|ops|dsh|agy|ron|pak|mod|ue)(?=[\u4e00-\u9fff]))([a-z]{4,16})(?=[\u4e00-\u9fff])",
+        "(",
+        body,
+    )
     if _n_pg:
         hits.append("括号乱码词")
 

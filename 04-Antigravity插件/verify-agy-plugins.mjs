@@ -497,8 +497,10 @@ async function verifyChiefPartner() {
   const cpTextFiles = [
     path.join(root, "README.md"),
     path.join(root, "plugin.json"),
+    path.join(root, "hooks.json"),
     path.join(root, "rules", "AGENTS.md"),
     path.join(root, "skills", "partner-profile", "SKILL.md"),
+    path.join(root, "skills", "local-projects", "SKILL.md"),
     path.join(root, "hooks", "model-identity.mjs"),
   ];
   const personasDir = path.join(root, "personas");

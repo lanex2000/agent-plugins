@@ -26,15 +26,15 @@ description: LANE 本机核心工程资产速查卡（DSH 插件正本、AB 插�
 2. **`bmpt-preset/cordis.patch.yml`**：压缩触发比例（`thresholdRatio: 0.7`、`tool-result-pruner: 8192`）严禁随意调低，保全 `99.6%+` Prefix Cache.
 3. **根 `docs/归档/`**：只读归档目录，未经用户明示不改动、不同步覆盖.
 4. **AstrBot 运行期 `data/` 与数据库**：改 AB 插件只碰 `astr-*` 源码，不动 `data/`、`*.db`、`*.sqlite*` 与运行时数据.
-5. **不自动重启服务、不自动 `git push`**：改完留本地提交与回滚点，重启与推送由大人自行决定.
+5. **不自动重启服务、不自动 `git push`**：改完留本地提交与回滚点，重启与推送由用户自行决定.
 
 ## 三、现役校验命令（2026-12-14 实测口径）
 
 ### DSH 侧（在 `E:\Dev\DSH-Plugins` 跑）
-- 单文件语法：`node --check <file>`；全仓 JS 语法：对 `git ls-files '*.js' '*.mjs' '*.cjs'` 逐项 `node --check`（现役 82 件）
+- 单文件语法：`node --check <file>`；全仓 JS 语法：对 `git ls-files '*.js' '*.mjs' '*.cjs'` 逐项 `node --check`（现役 104 件）
 - 人设真源链：改 `maid-agent-team-dsh\docs\persona\sisters-persona.md` 后跑 `node maid-agent-team-dsh/scripts/gen-persona.mjs --write`（自动内置自核），再验 `gen-persona.mjs --check` 与 `node maid-agent-team-dsh/scripts/verify-sister-persona.mjs`
 - 本地不留检查类件：`dsh-toolbox/test/*.cases.mjs` 与七项 `scripts/*selftest*.mjs` 只存在云端仓，由 GitHub Actions `.github/workflows/checks.yml` 执行；本地不要新建或恢复这些文件
-- 改动分层：纯人设/注释走重生成自核；≤3 文件小改跑改动文件 `node --check` 与定向探针；重量改动在本地跑全部可跑的语法与脚本后等大人推送由 CI 跑云端套件
+- 改动分层：纯人设/注释走重生成自核；≤3 文件小改跑改动文件 `node --check` 与定向探针；重量改动在本地跑全部可跑的语法与脚本后等用户推送由 CI 跑云端套件
 - 正本提交：提交正文写 `判据：<命令或探针 => 读数>`；提交只落本地，不自动 push
 
 ### AB 侧（在 `C:\Users\LANE\.astrbot\data\plugins` 跑）
@@ -46,6 +46,6 @@ description: LANE 本机核心工程资产速查卡（DSH 插件正本、AB 插�
 
 ## 四、改动与留痕口径
 - 两仓均直接改正本；不再有单独工作副本，也不需要手工单向回灌
-- 云端仓同步与 GitHub Actions 由大人明确指示后执行；助手不自动 push
+- 云端仓同步与 GitHub Actions 由用户明确指示后执行；助手不自动 push
 - AB 改动范围只含 `astr-core`、`astr-memory`、`astr-pulse`、`astr-tools`、`astr-tts` 与 `scripts/` 源码，跳过 `data/` 与 `__pycache__/`
 - 临时探针/抓取物只落 `E:\Dev\Cache\dsh-scratch\`，不写进两仓

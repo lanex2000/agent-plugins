@@ -424,7 +424,10 @@ async def scene_shape_on_reply(self, event: AstrMessageEvent, response) -> None:
         "has_bie": bool(re.search(r"别[\u4e00-\u9fff]{1,4}", _ts)),
         "has_jiu": bool(re.search(r"([\u4e00-\u9fff]{1,2})[^\n，。！？]{0,2}就\1", _ts)),
         "sit_tired": bool(re.search(r"坐着|坐下来|乏|没劲|提不起劲", _ts)),
-        "pet_hits": list(dict.fromkeys(re.findall(r"受用|我不客气|您倒是|你倒是|说归说|看归看", _ts))),
+        "pet_hits": list(dict.fromkeys(
+            "你倒是" if w in ("您倒是", "你倒是") else w
+            for w in re.findall(r"受用|我不客气|您倒是|你倒是|说归说|看归看", _ts)
+        )),
     }
     _hist = list(_shapes.get(_umo_r) or [])
     _hist.append(_rec)

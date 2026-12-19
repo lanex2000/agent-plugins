@@ -167,17 +167,17 @@ export function apply(ctx, config = {}) {
     ? { enabled: false, reason: "text-guard-off" }
     : textGuard.mount(ctx, { ...textCfg, getMode: textMode });
   const outCfg = config.outputGuard && typeof config.outputGuard === "object" ? config.outputGuard : {};
-  const outEnabled = outCfg.enabled !== false && process.env.OUTPUT_GUARD_OFF !== "1" && (modes[outputGuard.NAME] || outCfg.mode || "block") !== "off";
+  const isOutEnabled = (m = liveModesOf()) => outCfg.enabled !== false && process.env.OUTPUT_GUARD_OFF !== "1" && (m[outputGuard.NAME] || outCfg.mode || "block") !== "off";
   const rcCfg = config.readCache && typeof config.readCache === "object" ? config.readCache : {};
-  const rcEnabled = rcCfg.enabled !== false && process.env.READ_CACHE_OFF !== "1";
+  const isRcEnabled = (m = liveModesOf()) => rcCfg.enabled !== false && process.env.READ_CACHE_OFF !== "1" && (m[readCache.NAME] || rcCfg.mode || "block") !== "off";
   const chain = buildChain(config).filter((c) => c.enabled);
   for (const c of chain) if (modes[c.name] === undefined) modes[c.name] = c.defaultMode || "block";
-  if (!chain.length && !outEnabled && !rcEnabled) {
+  if (!chain.length && outCfg.enabled === false && rcCfg.enabled === false) {
     return { enabled: Boolean(tg?.enabled), reason: "all-components-off", components: tg?.enabled ? [textGuard.NAME] : [] };
   }
 
   const state = createGuardState();
-  const stopOutCleanup = outEnabled ? outputGuard.startCleanupTimer(outCfg) : null;
+  const stopOutCleanup = (outCfg.enabled !== false && process.env.OUTPUT_GUARD_OFF !== "1") ? outputGuard.startCleanupTimer(outCfg) : null;
 
   const offExecute = ctx.on("tools/execute", async (exec, next) => {
     const liveModes = liveModesOf();
@@ -267,8 +267,7 @@ export function apply(ctx, config = {}) {
     }
 
     const isInnerCall = exec?.parent !== undefined && exec?.parent !== null;
-    const rcLiveMode = liveModes[readCache.NAME] || rcCfg.mode || "block";
-    if (isInnerCall && rcEnabled && process.env.READ_CACHE_OFF !== "1" && rcLiveMode !== "off" && READ_TOOLS.has(normExec._tool)) {
+    if (isInnerCall && isRcEnabled(liveModes) && READ_TOOLS.has(normExec._tool)) {
       const innerRc = readCache.maybeInnerShortCircuit(normExec, res, { sessionId: sid, config: rcCfg });
       if (innerRc?.shortCircuited) {
         res = innerRc.res;
@@ -342,7 +341,7 @@ export function apply(ctx, config = {}) {
   }
 
   const activeComponents = chain.filter((c) => (modes[c.name] || "block") !== "off").map((c) => c.name);
-  if (outEnabled) activeComponents.push(outputGuard.NAME);
-  if (rcEnabled && (modes[readCache.NAME] || rcCfg.mode || "block") !== "off") activeComponents.push(readCache.NAME);
+  if (isOutEnabled(modes)) activeComponents.push(outputGuard.NAME);
+  if (isRcEnabled(modes)) activeComponents.push(readCache.NAME);
   return { enabled: true, modes, components: activeComponents.concat(tg?.enabled ? [textGuard.NAME] : []) };
 }

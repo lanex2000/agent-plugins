@@ -494,6 +494,51 @@ def test_core_archive_gen_overlap_reload() -> None:
     asyncio.run(_run())
 
 
+def test_intimate_paren_and_pulse_hooks() -> None:
+    """回归：亲密口语负例防误触、括号技术缩写不误杀、pulse_hooks 口头禅归并计数。"""
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix="ab_smoke_int_")
+    os.environ["AST_CORE_INTIMATE_STATE"] = os.path.join(tmp, "intimate.json")
+    for k in list(sys.modules):
+        if k.startswith("_sm_int_"):
+            sys.modules.pop(k, None)
+    for alias, sub in (("_sm_int_core", "astr-core"), ("_sm_int_pulse", "astr-pulse")):
+        p = types.ModuleType(alias)
+        p.__path__ = [os.path.join(PLUGINS_DIR, sub)]
+        p.__package__ = alias
+        sys.modules[alias] = p
+    ci = importlib.import_module("_sm_int_core.core_intimate")
+    cg = importlib.import_module("_sm_int_core.core_guard")
+    ph = importlib.import_module("_sm_int_pulse.pulse_hooks")
+
+    def _ev(umo, txt):
+        return types.SimpleNamespace(
+            is_private_chat=lambda: True,
+            unified_msg_origin=umo,
+            message_str=txt,
+            raw_message=types.SimpleNamespace(group_id=None),
+        )
+
+    # 括号技术缩写不被误杀，非技术纯小写漂移词被剥
+    for keep in ("(tts音频)", "(api请求失败)", "(pdf文件)", "(url链接)", "(git提交完)", "(json格式)", "(css样式乱了)"):
+        out, _ = cg.normalize(keep)
+        assert out == keep, f"tech paren clobbered: {keep} -> {out}"
+    out_g, _ = cg.normalize("(library手在围裙那把结上搭着)")
+    assert out_g == "(手在围裙那把结上搭着)", out_g
+
+    # 亲密口语负例防误触
+    for neg in ("碰到了桌子腿", "戳一下屏幕下面", "帮我按按腰", "胸口有点闷，怎么样了", "把贴膜脱掉", "我看看这个", "脱"):
+        assert ci.mark(_ev("neg_u", neg)) is False and ci.phase("neg_u") == "off", f"false positive: {neg}"
+    # 亲密正例
+    assert ci.mark(_ev("pos_u1", "要不用身体给你暖暖")) is False and ci.phase("pos_u1") == "off"
+    assert ci.mark(_ev("pos_u1", "脱啊")) is True and ci.phase("pos_u1") == "intimate"
+    assert ci.mark(_ev("pos_u2", "摸着你的胸时呢")) is True and ci.phase("pos_u2") == "intimate"
+
+    # pulse_hooks 口头禅归并提醒
+    nd = ph._rhythm_nudges([{"pet_hits": ["你倒是"]}, {"pet_hits": ["你倒是"]}], intimate=False)
+    assert any("你倒是" in x for x in nd), nd
+
+
 def main() -> int:
     os.environ["AB_GUARD_OFF"] = "0"
     _install_stubs()
@@ -508,6 +553,7 @@ def main() -> int:
         ("memory_seq_trim_and_single_retry", test_memory_seq_trim_and_single_retry),
         ("tts_period_and_short_prefix_fallback", test_tts_period_and_short_prefix_fallback),
         ("core_archive_gen_overlap_reload", test_core_archive_gen_overlap_reload),
+        ("intimate_paren_and_pulse_hooks", test_intimate_paren_and_pulse_hooks),
     ]
     for name, fn in tests:
         fn()

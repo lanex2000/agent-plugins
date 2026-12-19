@@ -271,7 +271,7 @@ export function apply(ctx, config = {}) {
       }
       const original = globalThis.fetch;
       slot = { active: true, agent, undici, hosts, original, wrapper: null };
-      const proxiedFetch = function proxiedFetch(input, init) {
+      const proxiedFetch = async function proxiedFetch(input, init) {
         const url = extractUrl(input);
         const activeHosts = slot.hosts || PROXIED_HOSTS;
         if (!slot.active || !slot.agent || !shouldProxy(url, activeHosts)) {

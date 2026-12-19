@@ -13,3 +13,14 @@ data/
 .DS_Store
 runtime/
 02-AB侧/运行插件/astr-*/data/
+05-DSH会话导出/
+.env
+.env.*
+*.pem
+*.key
+inbox-token
+*.sqlite
+*.sqlite3
+dist/
+build/
+.vscode/
