@@ -23,8 +23,8 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const PLUGINS_ROOT = join(HERE, '..', '..', '..');
 
 /** 三仓及临时副本特征:AB / DSH / 反重力 / dsh-scratch 临时副本 */
-const THREE_REPO_ONLY_RE = /(?:astrbot(?:_plugin_[a-z0-9_-]*)?|02-AB侧|DSH-Plugins|01-DSH插件|dsh-toolbox|maid-agent-team-dsh|dsh-ab-plugins|\.gemini|Antigravity|04-Antigravity插件|chief-partner|context-guard|everything-search)/i;
-const THREE_REPO_RE = /(?:astrbot(?:_plugin_[a-z0-9_-]*)?|02-AB侧|DSH-Plugins|01-DSH插件|dsh-toolbox|maid-agent-team-dsh|dsh-ab-plugins|\.gemini|Antigravity|04-Antigravity插件|chief-partner|context-guard|everything-search|dsh-scratch)/i;
+const THREE_REPO_ONLY_RE = /(?:astrbot(?:_plugin_[a-z0-9_-]*)?|02-AB侧|DSH-Plugins|01-DSH插件|dsh-toolbox|maid-agent-team-dsh|dsh-ab-plugins|agent-plugins|\.gemini|Antigravity|04-Antigravity插件|chief-partner|context-guard|everything-search)/i;
+const THREE_REPO_RE = /(?:astrbot(?:_plugin_[a-z0-9_-]*)?|02-AB侧|DSH-Plugins|01-DSH插件|dsh-toolbox|maid-agent-team-dsh|dsh-ab-plugins|agent-plugins|\.gemini|Antigravity|04-Antigravity插件|chief-partner|context-guard|everything-search|dsh-scratch)/i;
 
 /** 三仓专属测试与门禁脚本(无条件硬拦,无逃生口,含通配符与循环批跑) */
 const REPO_TEST_SCRIPT_RE = [

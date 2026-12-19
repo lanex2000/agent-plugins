@@ -1,4 +1,4 @@
-# AGENTS.md — dsh-ab-plugins 快照仓库
+# AGENTS.md — agent-plugins 快照仓库
 
 > 2026-12-17 更新｜本仓是评测快照，不是开发主仓
 

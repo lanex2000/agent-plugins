@@ -20,7 +20,7 @@ const PRINT_COMMANDS = new Set([
   "write-verbose", "write-debug", "write-information",
 ]);
 // 2026-12-17(Gemini 4 Neon): 对齐 gate-guard 三仓特征与门禁脚本清单，区分三仓专属脚本与通用命名门禁脚本
-const THREE_REPO_RE = /(?:dsh-ab-plugins|DSH-Plugins|dsh-toolbox|maid-agent-team-dsh|AstrBot|\.astrbot|Antigravity|01-DSH插件|02-AB侧|04-Antigravity插件|chief-partner|context-guard|everything-search)/i;
+const THREE_REPO_RE = /(?:dsh-ab-plugins|agent-plugins|DSH-Plugins|dsh-toolbox|maid-agent-team-dsh|AstrBot|\.astrbot|Antigravity|01-DSH插件|02-AB侧|04-Antigravity插件|chief-partner|context-guard|everything-search)/i;
 const PWSH_CMD_FLAG_RE = /^-(?:c|cm|cmd|co|com|comm|comma|comman|command)$/i;
 const PWSH_ENC_FLAG_RE = /^-(?:e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand|ec)$/i;
 const PWSH_VAL_FLAG_RE = /^-(?:executionpolicy|ep|inputformat|if|outputformat|of|windowstyle|w|workingdirectory|wd|configurationname|settingsfile|custompipename|version|v)$/i;

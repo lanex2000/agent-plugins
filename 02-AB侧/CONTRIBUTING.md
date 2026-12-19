@@ -18,7 +18,7 @@
 1. 语法：`python3 -m compileall -q 运行插件`
 2. 共享件同源：`python3 运行插件/scripts/shared-sync.py --check`（改`astr-core/abshared.py`、`pluginlog.py`或`abnet.py`后先跑`--write`同步五端，禁手拷副本）
 3. 日志清理自检：`python3 运行插件/scripts/prune-logs.py --selftest`（末行`PRUNE_LOGS: OK`）
-4. 统一CI：快照仓库`lanex2000/dsh-ab-plugins`的`.github/workflows/checks.yml`（手动触发`workflow_dispatch`，`ab`作业跑上述六项；原`02-AB侧/.github/`与仓内`_gates/`、`spec/`已退役删除）
+4. 统一CI：快照仓库`lanex2000/agent-plugins`的`.github/workflows/checks.yml`（手动触发`workflow_dispatch`，`ab`作业跑上述六项；原`02-AB侧/.github/`与仓内`_gates/`、`spec/`已退役删除）
 5. 上线：只走`pwsh -File D:\AstrBot\ab-service.ps1 -Stop`再`-Start`(**禁热重载**，watcher跨盘已死)；重启后核对`astrbot_debug.log`五件载入 0 ERROR.
 6. 配额口径(2026-11-01 执行-1 三审落文，03-053)：pulse的额度是**时段上限**不是日均——
    `WINDOW_QUOTA`与兜底日上限`DAILY_SEND_CAP`(见`pulse_rules.py`单一真源)，判日均看`pulse_log`按`substr(ts,1,10)`分组数`kind like 'sent%'`.

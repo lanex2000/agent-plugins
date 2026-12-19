@@ -6,11 +6,11 @@
 
 - 本目录是 DSH 侧唯一正本源码，工作副本已删；四包自研: `maid-agent-team-dsh`、`dsh-toolbox`、`bmpt-preset`、`google-proxy`，另有 `_shared/` 共享层
 - 根文档: `00-索引.md`、`结构说明.md`、`功能与实现.md`、`现状卡.md`、`已知问题清单.md`、`插件规范.md`、`PTC四范式.md`、`工具调用方法论-方案稿.md`
-- 评审快照: GitHub `lanex2000/dsh-ab-plugins` 的 `01-DSH插件/`，单向导出，改动不回灌
+- 评审快照: GitHub `lanex2000/agent-plugins` 的 `01-DSH插件/`，单向导出，改动不回灌
 
 ## 判据与常用命令
 
-- 全量门禁: GitHub Actions `lanex2000/dsh-ab-plugins` 的 `.github/workflows/checks.yml`（需审批触发）
+- 全量门禁: GitHub Actions `lanex2000/agent-plugins` 的 `.github/workflows/checks.yml`（需审批触发）
 - 严禁在本地跑 AB / DSH / 反重力的任何测试、用例或门禁脚本（无任何逃生口，推送走 CI）；改代码后仅做目标文件 `node --check` 单文件语法检查
 - 人设: `node maid-agent-team-dsh/scripts/gen-persona.mjs --write` 生成
 - 纪律真源: `_shared/core/rules/*.md`（6 件）；改后由云端 CI 校验，不另抄一份
