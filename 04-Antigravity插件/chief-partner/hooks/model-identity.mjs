@@ -153,7 +153,7 @@ function parseIdentity(rawModel) {
 
   if (Object.hasOwn(PLACEHOLDER_MAP, raw)) {
     const fullName = PLACEHOLDER_MAP[raw];
-    const shortName = fullName.split(/\s+/).find((w) => /^(Neon|Carbon|Hydrogen|Argon|Opus|Sonnet)$/i.test(w)) || fullName;
+    const shortName = fullName.split(/\s+/).find((w) => /^(Neon|Carbon|Hydrogen|Helium|Argon|Opus|Sonnet)$/i.test(w)) || fullName;
     return { fullName, shortName };
   }
 
@@ -168,7 +168,7 @@ function parseIdentity(rawModel) {
       const defaultVer = (tier === "Opus" || tier === "Sonnet") ? " 5.5" : "";
       return { fullName: `Claude ${tier}${vm ? ` ${vm[1]}` : defaultVer}`, shortName: tier };
     }
-    const gCode = /(neon|carbon|hydrogen|argon)\b/i.exec(code);
+    const gCode = /(neon|carbon|hydrogen|helium|argon)\b/i.exec(code);
     if (gCode) {
       const cap = gCode[1].charAt(0).toUpperCase() + gCode[1].slice(1).toLowerCase();
       return { fullName: `Gemini 4 ${cap}`, shortName: cap };
@@ -178,11 +178,11 @@ function parseIdentity(rawModel) {
   }
 
   const low = raw.toLowerCase();
-  const geminiMatch = /gemini[- ]*(\d+(?:\.\d+)?)?[- ]*(neon|carbon|hydrogen|argon|pro|flash(?:[- ]*lite)?)/i.exec(low);
+  const geminiMatch = /gemini[- ]*(\d+(?:\.\d+)?)?[- ]*(neon|carbon|hydrogen|helium|argon|pro|flash(?:[- ]*lite)?)/i.exec(low);
   if (geminiMatch) {
-    const ver = geminiMatch[1] ? ` ${geminiMatch[1]}` : "";
     const codeRaw = geminiMatch[2].replace(/[- ]+/g, " ");
     const code = codeRaw.replace(/\b\w/g, (c) => c.toUpperCase());
+    const ver = geminiMatch[1] ? ` ${geminiMatch[1]}` : (/^(Neon|Carbon|Hydrogen|Helium|Argon)$/i.test(code) ? " 4" : "");
     return { fullName: `Gemini${ver} ${code}`, shortName: code };
   }
 

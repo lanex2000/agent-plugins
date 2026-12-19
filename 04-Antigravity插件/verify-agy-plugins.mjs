@@ -408,7 +408,7 @@ async function verifyChiefPartner() {
   const msgOf = (res) => res?.injectSteps?.[0]?.systemMessage?.systemMessage || "";
   const mapFlow = async () => {
     const dir = dirOf("cp-map");
-    const maps = [["opus", "Claude Opus 5.5"], ["sonnet", "Claude Sonnet 5.5"], ["neon", "Gemini 4 Neon"], ["carbon", "Gemini 4 Carbon"], ["hydrogen", "Gemini 4 Hydrogen"]];
+    const maps = [["opus", "Claude Opus 5.5"], ["sonnet", "Claude Sonnet 5.5"], ["neon", "Gemini 4 Neon"], ["carbon", "Gemini 4 Carbon"], ["hydrogen", "Gemini 4 Hydrogen"], ["helium", "Gemini 4 Helium"]];
     const mapRes = await Promise.all(maps.map(([code], i) => call({ conversationId: "m-" + i, modelName: "Orchestrator (" + code + ")" }, dir)));
     const mapBad = maps.filter(([, want], i) => !msgOf(mapRes[i]).includes("当前会话激活模型为 " + want)).map(([c]) => c);
     return { mapBad, total: maps.length };
