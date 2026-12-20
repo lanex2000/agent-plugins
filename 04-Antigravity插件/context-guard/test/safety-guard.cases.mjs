@@ -88,9 +88,9 @@ const pathCases = [
   ["write_file", "E:/Dev/DSH-Plugins/dsh-ops/lib/x.js", "deny"],
   ["write_file", "E:/Dev/DSH-Plugins/03-第三方-dsh-ops/lib/x.js", "deny"],
   ["edit_file", "E:/Dev/work/03-第三方-dsh-ops/README.md", "deny"],
-  ["write_file", "C:/Users/LANE/.astrbot/data/pulse.db", "deny"],
-  ["write_file", "C:/Users/LANE/.astrbot/data/plugins/astr-memory/data/memory.json", "deny"],
-  ["edit_file", "C:/Users/LANE/.astrbot/data/plugins/astr-memory/main.py", "allow"],
+  ["write_file", "C:/Users/demo/.astrbot/data/pulse.db", "deny"],
+  ["write_file", "C:/Users/demo/.astrbot/data/plugins/astr-memory/data/memory.json", "deny"],
+  ["edit_file", "C:/Users/demo/.astrbot/data/plugins/astr-memory/main.py", "allow"],
 ];
 
 function runGuard(toolCall, extraPayload = {}) {
