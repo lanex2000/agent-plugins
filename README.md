@@ -8,6 +8,7 @@
 - `02-AB侧/`:AstrBot插件(`运行插件/astr-core` / `astr-memory` / `astr-pulse` / `astr-tools` / `astr-tts` / `scripts` 与 `工具/`,无独立 `02-AB侧/.github/`)
 - `03-第三方-dsh-ops/`:dsh-ops上游件快照(第三方),**不含`runtime/`二进制**(约126MB);只作只读参考,别在这里改
 - `04-Antigravity插件/`:Antigravity 全局插件套件(`chief-partner` / `context-guard` / `everything-search` + `verify-agy-plugins.mjs`)
+- `05-DSH会话导出/`:2026-12 起的 DSH 会话原始档(按工作区/会话分目录,`session.v4.jsonl.zstd`;清单见该目录 `README.md`)
 - 仓级指引:根 `AGENTS.md`、`01-DSH插件/AGENTS.md`、`02-AB侧/AGENTS.md`、`04-Antigravity插件/AGENTS.md`
 
 ## 检查
