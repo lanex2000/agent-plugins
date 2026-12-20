@@ -68,7 +68,7 @@ expect('REP maid_ask豁免', rep.decide(maid), false);
 expect('BLK 睡110秒拦', blk.decide(cmd('sleep 110')), true);
 expect('BLK setTimeout200秒拦', blk.decide(code('await new Promise(r=>setTimeout(r,200000))')), true);
 expect('BLK setInterval5分钟拦', blk.decide(code('setInterval(()=>{},300000)')), true);
-expect('BLK 睡29秒放行', blk.decide(cmd('sleep 29')), false);
+expect('BLK 睡29秒前台硬拦(>=3s)', blk.decide(cmd('sleep 29')), true);
 expect('BLK 800毫秒放行', blk.decide(cmd('Start-Sleep -Milliseconds 800')), false);
 expect('BLK 90000毫秒拦', blk.decide(cmd('Start-Sleep -Milliseconds 90000')), true);
 expect('BLK setTimeout5秒放行', blk.decide(code('setTimeout(r,5000)')), false);
@@ -77,14 +77,14 @@ expect('BLK commit文案含sleep 60放行', blk.decide(cmd('git commit -m "fix s
 expect('BLK echo含sleep 120放行', blk.decide(cmd('echo "sleep 120"')), false);
 expect('BLK while true拦', blk.decide(cmd('while true; do echo hi; done')), true);
 expect('BLK timeout /t 120拦', blk.decide(cmd('timeout /t 120')), true);
-expect('BLK timeout /t 5放行', blk.decide(cmd('timeout /t 5')), false);
+expect('BLK timeout /t 5前台硬拦(>=3s)', blk.decide(cmd('timeout /t 5')), true);
 expect('BLK Get-Content -Wait拦', blk.decide(cmd('Get-Content app.log -Wait')), true);
 expect('BLK tail --follow拦', blk.decide(cmd('tail --follow app.log')), true);
 expect('BLK tail -f拦', blk.decide(cmd('tail -f app.log')), true);
 expect('BLK tail -F拦', blk.decide(cmd('tail -F app.log')), true);
 expect('BLK 裸wait拦', blk.decide(cmd('wait')), true);
 expect('BLK sleep 2 && curl放行', blk.decide(cmd('sleep 2 && curl http://127.0.0.1:8080/health')), false);
-expect('BLK sleep 15放行', blk.decide(cmd('sleep 15')), false);
+expect('BLK sleep 15前台硬拦(>=3s)', blk.decide(cmd('sleep 15')), true);
 expect('BLK sleep 60拦', blk.decide(cmd('sleep 60')), true);
 expect('BLK 注释BLOCKING_OK=1不绕过', blk.decide(cmd('# BLOCKING_OK=1\nsleep 120')), true);
 
@@ -1052,6 +1052,12 @@ expect('SG run_code直接spawnSync es.exe拦', Boolean(sg.check(code('spawnSync(
       && archiveErrMsg.includes('确需写入归档目录请先经提问工具获批'),
     true);
 }
+
+// 2026-12-20 gemini8: 禁重克隆闸与前台干睡断言
+expect('RG clone到dsh-scratch硬拦', rg.check(cmd('git clone https://github.com/a/b.git E:/Dev/Cache/dsh-scratch/b')), true);
+expect('RG clone无depth硬拦', rg.check(cmd('git clone https://github.com/a/b.git')), true);
+expect('RG clone带depth 1放行', rg.check(cmd('git clone --depth 1 https://github.com/a/b.git')), false);
+expect('BLK 前台sleep 10单独成句硬拦', blk.decide(cmd('sleep 10')), true);
 
 console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);
 process.exit(bad === 0 ? 0 : 1);

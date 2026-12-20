@@ -21,7 +21,7 @@ description: 任务级裁决(对应GitHub PR Review)——审什么、怎么写�
 
 ## 判据
 - `node 01-DSH插件/maid-agent-team-dsh/scripts/review-selftest.mjs`过
-- T0/直通车改动只核局部检查读数；完整流程对齐仓根`.github/workflows/checks.yml`双侧命令(DSH:`node --check`+`01-DSH插件/dsh-toolbox/test/*.cases.mjs`+七项自检；AB:`compileall`+`shared-sync.py --check`+`prune-logs.py --selftest`+`ab-cli.py selftest`)
+- 本地零检查；完整流程对齐仓根`.github/workflows/checks.yml`双侧命令(由大人批准手动触发)
 - `maid_flow`/`maid_review`均禁写者自审(`writer !== reviewer`)；approved可空notes；changes_requested至少 1 条带行号
 
 ## 常见坑

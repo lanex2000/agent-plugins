@@ -12,8 +12,8 @@
  * ⚠ 踩过:(暂无)
  */
 
-import { closeSync, openSync, readSync } from 'node:fs';
-import { isAbsolute, resolve } from 'node:path';
+import { closeSync, existsSync, openSync, readSync } from 'node:fs';
+import { isAbsolute, join, resolve } from 'node:path';
 import { SHELL_TOOLS, REMOVE_TOOLS, commandSegments, extractRunCodeShellPayloads, resolveAnyPath, stripCodeLiterals, stripComments, stripSafeQuoted } from './shared.js';
 
 const WHOLE_TREE_TARGET = `(?:--\\s+)?["']?(?:\\.|\\.[\\\\/]|:\\/)["']?(?=\\s|$|;|&&|\\|\\|)`;
@@ -143,6 +143,25 @@ export function check(exec) {
     }
     if (!hasDepth1) {
       return { source: "repo-guard", detail: "BLOCK clone-full " + String(scanBody).slice(0, 150), message: "[禁重克隆闸] 全量克隆不允许: 请加 --depth 1, 或改走 gh api repos/<owner>/<repo>/contents/<path> -X PUT 单文件改" };
+    }
+    // 2026-12-20: gemini8 本地已有同名 .git 仓扫描
+    const urlMatch = scanBody.match(/(?:https?:\/\/|git@[^:]+:)[^\s'"&|]*\/([\w.-]+?)(?:\.git)?(?=[\s'"&|]|$)/i);
+    const repoName = urlMatch ? urlMatch[1].replace(/\.git$/i, '') : '';
+    if (repoName) {
+      const roots = new Set();
+      const baseDir = exec && exec.arguments ? String(exec.arguments.cwd || exec.arguments.workdir || '') : '';
+      if (baseDir) roots.add(baseDir);
+      roots.add(process.cwd());
+      let cur = roots.has('') ? process.cwd() : baseDir || process.cwd();
+      for (let i = 0; i < 3; i += 1) { cur = isAbsolute(cur) ? resolve(cur, '..') : cur; roots.add(cur); }
+      for (const r of [...roots]) roots.add(resolve(r, '..'));
+      for (const r of roots) {
+        try {
+          if (existsSync(join(r, repoName, '.git'))) {
+            return { source: "repo-guard", detail: "BLOCK clone-existing " + repoName + " in " + r + " :: " + String(scanBody).slice(0, 100), message: "[禁重克隆闸] 本地已存在同名仓库 " + repoName + "(" + join(r, repoName) + "), 请就地 git fetch/pull 后修改推送, 隔离分支用 git worktree add, 禁止重克" };
+          }
+        } catch { /* 可吞: 探测失败继续扫描 */ }
+      }
     }
   }
   return null;

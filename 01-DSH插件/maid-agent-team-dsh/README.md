@@ -31,7 +31,7 @@
 
 ## 判据
 
-本地仅允许单文件 `node --check <file>` 与人设生成 `node scripts/gen-persona.mjs --write`;三仓严禁在本地跑测试与门禁套件
+本地零检查(禁一切语法/Lint/类型/干跑/单测),改完直接推仓走 CI;仅人设生成 `node scripts/gen-persona.mjs --write` 保留
 
 全量 10 项门禁统一由 GitHub Actions `checks.yml`(`workflow_dispatch` 手动触发,`scope=dsh` 或 `all`)执行,全绿即收口:
 
@@ -112,7 +112,7 @@
 
 ## 自检
 
-改件后本地仅做目标文件 `node --check`(改人设真源则补跑 `node scripts/gen-persona.mjs --write`),推送后在 GitHub Actions 手动触发 `checks.yml`(`scope=dsh` 或 `all`)跑全量 10 项门禁
+改件后本地不做任何检查(改人设真源补跑 `node scripts/gen-persona.mjs --write`),推送后等大人批准再在 GitHub Actions 手动触发 `checks.yml`(`scope=dsh` 或 `all`)跑全量 10 项门禁
 
 ## 链路指针
 

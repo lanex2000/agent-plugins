@@ -53,11 +53,11 @@ try {
   expect('MSG 主格提示含maid_ask与ask_user_question与GATE_RUN_OK=1', leadMsg.includes('maid_ask') && leadMsg.includes('ask_user_question') && leadMsg.includes('GATE_RUN_OK=1'), true);
 
   // 2.白名单与非门禁放行(白名单拒绝含$(或反引号的命令替换)
-  expect('ALLOW node --check单文件放行', gate.check(leadCmd('node --check dsh-toolbox/lib/components/gate-guard.js')), null);
-  expect('ALLOW node --check检查cases文件放行', gate.check(leadCmd('node --check dsh-toolbox/test/gate-guard.cases.mjs')), null);
-  expect('ALLOW node --check检查run-gates本身放行', gate.check(leadCmd('node --check _gates/run-gates.mjs')), null);
-  expect('ALLOW python -m py_compile单文件放行', gate.check(leadCmd('python -m py_compile 02-AB侧/astrbot_plugin_foo/main.py')), null);
-  expect('ALLOW python3 -X utf8 -m py_compile单文件放行', gate.check(leadCmd('python3 -X utf8 -m py_compile astrbot_plugin_bar/app.py')), null);
+  expect('BLOCK node --check单文件硬拦(本地零检查)', Boolean(gate.check(leadCmd('node --check dsh-toolbox/lib/components/gate-guard.js'))), true);
+  expect('BLOCK node --check检查cases文件硬拦(本地零检查)', Boolean(gate.check(leadCmd('node --check dsh-toolbox/test/gate-guard.cases.mjs'))), true);
+  expect('BLOCK node --check检查run-gates本身硬拦(本地零检查)', Boolean(gate.check(leadCmd('node --check _gates/run-gates.mjs'))), true);
+  expect('BLOCK python -m py_compile单文件硬拦(本地零检查)', Boolean(gate.check(leadCmd('python -m py_compile 02-AB侧/astrbot_plugin_foo/main.py'))), true);
+  expect('BLOCK python3 -X utf8 -m py_compile单文件硬拦(本地零检查)', Boolean(gate.check(leadCmd('python3 -X utf8 -m py_compile astrbot_plugin_bar/app.py'))), true);
   expect('ALLOW gen-persona --write放行', gate.check(leadCmd('node maid-agent-team-dsh/scripts/gen-persona.mjs --write')), null);
   expect('ALLOW git commit消息含run-gates放行', gate.check(leadCmd('git commit -m "update run-gates.mjs"')), null);
   expect('ALLOW gh workflow list只读查询放行', gate.check(leadCmd('gh workflow list -R lanex2000/dsh-ab-plugins')), null);
@@ -163,7 +163,7 @@ try {
   expect('RC spawnSync git diff --no-index硬拦', Boolean(gate.check(nx({ name: 'run_code', sessionId: 'lead-s1', arguments: { code: 'cp.spawnSync("git", ["diff", "--no-index", "dirA", "dirB"], { timeout: 5000 })' } }))), true);
   expect('RC execSync cp .bak硬拦', Boolean(gate.check(nx({ name: 'run_code', sessionId: 'lead-s1', arguments: { code: 'cp.execSync("cp a.js a.js.bak", { timeout: 5000 })' } }))), true);
   expect('RC spawnSync node check.mjs硬拦', Boolean(gate.check(nx({ name: 'run_code', sessionId: 'lead-s1', arguments: { code: 'cp.spawnSync("node", ["dsh-toolbox/check.mjs"], { timeout: 5000 })' } }))), true);
-  expect('RC spawnSync node --check单文件放行', gate.check(nx({ name: 'run_code', sessionId: 'lead-s1', arguments: { code: 'cp.spawnSync("node", ["--check", "dsh-toolbox/lib/guards/index.js"], { timeout: 5000 })' } })), null);
+  expect('RC spawnSync node --check单文件硬拦(本地零检查)', Boolean(gate.check(nx({ name: 'run_code', sessionId: 'lead-s1', arguments: { code: 'cp.spawnSync("node", ["--check", "dsh-toolbox/lib/guards/index.js"], { timeout: 5000 })' } }))), true);
   expect('RC spawnSync git diff --stat放行', gate.check(nx({ name: 'run_code', sessionId: 'lead-s1', arguments: { code: 'cp.spawnSync("git", ["diff", "--stat"], { timeout: 5000 })' } })), null);
 
   // 2.6 CI触发拦截:gh workflow run 与 gh api .../actions/workflows/.../dispatches 不可用GATE_OK=1绕过,须持真审批票
@@ -174,10 +174,10 @@ try {
   expect('CI gh api dispatches无票硬拦', Boolean(gate.check(leadCmd('gh api -X POST repos/lanex2000/dsh-ab-plugins/actions/workflows/checks.yml/dispatches -f ref=main'))), true);
   expect('CI gh api dispatches带GATE_OK=1仍拦', Boolean(gate.check(leadCmd('GATE_OK=1 gh api -X POST repos/lanex2000/dsh-ab-plugins/actions/workflows/checks.yml/dispatches -f ref=main'))), true);
   gate.markAskApproved('lead-s1', 'gate');
-  expect('CI gh workflow run持审批票首次放行', gate.check(leadCmd('gh workflow run checks.yml -R lanex2000/dsh-ab-plugins')), null);
+  expect('CI gh workflow run持审批票仍硬拦(审批闸锁死)', Boolean(gate.check(leadCmd('gh workflow run checks.yml -R lanex2000/dsh-ab-plugins'))), true);
   expect('CI gh workflow run审批票一次性消费后二次硬拦', Boolean(gate.check(leadCmd('gh workflow run checks.yml -R lanex2000/dsh-ab-plugins'))), true);
   gate.markAskApproved('lead-s1', 'gate');
-  expect('CI gh api dispatches持审批票首次放行', gate.check(leadCmd('gh api -X POST repos/lanex2000/dsh-ab-plugins/actions/workflows/checks.yml/dispatches -f ref=main')), null);
+  expect('CI gh api dispatches持审批票仍硬拦(审批闸锁死)', Boolean(gate.check(leadCmd('gh api -X POST repos/lanex2000/dsh-ab-plugins/actions/workflows/checks.yml/dispatches -f ref=main'))), true);
   gate.markAskApproved('sub-s1', 'gate');
   expect('CI 子格即使持票也硬拦gh workflow run', Boolean(gate.check(subCmd('gh workflow run checks.yml'))), true);
 
@@ -278,6 +278,16 @@ expect('GG 只读 git show test/cases 放行', gate.decide(nx({ name: 'bash', se
 expect('GG 只读 Get-Content test/cases 放行', gate.decide(nx({ name: 'pwsh', sessionId: 'lead-ro', arguments: { command: 'Get-Content test/guards.cases.mjs' } })), null);
 expect('GG 真执行 node test/cases 拦截', Boolean(gate.check(nx({ name: 'bash', sessionId: 'lead-ro', arguments: { command: 'node test/guards.cases.mjs' } }))), true);
 expect('GG bash -c 包 node test/cases 拦截', Boolean(gate.check(nx({ name: 'bash', sessionId: 'lead-ro', arguments: { command: 'bash -c "node ' + 'test/guards.cases.mjs' + '"' } }))), true);
+
+// 2026-12-20 gemini8: 本地零检查总闸与CI审批闸双面断言
+expect('LOCAL node --check硬拦', Boolean(gate.check(leadCmd('node --check a.js'))), true);
+expect('LOCAL python -m py_compile硬拦', Boolean(gate.check(leadCmd('python -m py_compile a.py'))), true);
+expect('LOCAL eslint硬拦', Boolean(gate.check(leadCmd('eslint a.js'))), true);
+expect('LOCAL 只读 git grep test文件放行', gate.decide(nx({ name: 'bash', arguments: { command: 'git grep -n x -- test/guards.cases.mjs' } })), null);
+expect('LOCAL 只读 git show test文件放行', gate.decide(nx({ name: 'bash', arguments: { command: 'git show HEAD:test/guards.cases.mjs' } })), null);
+expect('LOCAL 只读 Get-Content test文件放行', gate.decide(nx({ name: 'pwsh', arguments: { command: 'Get-Content test/guards.cases.mjs' } })), null);
+expect('CI审批闸 gh workflow run硬拦', Boolean(gate.check(leadCmd('gh workflow run checks.yml'))), true);
+expect('CI审批闸 gh api dispatches硬拦', Boolean(gate.check(leadCmd('gh api -X POST repos/x/y/actions/workflows/c.yml/dispatches -f ref=main'))), true);
 
 console.log(bad ? 'CASES FAIL bad=' + bad + '/' + total : 'CASES PASS total=' + total);
 process.exit(bad ? 1 : 0);

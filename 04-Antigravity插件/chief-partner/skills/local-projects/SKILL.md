@@ -31,14 +31,14 @@ description: LANE 本机核心工程资产速查卡（DSH 插件正本、AB 插�
 ## 三、现役校验命令（2026-12-14 实测口径）
 
 ### DSH 侧（在 `E:\Dev\DSH-Plugins` 跑）
-- 单文件语法：`node --check <file>`；全仓 JS 语法：对 `git ls-files '*.js' '*.mjs' '*.cjs'` 逐项 `node --check`（现役 104 件）
+- 本地零检查（改完直接推仓，检查走 GitHub Actions CI）
 - 人设真源链：改 `maid-agent-team-dsh\docs\persona\sisters-persona.md` 后跑 `node maid-agent-team-dsh/scripts/gen-persona.mjs --write`（自动内置自核），再验 `gen-persona.mjs --check` 与 `node maid-agent-team-dsh/scripts/verify-sister-persona.mjs`
 - 本地不留检查类件：`dsh-toolbox/test/*.cases.mjs` 与七项 `scripts/*selftest*.mjs` 只存在云端仓，由 GitHub Actions `.github/workflows/checks.yml` 执行；本地不要新建或恢复这些文件
-- 改动分层：纯人设/注释走重生成自核；≤3 文件小改跑改动文件 `node --check` 与定向探针；重量改动在本地跑全部可跑的语法与脚本后等用户推送由 CI 跑云端套件
+- 改动分层：本地零检查；改完直接提交推送，等大人批准后由 CI 跑云端套件
 - 正本提交：提交正文写 `判据：<命令或探针 => 读数>`；提交只落本地，不自动 push
 
 ### AB 侧（在 `C:\Users\demo\.astrbot\data\plugins` 跑）
-- 单文件语法：`python -X utf8 -m py_compile <file>`；整包：`python -X utf8 -m compileall -q astr-core astr-memory astr-pulse astr-tools astr-tts`
+- 本地零检查（改完直接推仓，检查走 GitHub Actions CI）
 - 风格检查：`python -X utf8 -m flake8 astr-core astr-memory astr-pulse astr-tools astr-tts --exclude=__pycache__`
 - 共享件同源：`python -X utf8 scripts/shared-sync.py --check`（`abshared.py`/`pluginlog.py`/`abnet.py` 四份同源）；改 `astr-core` 共享件后跑 `python -X utf8 scripts/shared-sync.py --write` 再 `--check`
 - 日志清理自测：`python -X utf8 scripts/prune-logs.py --selftest`

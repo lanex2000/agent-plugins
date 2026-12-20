@@ -13,7 +13,7 @@
 ## CI 门禁
 
 - 全仓唯一工作流 `.github/workflows/checks.yml`，仅手动触发(`workflow_dispatch`，支持 `inputs.scope`：`all` / `dsh` / `ab` / `agy`)。
-- 三仓本地严禁跑全套测试与门禁(仅允许单文件 `node --check`、`python -m py_compile`、`gen-persona.mjs --write`)，结果以 GitHub Actions 为准。
+- 三仓本地零检查(严禁一切语法/Lint/类型/干跑/单测检查);改完直接推仓,结果以 GitHub Actions CI 为准(手动触发)。
 - 不入库：人设私密内容、`_logs/`、`astr-*/data/`、`node_modules/`、`05-DSH会话导出/`。
 - 上游依赖 `T-Auto/dsh-ops`(v0.5.7) 不再随本仓携带，按包依赖或子模块另行获取。
 <!-- ci-trigger 2026-12-20 -->
