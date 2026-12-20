@@ -16,3 +16,4 @@
 - 三仓本地严禁跑全套测试与门禁(仅允许单文件 `node --check`、`python -m py_compile`、`gen-persona.mjs --write`)，结果以 GitHub Actions 为准。
 - 不入库：人设私密内容、`_logs/`、`astr-*/data/`、`node_modules/`、`05-DSH会话导出/`。
 - 上游依赖 `T-Auto/dsh-ops`(v0.5.7) 不再随本仓携带，按包依赖或子模块另行获取。
+<!-- ci-trigger 2026-12-20 -->
