@@ -3,11 +3,9 @@
 # 入口:ARCHIVE_DB / WEEKLY_STATE_PATH / build_weekly / weekly_tick
 # 判据:python3 -m compileall -q astr-pulse；只读归档库建周报且不写归档库
 # 变更:2026-12-02(Gemini 4 Neon): 改用 abshared.now_bj() 与动态 abshared.archive_db_path()
-# 变更:2026-11-22 建(总纲 v3 第 73 行:每周一次主动给，平时要了随时给)
 # 踩过:归档库归 core，只开只读连接(uri mode=ro)；默认读写连接会跟 core 抢锁
-# 依赖:abshared(archive_db_path/now_bj)/pulse_rules(DATA_DIR)/pulse_exports(emit)；标准库 sqlite3/os/datetime
-# 被谁用:main(每拍调 weekly_tick)；结果落 weekly_state.json,当前无下游消费者,主动发由上游做；P6 前须确认上游读它,否则只保留 /pulse week
-#   手动入口
+# 依赖:abshared(archive_db_path/now_bj)/pulse_rules(DATA_DIR)/pulse_exports(emit)；标准库 sqlite3/os/time/urllib.parse/datetime
+# 被谁用:main(每拍调 weekly_tick)；结果落 weekly_state.json,当前无下游消费者,主动发由上游做；P6 前须确认上游读它,否则只保留 /pulse week 手动入口
 # 不许做:不写归档库、不改 core、不发消息(发由上游做)
 import os
 import sqlite3
@@ -20,6 +18,7 @@ from .pulse_rules import DATA_DIR
 from .pulse_exports import emit
 
 
+# === 路径与周报常量 ===
 def _archive_db_path():
     """归档库：动态委托 abshared.archive_db_path()，避免环境变量变化后路径漂移。"""
     return _ab_archive_db_path()
@@ -35,15 +34,17 @@ WEEKLY_DAYS = 7
 WEEKLY_MIN_LINES = 3
 
 
+# === 只读库连接 ===
 def _conn_ro(path):
     """只读连接：core 随时在写这张库，读写模式会抢锁。"""
-    # 2026-12-07(Gemini 4 Neon): 只读 SQLite file: URI 路径转义
+    # 只读 SQLite file: URI 路径转义
     return sqlite3.connect(
         "file:%s?mode=ro" % urllib.parse.quote(str(path).replace("\\", "/"), safe="/:"),
         uri=True, timeout=1.0,
     )
 
 
+# === 周报构建与文案 ===
 def build_weekly(db_path=None, days=WEEKLY_DAYS, now=None, umo=""):
     """取最近 days 天「你说过」的正文；传 umo 时只读该会话，避免跨私聊泄露。"""
     path = str(db_path or _archive_db_path())
@@ -78,6 +79,7 @@ def weekly_text(lines):
     return "这周你说过这些：" + body
 
 
+# === 周期触发调度 ===
 _EMPTY_RETRY_COOLDOWN_S = 1800.0
 _empty_retry_at: dict[str, float] = {}
 

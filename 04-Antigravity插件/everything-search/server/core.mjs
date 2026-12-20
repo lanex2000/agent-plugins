@@ -9,6 +9,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 
+// === 常量与熔断配置 ===
 const ES_CANDIDATES = [
   'D:\\Everything\\Everything ES.exe',
   'C:\\Program Files\\Everything\\es.exe',
@@ -33,7 +34,7 @@ const BREAKER_COOLDOWN_MS = 8000;
 const OUT_MAX = 8192;
 const CACHE_TTL = 3000;
 const CACHE = new Map();
-// 2026-12-17(Gemini 4 Neon): 补齐 es-circuit-open，使熔断冷却中时批量查询立即中止
+// 包含 es-circuit-open，使熔断冷却中时批量查询立即中止
 export const FATAL_BATCH_REASONS = new Set(['es-missing', 'es-ipc', 'es-circuit-open', 'path-required', 'path-missing']);
 
 let lastLaunchAt = 0;
@@ -53,6 +54,7 @@ export function cacheSet(key, r) {
   CACHE.set(key, { t: Date.now(), r });
 }
 
+// === ES进程调用与熔断 ===
 /** 找es.exe:config.esPath → env DSH_EVERYTHING_ES → 常见位置。找不到回空串。 */
 export function esPath(config = {}) {
   const fromConfig = typeof config.esPath === 'string' ? config.esPath.trim() : '';
@@ -185,13 +187,16 @@ export async function runEsWithRevive(es, argv, deadline) {
 }
 
 /** UTF-8 优先，出现替换符就按GBK再解一次(es的文件名常是ANSI/GBK)。 */
+// === 编码解码与格式化 ===
 function utf8OrGbk(buf) {
-  const text = buf.toString('utf8');
-  if (!text.includes('\uFFFD')) return text;
   try {
-    return new TextDecoder('gbk').decode(buf);
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf);
   } catch {
-    return text;
+    try {
+      return new TextDecoder('gb18030').decode(buf);
+    } catch {
+      return buf.toString('utf8');
+    }
   }
 }
 
@@ -255,6 +260,7 @@ export function formatFileLine(f) {
 }
 
 /** 校验并清洗批量查询词数组(纯函数) */
+// === 查询参数与结果解析 ===
 export function normalizeQueries(rawQueries) {
   if (!Array.isArray(rawQueries)) {
     return { ok: false, reason: 'invalid-args', note: 'queries 必须是字符串数组' };
@@ -357,7 +363,7 @@ export function buildArgs(args = {}) {
     }
     out.push(...tokens);
   }
-  // 2026-12-14: 补齐ext参数——非内容检索也拼成Everything语法 ext:a;b(内容检索由content.js的extsOf处理)
+  // ext 参数在非内容检索也拼成 Everything 语法 ext:a;b(内容检索由 content.js 的 extsOf 处理)
   const rawExt = args.ext;
   const extList = (Array.isArray(rawExt) ? rawExt : String(rawExt ?? '').split(','))
     .map((x) => String(x).trim().replace(/^\.+|\.+$/g, '').toLowerCase())

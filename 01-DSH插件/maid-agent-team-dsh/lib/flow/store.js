@@ -1,11 +1,9 @@
 /**
- * 做什么:任务流记录(本机版Issue＋Review状态)。一条任务一个JSON，裁决追加jsonl。
- * 存放:~/.dsh/flow/<task>.json ＋ <task>.reviews.jsonl ＋ current.json(当前任务指针)
- * 不许做:不动git、不动任务板(team_task_*)、不判代码对错。
- * 判据:node --check；状态机只允许pending→in_review→approved|changes_requested→(回in_review)；红＝node --check失败或状态机断言不符
- * 入口:FLOW_DIR/load/save/open/review/addCommit/status(setCurrent只在本件内被open调,不外导出)。
- * 变更:2026-11-28 增加resubmit、禁覆写approved;2026-12-01 inquiry改可选;2026-12-12 原子落盘复用atomic-fs、缺writer拒裁决、approved禁addCommit
- * ⚠ 踩过:状态机只允许pending→in_review→approved|changes_requested(退回须带「文件:行号」)；task id必须是task-<数字>。
+ * 做什么:任务流记录(本机版Issue＋Review状态)；一条任务一个JSON，裁决追加jsonl，存放 ~/.dsh/flow/<task>.json 与 <task>.reviews.jsonl、current.json；不动git、不动任务板、不判代码对错
+ * 入口:FLOW_DIR、load、save、rebuildReviews、open、resubmit、review、addCommit、status、VERDICTS
+ * 判据:node --check；状态机只允许 pending→in_review→approved|changes_requested→(回 in_review)；红＝node --check失败或状态机断言不符
+ * 变更:2026-11-28 增加 resubmit、禁覆写 approved；2026-12-01 inquiry 改可选；2026-12-12 原子落盘复用 atomic-fs、缺 writer 拒裁决、approved 禁 addCommit
+ * ⚠ 踩过:状态机只允许 pending→in_review→approved|changes_requested(退回须带「文件:行号」)；task id 必须是 task-<数字>
  */
 import { readFileSync, existsSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -15,6 +13,7 @@ import { getDshHome } from '../../../_shared/core/dsh-paths.mjs';
 import { assertFlowWritable } from './migration.js';
 import { withLock } from './lock.js';
 
+// === 目录与路径辅助 ===
 export const FLOW_DIR = process.env.MAID_FLOW_DIR || join(getDshHome(), 'flow');
 function activeFlowDir() { return process.env.MAID_FLOW_DIR || join(getDshHome(), 'flow'); }
 const VERDICTS = new Set(['pending', 'in_review', 'approved', 'changes_requested']);
@@ -28,6 +27,7 @@ function reviewsOf(task) { return join(activeFlowDir(), task + '.reviews.jsonl')
 function lockKey(task) { return 'flow:' + String(task); }
 
 /** 主状态唯一真源：损坏的json只读报错，绝不回空对象让调用方覆盖。 */
+// === 主状态读写 ===
 export function load(task) {
   const p = pathOf(task);
   if (!existsSync(p)) return null;
@@ -44,6 +44,7 @@ export function save(rec) {
 }
 
 /** 侧车只记载taskId一致的行；串文件/乱入行不进状态。 */
+// === 评审侧车日志 ===
 function readReviews(task) {
   const p = reviewsOf(task);
   if (!existsSync(p)) return [];
@@ -99,11 +100,39 @@ function sidecarCheck(rec) {
   return { sidecar: rows.length, consistent: issues.length === 0, issues };
 }
 
+// === 当前任务指针 ===
 function setCurrent(task) {
   return withLock('flow:current', () => {
     ensureDir();
     atomicWriteJson(join(activeFlowDir(), 'current.json'), { task }, 2);
   });
+}
+
+const SLEEP_BUF = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
+
+function sleepSync(ms) {
+  if (SLEEP_BUF) {
+    Atomics.wait(SLEEP_BUF, 0, 0, ms);
+    return;
+  }
+  const until = Date.now() + ms;
+  while (Date.now() < until) { /* fallback spin */ }
+}
+
+function renameWithRetry(from, to) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      renameSync(from, to);
+      return;
+    } catch (e) {
+      const code = e?.code;
+      if ((code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') && attempt < 2) {
+        sleepSync(25 * (attempt + 1));
+        continue;
+      }
+      throw e;
+    }
+  }
 }
 
 function snapshotCurrent() {
@@ -113,11 +142,21 @@ function snapshotCurrent() {
     return null;
   }
 }
-function restoreCurrent(snap) {
+function restoreCurrent(snap, expectedTask = '') {
   if (!snap) return;
   const target = join(activeFlowDir(), 'current.json');
   try {
     withLock('flow:current', () => {
+      if (expectedTask) {
+        let curTask = '';
+        try {
+          const parsed = JSON.parse(readFileSync(target, 'utf8'));
+          curTask = parsed && typeof parsed === 'object' ? String(parsed.task || '') : '';
+        } catch (e) {
+          if (e && e.code !== 'ENOENT') return;
+        }
+        if (curTask !== String(expectedTask)) return;
+      }
       if (snap.exists) {
         ensureDir();
         atomicWriteText(target, snap.raw);
@@ -125,7 +164,9 @@ function restoreCurrent(snap) {
         rmSync(target, { force: true });
       }
     });
-  } catch { /* 可吞：当前指针还原失败不盖住主错 */ }
+  } catch (err) {
+    console.warn?.('[maid-flow] restoreCurrent 回滚失败: ' + String((err && err.message) || err));
+  }
 }
 
 function currentTask() {
@@ -135,6 +176,7 @@ function currentTask() {
 }
 
 /** 开工:登记验收判据、写作用域、审查人。scopes必须是数组，不许空(空＝没隔离，直接拒)。 */
+// === 任务流状态操作 ===
 export function open({ task, acceptance, scopes, reviewer, inquiry = '', writer = '', priority = 'P2', base = '', force = false }) {
   assertFlowWritable('open');
   const whoWrites = String(writer || '').trim();
@@ -160,25 +202,33 @@ export function open({ task, acceptance, scopes, reviewer, inquiry = '', writer 
     };
     let mainArchive = '';
     let sideArchive = '';
-    const currentSnap = existed ? snapshotCurrent() : null;
+    let currentUpdated = false;
+    const currentSnap = snapshotCurrent();
     try {
       if (existed) {
         mainArchive = pathOf(task) + '.' + Date.now() + '.' + randomUUID().slice(0, 8) + '.old.json';
-        renameSync(pathOf(task), mainArchive);
+        renameWithRetry(pathOf(task), mainArchive);
       }
       if (existsSync(reviewsOf(task))) {
         sideArchive = reviewsOf(task) + '.' + Date.now() + '.' + randomUUID().slice(0, 8) + '.old.jsonl';
-        renameSync(reviewsOf(task), sideArchive);
+        renameWithRetry(reviewsOf(task), sideArchive);
       }
       save(rec);
+      currentUpdated = true;
       setCurrent(task);
     } catch (e) {
       try {
-        if (mainArchive) renameSync(mainArchive, pathOf(task));
+        if (mainArchive) renameWithRetry(mainArchive, pathOf(task));
         else if (existsSync(pathOf(task))) rmSync(pathOf(task), { force: true });
-      } catch { /* 可吞：回滚失败不盖主错 */ }
-      try { if (sideArchive) renameSync(sideArchive, reviewsOf(task)); } catch { /* 可吞：回滚失败不盖主错 */ }
-      restoreCurrent(currentSnap);
+      } catch (rbErr) {
+        console.warn?.('[maid-flow] open 主状态回滚失败(' + task + '): ' + String((rbErr && rbErr.message) || rbErr));
+      }
+      try {
+        if (sideArchive) renameWithRetry(sideArchive, reviewsOf(task));
+      } catch (rbErr) {
+        console.warn?.('[maid-flow] open 侧车回滚失败(' + task + '): ' + String((rbErr && rbErr.message) || rbErr));
+      }
+      if (currentUpdated) restoreCurrent(currentSnap, task);
       throw e;
     }
     return rec;

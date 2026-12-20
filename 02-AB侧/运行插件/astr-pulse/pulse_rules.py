@@ -8,6 +8,7 @@ import os
 import re
 from datetime import timedelta, timezone
 
+# === 路径与节拍常量 ===
 TZ = timezone(timedelta(hours=8))          # 北京时间
 DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(DIR, "data")
@@ -22,9 +23,9 @@ if TICK_BASE_SECONDS % TICK_SECONDS:
                      % (TICK_BASE_SECONDS, TICK_SECONDS))
 
 # 原 pulse_const.py:146-153 独占的 6 个运行期常量
-MODEL_TIMEOUT_S = 20       # seconds：模型 HTTP（DS 直连）单次超时
-# 2026-12-07(Gemini 4 Neon): 放宽单拍超时上限至 70s，避免双模型+外发链路超时取消击穿发送记账
-BEAT_TIMEOUT_S = 70        # seconds：_beat 整拍上限（超时 WARN 后抛出）
+MODEL_TIMEOUT_S = 20       # seconds：模型 HTTP(DS 直连)单次超时
+# 放宽单拍超时上限至 70s，避免双模型+外发链路超时取消击穿发送记账
+BEAT_TIMEOUT_S = 70        # seconds：_beat 整拍上限(超时 WARN 后抛出)
 DAILY_SEND_CAP = 6         # 全天主动消息封顶 6 条
 DECIDE_GAP_S = 600         # 两次决策尝试的最小间隔(秒)
 SHAPE_SILENT_S = 3600      # 连拒三次静默(秒)
@@ -67,6 +68,7 @@ CLOCK_RE = re.compile(
     r"[0-9０-９一两二三四五六七八九十]{1,2}\s*点)"
 )
 
+# === 询问窗口与情绪风格 ===
 ASK_WINDOW_DAYS = 7
 ASK_MAX_IN_WINDOW = 2
 ASK_GAP_HOURS = 72.0
@@ -118,6 +120,7 @@ MOOD_STYLES = {
 }
 
 # ── 迁自 pulse_pools.py 的 6 个交互正则 ───────────────────────────────────
+# === 语义匹配正则 ===
 _WARM_RE = re.compile(
     r"坐过来|坐过去|捏脸|蹭(?:蹭|一蹭|着)?|牵手|"
     r"抱抱|亲亲|贴贴|摸摸|亲爱的|想你了|要你|一起睡|上来|吻|舔|搂|"
@@ -168,6 +171,7 @@ _RETURN_RE = re.compile(
 )
 
 # ── 重审闭环常量(迁自 pools/daily.json、pools/mood.json、pulse_pools.py) ────
+# === 先验与独白规则常量 ===
 EXCEPTION_WORDS = (
     "渗", "漏", "霉", "异味", "摔碎", "摔了", "丢了", "坏了",
     "破了", "裂了", "塌了", "起皮", "渗水", "短路", "起毛", "见底",
@@ -212,6 +216,7 @@ CONTENT_RULE = (
 CHAT_DENY_REASONS = ("reminder", "boot_notice")
 
 
+# === 时段与豁免判定 ===
 def slot_of(hour):
     """4 小时一段:00-04/04-08/08-12/12-16/16-20/20-24，自然整点切、不滑动。"""
     return int(hour) // SLOT_HOURS

@@ -1,26 +1,9 @@
 /**
- * 做什么:模块audit —— 载入审计与留痕(2026-10-02 大人令；2026-10-07 批1 收口径)
+ * 做什么:模块 audit —— 载入审计与留痕(记 Agent 载入与门禁偏离 note,落 <数据根>/logs/audit-<YYYYMMDD>.jsonl)
  * 入口:NAME、makeRecorder
- * 判据:node --check本文件；红＝node --check失败或导出契约不符
- * 变更:2026-10-28 样式梳理(task-28):补五段头与「可吞:」注释；行为未改
- * 2026-11-27(C组):audit档期每次写入重算，进程跨日不再续写前一天;recorder.file改为动态取值
- * ⚠ 踩过:见文内带 ⚠ 的段落(逐条都在注释里)
- */
-/**
- * 模块audit —— 载入审计与留痕(2026-10-02 大人令；2026-10-07 批1 收口径)
- * 记两样：①每个Agent(按窗格)的插件载入；②纪律与门禁的**留痕行**(`note`；只记偏离：拦/红/未判定)
- * 落盘:<数据根>\logs\audit-<YYYYMMDD>.jsonl(一行一条JSON)，另在load-<date>.log写人读摘要
- * ⚠ **工具调用记账不在此处**：真源＝`lib\index.js`的`tools/execute`钩子，写`calls-<date>.log`
- * (含工具名/ok/耗时/拦下原因)。原先的`wrapToolRegister`＋`recorder.call`从未接线
- * (实测：4 个audit文件里`kind:"call"`共 **0** 行)⇒ 2026-10-07 批1 删除，
- * 免得同一职责两份产物(一个零调用、一个无人读)
- *
- * ⚠ 2026-10-07(批2·K14/K16)两条收口:
- * ① **档期＝本机日**(原`toISOString()`＝UTC日 ⇒ 与`ledger\回件台账-<本机日>.md`差一天，
- * 跨日检索找不到当天日志)；
- * ② **I1边界如实**：本模块对**每次工具调用**(含自标「只读」的`maid_team`/
- * `maid_ask`)写审计行 ⇒ **「只读」指不写业务数据，审计留痕除外**(要真正零写盘须关掉调用审计，
- * 不在本模块内静默做)
+ * 判据:node --check 本文件；红＝node --check 失败或导出契约不符
+ * 变更:2026-10-07 删零调用的 wrapToolRegister 并统一本机日/北京时间；2026-10-28 补五段头；2026-11-27 档期按写入时刻动态重算
+ * ⚠ 踩过:工具调用记账真源在 lib/index.js 的 tools/execute 钩子(calls-<date>.log),不在本件；本件档期与时间戳一律本机日/北京时间
  */
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -74,10 +57,4 @@ export function makeRecorder(pluginRoot, enrich) {
   };
 }
 
-/* 2026-10-07 批1(女仆1·审计接线)：`wrapToolRegister`已删除。
- * 为什么是删而不是接线(二选一已判)：
- * ① 它零调用——全库引用只有本文件定义与`index.js:142`的一句**日志文案**(非调用)；
- * ② 它的产物无人读——`kind:"call"`在 4 个audit文件里共 0 行，且无任何读取方；
- * ③ 同一职责已有真源——`tools/execute`钩子写`calls-<date>.log`(工具名/ok/耗时/拦下原因)；
- * ④ 它本就不可能接上——包`ctx.tools.register`会撞宿主注册(index.js注释已记该事故)
- * 接线＝再写一份重复产物，不符合本批「去多余」口径 ⇒ 删 */
+/* 2026-10-07: wrapToolRegister 已删除(零调用、产物无人读、与 tools/execute 钩子重复) */

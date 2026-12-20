@@ -2,8 +2,7 @@
 # 做什么:check_state/inject_mood/scene_shape_on_reply 的函数体；main只留同名薄壳与装饰器
 # 入口:check_state(pulse, event, mode)/inject_mood(pulse, event, req)/scene_shape_on_reply(pulse, event, response)
 # 判据:python3 -m compileall -q astr-pulse；钩子顺序与三态分流行为一致
-# 变更:2026-11-02~12-02 下沉三钩子、亲密三态分流、proactive_batch 首轮消费、act_pos+起手字去重
-# 变更:2026-12-12[Neon小姐]: 合并亲密/日常重复避让逻辑至 _rhythm_nudges；check_state/inject_mood 经 _run_db 串行读/写库
+# 变更:2026-12-12(Gemini 4 Neon): 合并亲密/日常避让逻辑至 _rhythm_nudges；check_state/inject_mood 经 _run_db 串行读/写库
 # 踩过:首版把三行@filter装饰器一起带过来导致重复注册钩子；装饰器只留main
 # 依赖:与main同源的包内导入；不import main避免环
 # 被谁用:main.AstrPulse 的三个方法转调
@@ -42,6 +41,7 @@ from .pulse_arbiter import _umo_is_group
 from .pulse_compose import proactive_recall_note as _proactive_recall_note
 
 
+# === 常量与正则规则 ===
 _SELF_DRIVE_TABLE = (
     ("fatigue", FATIGUE_SHORT, "有点犯懒，拣重点说短点"),
     ("sulk", 58.0, "话少点，这轮不追问"),
@@ -59,6 +59,7 @@ _LEAD_PUNCT_RE = re.compile(r"^[\s，。！？、；：…—～·\"'‘’“�
 _ACT_POS_CN = {"lead": "句首", "mid": "句中", "tail": "句末"}
 
 
+# === 身份与节奏辅助 ===
 def is_master_sender(event) -> bool:
     """仅显式配置 AB_MASTER_ID 时校验发送者；未配置保持单主人零配置畅通。"""
     master = (os.environ.get("AB_MASTER_ID") or "").strip()
@@ -142,6 +143,7 @@ def _rhythm_nudges(recent_hist, *, intimate=False):
     return nudge[:2]
 
 
+# === 状态查询工具钩子 ===
 async def check_state(self, event: AstrMessageEvent, mode: str = "feel"):
     """查自己此刻的状态。参数 mode：feel（默认）只答感受，full 给完整状态条；返回一段文本。"""
     try:
@@ -154,7 +156,7 @@ async def check_state(self, event: AstrMessageEvent, mode: str = "feel"):
             _m, _h = self._mood_now(_d, _s)
             return _s, _d, _m, _h
 
-        # 2026-12-17(Gemini 4 Neon): 关停期 _run_db 返回 None 时优雅返回
+        # 关停期 _run_db 返回 None 时优雅返回
         _res = await self._run_db(_read_state)
         if _res is None:
             return "状态库正在关闭，稍后再查."
@@ -221,6 +223,7 @@ async def check_state(self, event: AstrMessageEvent, mode: str = "feel"):
         return "状态条这会儿读不出来（内部错：%s）" % type(e).__name__
 
 
+# === 情绪注入钩子 ===
 async def inject_mood(self, event: AstrMessageEvent, req) -> None:
     """【此刻】＋四组状态＋心情与做法；不只决定说不说，也决定怎么说。"""
     _sys_p = str(getattr(req, "system_prompt", "") or "")
@@ -267,7 +270,7 @@ async def inject_mood(self, event: AstrMessageEvent, req) -> None:
         if _is_task:
             mood, hints = _mood_of(drives)
         else:
-            # 2026-12-17(Gemini 4 Neon): 关停期 _run_db 返回 None 时跳过心情注入
+            # 关停期 _run_db 返回 None 时跳过心情注入
             _mood_res = await self._run_db(self._mood_now, drives, st)
             if _mood_res is None:
                 return
@@ -380,6 +383,7 @@ async def inject_mood(self, event: AstrMessageEvent, req) -> None:
         exc("inject_mood.push", e)
 
 
+# === 回复场景塑形钩子 ===
 async def scene_shape_on_reply(self, event: AstrMessageEvent, response) -> None:
     """回话状态统计；出口归一收口到 abshared/core_guard 唯一出口。"""
     text = getattr(response, "completion_text", None)

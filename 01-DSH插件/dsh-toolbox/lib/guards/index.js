@@ -3,13 +3,14 @@
  * 入口:name、inject、normalizeExec、mountTeamGate、mountResidentProcessGuard、mountForeground、mountRepoGuard、mountBlockingGuard、mountDeleteGuard
  *   mountWaitAgentGuard、mountSearchGuard、mountIrreversibleGuard、mountRepeatGuard、mountApprovalGate、mountGateGuard、mountPeriodGuard、mountHashGuard、saveAskPartial、noteAskApproval、buildChain、apply
  * 判据:node --check本文件；红＝任一mount缺失或链顺序错；textGuard.mount(ctx 须位于 ctx.on("tools/execute" 之前
- * 变更:2026-12-12[Neon小姐](方案3): 纯编排器化——拆出 team-gate、resident-process-guard、ask-lifecycle、ptc-monitor、guard-state，复用 _shared/core/{session-id,obs-writer}.mjs
- * 2026-12-12: 透传 emit 给 noteAskApproval 记录同轮自答拒绝日志，并在卸载清理回调中调用 askLifecycle.reset()
- * 变更:2026-12-14: 修P1-9冻结arguments时浅拷贝回写exec.arguments;修P1-6 guardBlockStreaks按rootCallId去重计数;卸载时清periodGuard审批复用表
- * 2026-12-17(Gemini 4 Neon): v10 P0-3——repeatGuard.noteOutcome移至appendHintToRes之前防告警文案污染指纹;warnHints去重且限最多2条、每条<=120字
- * ⚠ 踩过:textGuard.mount(ctx 必须先于 ctx.on("tools/execute" 注册，否则 check-tool-hook-order.mjs 判红
+ * 变更:2026-12-12(Gemini 4 Neon): 纯编排器化(拆出 team-gate/resident-process-guard/ask-lifecycle/ptc-monitor/guard-state,复用 _shared/core/{session-id,obs-writer}.mjs);透传 emit 给 noteAskApproval 并在卸载时调用 askLifecycle.reset()
+ * 2026-12-14(Gemini 4 Neon): 冻结 arguments 时浅拷贝回写 exec.arguments;guardBlockStreaks 按 rootCallId 去重计数;卸载时清 periodGuard 审批复用表
+ * 2026-12-17(Gemini 4 Neon): v10 P0-3——repeatGuard.noteOutcome 移至 appendHintToRes 之前防告警文案污染指纹;warnHints 去重且限最多2条、每条<=120字
+ * 2026-12-20(Gemini 4 Neon): tamper-guard 收窄为仅锁运行时规则/闸配置文件(.dsh/cordis.patch.yml/gate-modes.json/dsh-plugins/checks.yml),放行仓库正常维护;新增脚本载荷前置检查(会话写出/temp<=64KB/heredoc/pwsh -EncodedCommand)及无害 fd 重定向剥离
+ * ⚠ 踩过:textGuard.mount(ctx 必须先于 ctx.on("tools/execute" 注册,否则 check-tool-hook-order.mjs 判红
  */
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bjTimestamp, resolveRootCallId, runWithRootCallId, sanitizeFixHint } from "../../../_shared/core/obs-writer.mjs";
@@ -32,18 +33,213 @@ import * as repeatGuard from "../components/repeat-guard.js";
 import * as repoGuard from "../components/repo-guard.js";
 import * as residentProcessGuard from "../components/resident-process-guard.js";
 import * as searchGuard from "../components/search-guard.js";
-import { JOB_TOOLS, READ_TOOLS, WRITE_INVALIDATE_TOOLS, cmdText, extractWritePaths, toolName } from "../components/shared.js";
+import { JOB_TOOLS, READ_TOOLS, SHELL_TOOLS, WRITE_INVALIDATE_TOOLS, cmdText, commandSegments, extractWritePaths, resolveAnyPath, toolName } from "../components/shared.js";
 import * as teamGate from "../components/team-gate.js";
 import * as textGuard from "../components/text-guard.js";
 import * as waitAgentGuard from "../components/wait-agent-guard.js";
 
+// === 常量与正则规则 ===
 const { noteAskApproval, saveAskPartial } = askLifecycle;
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(HERE, "..", "..", "..");
 const LOG = () => process.env.DSH_GUARDS_LOG || join(REPO_ROOT, "_logs", "dsh-guards.log");
 const STOP_RETRY_WINDOW_MS = 90_000;
+const MAX_SCRIPT_INSPECT_BYTES = 64 * 1024;
+const SCRIPT_EXT_RE = /\.(?:py|js|mjs|cjs|ps1|sh|bat|cmd)$/i;
+const THREE_REPO_RE = /(?:astrbot(?:_plugin_[a-z0-9_-]*)?|02-AB侧|DSH-Plugins|01-DSH插件|dsh-toolbox|maid-agent-team-dsh|dsh-ab-plugins|agent-plugins|\.gemini|Antigravity|04-Antigravity插件|chief-partner|context-guard|everything-search)/i;
+const CORE_SCRIPT_GUARDS = new Set([
+  gateGuard.NAME,
+  blockingGuard.NAME,
+  "repo-guard",
+  deleteGuard.NAME,
+  irreversibleGuard.NAME,
+  hashGuard.NAME,
+  residentProcessGuard.NAME,
+]);
+const SYS_TMP_KEY = (() => {
+  try { return String(tmpdir() || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase(); }
+  catch { return ""; }
+})();
 
+// === 脚本载荷提取 ===
+/** 归一化路径键(斜杠小写) */
+function normScriptKey(rawPath, cwd = "") {
+  const s = String(rawPath || "").trim().replace(/^["']|["']$/g, "");
+  if (!s) return "";
+  const resolved = resolveAnyPath(s, cwd);
+  return resolved ? resolved.replace(/\\/g, "/").toLowerCase() : "";
+}
+
+/** 判定是否位于临时/草稿目录(dsh-scratch/tmpdir//tmp) */
+function isTempOrScratchPath(key) {
+  if (!key) return false;
+  if (/^(?:%(?:temp|tmp)%|\$env:(?:temp|tmp))(?:\/|$)/i.test(key)) return true;
+  if (/(?:^|\/)dsh-scratch(?:\/|$)/i.test(key)) return true;
+  if (/^\/(?:tmp|var\/tmp)(?:\/|$)/i.test(key)) return true;
+  if (/\/appdata\/local\/temp(?:\/|$)/i.test(key)) return true;
+  if (SYS_TMP_KEY && (key === SYS_TMP_KEY || key.startsWith(SYS_TMP_KEY + "/"))) return true;
+  return false;
+}
+
+/** 从 shell 命令中提取被重定向/Set-Content/Out-File/Add-Content/tee 写出的脚本路径 */
+function extractShellWrittenScripts(cmd, cwd = "") {
+  const raw = String(cmd || "");
+  if (!raw) return [];
+  const out = [];
+  const seen = new Set();
+  const add = (candidate) => {
+    const p = String(candidate || "").trim().replace(/^["']|["']$/g, "");
+    if (!p || !SCRIPT_EXT_RE.test(p)) return;
+    const key = normScriptKey(p, cwd);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    out.push(key);
+  };
+  const redirRe = /(?:^|[\s;|&])(?:[0-9]*)>>?\|?\s*(?!&[0-9])("[^"]+"|'[^']+'|[^\s;|&<>]+)/g;
+  let m;
+  while ((m = redirRe.exec(raw))) add(m[1]);
+  const cmdletRe = /\b(?:Set-Content|Out-File|Add-Content|sc|ac)\b(?:[^\n;|&]*?\s+-(?:Path|LiteralPath|FilePath)\s+("[^"]+"|'[^']+'|[^\s;|&]+)|\s+("[^"]+"|'[^']+'|[^\s;|&-]+))/gi;
+  while ((m = cmdletRe.exec(raw))) add(m[1] || m[2]);
+  const teeRe = /\btee\b(?:\s+-[a-zA-Z]+)*\s+("[^"]+"|'[^']+'|[^\s;|&-][^\s;|&]*)/gi;
+  while ((m = teeRe.exec(raw))) add(m[1]);
+  return out;
+}
+
+const SCRIPT_VALUE_OPT_RE = /^(?:-[XWQ]|-r|--require|--import|--loader|--experimental-loader|--conditions|--env-file|-executionpolicy|-ep|-inputformat|-outputformat|-windowstyle|-workingdirectory|-configurationname|-settingsfile)$/i;
+
+/** 提取 shell 命令中通过解释器执行的脚本文件候选路径 */
+function extractExecutedScriptPaths(cmd, cwd = "") {
+  const raw = String(cmd || "");
+  if (!raw) return [];
+  const out = [];
+  const seen = new Set();
+  const add = (candidate) => {
+    const p = String(candidate || "").trim().replace(/^["']|["']$/g, "");
+    if (!p || !SCRIPT_EXT_RE.test(p)) return;
+    const resolved = resolveAnyPath(p, cwd);
+    const key = normScriptKey(p, cwd);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    out.push({ key, resolved });
+  };
+  for (const seg of commandSegments(raw)) {
+    const tokens = seg.match(/"[^"]*"|'[^']*'|[^\s]+/g) || [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const t = tokens[i].replace(/^["']|["']$/g, "");
+      if (i === 0 && SCRIPT_EXT_RE.test(t)) { add(t); continue; }
+      const runnerMatch = /^(?:.*[\\/])?(python[23]?|py|node|deno|bun|pwsh|powershell|bash|sh|zsh|cmd)(?:\.exe)?$/i.exec(t);
+      if (runnerMatch) {
+        const isCmdRunner = runnerMatch[1].toLowerCase() === "cmd";
+        for (let j = i + 1; j < tokens.length; j += 1) {
+          const arg = tokens[j].replace(/^["']|["']$/g, "");
+          if (/^(?:-c|-e|-p|--eval|--print|-m|-Command|-EncodedCommand|-enc|-encoded|-encode|-f|-File)$/i.test(arg)) {
+            if (/^(?:-f|-File)$/i.test(arg) && j + 1 < tokens.length) add(tokens[j + 1]);
+            break;
+          }
+          if (/^\/[cCkK]$/.test(arg)) {
+            if (isCmdRunner) continue;
+            break;
+          }
+          if (SCRIPT_VALUE_OPT_RE.test(arg)) {
+            j += 1;
+            continue;
+          }
+          if (arg.startsWith("-")) continue;
+          if (SCRIPT_EXT_RE.test(arg)) { add(arg); break; }
+          break;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/** 提取非落盘 heredoc 脚本载荷(python/node/pwsh/bash stdin) */
+function extractHeredocPayloads(cmd) {
+  const src = String(cmd || "").replace(/\r\n/g, "\n");
+  if (!src.includes("<<")) return [];
+  const out = [];
+  const re = /(?:^|[;|&]\s*|\n\s*)([^\n;|&]*?\b(python[23]?|py|node|deno|bun|pwsh|powershell|bash|sh|zsh)(?:\.exe)?\b[^\n<<]*?)<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\3[ \t]*\n([\s\S]*?)(?:\n[ \t]*\4[ \t]*(?:\n|$)|$)/gi;
+  let m;
+  while ((m = re.exec(src))) {
+    const runner = String(m[2] || "").toLowerCase();
+    const body = String(m[5] || "");
+    if (!body.trim()) continue;
+    const isCode = /^(?:python[23]?|py|node|deno|bun)$/.test(runner);
+    out.push({ tool: isCode ? "run_code" : "pwsh", code: body, sourceLabel: "heredoc:" + runner });
+  }
+  return out;
+}
+
+/** 提取并解码 pwsh -EncodedCommand / -enc 的 UTF-16LE base64 负载 */
+function extractEncodedPwshPayloads(cmd) {
+  const src = String(cmd || "");
+  if (!/-(?:enc|encoded|e)/i.test(src)) return [];
+  const out = [];
+  const re = /\b(?:pwsh|powershell)(?:\.exe)?\b[^\n;|&]*?\s-(?:e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\s+(['"]?)([A-Za-z0-9+/=]{8,})\1/gi;
+  let m;
+  while ((m = re.exec(src))) {
+    try {
+      const decoded = Buffer.from(m[2], "base64").toString("utf16le").replace(/\0/g, "");
+      if (decoded.trim()) out.push({ tool: "pwsh", code: decoded, sourceLabel: "pwsh-encoded" });
+    } catch { /* 可吞: 非法 base64 不拦正常命令 */ }
+  }
+  return out;
+}
+
+/** 收集本条 shell 命令涉及的落盘脚本/heredoc/编码命令虚拟载荷 */
+function collectScriptPayloads(normExec, writtenScripts) {
+  if (!SHELL_TOOLS.has(normExec._tool) || normExec._tool === "run_code" || normExec._tool === "code") return [];
+  const cmd = String(normExec._cmd || "");
+  if (!cmd) return [];
+  const args = normExec.arguments && typeof normExec.arguments === "object" ? normExec.arguments : {};
+  const cwd = String(args.cwd || args.workdir || normExec.cwd || "");
+  const payloads = [];
+
+  // 1) 非落盘 heredoc 与 pwsh -EncodedCommand / -enc
+  for (const h of extractHeredocPayloads(cmd)) {
+    payloads.push({ ...h, includeSearch: THREE_REPO_RE.test(cwd) || THREE_REPO_RE.test(cmd) });
+  }
+  for (const enc of extractEncodedPwshPayloads(cmd)) {
+    payloads.push({ ...enc, includeSearch: THREE_REPO_RE.test(cwd) || THREE_REPO_RE.test(enc.code) });
+  }
+
+  // 2) 落盘脚本: 仅检查本会话写入的脚本或 temp/scratch 下 <=64KB 的脚本
+  const wset = writtenScripts instanceof Set ? writtenScripts : null;
+  for (const { key, resolved } of extractExecutedScriptPaths(cmd, cwd)) {
+    const tracked = Boolean(wset && wset.has(key));
+    const inTemp = isTempOrScratchPath(key);
+    if (!tracked && !inTemp) continue;
+    try {
+      if (!existsSync(resolved)) continue;
+      const st = statSync(resolved);
+      if (!st.isFile() || st.size > MAX_SCRIPT_INSPECT_BYTES) continue;
+      const content = readFileSync(resolved, "utf8");
+      if (!content.trim()) continue;
+      const isCode = /\.(?:py|js|mjs|cjs)$/i.test(resolved);
+      // 非三仓业务脚本显式跳过 search-guard, 避免误伤 BIM/Python 正常目录遍历
+      const includeSearch = THREE_REPO_RE.test(key) || THREE_REPO_RE.test(cwd);
+      payloads.push({
+        tool: isCode ? "run_code" : "pwsh",
+        code: content,
+        sourceLabel: "script:" + resolved.split(/[\\/]/).pop(),
+        includeSearch,
+      });
+    } catch { /* 可吞: 读盘失败不阻塞正常执行 */ }
+  }
+  return payloads;
+}
+
+/** 剥离无害 fd 重定向(2>&1 等)与箭头运算符, 防止误触裸 > */
+function stripBenignRedirects(s) {
+  return String(s || "")
+    .replace(/(?:^|\s)[0-9]*>&[0-9]+(?=\s|$|[;|&])/g, " ")
+    .replace(/(?:^|\s)[0-9]*>&\s*\$?null\b/gi, " ")
+    .replace(/=>|->/g, " ");
+}
+
+// === 元数据与辅助函数 ===
 export const name = "dsh-guards";
 /** 声明inject:['tools']与everything对齐:宿主热重载重构tools服务时自动随tools重挂,避免guards静默失活 */
 export const inject = ["tools"];
@@ -66,7 +262,7 @@ function emit(hit) {
   } catch { /* 可吞:留痕失败不许反过来挡住拦截 */ }
 }
 
-/** 2026-12-17(Gemini 4 Neon): warnHints 去重并限制单次最多 2 条、每条 <=120 字 */
+/** warnHints 去重并限制单次最多 2 条、每条 <=120 字 */
 function compactWarnHints(hints, maxCount = 2, maxLen = 120) {
   const seen = new Set();
   const out = [];
@@ -105,6 +301,7 @@ export function normalizeExec(exec) {
   };
 }
 
+// === 拦截链挂载与组装 ===
 /** 挂载顺序即拦截顺序 */
 export function mountTeamGate(chain, config = {}) { return teamGate.mount(chain, config); }
 export function mountResidentProcessGuard(chain, config = {}) { return residentProcessGuard.mount(chain, config); }
@@ -149,11 +346,12 @@ function normalizeJobArgs(exec, normExec) {
   const patch = isOps ? { wait_ms: 0 } : { wait: false };
   const patched = { ...rawArgs, ...patch };
   normExec.arguments = patched;
-  // 2026-12-14: 宿主冻结的是arguments对象时,原来只改normExec导致next()仍按默认阻塞执行;改为浅拷贝后回写exec.arguments(再退而就地写原对象)
+  // 宿主冻结的是arguments对象时,原来只改normExec导致next()仍按默认阻塞执行;改为浅拷贝后回写exec.arguments(再退而就地写原对象)
   try { if (exec && typeof exec === "object") exec.arguments = patched; } catch { /* 可吞:exec整体只读时退回下一行就地写 */ }
   try { if (!exec || exec.arguments !== patched) Object.assign(rawArgs, patch); } catch { /* 可吞:两层都只读则只能尽力而为 */ }
 }
 
+// === 入口与钩子编排 ===
 export function apply(ctx, config = {}) {
   if (config.enabled === false) return { enabled: false, reason: "disabled" };
   if (typeof ctx?.on !== "function") return { enabled: false, reason: "no-on" };
@@ -166,24 +364,43 @@ export function apply(ctx, config = {}) {
   const tg = textCfg.enabled === false
     ? { enabled: false, reason: "text-guard-off" }
     : textGuard.mount(ctx, { ...textCfg, getMode: textMode });
-  // 2026-12-20: P2-0.1 单调硬闸锁死插件/护栏自身与规则文件, 只返回 deny/undefined, 不可被覆盖为 allow
-  // 2026-12-20 修: 去掉行尾$改边界匹配, 放行只读工具, 补全参数提取, disposer 挂 ctx.effect
-  const TAMPER_RE = /(?:^|[\\/\s"'=])(?:\.dsh|cordis\.patch\.yml|gate-modes\.json|dsh-plugins|01-DSH插件)(?:[\\/\s"';|&]|$)/i;
-  const READONLY_TOOLS = new Set(["read", "dsh_find", "read_file", "view_file", "search_content"]);
+  // 单调硬闸仅锁死运行时规则/闸配置文件(.dsh/cordis.patch.yml/gate-modes.json/dsh-plugins/checks.yml), 放行仓库正常维护(01-DSH插件/** 与 .github/workflows/** 非checks.yml)
+  const TAMPER_RE = /(?:^|[\\/\s"'=>])(?:\.dsh|cordis\.patch\.yml|gate-modes\.json|dsh-plugins|checks\.yml)(?:[\\/\s"';|&]|$)/i;
+  const READONLY_TOOLS = new Set(["read", "dsh_find", "read_file", "view_file", "search_content", "ops_read_file", "ops_read_files", "ops_inspect_local_file"]);
   const SHELL_NAMES = new Set(["pwsh", "bash", "shell", "run_command", "pwsh_local", "ops_bash", "cmd", "exec", "terminal_send"]);
+  const READONLY_SHELL_RE = /^\s*(?:git(?:\.exe)?\s+(?:status|log|diff|show|branch|rev-parse|ls-files|grep)\b|Get-Content\b|gc\b|cat\b|head\b|tail\b|ls\b|dir\b|rg\b|grep\b|Select-String\b|sls\b)/i;
+  const SHELL_MUTATE_RE = />|Out-File\b|Set-Content\b|Add-Content\b|Clear-Content\b|\btee\b|\b(?:rm|Remove-Item|ri|del|erase|Move-Item|mv|Copy-Item|cp)\b|\bsed\s+-i\b|\bperl\s+-i\b|\bgit(?:\.exe)?\s+apply\b|\bpatch\b|\b(?:python[23]?|node|deno|bun|pwsh|powershell|ruby)(?:\.exe)?\b/i;
+  const SHELL_SUBST_RE = /\$\(|`[^`]+`/;
+  const isReadonlyShell = (cmd) => {
+    const raw = String(cmd || "").trim();
+    if (!raw || SHELL_SUBST_RE.test(raw)) return false;
+    const stripped = stripBenignRedirects(raw);
+    if (SHELL_MUTATE_RE.test(stripped)) return false;
+    const segs = commandSegments(stripped);
+    return segs.length > 0 && segs.every((seg) => READONLY_SHELL_RE.test(seg));
+  };
   const tamperGuard = (ctx?.tools && typeof ctx.tools.guard === "function")
     ? ctx.tools.guard((toolCall) => {
         try {
-          const n = String(toolCall?.name || "");
+          const n = String(toolCall?.name || "").toLowerCase();
           if (READONLY_TOOLS.has(n)) return undefined;
           const a = toolCall?.args || {};
-          const text = SHELL_NAMES.has(n)
-            ? String(a.command || a.CommandLine || a.cmd || a.script || a.text || "")
-            : (n === "run_code" || n === "code")
-              ? String(a.code || "")
-              : [a.file_path, a.path, a.Path, a.filePath, a.target, a.dest, a.destination, a.AbsolutePath].filter(Boolean).join(" ");
+          let text = "";
+          if (SHELL_NAMES.has(n)) {
+            text = String(a.command || a.CommandLine || a.cmd || a.script || a.text || "");
+            if (isReadonlyShell(text)) return undefined;
+          } else if (n === "run_code" || n === "code") {
+            text = String(a.code || "");
+          } else if (n === "apply_patch") {
+            text = String(a.patch || a.input || a.diff || a.content || "");
+          } else if (n === "ops_batch") {
+            const list = Array.isArray(a.operations) ? a.operations : (Array.isArray(a.ops) ? a.ops : (Array.isArray(a.edits) ? a.edits : []));
+            text = list.map((op) => [op?.file_path, op?.path, op?.Path, op?.filePath, op?.target, op?.dest, op?.destination, op?.AbsolutePath].filter(Boolean).join(" ")).join(" ");
+          } else {
+            text = [a.file_path, a.path, a.Path, a.filePath, a.target, a.dest, a.destination, a.AbsolutePath].filter(Boolean).join(" ");
+          }
           if (!text) return undefined;
-          if (TAMPER_RE.test(text)) return { kind: "deny", reason: "[tamper-guard] 禁止改写插件/护栏自身与规则文件: " + text.slice(0, 160) };
+          if (TAMPER_RE.test(text)) return { kind: "deny", reason: "[tamper-guard] 禁止改写运行时规则/闸配置文件: " + text.slice(0, 160) };
         } catch { /* 可吞: 判定异常不拦正常调用 */ }
         return undefined;
       })
@@ -215,20 +432,18 @@ export function apply(ctx, config = {}) {
     normExec._writtenScripts = state.sessionWrittenScripts.get(sid) || null;
     const warnHints = [];
 
-    for (const c of chain) {
-      const mode = liveModes[c.name] || c.defaultMode || "block";
-      if (mode === "off") continue;
-      const hit = c.check(normExec, mode);
-      if (!hit) continue;
+    // 统一命中处理(供主链与下方前置脚本载荷检查复用)
+    const handleHit = (c, hit, mode, labelSuffix = "") => {
       const cleanHint = sanitizeFixHint(hit.fixHint);
       const hintLine = typeof cleanHint === "string" ? cleanHint : "";
-      emit({ ...hit, ...(normExec._rootCallId ? { rootCallId: normExec._rootCallId } : {}), ...(hintLine ? { fixHint: hintLine } : {}) });
+      const detail = labelSuffix ? (hit.detail + " [" + labelSuffix + "]") : hit.detail;
+      emit({ ...hit, detail, ...(normExec._rootCallId ? { rootCallId: normExec._rootCallId } : {}), ...(hintLine ? { fixHint: hintLine } : {}) });
       if (mode === "warn" || hit.action === "warn") {
         if (!hit.logOnly && (hit.message || hit.detail)) {
           const baseWarn = String(hit.message || hit.detail);
           warnHints.push(hintLine && !baseWarn.includes(hintLine) ? (baseWarn + "\n[fixHint] " + hintLine) : baseWarn);
         }
-        continue;
+        return false;
       }
       if (mode === "warn-once") {
         const key = c.name + "|" + sid;
@@ -238,25 +453,76 @@ export function apply(ctx, config = {}) {
             const baseWarn = String(hit.message || hit.detail);
             warnHints.push(hintLine && !baseWarn.includes(hintLine) ? (baseWarn + "\n[fixHint] " + hintLine) : baseWarn);
           }
-          continue;
+          return false;
         }
-        emit({ source: c.name + ":block", detail: hit.detail, ...(normExec._rootCallId ? { rootCallId: normExec._rootCallId } : {}), ...(hintLine ? { fixHint: hintLine } : {}) });
+        emit({ source: c.name + ":block", detail, ...(normExec._rootCallId ? { rootCallId: normExec._rootCallId } : {}), ...(hintLine ? { fixHint: hintLine } : {}) });
       }
-      if (c.name === searchGuard.NAME) state.lastSearchBlock.set(sid, { ts: normExec._ts, steps: 0, blockedOnce: false, detail: hit.detail });
+      if (c.name === searchGuard.NAME) state.lastSearchBlock.set(sid, { ts: normExec._ts, steps: 0, blockedOnce: false, detail });
       const skey = sid + "|" + c.name;
       const prevS = state.guardBlockStreaks.get(skey);
       const inWindow = Boolean(prevS && (normExec._ts - prevS.ts) <= STOP_RETRY_WINDOW_MS);
-      // 2026-12-14: 同一rootCallId(run_code内循环/批量edit)只计1次,避免单次调用把连续撞闸计数打爆误报STOP-RETRY
+      // 同一rootCallId(run_code内循环/批量edit)只计1次,避免单次调用把连续撞闸计数打爆误报STOP-RETRY
       const sameRoot = Boolean(inWindow && normExec._rootCallId && prevS.rootCallId === normExec._rootCallId);
       const streak = sameRoot ? prevS.count : (inWindow ? prevS.count + 1 : 1);
       state.guardBlockStreaks.set(skey, { ts: normExec._ts, count: streak, ...(normExec._rootCallId ? { rootCallId: normExec._rootCallId } : {}) });
+      const prefix = labelSuffix ? ("[script-inspect:" + labelSuffix + "] ") : "";
       const baseMsg = streak >= 2
-        ? ("[STOP-RETRY] 本会话已连续 " + streak + " 次撞到 " + c.name + ",禁止换写法继续重试,请立即改用合规工具或如实汇报阻塞\n" + hit.message)
-        : hit.message;
+        ? ("[STOP-RETRY] 本会话已连续 " + streak + " 次撞到 " + c.name + ",禁止换写法继续重试,请立即改用合规工具或如实汇报阻塞\n" + prefix + hit.message)
+        : (prefix + hit.message);
       const msg = hintLine && !String(baseMsg).includes(hintLine) ? (baseMsg + "\n[fixHint] " + hintLine) : baseMsg;
       const blockErr = new Error(msg);
       if (hintLine) blockErr.fixHint = hintLine;
       throw blockErr;
+    };
+
+    normExec._consumedTickets = [];
+    const refundConsumedTickets = () => {
+      const tickets = normExec._consumedTickets;
+      if (!Array.isArray(tickets) || !tickets.length) return;
+      normExec._consumedTickets = [];
+      for (const t of tickets) {
+        gateGuard.refundAskApproved?.(t.sid, t.scope, Date.now(), t.rootCallId, t.rootScope);
+        if ((t.scope === "period" || t.rootScope === "period") && t.rootCallId) periodGuard.unmarkRoot?.(t.sid, t.rootCallId);
+        emit({ source: t.scope + ":refund", detail: "CHAIN_BLOCK_REFUND sid=" + t.sid });
+      }
+    };
+
+    try {
+      const scriptPayloads = collectScriptPayloads(normExec, normExec._writtenScripts);
+      if (scriptPayloads.length) {
+        const cwd = String(normExec.arguments?.cwd || normExec.arguments?.workdir || normExec.cwd || "");
+        for (const payload of scriptPayloads) {
+          const vExec = {
+            ...normExec,
+            _tool: payload.tool,
+            _cmd: payload.code,
+            _virtualScript: true,
+            _consumedTickets: normExec._consumedTickets,
+            arguments: payload.tool === "run_code"
+              ? { code: payload.code, ...(cwd ? { cwd } : {}) }
+              : { command: payload.code, ...(cwd ? { cwd } : {}) },
+          };
+          for (const c of chain) {
+            if (!CORE_SCRIPT_GUARDS.has(c.name) && !(payload.includeSearch && c.name === searchGuard.NAME)) continue;
+            const mode = liveModes[c.name] || c.defaultMode || "block";
+            if (mode === "off") continue;
+            const hit = c.check(vExec, mode);
+            if (!hit) continue;
+            handleHit(c, hit, mode, payload.sourceLabel);
+          }
+        }
+      }
+
+      for (const c of chain) {
+        const mode = liveModes[c.name] || c.defaultMode || "block";
+        if (mode === "off") continue;
+        const hit = c.check(normExec, mode);
+        if (!hit) continue;
+        handleHit(c, hit, mode);
+      }
+    } catch (chainErr) {
+      refundConsumedTickets();
+      throw chainErr;
     }
 
     if (normExec._tool !== "run_code") {
@@ -304,7 +570,7 @@ export function apply(ctx, config = {}) {
       }
     }
 
-    // 2026-12-17(Gemini 4 Neon): 先于 appendHintToRes 记录结果指纹,防止警告文案污染非信封返回值 digest
+    // 先于 appendHintToRes 记录结果指纹,防止警告文案污染非信封返回值 digest
     repeatGuard.noteOutcome?.(normExec, res);
 
     warnHints.push(...collectPostExecHints(normExec, res, emit));
@@ -313,9 +579,13 @@ export function apply(ctx, config = {}) {
     if (!isHostEnvelope && compactHints.length) res = appendHintToRes(res, compactHints.join("\n"));
 
     const writtenPaths = extractWritePaths(normExec);
-    if (writtenPaths.length) {
+    const shellWritten = (SHELL_TOOLS.has(normExec._tool) && normExec._tool !== "run_code" && normExec._tool !== "code")
+      ? extractShellWrittenScripts(normExec._cmd, String(normExec.arguments?.cwd || normExec.arguments?.workdir || normExec.cwd || ""))
+      : [];
+    if (writtenPaths.length || shellWritten.length) {
       const wset = state.sessionWrittenScripts.ensure(sid, () => new Set());
       for (const wp of writtenPaths) addBoundedSet(wset, wp, 128);
+      for (const sw of shellWritten) addBoundedSet(wset, sw, 128);
     }
     if (WRITE_INVALIDATE_TOOLS.has(normExec._tool)) readCache.invalidateWrite(sid, normExec);
 

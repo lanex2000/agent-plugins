@@ -1,8 +1,7 @@
-# core_reply_guard.py —— 出口闸 reply_guard（纯字符串规则，经 abshared 槽位对外提供）
+# core_reply_guard.py —— 出口闸 reply_guard(纯字符串规则，经 abshared 槽位对外提供)
 # 做什么:群聊「您→你」、第三人称「他→她」、私聊人称归一、群内主仆词、报时冷却、禁词/波浪号/颜文字、段外粗话、定型句瘦身与篇幅记账
 # 入口:reply_guard / GROUP_ROLE_WORDS / DIRTY_WORDS / STOCK_PHRASES
 # 判据:python3 -m compileall -q astr-core 与离线冒烟测试通过
-# 变更:2026-12-12[Neon小姐]:从 abshared.py 槽位化下沉至 astr-core/core_reply_guard.py；第三人称他→她前移至私聊她→您/你之前，群聊粗话条件收紧为 kind=="group" or not intimate
 # 踩过:_ROLE_RE 须防「女主人设」被二分支改坏；_TIME_RE 须覆盖「十一点」且不误伤「暖和/走快一点了」
 # 依赖:abshared(last_time_tell_ts/mark_time_tell)、标准库(os/re/time)
 # 被谁用:core_guard、main(注册至 abshared.register_reply_guard)
@@ -14,6 +13,7 @@ import time
 
 from .abshared import last_time_tell_ts, mark_time_tell
 
+# === 词表与正则常量 ===
 _GUARD_ON = os.environ.get("AB_GUARD_OFF", "") != "1"
 
 # 群内主仆词：排除「女主人设/女主人公/主人房/主人翁/主人公/东道主人/女仆团」
@@ -25,7 +25,7 @@ _PERSON_KEEP = (
 _HE_PRONOUN_RE = re.compile(
     r"(?<!其|吉|排|利|维|无|非)他(?!人|乡|日|处|杀|律|者|方|年|时|妈|山|国|物|用|信|界|姓|意|心|途|故|事|项)"
 )
-# 2026-12-02(Gemini 4 Neon): 明确男性上下文词，出现时跳过把「他/他们」改「她/她们」
+# 明确男性上下文词，出现时跳过把「他/他们」改「她/她们」
 _MALE_CTX_RE = re.compile(
     r"我哥|我爸|我弟|我爷|我叔|我舅|他哥|他爸|他弟|你哥|你爸|你弟|咱爸|"
     r"男的|男生|男人|男孩|男子|男友|男朋友|老公|丈夫|父亲|爸爸|哥哥|弟弟|大叔|"
@@ -65,7 +65,7 @@ _KAOMOJI_RE = re.compile(
     r"|>_<|\^_\^|\^\^|￣▽￣|￣︶￣"
     r"|[｡･ωﾟ‿◕ㅂㅅㅇㅋ]+|[✧★☆♪♡♥ღ]"
 )
-# 2026-12-02(Gemini 4 Neon): 语气/句末波浪号清理，保留数字/中文范围间波浪线(如 3~5、三～五)
+# 语气/句末波浪号清理，保留数字/中文范围间波浪线(如 3~5、三～五)
 _TILDE_RE = re.compile(
     r"[～~]{2,}"
     r"|(?<![A-Za-z0-9/])[～~]+(?=[，。；！？、\s]*$)"
@@ -75,8 +75,10 @@ _ASCII_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
 _RG_FENCE_RE = re.compile(r"```[\s\S]*?```")
 _RG_FENCE_OPEN_RE = re.compile(r"```[\s\S]*$")
 _RG_INLINE_CODE_RE = re.compile(r"`[^`]*`")
+_RG_PLACEHOLDER_RE = re.compile(r"\x00RGFENCE\d+\x00")
 
 
+# === 语境与分句工具 ===
 def _has_third_party_she(utxt: str, is_reply: bool = False) -> bool:
     """原话或回复里的「她」有没有明确第三人锚点；回复侧仅认明确第三人名词，防误放行。"""
     s = str(utxt or "").strip()
@@ -95,7 +97,7 @@ def _has_third_party_she(utxt: str, is_reply: bool = False) -> bool:
 def _split_clauses(text):
     """按，。；！？切分句，保留标点；空串返回 []。
 
-    2026-12-04:半角句点两侧都非英数字时也当句读(中文里有人拿它断句);
+    半角句点两侧都非英数字时也当句读(中文里有人拿它断句);
     3.14、test.py、a.com 这类两侧带英数字的点不切,避免把数字与文件名拆坏
     """
     out, buf = [], ""
@@ -127,6 +129,7 @@ def _tidy(s):
     return s
 
 
+# === 回复守卫主流程 ===
 def reply_guard(text, ctx=None):
     """共享出口闸：纯字符串规则，返回 (改写后文本, marks)。
 
@@ -163,7 +166,7 @@ def reply_guard(text, ctx=None):
 
     clauses = _split_clauses(src)
 
-    # 第三人称：先换「他们」，再换单数「他」；遇明确男性上下文词跳过（置于私聊「她→您/你」前）
+    # 第三人称：先换「他们」，再换单数「他」；遇明确男性上下文词跳过(置于私聊「她→你」前)
     _male_ctx = bool(_MALE_CTX_RE.search(_utxt) or _MALE_CTX_RE.search(_prev) or _MALE_CTX_RE.search(src))
     _he_n = 0
     if not _male_ctx:
@@ -203,7 +206,7 @@ def reply_guard(text, ctx=None):
         if n_keep:
             marks.append("person3_keep")
 
-    # 群内主仆词：女主人/主人→你，女仆→我；服侍/听命整分句删
+    # 群内主仆词：女主人/主人→你，女仆→我；GROUP_ROLE_WORDS(服侍/听命/伺候/侍奉)整分句删
     if kind == "group":
         _role_n = 0
         for i, c in enumerate(clauses):
@@ -215,6 +218,7 @@ def reply_guard(text, ctx=None):
         for c in clauses:
             if any(w in c for w in GROUP_ROLE_WORDS):
                 _del += 1
+                _kept.extend(_RG_PLACEHOLDER_RE.findall(c))
                 continue
             _kept.append(c)
         if _del:
@@ -235,9 +239,15 @@ def reply_guard(text, ctx=None):
         _ask_time = (any(w in _utxt for w in ("几点", "提醒", "闹钟", "叫我", "到点"))
                      or bool(_TIME_RE.search(_utxt)))
         if _last and time.time() - _last <= _TIME_COOL_SEC and not _ask_time:
-            kept = [c for c in clauses if not _TIME_RE.search(c)]
-            if len(kept) != len(clauses):
-                clauses = kept
+            _kept, _time_del = [], 0
+            for c in clauses:
+                if _TIME_RE.search(c):
+                    _time_del += 1
+                    _kept.extend(_RG_PLACEHOLDER_RE.findall(c))
+                    continue
+                _kept.append(c)
+            if _time_del:
+                clauses = _kept
                 marks.append("time_cool")
 
     # 禁词、语气波浪号与颜文字硬过滤
@@ -277,6 +287,7 @@ def reply_guard(text, ctx=None):
         for _c in _split_clauses(out):
             if any(_w in _c for _w in DIRTY_WORDS):
                 _n += 1
+                _kept.extend(_RG_PLACEHOLDER_RE.findall(_c))
                 continue
             _kept.append(_c)
         if _n:
@@ -302,7 +313,12 @@ def reply_guard(text, ctx=None):
     _drop = _drop[:2]
     if _drop:
         _skip = set(_drop)
-        _kept = [c for i, c in enumerate(_clauses) if i not in _skip]
+        _kept = []
+        for i, c in enumerate(_clauses):
+            if i in _skip:
+                _kept.extend(_RG_PLACEHOLDER_RE.findall(c))
+            else:
+                _kept.append(c)
         out = _tidy("".join(_kept))
         marks.append("stock:%d" % len(_drop))
         _hit = "|".join(_clauses[i].replace("\n", " ") for i in _drop).strip()[:20]

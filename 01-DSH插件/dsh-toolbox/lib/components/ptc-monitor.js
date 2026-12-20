@@ -2,9 +2,7 @@
  * 做什么:components/ptc-monitor.js —— PTC 批量调用监控、读截断/删移提醒、search-guard 绕闸观察窗与 post-execute 编排
  * 入口:noteInnerReadRepeat、noteSearchEvasion、collectPostExecHints、trackInnerPostExecute、finishRunCodePostExecute、runPostExecute
  * 判据:node --check;test/guards.cases.mjs 与 test/output-guard.cases.mjs 全绿
- * 变更:2026-12-12[Neon小姐] 自 lib/guards/index.js 拆出
- * 变更:2026-12-14: REMOVE_TOOLS改用shared单一真源;读截断提示限READ_TOOLS且看结构化字段/文本块;run_code收口先按toolName判定再清rootSubCalls
- * 2026-12-17(Gemini 4 Neon): v10 P1——[poll-hint]接入trackInnerPostExecute写入rootHintStash;hasLongJsSleepWithPoll先stripComments并全局扫全部setTimeout(含逗号回调/数字分隔符/maid_team/maid_session);0-inner>=4次纯脚本碎步加[ptc-hint];30步重置清ptcHintedPaths;FALLBACK_POLL_HISTORY改boundedMap(128);修list_agents重复文案
+ * 变更:2026-12-20(Gemini 4 Neon): 自 lib/guards/index.js 拆出;REMOVE_TOOLS 改用 shared 单一真源;读截断提示限 READ_TOOLS 且只看结构化字段/文本块;run_code 收口先按 toolName 判定再清 rootSubCalls;[poll-hint] 接入 trackInnerPostExecute 写入 rootHintStash;hasLongJsSleepWithPoll 先 stripComments 并扫全部 setTimeout(支持逗号回调/数字分隔符);30 步重置清 ptcHintedPaths;FALLBACK_POLL_HISTORY 改 boundedMap(128);默认关闭单子调用/0-inner [ptc-hint] 噪音(PTC_HINT_SINGLE=1 可恢复)
  * ⚠ 踩过:内层写失效必须覆盖 ops_batch/apply_patch,避免 PTC 重复读误报
  */
 import { resolveRootCallId } from "../../../_shared/core/obs-writer.mjs";
@@ -25,6 +23,7 @@ import {
   trimMap,
 } from "./shared.js";
 
+// === 常量与轮询检测 ===
 const MAX_PTC_HINTS_PER_WINDOW = 8;
 const PTC_HINT_RESET_TURNS = 30;
 const PTC_READ_HOT_TURNS = 12;
@@ -36,7 +35,7 @@ const SINGLE_SHOT_EXEMPT = new Set(["maid_ask", "ask_user_question", "exit_plan_
 const SEARCH_LEGIT_TOOLS = new Set(["dsh_find", "read_image", ...READ_TOOLS]);
 const FALLBACK_POLL_HISTORY = boundedMap(128);
 
-/** 2026-12-17(Gemini 4 Neon): 括号/引号感知提取 setTimeout 第 2 个顶层参数,支持含逗号回调与数字分隔符 */
+/** 括号/引号感知提取 setTimeout 第 2 个顶层参数,支持含逗号回调与数字分隔符 */
 function splitTopArgs(body) {
   const args = [];
   let cur = "";
@@ -119,6 +118,7 @@ function notePollHint(tn, postSid, state, nowMs) {
   return null;
 }
 
+// === 执行前后监控 ===
 /** 顶层 run_code 的内层读操作按 rootCallId 归组计次 */
 export function noteInnerReadRepeat(exec, normExec, state) {
   if (!(exec && exec.parent && READ_TOOLS.has(normExec._tool))) return;
@@ -150,8 +150,7 @@ export function noteSearchEvasion(normExec, sid, state, emit) {
   if (sb.steps >= 2) state.lastSearchBlock.delete(sid);
 }
 
-/** 执行后收集读截断与删/移文件提醒 */
-/** 仅看读工具结果的结构化截断字段与content文本块,不再对任意工具输出全量JSON.stringify扫词(实测133次误报) */
+/** 执行后收集读截断与删/移文件提醒;仅看读工具结果的结构化截断字段与 content 文本块,不再对任意输出全量 JSON.stringify 扫词 */
 function readResultTruncated(res) {
   if (!res) return false;
   if (typeof res === "string") {
@@ -205,6 +204,7 @@ export function collectPostExecHints(normExec, res, emit) {
   return hints;
 }
 
+// === post-execute 编排 ===
 /** post-execute 内层调用统计:记录写失效、跨轮重复读、子调用数与提示暂存 */
 export function trackInnerPostExecute(exec, rootKey, ownHints, state) {
   const innerSid = resolveSessionId(exec);
@@ -234,7 +234,7 @@ export function trackInnerPostExecute(exec, rootKey, ownHints, state) {
     state.rootSubCalls.set(rootKey, (state.rootSubCalls.get(rootKey) || 0) + 1);
     if (SINGLE_SHOT_EXEMPT.has(innerTool)) state.rootInteractive.set(rootKey, 1);
   }
-  // 2026-12-17(Gemini 4 Neon): 内层 PTC 调用同步接入 [poll-hint] 与重置,写入 rootHintStash 随外层回传
+  // 内层 PTC 调用同步接入 [poll-hint] 与重置,写入 rootHintStash 随外层回传
   const innerPollHint = notePollHint(innerTool, innerSid, state, typeof exec?._ts === "number" ? exec._ts : Date.now());
   const stashed = innerPollHint ? [...ownHints, innerPollHint] : ownHints;
   if (stashed.length && rootKey) {
@@ -261,7 +261,7 @@ export function finishRunCodePostExecute(exec, rootKey, postSid, state, emit) {
   if (rootKey) state.rootInteractive.delete(rootKey);
   const curTurn = (state.ptcHintCounts.get(postSid + "|turn") || 0) + 1;
   state.ptcHintCounts.set(postSid + "|turn", curTurn);
-  // 2026-12-17(v9): 改为每 30 步冷却窗口重置配额,避免长会话早期耗尽后静默失效
+  // 每 30 步冷却窗口重置配额,避免长会话早期耗尽后静默失效
   const lastReset = state.ptcHintCounts.get(postSid + "|reset") || 0;
   let usedHints = state.ptcHintCounts.get(postSid) || 0;
   if (curTurn - lastReset >= PTC_HINT_RESET_TURNS) {
@@ -281,7 +281,7 @@ export function finishRunCodePostExecute(exec, rootKey, postSid, state, emit) {
       ptcHints.push("重复读:" + fresh.join(", "));
     }
   }
-  // 2026-12-17(Gemini 4 Neon): 0-inner 纯 Node 计算不清零单发连续计数,但连续 >=4 次纯脚本碎步加轻量 [ptc-hint]
+  // 0-inner 纯 Node 计算不清零单发连续计数;连续 >=4 次纯脚本碎步默认关闭提示
   if (sawInteractive || subCalls > 1) {
     state.shellStreaks.set(postSid, 0);
     state.ptcHintCounts.set(postSid + "|zeroInner", 0);
@@ -291,7 +291,7 @@ export function finishRunCodePostExecute(exec, rootKey, postSid, state, emit) {
     state.shellStreaks.set(postSid, n);
     if (n >= 2) {
       state.shellStreaks.set(postSid, 0);
-      // 2026-12-20: 默认关闭单子调用 [ptc-hint] 噪音(132次0效果), 只保留同文件>=3次重读提示; PTC_HINT_SINGLE=1 可恢复
+      // 默认关闭单子调用 [ptc-hint] 噪音, 只保留同文件>=2次(12轮内)重读提示; PTC_HINT_SINGLE=1 可恢复
       if (process.env.PTC_HINT_SINGLE === '1' && usedHints < MAX_PTC_HINTS_PER_WINDOW) ptcHints.push("连续2次run_code仅1个子调用,只读探测/解压比对/多步检查请用Promise.all或单脚本合并");
     }
   } else if (subCalls === 0) {

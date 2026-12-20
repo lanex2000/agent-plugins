@@ -2,9 +2,8 @@
 # 做什么:napcat_delete 下沉实现、check_send_gates 纯门禁、_commit_send 落盘与四态 _send / _recall_last
 # 入口:class SendMixin、check_send_gates、napcat_delete、SEND_OK/SEND_FAIL/SEND_UNKNOWN/SEND_SUPPRESS
 # 判据:python3 -m compileall -q astr-pulse && 离线冒烟测试外发门禁与单线程异步落盘
-# 变更:2026-12-12[Neon小姐]: 从 pulse_compose.py 拆出外发职责，承接 abshared.napcat_delete，异步热路径经 _run_db 串行落盘
+# 变更:2026-12-14(Gemini 4 Neon): 承接外发职责与 napcat_delete，异步热路径经 _run_db 串行落盘；QUIET_HOURS 兼容跨零点区间
 # 踩过:免配额(reminder/boot_notice)不得覆写 last_msg_id/at/umo；CancelledError 在 _in_flight 时不得丢配额占位
-# 变更:2026-12-14: 修P2-7——QUIET_HOURS判断兼容跨零点区间(lo>hi时 h>=lo or h<hi)
 # 依赖:abshared、pluginlog、pulse_breaker、pulse_drives、pulse_rules、pulse_store、pulse_text、标准库
 # 被谁用:main(AstrPulse Mixin)、pulse_beat、pulse_compose、pulse_engine
 from datetime import timedelta
@@ -54,6 +53,7 @@ from .pulse_text import (
     min_interval_ok,
 )
 
+# === 常量与状态枚举 ===
 _log = logging.getLogger(__name__)
 
 # ── 发送四态常量 ──────────────────────────────────────────────────────────
@@ -73,6 +73,7 @@ _RELIEF_MAP = {
 }
 
 
+# === 消息撤回接口 ===
 def napcat_delete(message_id, timeout=8):
     """撤回一条私聊消息（同步兼容版）：返回 True；失败 raise。"""
     mid = str(message_id or "").strip()
@@ -110,6 +111,7 @@ async def anapcat_delete(message_id, timeout: float = 8.0) -> bool:
     return True
 
 
+# === 发送前闸门检查 ===
 def check_send_gates(
     st,
     *,
@@ -182,7 +184,7 @@ def check_send_gates(
             }, bypasses, stale_updates
 
     _h = now_dt.hour
-    # 2026-12-14: 静默时段兼容跨零点区间(如(23,7)): lo<hi走原判断,lo>hi为晚上到次日凌晨
+    # 静默时段兼容跨零点区间(如(23,7)): lo<hi走原判断,lo>hi为晚上到次日凌晨
     _qlo, _qhi = QUIET_HOURS[0], QUIET_HOURS[1]
     _in_quiet = (_qlo <= _h < _qhi) if _qlo < _qhi else ((_h >= _qlo or _h < _qhi) if _qlo > _qhi else False)
     if _in_quiet:
@@ -232,6 +234,7 @@ def check_send_gates(
     return "", {}, bypasses, stale_updates
 
 
+# === 异常与结果分类 ===
 def _outgoing_err_kind(err):
     """区分 outgoing_text 文本拦截(suppress)、normalizer 未注册(not_ready)与通道故障(None)。"""
     if not isinstance(err, ValueError):
@@ -289,6 +292,7 @@ def _napcat_not_ready(why):
 
 
 class SendMixin:
+    # === 通道发送与撤回 ===
     async def _send_via_napcat(self, text, umo=""):
         """NapCat 异步直发（经 abnet.anapcat_post，写操作 retry_read=False；保留 CancelledError 传播）。"""
         _umo_s = str(umo or self._umo or "")
@@ -404,12 +408,16 @@ class SendMixin:
             exc("_recall_last.quota_rollback", _eq)
 
         def _commit_rollback():
-            self._release_quota((_sent_day, _sent_win))
+            _lmr = getattr(self, "_last_msg_reserved", None)
+            _was_reserved = (not isinstance(_lmr, tuple)) or _lmr[0] != mid or bool(_lmr[1])
+            if _was_reserved:
+                self._release_quota((_sent_day, _sent_win))
             self.save_fields(st, **_roll)
 
         await self._run_db(_commit_rollback)
         return True, ""
 
+    # === 配额记账与发送主流程 ===
     def _bump_slot(self, text, reason, st=None):
         if not is_chat_reason(reason):
             return
@@ -455,8 +463,10 @@ class SendMixin:
         if not exempt:
             if msg_id is not None:
                 save_kw.update(last_msg_id=str(msg_id), last_msg_at=now_iso, last_msg_umo=target_umo)
+                self._last_msg_reserved = (str(msg_id), bool(reserved))
             elif via_context:
                 save_kw.update(last_msg_id="", last_msg_at="", last_msg_umo="")
+                self._last_msg_reserved = None
         self._log_decision(reason, tier, target_umo, "unknown" if uncertain else "ok", text, drives)
         try:
             _src = "reminder" if str(reason) == "reminder" else (reason_src or "band")
@@ -515,22 +525,27 @@ class SendMixin:
                     next_allowed=(now_dt + timedelta(hours=_cd)).isoformat(timespec="seconds"),
                     last_reason=reason,
                 )
-            if _today1 == _now_day:
-                _q = self._quota(st)
-                _q["date"] = _today1
-                _q[_win] = int(_q.get(_win, 0)) + 1
-                _slot = str(now_dt.hour // SLOT_HOURS)
+            _acct_day = _now_day
+            _acct_win = _win if _today1 == _now_day else _window(now_dt.hour)
+            _slot = str(now_dt.hour // SLOT_HOURS)
+
+            def _upd_quota(cur, _ad=_acct_day, _aw=_acct_win, _sl=_slot):
+                _q = self._quota(cur)
+                _q["date"] = _ad
+                _q[_aw] = int(_q.get(_aw, 0)) + 1
                 _slots = _q.get("slots") if isinstance(_q.get("slots"), dict) else {}
-                _slots[_slot] = int(_slots.get(_slot, 0)) + 1
+                _slots[_sl] = int(_slots.get(_sl, 0)) + 1
                 _q["slots"] = _slots
-                _sent_cnt = int(st.get("sent_count") or 0) if str(st.get("sent_day") or "")[:10] == _today1 else 0
-                if not uncertain and not exempt:
-                    _sent_cnt += 1
-                save_kw.update(
-                    sent_day=_today1,
-                    sent_count=_sent_cnt,
-                    quota=json.dumps(_q, ensure_ascii=False),
-                )
+                return json.dumps(_q, ensure_ascii=False)
+
+            _sent_cnt = int(st.get("sent_count") or 0) if str(st.get("sent_day") or "")[:10] == _acct_day else 0
+            if not uncertain and not exempt:
+                _sent_cnt += 1
+            save_kw.update(
+                sent_day=_acct_day,
+                sent_count=_sent_cnt,
+                quota=_upd_quota,
+            )
         if save_kw:
             self.save_fields(st, **save_kw)
         if not exempt and not uncertain:
@@ -607,7 +622,7 @@ class SendMixin:
                         return st, None, False
                 return st, _resv, None
 
-            # 2026-12-17(Gemini 4 Neon): 关停期 _run_db 返回 None 时直接 fail-closed 退出外发
+            # 关停期 _run_db 返回 None 时直接 fail-closed 退出外发
             _pre = await self._run_db(_pre_send)
             if _pre is None:
                 return SEND_FAIL
@@ -718,7 +733,7 @@ class SendMixin:
                             await self._run_db(_on_ctx_fail)
                             return SEND_FAIL
 
-                _eff_reserved = _reserved or ((_now().strftime("%Y-%m-%d"), _window()) if (force and not _exempt) else None)
+                _eff_reserved = _reserved
 
                 def _post_send():
                     if _uncertain and _unknown_chan and str(reason) != "reminder":
@@ -730,7 +745,7 @@ class SendMixin:
                         uncertain=_uncertain, msg_id=_msg_id, via_context=_via_context,
                     )
 
-                await asyncio.shield(self._run_db(_post_send))
+                await asyncio.shield(self._run_db(_post_send, _allow_closing=True))
                 if not _uncertain:
                     try:
                         await asyncio.to_thread(
@@ -747,7 +762,7 @@ class SendMixin:
                 if not _sent_ok:
                     if _in_flight:
                         warn("send", via="%s_cancelled" % _in_flight, umo=target_umo)
-                        _cancel_reserved = _reserved or ((_now().strftime("%Y-%m-%d"), _window()) if (force and not _exempt) else None)
+                        _cancel_reserved = _reserved
                         def _on_cancel():
                             if str(reason) != "reminder":
                                 self._add_unknown(str(reason), target_umo, text, _in_flight, reserved=_cancel_reserved)
@@ -757,9 +772,9 @@ class SendMixin:
                                 exempt=_exempt, reserved=_cancel_reserved,
                                 uncertain=True,
                             )
-                        await asyncio.shield(self._run_db(_on_cancel))
+                        await asyncio.shield(self._run_db(_on_cancel, _allow_closing=True))
                     else:
-                        await asyncio.shield(self._run_db(self._release_quota, _reserved))
+                        await asyncio.shield(self._run_db(self._release_quota, _reserved, _allow_closing=True))
                 raise
             except Exception as e:  # noqa: BLE001
                 if _sent_ok:

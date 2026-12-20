@@ -1,15 +1,12 @@
 # tools_probe.py —— 本会话读回:session_tail(最近 n 条收发)/event_probe(窗口内事件统计)，单连接只读 + mtime_ns 自动失效缓存
 # 做什么:本会话读回——session_tail 取最近 n 条收发，event_probe 统计窗口内事件
-# 入口:session_tail event_probe _ro _rows _fmt_ts _db_mtime_ns(自检:py -3 tools_probe.py --check)
+# 入口:session_probe session_tail event_probe _ro _rows _fmt_ts _db_mtime_ns(自检:py -3 tools_probe.py --check)
 # 判据:py -3 tools_probe.py --check → 打印最近 5 条收发且 FIELDS_OK；py -3 -m py_compile 通过
-# 变更:2026-10-29(P4)新建；2026-11-28(Gemini 4 Neon)跨零点日志合并统计
-# 变更:2026-12-02(Gemini 4 Neon): 归档库路径改用 abshared.archive_db_path()；_count_dup_send/event_probe 统一改用 abshared.now_bj() 对齐 UTC+8
-# 变更:2026-12-12: AB 大优化 5 改为单只读连接复用查询，引入 TTLCache(16, 3s) + (umo, n_or_min, db_mtime_ns) 自动失效
 # 踩过:单独跑 --check 时无包上下文，须兼容直接导入与相对导入
 # 依赖:tools_cache(TTLCache)、tools_const(AB_PLUGIN_LOG_ROOT)、tools_gates(safe_int)、sqlite3/os/time
-# 被谁用:main.py 的 AstrToolsPlugin(两个 llm_tool 委托到本件)
+# 被谁用:main.py 的 AstrToolsPlugin(session_probe 委托到本件)
 # 不许做:不写库、不改库(一律 mode=ro)、不发消息、不删件、不建目录
-"""本会话读回：一次调用给「刚才那几条发出/收到没有」（单连接查询 + db_mtime_ns 自动失效缓存）。"""
+"""本会话读回：一次调用给「刚才那几条发出/收到没有」(单连接查询 + db_mtime_ns 自动失效缓存)。"""
 
 from datetime import timedelta
 import os
@@ -27,15 +24,17 @@ else:
     from tools_const import AB_PLUGIN_LOG_ROOT
     from tools_gates import safe_int, session_of
 
+# === 常量与缓存 ===
 TAIL_DEFAULT = 10        # count：默认回看条数
 PROBE_DEFAULT_MIN = 15   # minutes：默认事件统计窗口
 TEXT_CAP = 80            # chars：每条正文截断长度
-TAIL_OUT_MAX = 2400      # chars：session_tail 总字符上限（超限时裁最旧条、保留最新尾段与 _span_note）
+TAIL_OUT_MAX = 2400      # chars：session_tail 总字符上限(超限时裁最旧条、保留最新尾段与 _span_note)
 LOG_TAIL_CHUNK = 65536   # bytes：_count_dup_send 二进制尾部读取初始块大小
 
 _PROBE_CACHE = TTLCache(max_items=16, default_ttl=3.0)
 
 
+# === 数据库读取辅助 ===
 def _db_mtime_ns(path: str) -> int:
     """读取归档库（含 WAL）最新 st_mtime_ns；库写入后自然失效缓存，不读脏数据。"""
     best = 0
@@ -53,7 +52,7 @@ def _ro(path):
     """只读打开（mode=ro）：不锁写、不改库；路径不存在时抛 OSError 由调用方转成人话。"""
     if not os.path.exists(path):
         raise OSError("库不存在：%s" % path)
-    # 2026-12-07(Gemini 4 Neon): 只读 SQLite file: URI 路径转义
+    # 只读 SQLite file: URI 路径转义
     uri = "file:" + urllib.parse.quote(str(path).replace("\\", "/"), safe="/:") + "?mode=ro"
     return sqlite3.connect(uri, uri=True, timeout=3)
 
@@ -118,6 +117,7 @@ def _rows(umo: str, n: int, con=None):
     return list(reversed(rows))
 
 
+# === 会话与事件探针 ===
 def session_tail(umo: str, n: int = TAIL_DEFAULT) -> str:
     """本会话最近 n 条：时间｜谁｜前 80 字。单连接只读查询 + db_mtime_ns 自动失效缓存。"""
     n = safe_int(n, TAIL_DEFAULT, lo=1, hi=50, zero_as_default=True)
@@ -208,7 +208,7 @@ def _read_log_tail_lines(path: str, since: str, chunk_size: int = LOG_TAIL_CHUNK
 
 def _count_dup_send(minutes: int) -> int:
     """核心日志里本窗口内 dup_send 次数（跨零点自动扫昨日与今日两份日志，rb 尾部扩窗读）。"""
-    # 2026-12-02(Gemini 4 Neon): 统一使用 UTC+8 now_bj()，避免宿主机非东八区时偏移
+    # 统一使用 UTC+8 now_bj()，避免宿主机非东八区时偏移
     now_dt = now_bj()
     start_dt = now_dt - timedelta(minutes=minutes)
     days = []
@@ -248,7 +248,7 @@ def event_probe(umo: str, minutes: int = PROBE_DEFAULT_MIN) -> str:
         cached = _PROBE_CACHE.get(ck)
         if cached is not None:
             return cached
-    # 2026-12-02(Gemini 4 Neon): 统一使用 UTC+8 now_bj() 对齐归档库 ts
+    # 统一使用 UTC+8 now_bj() 对齐归档库 ts
     since_ts = (now_bj() - timedelta(minutes=minutes)).strftime("%Y-%m-%d %H:%M:%S")
     try:
         con = _ro(db_path)
@@ -289,6 +289,7 @@ def session_probe(umo: str, n: int = TAIL_DEFAULT, minutes: int = PROBE_DEFAULT_
     return event_probe(umo, minutes) + "\n" + session_tail(umo, n)
 
 
+# === 自检入口 ===
 def _check() -> None:
     """自检：用真实归档库（只读）跑一遍，打印最近 5 条与窗口统计。"""
     con = _ro(archive_db_path())

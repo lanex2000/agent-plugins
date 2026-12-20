@@ -1,22 +1,9 @@
 /**
- * 做什么:budget.js —— token水位测量(2026-10-27 · 只测不调):挂llm/stream sinkhole透传，只记usage
+ * 做什么:budget.js —— token 水位测量(只测不调:挂 llm/stream sinkhole 透传,兼容 promptTokens/inputTokens 与 completionTokens/outputTokens)
  * 入口:usageRow、createObserver、mount
- * 判据:node --check；裸跑与挂观察者chunk深比全等、completion逐字相同；落盘jsonl字段齐
- *   (ts,pid,pane,prompt,cacheRead,completion,delta)，嵌套两层只记1行；变异吞一个delta ⇒ 全等=false能红
- * 变更:2026-11-23 纠正头块错位(做什么与判据串成一行)；2026-10-28 补五段头与「可吞:」注释
- * 2026-12-17(Gemini 4 Neon): v10 last 改按 sessionId 分桶的有限 Map(上限128)，防跨会话 delta 串扰
- * ⚠ 踩过:见文内带 ⚠ 的段落(逐条都在注释里)
- * modules/budget.js —— token水位测量(2026-10-27 · 只测不调)
- *
- * 挂llm/stream **sinkhole透传**(不改chunk、不拦工具、不改参数、不注入提示)，
- * 从usage块取prompt / cacheRead / completion记一行JSONL，阈值分档等两周数据再谈
- *
- * 字段名照dsh-cost-meter实测(~/dsh/profiles/desktop/node_modules/dsh-cost-meter/lib):
- * usage的键是inputTokens / outputTokens / cacheReadTokens ⇒ 这里兼容两种写法，
- * prompt = usage.promptTokens ?? usage.inputTokens，completion同源，别只认一种
- *
- * 为什么要ALS深度标记:包装路由(modlens等)在自己stream() 体内再调一次ctx.llm.stream()，
- * 瀑布每层都会走到本监听器 ⇒ 一次请求记 3 行、水位高估三倍，内层只透传不记账
+ * 判据:node --check；裸跑与挂观察者 chunk 深比全等、completion 逐字相同；落盘 jsonl 字段齐(ts,pid,pane,prompt,cacheRead,completion,delta)
+ * 变更:2026-10-28 补五段头；2026-11-23 纠头块错位；2026-12-17(Gemini 4 Neon) last 改按 sessionId 分桶的有限 Map(上限 128)防跨会话串扰
+ * ⚠ 踩过:宿主把监听器急切串联,next() 必须在 DEPTH.run 内调用,否则嵌套路由(如 modlens)一次请求会记多行
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { makeJsonlWriter } from "../../../_shared/core/obs-writer.mjs";
@@ -24,11 +11,13 @@ import { resolveSessionId } from "../../../_shared/core/session-id.mjs";
 import { join } from "node:path";
 import { PLUGIN_ROOT } from "../core/paths.js";
 
+// === 常量与上下文 ===
 const DEPTH = new AsyncLocalStorage();
 const DEFAULT_DIR = () => process.env.DSH_BUDGET_LOG_DIR || join(PLUGIN_ROOT, "..", "_logs");
 const MAX_SESSION_BUCKETS = 128;
 
 /** 把usage折成一行(纯函数，探针直接量；delta由调用方给) */
+// === 用量行与观察器 ===
 export function usageRow(usage, pane, delta) {
   const prompt = Number(usage?.promptTokens ?? usage?.inputTokens) || 0;
   const cacheRead = Number(usage?.cacheReadTokens) || 0;
@@ -85,6 +74,7 @@ export function createObserver(write, paneOf) {
 const paneOf = () => String(process.env.WEZTERM_PANE ?? "dsh");
 
 /** 挂载；开关DSH_BUDGET_OFF=1 或config.enabled=false */
+// === 预算日志挂载 ===
 export function mount(ctx, config = {}) {
   if (config.enabled === false || process.env.DSH_BUDGET_OFF === "1") return { enabled: false, reason: "disabled" };
   if (typeof ctx?.on !== "function") return { enabled: false, reason: "no-on" };

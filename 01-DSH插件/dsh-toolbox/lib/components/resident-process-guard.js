@@ -1,10 +1,9 @@
 /**
- * 做什么:components/resident-process-guard.js —— 常驻子进程硬闸:禁止从工具层以 Start-Process/saps/start/cmd start/nohup/setsid/Start-Job/Start-ThreadJob 挂宿主子进程
+ * 做什么:components/resident-process-guard.js —— 常驻子进程硬闸:禁止从工具层以 Start-Process/saps/start/cmd start/nohup/setsid/Start-Job/sajb/Start-ThreadJob 挂宿主子进程
  * 入口:NAME、defaultMode、check、mount
- * 判据:node --check;RESIDENT_PROC_OK=1 可逃生,Get-Process/tasklist 只读查询不误杀,末尾拼接# tasklist/; Get-Process 不可绕过
- * 变更:2026-12-12[Neon小姐] 自 lib/guards/index.js 拆出
- * 2026-12-12: 开头限SHELL_TOOLS;先stripComments+stripSafeQuoted+commandSegments按段判定;移除全局Get-Process/tasklist绕过;补saps/start/Start-ThreadJob
- * ⚠ 踩过:宿主关闭会连带杀掉工具层子进程,常驻进程必须经 explorer 脱壳或计划任务拉起
+ * 判据:node --check;node test/guards.cases.mjs 与 STRICT_MATRIX=1 node test/guard-matrix.cases.mjs(Get-Process/tasklist 只读查询与 .md/.txt 文档写入放行,壳包装与混淆拉起硬拦)
+ * 变更:2026-12-20(Gemini 4 Neon): 收敛现役实现——限SHELL_TOOLS并跳过write/edit/apply_patch的.md/.txt正文;剥cmd ^与PS词内反引号并递归展开壳包装器/iex载荷;经stripComments->stripSafeQuoted按段判定
+ * ⚠ 踩过:宿主关闭会连带杀掉工具层子进程,常驻进程必须经 explorer 脱壳或计划任务拉起;末尾拼接 # tasklist 或 ; Get-Process 不可放行
  */
 import { SHELL_TOOLS, commandSegments, stripComments, stripSafeQuoted } from "./shared.js";
 
@@ -12,32 +11,60 @@ export const NAME = "resident-process";
 export const defaultMode = "block";
 
 const RESIDENT_LAUNCH_PATTERNS = [
-  [/\b(?:Start-Process|saps)\b/i, "Start-Process/saps"],
-  [/\bcmd(?:\.exe)?\s+\/{1,2}[ck]\s+start\b/i, "cmd start"],
+  [/(?:^\s*(?:(?:\$[A-Za-z_]\w*\s*=\s*)|(?:&\s*)|(?:\{\s*))*|(?:\$\(|`)\s*)(?:Start-Process|saps)\b/i, "Start-Process/saps"],
+  [/\bcmd(?:\.exe)?\s+\/{1,2}[ck]\s+["']?start\b/i, "cmd start"],
   [/(?:^\s*(?:call\s+)?|(?:\$\(|`)\s*)start(?=\s|$)/i, "start"],
-  [/\b(?:nohup|setsid|Start-Job|Start-ThreadJob)\b/i, "nohup/setsid/Start-Job/Start-ThreadJob"],
+  [/(?:^\s*(?:(?:\$[A-Za-z_]\w*\s*=\s*)|(?:&\s*)|(?:\{\s*))*|(?:\$\(|`)\s*)(?:nohup|setsid|Start-Job|sajb|Start-ThreadJob)\b/i, "nohup/setsid/Start-Job/sajb/Start-ThreadJob"],
 ];
 
-export function check(exec) {
-  // 2026-12-20: write/edit 的 .md/.txt 文档正文不过 shell 模式闸, 防误杀正文里的进程字样
-  const fp = String(exec?.arguments?.file_path ?? exec?.arguments?.path ?? exec?.arguments?.Path ?? '');
-  if ((exec._tool === 'write' || exec._tool === 'edit' || exec._tool === 'apply_patch') && /\.(?:md|txt)$/i.test(fp)) return null;
-  if (!SHELL_TOOLS.has(exec._tool)) return null;
-  const cmd0 = exec._cmd;
-  if (!cmd0) return null;
-  const clean = stripSafeQuoted(stripComments(cmd0));
-  for (const seg of commandSegments(clean)) {
+// 剥 cmd ^ 与 PS 词内反引号,并递归展开壳包装器/iex 载荷
+const SHELL_UNWRAP_RE = /^\s*(?:[^\s;&|]*[\\/])?(?:cmd|pwsh|powershell|bash|sh)(?:\.exe)?\s+(?:(?:-\S+|\/\S+)\s+)*?(?:-Command|-command|-c|\/c|\/k)\s+(?:"([\s\S]*)"|'([\s\S]*)'|(.+))$/i;
+const IEX_UNWRAP_RE = /^\s*(?:&\s*)?(?:iex|Invoke-Expression)\s+(?:\(\s*)?(?:"([\s\S]*)"|'([\s\S]*)'|(.+))\)?$/i;
+const MAX_UNWRAP_DEPTH = 6;
+
+function deobfuscateShell(s) {
+  return String(s || '')
+    .replace(/\^([A-Za-z0-9_.\-\\/])/g, '$1')
+    .replace(/(?<=[A-Za-z0-9_\-])[`](?=[A-Za-z0-9_\-])/g, '');
+}
+
+function scanCmd(cmd0, depth = 0) {
+  if (depth > MAX_UNWRAP_DEPTH) return null;
+  const deobf = deobfuscateShell(cmd0);
+  const clean = stripSafeQuoted(stripComments(deobf));
+  const rawSegs = commandSegments(deobf);
+  const cleanSegs = commandSegments(clean);
+  for (let i = 0; i < cleanSegs.length; i += 1) {
+    const seg = cleanSegs[i];
+    const rawSeg = rawSegs[i] ?? seg;
+    const unwrapped = SHELL_UNWRAP_RE.exec(rawSeg) || IEX_UNWRAP_RE.exec(rawSeg);
+    if (unwrapped && depth < MAX_UNWRAP_DEPTH) {
+      let inner = unwrapped[1] ?? unwrapped[2] ?? unwrapped[3] ?? '';
+      if (unwrapped[1] !== undefined) inner = inner.replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+      const innerHit = inner ? scanCmd(inner, depth + 1) : null;
+      if (innerHit) return innerHit;
+    }
     const hit = RESIDENT_LAUNCH_PATTERNS.find((pair) => pair[0].test(seg));
     if (hit) {
       return {
         source: NAME,
         detail: "BLOCK_RESIDENT " + hit[1] + " cmd=" + seg.replace(/\s+/g, " ").slice(0, 120),
-        message: "[工序闸·拦] 这种方式起的进程会挂成宿主子进程(" + hit[1] + "),宿主关闭即被连带杀掉,DSH 重启即蒸发;改用 explorer 脱壳或登录计划任务注册,确需放行置 RESIDENT_PROC_OK=1",
-        fixHint: "改用 explorer.exe 脱壳拉起或 schtasks 注册登录任务,确需放行时置环境变量 RESIDENT_PROC_OK=1",
+        message: "[工序闸·拦] 这种方式起的进程会挂成宿主子进程(" + hit[1] + "),宿主关闭即被连带杀掉,DSH 重启即蒸发;改用 explorer 脱壳或登录计划任务注册",
+        fixHint: "改用 explorer.exe 脱壳拉起或 schtasks 注册登录任务",
       };
     }
   }
   return null;
+}
+
+export function check(exec) {
+  // write/edit/apply_patch 的 .md/.txt 文档正文不过 shell 模式闸,防误杀正文里的进程字样
+  const fp = String(exec?.arguments?.file_path ?? exec?.arguments?.path ?? exec?.arguments?.Path ?? '');
+  if ((exec._tool === 'write' || exec._tool === 'edit' || exec._tool === 'apply_patch') && /\.(?:md|txt)$/i.test(fp)) return null;
+  if (!SHELL_TOOLS.has(exec._tool)) return null;
+  const cmd0 = exec._cmd;
+  if (!cmd0) return null;
+  return scanCmd(cmd0, 0);
 }
 
 export function mount(chain, config = {}) {

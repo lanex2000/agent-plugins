@@ -1,18 +1,11 @@
 /**
- * 做什么:deskassist.js —— 桌面端的「助理」职责(2026-10-23 大人令:把TUI那套分工搬到没有窗格的一侧)
- * 入口:NAME、STALE_MINUTES、shapeCheck、scopeHeaderCheck、summarize
- * 判据:node --check本文件；红＝node --check失败或导出契约不符
- * 变更:2026-10-28 样式梳理(task-28):补五段头与「可吞:」注释；行为未改
- * 2026-12-17(Gemini 4 Neon): v10 owner 做 .trim();summarize() 摘要行补 阻塞 B 条、悬空[#id] 与在忙工位;shapeCheck 接线 scopeHeaderCheck
+ * 做什么:deskassist.js —— 桌面端助理职责(以团队任务板为底座做汇总/催停滞项/派单形状与3行口径校验,不代调宿主工具)
+ * 入口:NAME、STALE_MINUTES、scopeHeaderCheck、shapeCheck、summarize
+ * 判据:node --check 本文件；红＝node --check 失败或导出契约不符
+ * 变更:2026-10-28 补五段头；2026-12-17(Gemini 4 Neon) owner 做 .trim()；summarize() 补阻塞/悬空[#id]/在忙工位；shapeCheck 接线 scopeHeaderCheck
  * ⚠ 踩过:(暂无)
- *
- * TUI侧助理靠格位:催办走maid_report/maid_ack的回件线，汇总靠读台账
- * 桌面侧没有格、没有台账回件线 ⇒ 换成**团队任务板**当底座:
- * · 汇总 ＝ 读任务板(状态/归属/阻塞/更新时间)；
- * · 催办 ＝ 找出久未更新的在办项(只报不改盘)；
- * · 派单 ＝ 校验任务形状(写作用域/分支/验收标准/3行口径齐不齐)再让人去建
- * 本件只做判据与汇总，**不代替模型调宿主工具**——插件拿不到team_task_* 的调用权
  */
+// === 常量与状态检查 ===
 export const NAME = 'deskassist';
 
 /** 停滞阈值:在办项超过这个分钟数没更新就算该催(2026-10-31 大人令 30 → 16 → 24 分钟) */
@@ -48,6 +41,7 @@ export function shapeCheck(t = {}) {
   return { ok: fails.length === 0, fails, why: fails.join('；'), scopeHeader };
 }
 
+// === 耗时与文本拼装 ===
 function computeAgeMinutes(iso, now) {
   const t = Date.parse(String(iso || ''));
   if (!Number.isFinite(t)) return null;
@@ -75,6 +69,7 @@ function buildText(rows, byStatus, nudge, blockedCount, dangling, busyOwners) {
  * @param {Array} tasks宿主任务板条目(id/subject/status/owner/ownerName/writeScopes/blockedBy)
  * @param {{now?:number, staleMinutes?:number}} opt
  */
+// === 任务板汇总入口 ===
 export function summarize(tasks = [], opt = {}) {
   const now = Number(opt.now || Date.now());
   const rawStale = opt.staleMinutes == null || opt.staleMinutes === '' ? NaN : Number(opt.staleMinutes);

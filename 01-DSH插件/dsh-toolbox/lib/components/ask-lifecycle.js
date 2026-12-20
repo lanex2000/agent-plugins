@@ -2,9 +2,7 @@
  * 做什么:components/ask-lifecycle.js —— 提问工具生命周期管理:ask_user_question 超时/部分答案落盘兜底 + maid_ask/ask_user_question 一次性同意票签发
  * 入口:saveAskPartial、noteAskApproval、parseAskApproval、reset
  * 判据:node --check;test/guards.cases.mjs 与 test/gate-guard.cases.mjs 全绿
- * 变更:2026-12-12[Neon小姐] 自 lib/guards/index.js 拆出
- * 2026-12-12: maid_ask answer 白名单校验(命中 openedPanels 且跨轮)且禁信模型入参;中文否定词优先;多题任一拒绝即拒签;缺真实 sid fail-closed;按 scope 签票
- * 变更:2026-12-14: 修P0-4——否定词补不开团/否/稍后/延后/defer等且先否后肯;多scope审批逐票全签不早退;顶层turn对齐division.getUserTurnSeq
+ * 变更:2026-12-17(Gemini 4 Neon): 自 lib/guards/index.js 拆出;maid_ask answer 白名单校验(命中 openedPanels 且跨轮)且禁信模型入参,缺真实 sid/turnId fail-closed(顶层 turn 对齐 division.getUserTurnSeq);中文否定词优先(含不开团/否/稍后/延后/defer 等)且多题任一拒绝即拒签;多 scope 审批逐票全签(含 archive 作用域)
  * ⚠ 踩过:ask_user_question 拒绝回答绝不可误发票;team 票仅由 maid_team 前缀签发;同轮或未登记面板的 maid_ask answer 严禁签票
  */
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -15,6 +13,7 @@ import * as gateGuard from "./gate-guard.js";
 import { trimMap } from "./shared.js";
 import { getUserTurnSeq } from "../../../maid-agent-team-dsh/lib/modules/division.js";
 
+// === 状态表与轮次解析 ===
 const ASK_PARTIAL_DIR = () => process.env.DSH_ASK_PARTIAL_DIR || join(DSH_SCRATCH, "ask-partial");
 
 /** 记录本会话 maid_ask(action=open) 产出的 panelId 对应 turn 与元数据,用于白名单校验 */
@@ -36,6 +35,7 @@ function turnOf(normExec, sid) {
   } catch { return ""; }
 }
 
+// === 审批词与作用域 ===
 /** 统一审批词正则:否定词始终优先于肯定词 */
 const YES_WORD = "(?:y|yes|ok|approve|同意|开团|批准|确认)";
 const NO_WORD = "(?:n|no|deny|reject|d|defer|later|cancel|拒绝|不同意|取消|否|稍后|延后)";
@@ -74,7 +74,7 @@ function scopeOfKey(id) {
   if (/^(?:maid_)?blocking(?:$|[_-])/.test(k)) return "blocking";
   if (/^(?:maid_)?hash(?:$|[_-])/.test(k)) return "hash";
   if (/^(?:maid_)?period(?:$|[_-])/.test(k)) return "period";
-  // 2026-12-17(Gemini 4 Neon): 支持 archive 归档写入审批作用域
+  // 支持 archive 归档写入审批作用域
   if (/^(?:maid_)?archive(?:$|[_-])/.test(k)) return "archive";
   return "gate";
 }
@@ -95,6 +95,7 @@ export function parseAskApproval(raw) {
   return approved;
 }
 
+// === 部分答案落盘兜底 ===
 /** 宿主ask_user_question超时或仅返回部分答案时落盘留存到dsh-scratch/ask-partial并引导改用maid_ask只重问未答项 */
 export function saveAskPartial(normExec, res = null, err = null) {
   if (normExec._tool !== "ask_user_question") return null;
@@ -128,6 +129,7 @@ export function saveAskPartial(normExec, res = null, err = null) {
   }
 }
 
+// === 审批票据签发 ===
 function logReject(detail, normExec, emit) {
   if (typeof emit === "function") {
     emit({ source: "ask-lifecycle", detail, ...(normExec._rootCallId ? { rootCallId: normExec._rootCallId } : {}) });
@@ -203,7 +205,7 @@ export function noteAskApproval(normExec, res, sid, savedPartial = null, emit = 
     } else {
       for (const qid of opened.questionIds) scopes.add(scopeOfKey(qid));
     }
-    // 2026-12-14: 不再见team就提前return;一次审批涉及多个scope(team/period/gate等)时逐票全部签发
+    // 不再见 team 就提前 return;一次审批涉及多个 scope(team/period/gate 等)时逐票全部签发
     if (scopes.size) {
       for (const sc of scopes) gateGuard.markAskApproved?.(realSid, sc);
     } else {

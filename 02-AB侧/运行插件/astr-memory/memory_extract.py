@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
-# memory_extract.py —— 从对话里抽可记的事实，判值不值得记（Layer 2）
+# memory_extract.py —— 从对话里抽可记的事实，判值不值得记(Layer 2)
 # 做什么:从近期对话抽长期事实，过敏感/注入/机制/外形过滤并走 commit_facts 单一写事务入库
 # 入口:run_extract _gen_facts _scrub_upstream _MECH_RE _SELF_LOOK_RE
 # 判据:python3 -m compileall -q astr-memory 通过；敏感/注入/机制/外形过滤不误伤正常句
-# 变更:2026-12-12[Neon小姐]: 写入统一走 memory_store.commit_facts；相关词抽取复用 memory_const.extract_terms
 # 踩过:外部校验可能直接读取本模块 _MECH_RE 与 _SELF_LOOK_RE，须在模块顶层导入保留
 # 依赖:标准库 + .pluginlog + .memory_const + .memory_store
 
@@ -22,6 +21,7 @@ from .memory_store import (
 )
 
 
+# === 摘要与脱敏工具 ===
 def _clip120(s: str) -> str:
     """超长句截到最后一个句界(。！？)再收；找不着句界才硬截 120。"""
     t = str(s or "")
@@ -50,6 +50,7 @@ def _scrub_upstream(text: str) -> str:
         return s
 
 
+# === 事实提取与去重 ===
 async def _gen_facts(text, known=None, umo="", chat_fn=None):
     """调一次模型抽事实：显式通过 chat_fn 回调框架 provider。"""
     if not callable(chat_fn):
@@ -116,6 +117,7 @@ def _prepare_known(blob: str) -> list:
     return _known
 
 
+# === 提取主流程入口 ===
 async def run_extract(pairs, umo="", chat_fn=None) -> None:
     """一次抽取的完整流水：用户侧门控校验 → 调模型抽事实 → 过滤 → commit_facts 单一写事务落盘。"""
     user_blob = "\n".join(str(u or "") for u, _a in (pairs or ()) if u)
@@ -176,4 +178,3 @@ async def run_extract(pairs, umo="", chat_fn=None) -> None:
     if not added:
         return
     info(f"[astr-memory] 自动记下 {len(added)} 条")
-    await asyncio.to_thread(_usage, "extract", added=len(added))

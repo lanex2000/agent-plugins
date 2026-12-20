@@ -3,10 +3,8 @@
 # 入口:resolve_table/over_hits_table/tier_table/deep_ok_table
 # 判据:python3 -m compileall -q astr-pulse；同参数仲裁读数与拆前逐字一致
 # 变更:2026-12-02(Gemini 4 Neon): 切换导入至 pulse_drives，移除 pulse_const 依赖
-# 变更:2026-10-28 T10 自 pulse_engine.py 机械拆出(逐行搬运，只搬不改)
-# 踩过:_tier_by_state 垫片原不接 stage，生档禁 clear/sex 空转(2026-10-28 audit-1 撞出)；
-#   B-S2 实测 _overdrive 只调 _over_hits 不传 stage，生档下与 resolve_table 有 9 个键不一致
-# 依赖:pulse_drives(阈值与权重)＋ pulse_tick(eff_need/stage_when_k)
+# 踩过:_tier_by_state 垫片原不接 stage 导致生档下与 resolve_table 不一致
+# 依赖:pulse_drives(阈值与权重) + pulse_tick(eff_need/stage_when_k)
 # 被谁用:pulse_engine(EngineMixin 取仲裁结果)
 # 不许做:不演化驱动条、不拼文案、不发消息、不读写库
 
@@ -36,18 +34,14 @@ from .pulse_text import taste_peak_act, taste_peak_counts
 from . import pulse_text as _pulse_text
 
 
+# === 基础工具与排序 ===
 def _now():
-    """⚠ 2026-10-28 T10：运行期转发 pulse_text._now（别改成导入期绑定）。
-
-    为什么：spec/sim.py 用 txt._now = 假时钟 打桩，且只换 pulse_text／pulse_engine 两处属性。
-    拆分前 tick_table 住在 pulse_engine 里，靠 eng._now = 假时钟 生效；搬走后若 from .pulse_text
-    import _now，绑定发生在导入期 ⇒ 假时钟失效、sim 读数不可复现（2026-10-28 T10 实测 NameError）。
-    """
+    """运行期转发 pulse_text._now（避免导入期绑定导致测试假时钟失效）。"""
     return _pulse_text._now()
 
 # ── 超限仲裁/档位/动作解析的表实现 ──────────────────────────────
 def _expr_rank(key, hit_keys):
-    """表达优先（旧 _over_hits.L605-610）：双线并存时 taste 先、close 次；单独 close 仍 0。"""
+    """表达优先：双线并存时 taste 先、close 次；单独 close 仍 0。"""
     if key == "over_taste" and "over_close" in hit_keys:
         return 0
     if key == "over_close":
@@ -55,25 +49,16 @@ def _expr_rank(key, hit_keys):
     return 2
 
 
+# === 越界与等级判定 ===
 def over_level_table(v, need):
-    """peak 线：比阈值再高 2 分。
-
-    ⚠ 2026-11-01（执行-3 P3-7）：旧口径 max(96, min(100, need+2)) 是阈值还在 70–95 时代留下的；
-      阈值重标到 20–60 后 96 恒不可达 ⇒ 五个 peak 重动作(say_plain/sleep_off/big_project/
-      burst_share/burst_ask)全成死码。现改成与阈值同尺的 need+2（仍以 100 封顶）。
-    """
+    """peak 线：比阈值再高 2 分（以 100 封顶）。"""
     return "peak" if v >= min(100.0, need + 2.0) else "over"
 
 
 def over_hits_table(drives, last_key="", pending=None, stage=None, hour=None, group=False):
-    """命中排序：五层（欠账／归一超出度 0.02 一格／表达优先／last_key／表序），与旧实现同序。
+    """命中排序：五层（欠账 / 归一超出度 0.02 一格 / 表达优先 / last_key / 表序）。
 
-    2026-10-28（P5 ①）：需求阈按 `need * k_stage * k_hour` 折算（`stage_need_eff`）——
-    **只动比较处的阈值，不动drives[dim]**；stage/hour缺省 ⇒ 熟档 ×1.00/不接时段 = 恒等。
-
-    2026-10-28（P5 ④ 段2）：群聊第三个乘子（need / GROUP_K[key]，阈值抬 1/k 倍＝更难命中）。
-    ⚠ over_taste 的 GROUP_K 是 **0.0**（恒不命中，不是概率低）⇒ 必须先特判跳过再谈除法，除 0 会炸。
-    group=False（私聊缺省）⇒ 与本次改动前逐字恒等。
+    需求阈经 eff_need 按 stage/hour 折算；group=True 时再除以 GROUP_K[key]（0.0 直接跳过防除零）。
     """
     order = [k for k, _dim, _need in OVER_NEED]
     best = {}
@@ -83,7 +68,7 @@ def over_hits_table(drives, last_key="", pending=None, stage=None, hour=None, gr
         if group:
             _kg = float(GROUP_K.get(key, GROUP_K_DEFAULT))
             if _kg <= 0.0:
-                continue            # 群聊恒 0：不命中（不是 need/0）
+                continue            # 群聊恒 0：不命中(不是 need/0)
             need = need / _kg       # 阈值抬 1/k 倍＝更难命中
         if v < need:
             continue
@@ -103,13 +88,9 @@ def over_hits_table(drives, last_key="", pending=None, stage=None, hour=None, gr
 
 
 def tier_table(over=None, line="", deep_ok=False, stage=None):
-    """五档路由（旧 _tier_by_state）：浅尝→情爱、接触→亲密、其余日常。
+    """档位路由：浅尝→情爱(sex)、接触→亲密(clear/light)、其余 daily；生档禁 clear/sex。
 
-    2026-10-28（P5 ① ③）：**只加档位条件、不动数值**——生档禁 clear／sex（一律降 daily）；
-    熟档与现盘逐字相同（恒等）；近档允许 clear 与 base 行为一致，故这条路在路由层不加分支。
-    2026-11-27(E组):deep 档**退役**——生产侧没有任何 core 接口能证明「场景内」，
-      故本函数不再产出 deep；over_taste 一律落到 sex（与旧行为在 deep_ok=False 时逐字相同）。
-    时段偏移**不作用**于本函数（否则「深夜更容易进深档」是最不该出现的副作用）。
+    deep 档已退役（不再产出 deep）；时段偏移不作用于本函数。
     """
     _stage = stage or STAGE_DEFAULT
     if _stage == "new":
@@ -124,7 +105,7 @@ def _tier_base(over=None, line=""):
     act = str((over or {}).get("act") or "")
     line = str(line or "")
     if key == "over_taste" or act == "ask_for_it" or line == "ask":
-        # deep 已退役：不新建 core 接口、不猜 sys.modules，生产不可达 ⇒ 一律 sex
+        # deep 已退役，一律落到 sex
         return "sex"
     if key == "over_close" or act in ("ask_touch", "lean_in", "hold_me", "come_here"):
         return "clear" if (act in ("hold_me", "come_here") or line == "clear") else "light"
@@ -135,12 +116,9 @@ def _tier_base(over=None, line=""):
     return "daily"
 
 
+# === 深度与群聊判定 ===
 def deep_ok_table(drives, in_scene, ask_today, deep_in_week, line="", stage=None, hour=None):
-    """deep 档已退役：恒 False。
-
-    保留函数签名供旧调用/夹具导入；不再读取 DEEP_GATE，也不新建 core 场景接口。
-    池子里未提交的 deep 文案保留，但生产路由不会产出 deep，故不影响 daily/light/clear/sex。
-    """
+    """deep 档已退役：恒 False（保留签名兼容旧调用与夹具）。"""
     return False
 
 
@@ -152,14 +130,7 @@ def _umo_is_group(umo):
 
 
 def chat_is_group(st, umo=None):
-    """这一条主动消息【会发进群】⇒ True（P5 ④ 段2；2026-10-29 task-23 R4 重写）。
-
-    ⚠ 为什么重写：旧实现是 bool(umo_group) and not bool(umo_private)，而**写侧从不写 umo_private 列**
-      （main.py 只在内存里留 _umo_private，落盘字段是旧列 umo）⇒ 现盘 umo_group 有值、umo_private 为 NULL，
-      判定恒为 True：私聊也被当成群压（over_taste 恒不命中）。这不是「压制没生效」，是**压制压错了会话**。
-    ⚠ 现在的口径：判「这一拍实际会发到哪」——engine._umo = _umo_private or _umo_group（私聊优先）；
-      调用方把 _umo 直接传进来最准，不传就按同一优先序从库里还原（旧列 umo 就是私聊地址）。
-    """
+    """判定主动消息目标是否为群聊（优先使用传入 umo，否则按 umo_private/umo/umo_group 兜底）。"""
     target = str(umo or "")
     if not target:
         st = st or {}
@@ -167,11 +138,11 @@ def chat_is_group(st, umo=None):
     return _umo_is_group(target)
 
 
+# === 决策仲裁主表 ===
 def resolve_table(drives, st, window, last_key="", pending=None, umo=None):
-    """动作解析（旧 _resolve_overdrive）：按 ACTION_TABLE 逐条 first-match。"""
+    """动作解析：按 ACTION_TABLE 逐条 first-match。"""
     g = lambda k, dflt=0.0: float(drives.get(k, dflt) or 0.0)
-    # 2026-10-28(P5 ① ②):阶段逐拍**只读** st["stage"](日级慢判定写在 _stage_update 里)；
-    #   时段偏移由 HOUR_SHIFT_ON 决定接不接(夹具留 False ⇒ 恒等反证才成立)
+    # 阶段逐拍只读 st["stage"](日级更新在 _stage_update)；时段偏移受 HOUR_SHIFT_ON 控制
     _stage = st.get("stage") or STAGE_DEFAULT
     _hour = _now().hour if HOUR_SHIFT_ON else None
     hits = over_hits_table(drives, last_key, pending, stage=_stage, hour=_hour,
@@ -180,24 +151,17 @@ def resolve_table(drives, st, window, last_key="", pending=None, umo=None):
         return None
     _ratio, key, dim, need = hits[0]
     lv = over_level_table(g(dim), need)
-    # 2026-10-30(P4 ①，随 task-109 正序):desire 顶格(≥88)走三档出口，优先序索取 → 自抑 → 描述，禁随机
-    #   先按索取档问一句「要」，被压着(stress≥50)或累(TASTE_SWALLOW_FATIGUE)才落回自抑，落不下去才描述——口径以
-    #   pulse_text.taste_peak_act 为准
-    #   日上限共用 OVERDRIVE_DAILY_CAP，但**自抑向不计入**(它是压下去的动作，计进去等于鼓励开口要)
-    #   上限只管「非自抑」两档:超了就让回普通模式(现成语义)，不再升档
+    # desire 顶格(>=TASTE_PEAK)走三档出口(索取→自抑→描述)；自抑向不计入日上限
     if key == "over_taste" and g("desire") >= TASTE_PEAK:
         act = taste_peak_act(drives)
         _over_day = st.get("over_day")
         used = int(st.get("over_n", 0) or 0) if (not _over_day or _over_day == _now().strftime("%Y-%m-%d")) else 0
         if not taste_peak_counts(act) or used < OVERDRIVE_DAILY_CAP:
-            # peak=True 是「顶格三档真的出手了」的标记:日上限用尽后这里不再返回带 peak 的 dict，
-            # 调用方退回普通模式——判据与探针就看这个字段(act 名与 64 档重合，光看名字分不出来)
+            # peak=True 标记顶格三档实际出手，供调用方与探针区分普通档
             return {"act": act, "burst": 1,
                     "silence_min": 90 if act == "swallow_it" else 0,
                     "key": "over_taste", "lvl": lv, "peak": True}
-        # ⚠ 2026-10-28 复验3-甲①:名额用尽时必须在这里收手，不许往下走到 ACTION_TABLE——
-        #   over_taste 的 when 是 always、选择器挑的是 ask_for_it ⇒ 描述档会被「升级」成索求，
-        #   与「上限只管非自抑两档，超了退回普通模式」正好相反(实测 over_n=2 时 30/30 走了升级路径)
+        # 名额用尽必须在此收手，避免落入 ACTION_TABLE 被升级成 ask_for_it
         return None
     ctx = {"window": window, "lv": lv, "k_act": stage_when_k(_stage, _hour),
            "stage": _stage, "trust": g("trust", 55.0),
@@ -210,7 +174,3 @@ def resolve_table(drives, st, window, last_key="", pending=None, umo=None):
         return {"act": act, "burst": spec["burst"], "silence_min": spec["silence_min"],
                 "key": spec.get("key", key), "lvl": lv}
     return None
-
-
-
-# 2026-11-22(总纲 v3 第 48 行):每日保底判定已随 force_daily 删除(深夜零主动、不设保底)

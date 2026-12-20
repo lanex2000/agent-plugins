@@ -1,35 +1,36 @@
 /**
- * 做什么:anti-early-exit.js —— agent/turn-stopping 防早退钩子(默认关闭; 单 turn 最多 agent.steer 退回 MAX_STEER 次)
- * 入口:NAME、MAX_STEER、registerAntiEarlyExit(ctx, options) → dispose
- * 判据:node --check本文件; 默认 enabled=false 不挂 ctx.on; 开启后任务板仍有 in_progress 且未超上限才 steer
- * 变更:2026-12-20 新建(总包 P2-2.1 契约: ctx.on('agent/turn-stopping', async ({agent, turn, signal}) => ...))
- * ⚠ 踩过:钩子注册在 ctx.on 上, 每 (sessionId, turn) 计数限 2 次防死循环; 无 in_progress 项直接放行
+ * 做什么:anti-early-exit.js —— agent/turn-stopping防早退钩子(默认关闭;单turn最多agent.steer退回MAX_STEER次)
+ * 入口:NAME、MAX_STEER、shouldSteer、registerAntiEarlyExit(ctx, options) → dispose
+ * 判据:node --check本文件;默认enabled=false不挂ctx.on;开启后任务板仍有in_progress且未超上限才steer
+ * 变更:2026-12-20(Gemini 4 Neon) 收敛:按agent/turn-stopping契约实现防早退钩子;使用randomUUID()与独立source.kind='plugin-anti-early-exit';先校验agent.steer存在再自增计数;兼容teamTasks.list()与teamTasks/agentTeams.listTasks()
+ * ⚠ 踩过:钩子注册在ctx.on上,每(sessionId,turn)计数限2次防死循环;无in_progress项直接放行
  */
 import { randomUUID } from 'node:crypto';
 
-// 2026-12-20 补: randomUUID 与独立 source kind; 先校验 steer 再自增; 兼容 teamTasks.list(); 删 emitDeny
+// === 常量与导出 ===
 const NAME = 'anti-early-exit';
 export { NAME }
 export const MAX_STEER = 2;
 
 /** 由 ctx 解析任务板服务(宿主 teamTasks / agentTeams 任一可用) */
-function readTasks(ctx, agent) {
+// === 任务读取与消息 ===
+async function readTasks(ctx, agent) {
   const svc = (k) => { try { return typeof ctx.get === 'function' ? ctx.get(k) : ctx[k]; } catch { return null; } };
   const tt = svc('teamTasks');
   if (tt && typeof tt.listTasks === 'function') {
-    try { return tt.listTasks(agent) || []; } catch { /* 可吞: 无团队板时按空处理 */ }
+    try { return (await tt.listTasks(agent)) || []; } catch { /* 可吞: 无团队板时按空处理 */ }
   }
   if (tt && typeof tt.list === 'function') {
-    try { return tt.list() || []; } catch { /* 可吞: 无团队板时按空处理 */ }
+    try { return (await tt.list()) || []; } catch { /* 可吞: 无团队板时按空处理 */ }
   }
   const at = svc('agentTeams');
   if (at && typeof at.listTasks === 'function') {
-    try { return at.listTasks(agent) || []; } catch { /* 可吞: 无团队板时按空处理 */ }
+    try { return (await at.listTasks(agent)) || []; } catch { /* 可吞: 无团队板时按空处理 */ }
   }
   return [];
 }
 
-/** 构造一条可被 agent.steer 接收的 UserMessage(role=user, source.kind=user) */
+/** 构造一条可被 agent.steer 接收的 UserMessage(role=user,source.kind=plugin-anti-early-exit) */
 function makeSteerMessage(text) {
   return {
     id: randomUUID(),
@@ -40,6 +41,7 @@ function makeSteerMessage(text) {
 }
 
 /** 纯判定: 返回 {shouldSteer, msg} */
+// === 续跑判定与挂载 ===
 export function shouldSteer(tasks, { signal, steerCount = 0, maxSteer = MAX_STEER } = {}) {
   if (signal && signal.aborted) return { shouldSteer: false, msg: '' };
   if (!Array.isArray(tasks)) return { shouldSteer: false, msg: '' };
@@ -64,9 +66,9 @@ export function registerAntiEarlyExit(ctx, options = {}) {
     try {
       const k = keyOf(agent, turn);
       const used = counts.get(k) || 0;
-      const tasks = readTasks(ctx, agent);
+      const tasks = await readTasks(ctx, agent);
       const verdict = shouldSteer(tasks, { signal, steerCount: used, maxSteer });
-      if (!verdict.shouldSteer) { counts.delete(k); return undefined; }
+      if (!verdict.shouldSteer) { if (used < maxSteer) counts.delete(k); return undefined; }
       if (typeof agent?.steer === 'function') {
         agent.steer(makeSteerMessage(verdict.msg));
         counts.set(k, used + 1);

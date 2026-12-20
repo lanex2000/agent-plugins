@@ -3,15 +3,11 @@
 # 入口:gate_future_task recall_messages onebot_action qq_get_msg qq_get_history qq_list_groups qq_react
 #   _read_guard _refresh_one project_group_list project_friend_list project_group_member_list project_message project_msg_history
 # 判据:python3 -m compileall -q astr-tools 通过；发送闸、撤回复检、投影缓存与写后失效全量生效
-# 变更:2026-10-27/11-27 搬出方法体、读接口绑UMO、撤回三锚重读与原子认领、异步to_thread
-# 变更:2026-12-02(Gemini 4 Neon): _guard_payload_text跳过空文本段防OneBot分段误拒；OB_ALLOW切直导tools_gates，删死分支与冗余扫描
-# 变更:2026-12-12: onebot_action(delete_msg) 复检收口复用 _refresh_one；AB 大优化 5/6a 引入 TTLCache 投影缓存、写后前缀失效与 4 个强类型轻工具
-# 变更:2026-12-14: 修P1-6——私聊归属判定补user_id/sender.user_id;刷新/撤回/拉历史/透传动作/私聊直发全部改走napcat_api.acall与abnet.anapcat_send异步池;set_online_status/get_stranger_info限私聊或主人
 # ⚠ 踩过:黑名单永远补不全 ⇒ 坚持 OB_ALLOW 25项白名单默认拒；无会话只读动作不触 _ctx
 # 依赖:abshared.py、tools_const.py、tools_gates.py、tools_cache.py、napcat_api.py、tools_recall.py、pluginlog
-# 被谁用:main.py(AstrToolsPlugin 的 gate_future_task/recall_messages/onebot_action/qq_* 委托到这里)
+# 被谁用:main.py(AstrToolsPlugin 的 gate_future_task/recall_messages/qq_get_history/qq_react 委托到这里)
 # 不许做:不定义 star.Star 子类、不碰 req.system_prompt
-"""NapCat（OneBot v11 HTTP）业务通道：S4-D1 / S8 / S10 / S11 / S11' / S12 硬闸 + 结构化投影缓存。"""
+"""NapCat(OneBot v11 HTTP)业务通道：S4-D1 / S8 / S10 / S11 / S11' / S12 硬闸 + 结构化投影缓存。"""
 
 import asyncio
 import json
@@ -41,6 +37,7 @@ from .tools_recall import (
     judge_recall, ledger_claim, ledger_record, model_recall_judge,
 )
 
+# === 常量与缓存配置 ===
 _SEND_ACTS = frozenset({
     "send_private_msg", "send_group_msg", "send_msg",
     "send_private_forward_msg", "send_group_forward_msg", "send_forward_msg",
@@ -58,6 +55,7 @@ _CACHE_TTL = {
 }
 
 
+# === 响应投影与精简 ===
 def _extract_msg_text(m: dict) -> str:
     """从 OneBot 消息对象提取单行预览正文（上限 80 字）。"""
     raw = m.get("raw_message")
@@ -172,6 +170,7 @@ def project_onebot_response(act: str, res: dict) -> dict:
     }
 
 
+# === 缓存与发前硬闸 ===
 def _cache_key(act: str, payload: dict, umo: str) -> str:
     """构造带会话前缀的缓存键，确保写后按 umo 前缀精准失效。"""
     if act in GLOBAL_LIST_ACTS:
@@ -236,7 +235,7 @@ def _guard_payload_text(payload: dict, umo_kind: str, umo: str = "") -> str:
     """其他 OneBot 直发统一走 shared outgoing_text；就地改写正文并返回归档用文本。"""
     parts = []
     for container, key, raw in _text_fields(payload):
-        # 2026-12-02(Gemini 4 Neon): 跳过纯空白分段，防止 OneBot {"type":"text","text":""} 触发 outgoing_text 误拒
+        # 跳过纯空白分段，防止 OneBot {"type":"text","text":""} 触发 outgoing_text 误拒
         if not str(raw or "").strip():
             continue
         new = outgoing_text(raw, umo_kind=umo_kind, umo=umo)
@@ -296,7 +295,7 @@ def _msg_in_session(m, kind, target) -> bool:
         return False
     if want == "group":
         return str(m.get("group_id") or "") == tgt
-    # 2026-12-14: 私聊对端发来的消息 target_id 常为机器人自身或缺失,对端在 user_id/sender.user_id;机器人自己发的在 target_id
+    # 私聊对端发来的消息 target_id 常为机器人自身或缺失，对端在 user_id/sender.user_id；机器人自己发的在 target_id
     sender = m.get("sender") if isinstance(m.get("sender"), dict) else {}
     candidates = [m.get("target_id"), m.get("user_id"), sender.get("user_id")]
     return any(v is not None and str(v) not in ("", "0") and str(v) == tgt for v in candidates)
@@ -339,7 +338,7 @@ async def _refresh_one(mid, win, kind, target):
 async def _read_guard(act, payload, umo, event, prefetched=None):
     """读接口/表情的会话绑定：全量列表权限 → 参数级 → 消息级；无会话参数的媒体/转发读接口仅私聊放行。"""
     a = str(act or "")
-    # 2026-12-14: set_online_status/get_stranger_info虽在白名单,但会改全局在线状态/查陌生人资料,群聊非主人禁止触发
+    # set_online_status/get_stranger_info 虽在白名单，但会改全局在线状态/查陌生人资料，群聊非主人禁止触发
     if a in PRIVATE_OR_MASTER_ACTS and not _is_private(event) and not _is_master(event):
         warn("gate", rule="S4-read", action="reject_private_or_master", umo=umo, act=a)
         return "已拒绝（S4 权限边界）：%s 仅允许私聊或主人调用，群聊非主人禁止。" % a
@@ -377,13 +376,14 @@ async def _read_guard(act, payload, umo, event, prefetched=None):
         if a == "get_msg" and isinstance(prefetched, dict):
             prefetched["res"] = got
         return ""
-    # 无会话参数的 4 个读媒体/转发接口：仅私聊放行，群聊一律拒绝（不再拉 120 条历史做全量扫描）
+    # 无会话参数的 4 个读媒体/转发接口：仅私聊放行，群聊一律拒绝(不再拉 120 条历史做全量扫描)
     if kind != "friend":
         warn("gate", rule="S4-read", action="reject_group_media", umo=umo, act=a)
         return "已拒绝（S4 读接口绑会话）：%s 仅限私聊放行，群聊一律拒绝。" % a
     return ""
 
 
+# === 消息撤回主流程 ===
 async def recall_messages(self, event: AstrMessageEvent,
                           group_id: str = "",
                           confirm: bool = False, by_id: str = "",
@@ -467,12 +467,12 @@ async def recall_messages(self, event: AstrMessageEvent,
         pos = {str(m.get("message_id")): k for k, m in enumerate(prior)}
         lo, hi = 0, len(prior)
         if after_id:
-            k = pos.get(str(safe_int(after_id, 0, lo=0, hi=ID_MAX)))
+            k = pos.get(str(safe_int(after_id, 0, lo=0, hi=ID_MAX, strict_digits=True)))
             if k is None:
                 return "这条我撤不掉：after_id 锚点不在令之前的历史里。"
             lo = k + 1
         if before_id:
-            k = pos.get(str(safe_int(before_id, 0, lo=0, hi=ID_MAX)))
+            k = pos.get(str(safe_int(before_id, 0, lo=0, hi=ID_MAX, strict_digits=True)))
             if k is None:
                 return "这条我撤不掉：before_id 锚点不在令之前的历史里。"
             hi = k
@@ -624,7 +624,7 @@ async def recall_messages(self, event: AstrMessageEvent,
             break
 
     _text_by_mid = {str(_x[1]): str(_x[2] or "") for _x in todo}
-    # 2026-12-07(Gemini 4 Neon): 统一使用 UTC+8 北京时间
+    # 统一使用 UTC+8 北京时间
     _at_iso = now_bj().isoformat(timespec="seconds")
     for _mid_r, _age_r, _ok_r, _why_r, _att_r in results:
         await asyncio.to_thread(ledger_record, _cmid_led, _mid_r, _ok_r,
@@ -663,6 +663,7 @@ async def recall_messages(self, event: AstrMessageEvent,
     return msg
 
 
+# === OneBot动作入口 ===
 async def onebot_action(self, event: AstrMessageEvent,
                         action: str, params: str = "{}") -> str:
     """直接调 NapCat 的 OneBot 动作（OB_ALLOW 白名单 + S4-D1/S4-read/S8/S10/S11' 闸 + 投影缓存）。"""
@@ -757,7 +758,7 @@ async def onebot_action(self, event: AstrMessageEvent,
             return "已拒发（统一出口）：%s" % e
 
     if _priv_pure_str:
-        # 2026-12-14: 私聊直发改走abnet.anapcat_send异步池(写操作固定不重试);保留outgoing_text归一化与回执校验
+        # 私聊直发改走 abnet.anapcat_send 异步池(写操作固定不重试)；保留 outgoing_text 归一化与回执校验
         _body_txt = ""
         try:
             _body_txt = outgoing_text(payload.get("message"), umo_kind="friend", umo=umo)
@@ -774,7 +775,7 @@ async def onebot_action(self, event: AstrMessageEvent,
             return "发送失败：%s" % e
         _invalidate_session_cache(umo)
         _arch_txt = _body_txt or _visible_text(payload)
-        # 2026-12-07(Gemini 4 Neon): archive_direct 放线程池执行，避免阻塞事件循环
+        # archive_direct 放线程池执行，避免阻塞事件循环
         await asyncio.to_thread(_archive_tool_send, umo, _arch_txt, _mid, "ab-tools-direct")
         info("tool", name="send_private_msg", ok=1, message_id=_mid)
         return "已发送（私聊 user_id=%s，message_id=%s）" % (_priv_uid, _mid)
@@ -811,7 +812,7 @@ async def onebot_action(self, event: AstrMessageEvent,
             _invalidate_session_cache(umo)
         if act in _SEND_ACTS:
             _mid = (res.get("data") or {}).get("message_id")
-            # 2026-12-07(Gemini 4 Neon): archive_direct 放线程池执行，避免阻塞事件循环
+            # archive_direct 放线程池执行，避免阻塞事件循环
             await asyncio.to_thread(
                 _archive_tool_send, umo, _guarded_text or _visible_text(payload), _mid,
                 "ab-tools-onebot",

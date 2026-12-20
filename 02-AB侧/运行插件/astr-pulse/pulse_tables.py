@@ -1,29 +1,17 @@
-# pulse_tables.py —— 纯数据表(2026-10-28 第二次全面更新:自 pulse_engine.py 拆出)
-# 做什么:执行顺序 STAGES/段归属 STAGE_OF/深档门 DEEP_GATE/超限动作表 ACTION_TABLE
+# pulse_tables.py —— 静态数据表(执行顺序/段归属/深档门/超限动作表)
+# 做什么:STAGES / STAGE_OF / DEEP_GATE / ACTION_TABLE 及其 import 期关系守卫
 # 入口:STAGES | STAGE_OF | DEEP_GATE | ACTION_TABLE
 # 判据:python3 -m compileall -q astr-pulse；静态数据表加载零副作用
-# 变更:2026-10-28 自 pulse_engine.py 纯搬移(内容零改动)
-# 变更:2026-12-02(Gemini 4 Neon): 移除已退役的 DESC_GATE 常量
-# 变更:2026-11-22 16 维:STAGES/STAGE_OF 删七条下线段；irritable 段改名 stress
-#         同批 DESC_GATE.calm_moods 改「平」(四档后旧的「平常/踏实」不再出现)
-# ⚠ 踩过:本件只放**静态数据**；带状态的东西(_RUN_ID/缓存/引擎方法)不许搬进来
+# 变更:2026-12-02(Gemini 4 Neon): 移除已退役的 DESC_GATE 常量，对齐 16 维表结构
+# 踩过:本件只放静态数据；带状态的东西(_RUN_ID/缓存/引擎方法)不许搬进来
 from .pulse_drives import (
     CLOSE_CLEAR, DEEP_NEED_DESIRE, DEEP_NEED_TRUST, DEEP_WEEK_MAX,
     FATIGUE_NO_TOUCH, FATIGUE_SHORT, OVER_NEED, TASTE_ASK_TRUST,
     TASTE_NEED, TASTE_PEAK, TASTE_SWALLOW_FATIGUE, TASTE_SWALLOW_STRESS,
 )
 
-# 2026-10-29(task-22 D-04):**未启用维**——显式登记，别再让它们白占维度
-# 判定口径:一个维只有「慢源」(per_hour ≤0.6 的常驻/时段项)且没有任何**事件键**(gave/touch/
-#   reject 这类由 _beat 当拍传入的触发)时，12 天实测 sd ≤1.4、贴近 base 不动 ⇒ 曲线图上是一根直线，
-#   而 full 情绪条里还占一个格子。处置二选一:接事件键(要有语义依据)或在此标「未启用」
-# 现状(2026-11-22 起):七条下线维已从 16 维表里删干净，本节只留历史；活着的维度都自带可接的源
-# 2026-10-30:定义已挪到 pulse_drives.py(本模块 import 它，反向定义会造成循环 import)，
-#   这里只沿用上面 import 进来的同名对象
-
-# 执行顺序:与旧 _tick_drives 逐段同序(见文件头 ⚠)
-# 2026-11-22(总纲 v3 附录 C-3):七条下线维的段位一并删除(现 16 维)
-#   irritable 段改名为 stress(它是 stress 唯一源的宿主，改的是名字不是语义)
+# 执行顺序:与旧 _tick_drives 逐段同序(16 维；irritable 段已改名 stress)
+# === 阶段映射定义 ===
 STAGES = ("attachment", "curiosity", "noise", "decay", "missing", "sulk_up", "fatigue",
           "joy_pen", "joy_pride", "glow_pride", "anticipation", "desire_tide",
           "night_desire", "close_desire", "boredom",
@@ -45,38 +33,35 @@ STAGE_OF = {
 }
 
 
-# deep 门五条件(旧 _deep_ready)
+# deep 门条件(旧 _deep_ready)
+# === 深度与越界阈值 ===
 DEEP_GATE = {"desire": DEEP_NEED_DESIRE, "trust": DEEP_NEED_TRUST, "week_max": DEEP_WEEK_MAX}
 
-# 2026-10-28(task-99 丙-02):TASTE_ASK_TRUST 的注释写着「与 DEEP_GATE["trust"] 同值」，但改动任一侧
-#   都没人报错——顶格索取档会悄悄比 deep 门更松或更紧。这条跨模块关系只能在这里断(const 不能 import engine)
+# TASTE_ASK_TRUST 必须与 DEEP_GATE["trust"] 同源(此处用 raise 防 python -O 剥离)
 if TASTE_ASK_TRUST != DEEP_GATE["trust"]:
     raise RuntimeError("TASTE_ASK_TRUST(%s) 与 DEEP_GATE[trust](%s) 脱钩：顶格索取门与 deep 门必须同源"
                        % (TASTE_ASK_TRUST, DEEP_GATE["trust"]))
 
-# 2026-11-01(task-32 04-100):另外三个 TASTE 字面量补守卫——此前只有 ASK_TRUST 一条真会 raise
-# 为什么只断言关系不抄数字:抄数字等于造第二份真源，脱钩时反而更晚才发现(同 :54 那条)
-# ⚠ 用 raise 不用 assert:python -O 会把 assert 整段剥掉(task-55 踩过)
 _OVER_NEED_BY_KEY = {_k: _v for _k, _drive, _v in OVER_NEED}
 
-# ① 顶格线必须在索取线之上:否则「顶格」这一档压根不存在(desire 先过 TASTE_NEED 就成 ask)
+# ① 顶格线必须在索取线之上，否则顶格档永不成立
 if TASTE_PEAK <= TASTE_NEED:
     raise RuntimeError("TASTE_PEAK(%s) 没高过 TASTE_NEED(%s)：顶格档与索取档同门，顶格永不成立"
                        % (TASTE_PEAK, TASTE_NEED))
 
-# ② 自抑疲惫线必须低于「累到超限」那条线:否则疲劳先撞超限档，自抑永远轮不到
-#   (59.8 那条实测 0 命中就是这病，注释里记着的踩坑)
+# ② 自抑疲惫线必须低于 over_tired，否则自抑疲惫档永不先命中
 if TASTE_SWALLOW_FATIGUE >= _OVER_NEED_BY_KEY.get("over_tired", 0.0):
     raise RuntimeError("TASTE_SWALLOW_FATIGUE(%s) 没低过 over_tired(%s)：自抑疲惫档永不先命中"
                        % (TASTE_SWALLOW_FATIGUE, _OVER_NEED_BY_KEY.get("over_tired")))
 
-# ③ 自抑压力线必须高于「压力超限」那条线:原本两者同值，重标后若反超，两档抢同一值域
+# ③ 自抑压力线必须高于 over_stress，否则两档抢同一值域
 if TASTE_SWALLOW_STRESS <= _OVER_NEED_BY_KEY.get("over_stress", 0.0):
     raise RuntimeError("TASTE_SWALLOW_STRESS(%s) 没高过 over_stress(%s)：自抑档与压力超限档抢同一值域"
                        % (TASTE_SWALLOW_STRESS, _OVER_NEED_BY_KEY.get("over_stress")))
 
 # 动作表(9 键 / first-match-wins；条件与旧 _resolve_overdrive 分支同序)
 # act 为常量字符串；"act_sel" 指向 _ACT_SEL 里的具名选择器(时段/亲近双分支)
+# === 动作配置主表 ===
 ACTION_TABLE = {
     "over_miss": (
         ("miss_dawn", {"act": "ask_awake", "burst": 1, "silence_min": 0}),
@@ -121,13 +106,13 @@ ACTION_TABLE = {
 }
 
 # 动作条件谓词(ctx: d / window / lv / trust / fatigue / closeness / stress / joy / afterglow)
+# === 动作条件与筛选 ===
 _ACT_WHEN = {
     "always": lambda c: True,
     "miss_dawn": lambda c: c["window"] == "dawn",
     "peak": lambda c: c["lv"] == "peak",
-    # 2026-10-28(P5 ① ②)：动作门槛改成 `字面量 × c["k_act"]`——k_act = k_stage / k_hour，
-    #   乘在**比较字面量**上，不乘 c["trust"] 本身；熟档且不接时段时 k_act == 1.0(恒等)
-    #   时段不乘 FATIGUE_NO_TOUCH(硬门，跟时段无关)、不乘 CLOSE_CLEAR(亲近档归关系阶段管)
+    # 动作门槛按 `字面量 * c["k_act"]` 计算(k_act = k_stage / k_hour；熟档且无时段时为 1.0)
+    # 不乘 FATIGUE_NO_TOUCH(硬门)与 CLOSE_CLEAR(亲近档由关系阶段控制)
     "peak_trust_hi": lambda c: c["lv"] == "peak" and c["trust"] >= DEEP_NEED_TRUST * c["k_act"],
     "peak_trust_lo": lambda c: c["lv"] == "peak" and c["trust"] < DEEP_NEED_TRUST * c["k_act"],
     "peak_joy_ge75": lambda c: c["lv"] == "peak" and c["joy"] >= 24.0 * c["k_act"],

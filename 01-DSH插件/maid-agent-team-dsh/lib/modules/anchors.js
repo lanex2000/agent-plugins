@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { stampTime } from '../core/log.js';
 
 /** 文件sha256前 16 位；读不到返回null(不存在/无权限)。 */
+// === 哈希与触达记录 ===
 export function sha16(filePath) {
   try {
     return createHash('sha256').update(readFileSync(filePath)).digest('hex').slice(0, 16);
@@ -44,7 +45,8 @@ export function buildTouchRecord(p = {}) {
   };
 }
 
-/** 按本机当前日期拼接台账文件路径（避免跨午夜仍写旧日期文件） */
+/** 按本机当前日期拼接台账文件路径(避免跨午夜仍写旧日期文件) */
+// === 账本文件读写 ===
 function ledgerFile(dir) {
   const d = new Date();
   const day = '' + d.getFullYear() + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0');
@@ -55,13 +57,13 @@ function ledgerFile(dir) {
 export function makeLedger(pluginRoot) {
   const dir = join(pluginRoot, 'logs');
   try { mkdirSync(dir, { recursive: true }); } catch (e) { console.error('[maid-ledger] 建目录失败：' + (e?.message ?? e)); }
-  // ⚠ 2026-10-07(批2·K14)：档期＝**本机日**(原`toISOString()`＝UTC日，与台账差一天)
+  // ⚠ 2026-10-07(批2·K14): 档期＝**本机日**(原 `toISOString()`＝UTC日, 与台账差一天)
   const append = (rec) => {
     try {
       if (rec) appendFileSync(ledgerFile(dir), JSON.stringify(rec) + '\n', 'utf8');
       return true;
     } catch (e) {
-      // ⚠ 2026-10-07(批2·K15):返回false已有调用方判，但**同时**留stderr，别只靠返回值
+      // ⚠ 2026-10-07(批2·K15): 返回false已有调用方判, 但**同时**留stderr, 别只靠返回值
       console.error('[maid-ledger] 留痕写失败：' + (e?.message ?? e));
       return false;
     }
@@ -73,6 +75,7 @@ export function makeLedger(pluginRoot) {
 }
 
 /** 一行式人读摘要(日志/通知用) */
+// === 触达摘要格式 ===
 export function describeTouch(rec) {
   if (!rec) return '（未变更·未落痕）';
   const arrow = `${rec.anchorBefore ?? '∅'}→${rec.anchorAfter ?? '∅'}`;

@@ -1,10 +1,8 @@
 /**
  * 做什么:components/period-guard.js —— 句号硬闸:拦WRITE_TOOLS写入或编辑.md/.txt正文时净新增全角句号,确需写入须经提问工具一次性审批放行
- * 入口:NAME、defaultMode、WRITE_TOOLS、EDIT_TOOLS、isExemptPath、stripExemptLines、decide、check、mount
- * 判据:node --check;node test/period-guard.cases.mjs末行CASES PASS;红=正文漏拦、..穿越豁免、裸填PERIOD_OK=1绕过或老文件编辑误拦
- * 变更:2026-12-03(Gemini 4 Neon): 新建DSH句号硬闸
- * 2026-12-12: 移除参数PERIOD_OK=1绕过改为一次性提问票;normPath经posix.normalize消解..;apply_patch跟踪*** Move to:
- * 变更:2026-12-14: 修P1-6——豁免01-创作目录;一次性period票在同rootCallId内对后续命中复用(10分钟TTL上限),新增reset供卸载清表
+ * 入口:NAME、defaultMode、WRITE_TOOLS、EDIT_TOOLS、BATCH_TOOLS、PATCH_TOOLS、isExemptPath、stripExemptLines、decide、reset、check、mount
+ * 判据:node --check;node test/period-guard.cases.mjs末行CASES PASS;红=正文漏拦、分析文档被子串误豁免、..穿越豁免、裸填PERIOD_OK=1绕过或老文件编辑误拦
+ * 变更:2026-12-20(Gemini 4 Neon) 收敛:移除工具参数PERIOD_OK=1绕过改为一次性提问票(env PERIOD_OK=1 仍生效);normPath经posix.normalize消解..;apply_patch跟踪*** Move to:;豁免01-创作与dsh-scratch目录;收紧EXEMPT_CHAT_ARCHIVE_RE边界防transcript-analysis.md等被子串误豁免;同rootCallId复用审批票(10分钟TTL)并提供reset清表
  * ⚠ 踩过:编辑老文档时上下文可能带历史句号,只判new_string相对old_string净新增才不会把正常修改卡死
  */
 import { posix } from 'node:path';
@@ -12,6 +10,7 @@ import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 import * as gateGuard from './gate-guard.js';
 import { trimMap } from './shared.js';
 
+// === 常量与规则表 ===
 export const NAME = 'period-guard';
 export const defaultMode = 'block';
 
@@ -21,13 +20,15 @@ export const BATCH_TOOLS = new Set(['ops_batch']);
 export const PATCH_TOOLS = new Set(['apply_patch']);
 
 const TARGET_EXT_RE = /\.(?:md|txt)$/i;
-// 2026-12-17(Gemini 4 Neon): v10 P1——增加 dsh-scratch/ 临时缓存目录豁免
+// 含 dsh-scratch/ 临时缓存目录豁免
 const EXEMPT_PATH_RE = /(?:^|\/)(?:docs\/归档|01-创作|第三方|dsh-ops|dsh-scratch|test|spec)(?:\/|$)/i;
-const EXEMPT_CHAT_ARCHIVE_RE = /(?:私聊会话|会话导出|聊天记录|对话导出|chat[-_]?log|chat[-_]?export|transcript)/i;
+// 收紧归档名正则边界,防止 transcript-analysis.md 等分析文档被子串静默豁免
+const EXEMPT_CHAT_ARCHIVE_RE = /(?:^|\/)(?:(?:私聊会话|会话导出|聊天记录|对话导出)(?:[\/._-]|$)|(?:chat[-_]?log|chat[-_]?export|transcript)(?:s?)(?:\.(?:md|txt)|[-_]\d{4,}(?:\.(?:md|txt))?$|\/))/i;
 const URL_RE = /https?:\/\/[^\s)>"'`\]]+/gi;
 const INLINE_CODE_RE = /`[^`]*`/g;
 const PERIOD = '\u3002';
 
+// === 路径豁免与文本净化 ===
 function normPath(p) {
   const s = String(p || '').replace(/\\/g, '/').trim();
   if (!s) return '';
@@ -115,6 +116,7 @@ function firstPeriodInLines(cleanedLines, rawLines, oldCleanedLines = null) {
   return first ? { ...first, lines: hitLines } : null;
 }
 
+// === 批量与补丁检查 ===
 function readEditPair(obj, fallbackNew = false) {
   return {
     oldText: String(obj?.old_string ?? obj?.oldString ?? obj?.old_text ?? obj?.search ?? ''),
@@ -162,15 +164,15 @@ function checkApplyPatch(args) {
     const mFile = line.match(/^(?:\*\*\* (?:Update|Add) File:\s*|\+\+\+ (?:b\/)?)(.+)$/);
     if (mFile) { curFile = mFile[1].trim(); inAdd = line.startsWith('*** Add File:'); continue; }
     if (!curFile || isExemptPath(curFile)) continue;
-    if (line.startsWith('+') && !line.startsWith('+++')) {
+    if (inAdd && !line.startsWith('***')) {
+      if (!addedByFile.has(curFile)) addedByFile.set(curFile, []);
+      addedByFile.get(curFile).push(line.startsWith('+') && !line.startsWith('+++') ? line.slice(1) : line);
+    } else if (line.startsWith('+') && !line.startsWith('+++')) {
       if (!addedByFile.has(curFile)) addedByFile.set(curFile, []);
       addedByFile.get(curFile).push(line.slice(1));
     } else if (line.startsWith('-') && !line.startsWith('---')) {
       if (!removedByFile.has(curFile)) removedByFile.set(curFile, []);
       removedByFile.get(curFile).push(line.slice(1));
-    } else if (inAdd && !line.startsWith('***')) {
-      if (!addedByFile.has(curFile)) addedByFile.set(curFile, []);
-      addedByFile.get(curFile).push(line);
     }
   }
   for (const [fp, lines] of addedByFile.entries()) {
@@ -186,6 +188,7 @@ function checkApplyPatch(args) {
   return null;
 }
 
+// === 核心判定逻辑 ===
 function findHit(exec) {
   const tn = exec._tool;
   const isWrite = WRITE_TOOLS.has(tn);
@@ -239,9 +242,14 @@ export function decide(exec) {
   return hit;
 }
 
+// === 票据复用与挂载 ===
 /** 同rootCallId复用当次审批票:一次run_code内多处edit只核销一次,后续命中同一rootCallId直接放行(防11连撞STOP-RETRY) */
 const approvedRoots = new Map();
 const ROOT_REUSE_TTL_MS = 10 * 60 * 1000;
+
+export function unmarkRoot(sid, rootKey) {
+  if (sid && rootKey) approvedRoots.delete(sid + '|' + rootKey);
+}
 
 export function reset() {
   approvedRoots.clear();
@@ -258,7 +266,7 @@ export function check(exec) {
     const seenAt = approvedRoots.get(sid + '|' + rootKey);
     if (typeof seenAt === 'number' && (now - seenAt) <= ROOT_REUSE_TTL_MS) return null;
   }
-  if (gateGuard.consumeAskApproved(sid, 'period')) {
+  if (gateGuard.consumeTicketForExec(exec, sid, 'period', '', now, rootKey)) {
     if (rootKey) {
       approvedRoots.set(sid + '|' + rootKey, now);
       trimMap(approvedRoots, 256);

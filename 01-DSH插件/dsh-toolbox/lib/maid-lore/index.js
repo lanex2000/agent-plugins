@@ -2,8 +2,7 @@
  * 做什么:dsh-toolbox/maid-lore —— 女仆宅 L2 设定按需尾部注入(挂 llm/stream 末条真实 user 消息，纯工程零开销、保 Prefix Cache)
  * 入口:name、inject、apply、default、detectLoreIntent、isEngineeringText、resolveTargetRole、loadLoreSections、injectLoreIntoMessages
  * 判据:node --check 本文件；纯工程文本及「女仆长，开工」等纯工程短口令零注入；闲聊/工装仅浅改末条 user 消息并按格切片；重复流经幂等；disabled/卸载立即停用
- * 变更:2026-12-15(Gemini 4 Hydrogen): 从 maid-agent-team-dsh 解耦新建独立按需注入件，同步 D 栋女仆宅设定与工程防误触过滤；移除 LORE_RE 末尾称呼词误触发(仅保留在 resolveTargetRole 路由)；兼容 [ADad]\\s*栋 与角色名可选空格
- * 2026-12-16(Gemini 4 Neon): 兼容 tool-result 与非 user source.kind 过滤;修正 loadLoreSections mtimeMs 竞态并限制 cacheByDir 上限且卸载清理;冻结 options 时回退原地替换
+ * 变更:2026-12-16(Gemini 4 Neon): 自 maid-agent-team-dsh 解耦独立按需注入件,含工程防误触过滤与角色路由;兼容 tool-result 与非 user source.kind 过滤;修正 loadLoreSections mtimeMs 竞态并限制 cacheByDir 上限且卸载清理;冻结 options 时回退原地替换
  * ⚠ 踩过:绝不可在 system-prompt/assemble 里按会话文本动态插拔前缀段(会打穿 DSH 99.6%+ KV Prefix Cache)；必须走 llm/stream 末条真实 user 消息尾部注入
  */
 import { readFileSync, statSync } from 'node:fs'
@@ -15,6 +14,7 @@ export const name = 'dsh-maid-lore'
 /** 不声明 inject: 拿不到宿主能力时静默不挂，绝不拖垮启动。 */
 export const inject = []
 
+// === 常量与意图正则 ===
 const HERE = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_DOCS_DIR = join(HERE, '..', '..', '..', 'maid-agent-team-dsh', 'docs')
 const LORE_START_MARK = '[女仆宅 L2 设定 · 按需注入]'
@@ -39,6 +39,7 @@ const ROLE_HEADINGS = {
 const MAX_CACHE_DIRS = 32
 const cacheByDir = new Map()
 
+// === 设定文档切片与缓存 ===
 function splitH2Sections(markdown) {
   const sections = []
   const lines = String(markdown || '').replace(/\r\n/g, '\n').split('\n')
@@ -98,7 +99,7 @@ export function loadLoreSections(docsDir = DEFAULT_DOCS_DIR) {
         const sec = findSection(secs, heading)
         if (sec) roles[roleKey] = sec
       }
-    } catch { membersMtime = -1 /* 可吞:读取成员文档异常时重置 mtime=-1 避免永久缓存空设定(Gemini 4 Neon) */ }
+    } catch { membersMtime = -1 /* 可吞:读取成员文档异常时重置 mtime=-1 避免永久缓存空设定 */ }
   }
 
   let outfitSummary = ''
@@ -117,7 +118,7 @@ export function loadLoreSections(docsDir = DEFAULT_DOCS_DIR) {
         findSection(secs, '## 六、戏里怎么用'),
         findSection(secs, '## 七、禁忌'),
       ].filter(Boolean).join('\n\n')
-    } catch { outfitMtime = -1 /* 可吞:读取工装文档异常时重置 mtime=-1 避免永久缓存空设定(Gemini 4 Neon) */ }
+    } catch { outfitMtime = -1 /* 可吞:读取工装文档异常时重置 mtime=-1 避免永久缓存空设定 */ }
   }
 
   const data = { team, roles, outfitSummary, outfitScene }
@@ -129,6 +130,7 @@ export function loadLoreSections(docsDir = DEFAULT_DOCS_DIR) {
   return data
 }
 
+// === 工程过滤与意图识别 ===
 /** 工程防误触过滤: 超长/多行/围栏/路径/报错栈/命令一律跳过 */
 export function isEngineeringText(text) {
   const s = String(text || '')
@@ -150,6 +152,7 @@ export function detectLoreIntent(text) {
   return { matched: true, outfit: OUTFIT_RE.test(s) }
 }
 
+// === 消息解析与角色路由 ===
 function msgTextOf(msg) {
   if (!msg) return ''
   if (typeof msg.content === 'string') return msg.content
@@ -205,6 +208,7 @@ function findLastRealUserIndex(messages) {
   return -1
 }
 
+// === 按需注入与插件挂载 ===
 /**
  * 仅在末条真实 user 消息尾部按需拼接 L2 设定切片，前序消息与 system 引用保持不动。
  * @returns {boolean} 是否发生注入

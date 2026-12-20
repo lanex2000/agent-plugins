@@ -12,6 +12,7 @@ import { defineTool } from '../core/define-tool.js';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 import { getDshHome } from '../../../_shared/core/dsh-paths.mjs';
 
+// === 端点与限额常量 ===
 const ENDPOINT = { host: '127.0.0.1', port: 8799, path: '/mcp' };
 const RPC_TIMEOUT_MS = 20000;
 const MAX_RESP_BYTES = 256 * 1024;
@@ -23,6 +24,7 @@ const LIMIT_MIN = 1;
 const LIMIT_MAX = 50;
 const TOKEN_RE = /^[\x21-\x7E]+$/;
 
+// === 辅助校验函数 ===
 function clipDetail(s) {
   const str = String(s ?? '');
   return str.length > DETAIL_MAX ? str.slice(0, DETAIL_MAX) + '...(已截断)' : str;
@@ -115,10 +117,20 @@ function formatRpcError(e) {
   return rawMsg.slice(0, 300);
 }
 
+// === RPC通信与轮询 ===
 function rpc(toolName, args, timeoutMs = RPC_TIMEOUT_MS) {
   return new Promise((resolve) => {
     let settled = false;
-    const done = (v) => { if (settled) return; settled = true; resolve(v); };
+    let totalTimer = null;
+    const done = (v) => {
+      if (settled) return;
+      settled = true;
+      if (totalTimer) {
+        clearTimeout(totalTimer);
+        totalTimer = null;
+      }
+      resolve(v);
+    };
     try {
       const token = readToken();
       const effTimeout = Math.max(50, Math.min(RPC_TIMEOUT_MS, Number.isFinite(Number(timeoutMs)) ? Math.trunc(Number(timeoutMs)) : RPC_TIMEOUT_MS));
@@ -168,6 +180,11 @@ function rpc(toolName, args, timeoutMs = RPC_TIMEOUT_MS) {
           done({ ok, detail: clipDetail(rawText), meta: extractMeta(payload, rawText) });
         });
       });
+      totalTimer = setTimeout(() => {
+        if (settled) return;
+        req.destroy(new Error('RPC total timeout (' + effTimeout + 'ms)'));
+      }, effTimeout);
+      if (totalTimer && typeof totalTimer.unref === 'function') totalTimer.unref();
       req.on('timeout', () => req.destroy(new Error('RPC timeout')));
       req.on('error', (e) => done({ ok: false, detail: formatRpcError(e), meta: { requestId: '', sessionId: '' } }));
       req.write(body);
@@ -223,6 +240,7 @@ const REPLY_OUT = {
   render: (_a, v) => [{ type: 'text', text: (v?.ok ? 'OK｜' : '失败｜') + String(v?.detail ?? '') }],
 };
 
+// === 会话桥工具注册 ===
 export function registerSessionBridge(ctx, deps = {}) {
   const LOGGER = deps.LOGGER;
   const offs = [];

@@ -2,12 +2,12 @@
 # 做什么:亲密段状态三态——intimate(点亮续窗)/afterglow(熄灯后余韵25分)/off；出口据此决定粗话放不放行
 # 入口:sess_key(event)/mark(event)/phase(key)/active(key)/role(key)/consume_abandoned(key)
 # 判据:compile OK；mark 后 active 为真；退出词后转 afterglow 且 active 为假；静音超时直转 off 并记 abandoned；重启后状态仍在
-# 变更:2026-12-02(Gemini 4 Neon):补晚安/困了/睡觉作息屏蔽、新增角色锁 role()、区分正常退出(afterglow)与静音超时(off+abandoned)并新增 consume_abandoned()；2026-12-12:5 个平行状态字典合为单 dict _sessions；非亲密态命中退出词不写盘并定期清理 _warm
 # 踩过:初版信号词收太宽(躺下/床上/好湿)，一句「我先躺下了」就能点亮整段；初版删词不删分句，
 #   「你他妈的不是说好」被改成「你不是说好」，语义反转——两处都是评审抓到的，别改回去
-# 依赖:core_const 的 INTIMATE_HINTS/INTIMATE_EXITS/INTIMATE_WARM_HINTS/is_private_safe；标准库 json/os/time
+# 依赖:core_const 的 INTIMATE_HINTS/INTIMATE_EXITS/INTIMATE_WARM_HINTS/is_private_safe；标准库 contextlib/json/os/re/threading/time/uuid
 # 被谁用:main(每轮入站标记)、core_guard(出口取状态与会话键)、core_inject(段内注入亲密块)
 # 不许做:不写库、不发消息、不判业务对错；仅落本地 intimate_state.json；判定是启发式，误判代价只是「这一段允许她用几个词」
+import atexit
 import contextlib
 import json
 import os
@@ -18,10 +18,14 @@ import uuid
 
 from .core_const import INTIMATE_EXITS, INTIMATE_HINTS, INTIMATE_WARM_HINTS, is_private_safe
 
+# === 窗口常量与正则 ===
 _WIN = 20 * 60                  # 点亮后二十分钟内仍算在段内：段里那句「嗯」不含信号词，不该熄灯
-_AFTERGLOW_WIN = 25 * 60        # 2026-11-29 大人令:熄灯后转余韵25分钟,不再硬摔回日常口径
-_WARM_WIN = 5 * 60              # 2026-12-01(Gemini 4 Neon):两级触发弱信号 5 分钟滑窗
-_ABANDON_WIN = 6 * 3600         # 2026-12-02(Gemini 4 Neon):亲密中途静音断联标记，供 45m 后主动搭话带轻埋怨/不满(6h 有效)
+_AFTERGLOW_WIN = 25 * 60        # 熄灯后转余韵25分钟，避免硬切回日常口径
+_WARM_WIN = 5 * 60              # 两级触发弱信号 5 分钟滑窗
+_ABANDON_WIN = 6 * 3600         # 亲密中途静音断联标记，供 45m 后主动搭话带轻埋怨/不满(6h 有效)
+_ACTIVE_FIELDS = ("state", "start", "role", "quiet_turns")
+_GLOW_FIELDS = ("afterglow", "glow_turns")
+_ALL_FIELDS = (*_ACTIVE_FIELDS, *_GLOW_FIELDS, "abandoned")
 _STATE_PATH = os.environ.get("AST_CORE_INTIMATE_STATE") or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "data", "intimate_state.json")
 _PERSIST_FIELDS = (
@@ -33,7 +37,7 @@ _PERSIST_FIELDS = (
     ("quiet_turns", int),
     ("glow_turns", int),
 )
-# 单状态 dict: 会话键 -> {"state": exp, "start": ts, "afterglow": exp, "abandoned": exp, "role": "dom"|"default"}
+# 单状态 dict: 会话键 -> {"state": exp, "start": ts, "afterglow": exp, "abandoned": exp, "role": "dom"|"default", "quiet_turns": int, "glow_turns": int}
 _sessions: dict[str, dict] = {}
 _warm: dict[str, list] = {}        # 会话键 -> [(ts, word), ...] 弱信号记录(纯内存滑窗)
 _warm_prune_ts = 0.0
@@ -61,22 +65,49 @@ _ROLE_DOM_WORDS = ("当m", "演m", "做m", "叫你主人", "烟青主人", "请�
 _ROLE_DEFAULT_WORDS = ("换我来", "听我的", "叫我主人")
 _loaded = False
 _STATE_LOCK = threading.Lock()
+_SAVE_COND = threading.Condition()
+_SAVE_DEBOUNCE_S = 0.05
+_save_pending: tuple[str, dict] | None = None
+_save_seq = 0
+_written_seq = 0
+_flush_req = False
+_writer_thread: threading.Thread | None = None
 
 
+# === 状态持久化与清理 ===
 def _load() -> None:
-    """懒加载:文件不存在/坏了按空状态起，不拦消息链。"""
+    """懒加载:文件不存在按空状态起；坏文件/非 dict 不提前置 _loaded，不拦消息链。"""
     global _loaded
     if _loaded:
         return
-    _loaded = True
     try:
         with open(_STATE_PATH, encoding="utf-8") as f:
             obj = json.load(f)
-        for field, cast in _PERSIST_FIELDS:
-            for k, v in (obj.get(field) or {}).items():
-                _sessions.setdefault(str(k), {})[field] = cast(v)
+    except FileNotFoundError:
+        _loaded = True
+        return
     except (OSError, ValueError, TypeError):
         _sessions.clear()
+        return
+    if not isinstance(obj, dict):
+        _sessions.clear()
+        return
+    parsed: dict[str, dict] = {}
+    try:
+        for field, cast in _PERSIST_FIELDS:
+            raw_map = obj.get(field)
+            if raw_map is None:
+                continue
+            if not isinstance(raw_map, dict):
+                raise TypeError("field %s is not dict" % field)
+            for k, v in raw_map.items():
+                parsed.setdefault(str(k), {})[field] = cast(v)
+    except (ValueError, TypeError):
+        _sessions.clear()
+        return
+    _sessions.clear()
+    _sessions.update(parsed)
+    _loaded = True
 
 
 def _prune_warm_locked(now: float) -> None:
@@ -116,26 +147,86 @@ def _prune_locked(now: float) -> None:
     _prune_warm_locked(now)
 
 
-def _save() -> None:
-    """落盘:唯一临时文件+原子替换；写失败清理临时文件，不拦消息链。"""
-    _prune_locked(time.time())
+def _write_payload(path: str, payload: dict) -> None:
+    """原子落盘:唯一临时文件+原子替换；写失败清理临时文件，不拦消息链。"""
     tmp = ""
     try:
-        d = os.path.dirname(_STATE_PATH)
+        d = os.path.dirname(path)
         if d:
             os.makedirs(d, exist_ok=True)
-        tmp = "%s.%s.tmp" % (_STATE_PATH, uuid.uuid4().hex[:8])
-        payload = {
-            field: {k: rec[field] for k, rec in _sessions.items() if field in rec}
-            for field, _ in _PERSIST_FIELDS
-        }
+        tmp = "%s.%s.tmp" % (path, uuid.uuid4().hex[:8])
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, sort_keys=True)
-        os.replace(tmp, _STATE_PATH)
+        os.replace(tmp, path)
     except OSError:
         if tmp and os.path.exists(tmp):
             with contextlib.suppress(OSError):
                 os.remove(tmp)
+
+
+def _writer_loop() -> None:
+    """单后台写盘线程：防抖合并快速连续更新，避免在事件循环中持锁同步写盘。"""
+    global _save_pending, _written_seq, _flush_req
+    while True:
+        with _SAVE_COND:
+            while _save_pending is None:
+                _SAVE_COND.wait()
+            if not _flush_req and _SAVE_DEBOUNCE_S > 0:
+                _SAVE_COND.wait(timeout=_SAVE_DEBOUNCE_S)
+            item = _save_pending
+            seq = _save_seq
+            _save_pending = None
+            _flush_req = False
+        if item is not None:
+            _write_payload(item[0], item[1])
+        with _SAVE_COND:
+            if seq > _written_seq:
+                _written_seq = seq
+            _SAVE_COND.notify_all()
+
+
+def _ensure_writer_locked() -> None:
+    global _writer_thread
+    if _writer_thread is None or not _writer_thread.is_alive():
+        _writer_thread = threading.Thread(target=_writer_loop, name="astr-intimate-writer", daemon=True)
+        _writer_thread.start()
+
+
+def _save() -> None:
+    """异步落盘:在 _STATE_LOCK 内构建快照并投递后台线程，绝不在事件循环中同步写盘。"""
+    global _save_pending, _save_seq
+    _prune_locked(time.time())
+    payload = {
+        field: {k: rec[field] for k, rec in _sessions.items() if field in rec}
+        for field, _ in _PERSIST_FIELDS
+    }
+    path = _STATE_PATH
+    with _SAVE_COND:
+        _save_pending = (path, payload)
+        _save_seq += 1
+        _ensure_writer_locked()
+        _SAVE_COND.notify_all()
+
+
+def flush_sync(timeout: float = 5.0) -> None:
+    """同步刷盘：供退出/停机钩子或单元测试等待后台快照落盘完成。"""
+    global _flush_req
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    with _SAVE_COND:
+        target = _save_seq
+        if _written_seq >= target and _save_pending is None:
+            return
+        _flush_req = True
+        _ensure_writer_locked()
+        _SAVE_COND.notify_all()
+        while _written_seq < target:
+            remain = deadline - time.monotonic()
+            if remain <= 0:
+                break
+            _SAVE_COND.wait(timeout=remain)
+
+
+atexit.register(flush_sync)
 
 
 def sess_key(event) -> str:
@@ -160,6 +251,7 @@ _EXIT_OTHER_SUBJ = ("你", "您", "她", "他", "谁")
 _CLAUSE_RE = re.compile(r"[^，。！？；、\n,.!?;]+[，。！？；、\n,.!?;]*")
 
 
+# === 命中与角色判定 ===
 def _is_negated(head: str) -> bool:
     """判定前缀是否落在否定窗内且非撒娇试探问句。"""
     return (
@@ -241,16 +333,17 @@ def _update_role_locked(rec: dict, text: str) -> None:
         rec["role"] = "default"
 
 
+def _clear_fields(rec: dict, fields) -> None:
+    for fld in fields:
+        rec.pop(fld, None)
+
+
 def _enter(key: str, now: float, text: str) -> None:
     """点亮亲密段：写入到期/起点，清余韵/断联/弱信号/旧角色锁并落盘。"""
     rec = _sessions.setdefault(key, {})
+    _clear_fields(rec, ("afterglow", "abandoned", "role", "quiet_turns", "glow_turns"))
     rec["state"] = now + _WIN
     rec["start"] = now
-    rec.pop("afterglow", None)
-    rec.pop("abandoned", None)
-    rec.pop("role", None)
-    rec.pop("quiet_turns", None)
-    rec.pop("glow_turns", None)
     _warm.pop(key, None)
     _update_role_locked(rec, text)
     _save()
@@ -282,6 +375,7 @@ def _hit_exit(text: str) -> bool:
     return False
 
 
+# === 状态标记与查询 ===
 def mark(event) -> bool:
     """入站消息:信号词点亮、退出词转余韵、段内续窗不再总封顶；群里永不点亮。"""
     global _warm_prune_ts
@@ -302,8 +396,7 @@ def mark(event) -> bool:
             and _HARD_OPS_EXIT_RE.search(text) is not None
             and not _hit_intimate(text)
         ):
-            for _fld in ("state", "afterglow", "start", "role", "abandoned", "quiet_turns", "glow_turns"):
-                rec.pop(_fld, None)
+            _clear_fields(rec, _ALL_FIELDS)
             if not rec:
                 _sessions.pop(key, None)
             _warm.pop(key, None)
@@ -318,13 +411,9 @@ def mark(event) -> bool:
                     rec["glow_turns"] = 0
                     changed = True
                 elif exp is not None or any(f in rec for f in ("afterglow", "start", "role", "abandoned", "quiet_turns", "glow_turns")):
-                    rec.pop("afterglow", None)
-                    rec.pop("glow_turns", None)
+                    _clear_fields(rec, _GLOW_FIELDS)
                     changed = True
-                rec.pop("start", None)
-                rec.pop("role", None)
-                rec.pop("abandoned", None)
-                rec.pop("quiet_turns", None)
+                _clear_fields(rec, ("start", "role", "abandoned", "quiet_turns"))
                 if not rec:
                     _sessions.pop(key, None)
             _warm.pop(key, None)
@@ -333,21 +422,15 @@ def mark(event) -> bool:
             return False
         if rec is not None and rec.get("state", 0) > now:
             if _hit_intimate(text) or _hit(text, INTIMATE_WARM_HINTS):
-                rec["quiet_turns"] = 0
-                rec["state"] = now + _WIN
-                _update_role_locked(rec, text)
-                _save()
-                return True
-            _qt = int(rec.get("quiet_turns") or 0) + (1 if len(text.strip()) >= 4 else 0)
-            if _DAILY_SHIFT_RE.search(text) or _qt >= 3:
-                rec.pop("state", None)
-                rec.pop("start", None)
-                rec.pop("role", None)
-                rec.pop("quiet_turns", None)
-                rec["afterglow"] = now + _AFTERGLOW_WIN
-                rec["glow_turns"] = 0
-                _save()
-                return False
+                _qt = 0
+            else:
+                _qt = int(rec.get("quiet_turns") or 0) + (1 if len(text.strip()) >= 4 else 0)
+                if _DAILY_SHIFT_RE.search(text) or _qt >= 3:
+                    _clear_fields(rec, _ACTIVE_FIELDS)
+                    rec["afterglow"] = now + _AFTERGLOW_WIN
+                    rec["glow_turns"] = 0
+                    _save()
+                    return False
             rec["quiet_turns"] = _qt
             rec["state"] = now + _WIN
             _update_role_locked(rec, text)
@@ -374,8 +457,7 @@ def mark(event) -> bool:
         if rec is not None and rec.get("afterglow", 0) > now:
             _gt = int(rec.get("glow_turns") or 0) + 1
             if _gt > 2:
-                rec.pop("afterglow", None)
-                rec.pop("glow_turns", None)
+                _clear_fields(rec, _GLOW_FIELDS)
                 if not rec:
                     _sessions.pop(key, None)
             else:

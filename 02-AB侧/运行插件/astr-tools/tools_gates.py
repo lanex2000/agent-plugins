@@ -3,14 +3,11 @@
 # 入口:OB_ALLOW STATE_NUM_RE STATE_BAR_RE STATE_BARE_RE safe_int _gate_cfg _env_gate _texts_in
 #   _image_paths_in _cq_image_paths _group_target _private_hits _bad_image_path _is_private same_session session_of read_scope_param
 # 判据:python3 -m compileall -q astr-tools 通过；四道硬闸与 safe_int 纯函数零副作用
-# 变更:2026-10-27 搬出；2026-10-28 迁入 OB_ALLOW；2026-11-27 S10 递归扫图与 realpath
-# 变更:2026-12-02(Gemini 4 Neon): 新增参数化safe_int统一三份整型解析，_int_arg收口为薄封装
 # 踩过:same_session 私聊分支曾引用未定义局部变量；图片路径 abspath 挡不住 junction
-# 变更:2026-12-14: 新增PRIVATE_OR_MASTER_ACTS(set_online_status/get_stranger_info),供_read_guard限私聊或主人
 # 依赖:tools_const.py、re、os、pluginlog(仅留痕)
 # 被谁用:main.py、tools_napcat.py、tools_recall.py、tools_search.py、tools_files.py、tools_probe.py
 # 不许做:不碰 req/event、不写库、不发网络、不 import main/napcat/search
-"""S8/S10/S11/S12 的判据实现与统一参数化整型解析（纯函数：不吃 self、不碰 IO）。"""
+"""S8/S10/S11/S12 的判据实现与统一参数化整型解析(纯函数：不吃 self、不碰 IO)。"""
 
 import os
 import re
@@ -28,7 +25,8 @@ else:
         GATE_MAX_CAND, PRIVATE_ADDR, STATE_DIM,
     )
 
-# ── OB_ALLOW: OneBot 动作白名单（25 项，默认拒）───────────────────────────
+# ── OB_ALLOW: OneBot 动作白名单(25 项，默认拒)───────────────────────────
+# === 白名单与状态正则 ===
 OB_ALLOW = {
     # 读类
     "get_login_info", "get_status", "get_version_info", "get_msg",
@@ -54,6 +52,7 @@ STATE_BARE_RE = re.compile(
 )
 
 
+# === 参数与闸门配置 ===
 def safe_int(val, default=None, *, lo=None, hi=None,
              strict_digits=False, zero_as_default=False):
     """统一整型解析（避开三处调用方语义冲突）：
@@ -72,7 +71,7 @@ def safe_int(val, default=None, *, lo=None, hi=None,
     else:
         s = str(val).strip()
         if strict_digits:
-            if s.isdigit():
+            if s.isascii() and s.isdigit():
                 n = int(s)
         else:
             try:
@@ -92,18 +91,25 @@ def safe_int(val, default=None, *, lo=None, hi=None,
     return n
 
 
+_NUMERIC_GATE_KEYS = {"recall_window_min"}
+
+
 def _env_gate(key):
-    """环境变量闸开关 AB_GATE_<key>=0/1；数值键（recall_window_min）也认；未设返回 None。"""
+    """环境变量闸开关 AB_GATE_<key>=0/1；数值键（recall_window_min）不走布尔强转；未设返回 None。"""
     raw = os.environ.get(ENV_PREFIX + key)
     if raw is None:
         return None
     s = raw.strip().lower()
-    if s in ("0", "false", "off", "no"):
-        return False
-    if s in ("1", "true", "on", "yes"):
-        return True
+    if key not in _NUMERIC_GATE_KEYS:
+        if s in ("0", "false", "off", "no"):
+            return False
+        if s in ("1", "true", "on", "yes"):
+            return True
     try:
-        return float(s)
+        f = float(s)
+        if f != f or f in (float("inf"), float("-inf")):
+            raise ValueError("non-finite")
+        return f
     except ValueError:
         warn("gate", rule="config:" + key, hits=0, action="bad_env", umo=s[:16])
         return None
@@ -118,6 +124,7 @@ def _gate_cfg(config, key):
     return GATE_DEFAULTS[key] if val is None else val
 
 
+# === 文本与图片抽取 ===
 _TEXT_LIKE_RE = re.compile(r"[A-Za-z\u4e00-\u9fff]")
 _CJK_ONE_RE = re.compile(r"[\u4e00-\u9fff]")
 _MAX_CAND = GATE_MAX_CAND
@@ -200,6 +207,7 @@ def _image_paths_in(payload: dict):
     return list(dict.fromkeys(out))
 
 
+# === 私域与身份校验 ===
 def _group_target(act: str, payload: dict) -> str:
     """这次动作是不是往群里递东西；返回群号（拿不到群号也返回非空串）。"""
     if act in ("send_group_msg", "send_group_forward_msg", "upload_group_file"):
@@ -347,10 +355,11 @@ def same_session(umo, act, payload=None) -> bool:
     return tgt is not None and str(tgt) == ident
 
 
+# === 读取作用域判定 ===
 READ_GROUP_ACTS = ("get_group_msg_history", "get_group_member_list", "get_group_member_info")
 READ_PRIVATE_ACTS = ("get_friend_msg_history",)
 GLOBAL_LIST_ACTS = ("get_group_list", "get_friend_list")
-# 2026-12-14: 白名单里这两项能改全局在线状态/查陌生人资料,只准私聊或主人触发,群聊非主人一律拒
+# 白名单里这两项能改全局在线状态/查陌生人资料，只准私聊或主人触发，群聊非主人一律拒
 PRIVATE_OR_MASTER_ACTS = ("set_online_status", "get_stranger_info")
 
 

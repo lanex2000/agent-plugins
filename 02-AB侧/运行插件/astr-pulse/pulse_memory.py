@@ -1,12 +1,9 @@
-# pulse_memory.py —— MemoryPack 适配层(A-P2 + lazy 绑定，2026-10-30)
-# 做什么:pulse 原来直接读 astr-memory/data/memory.md。改成只通过 MemoryPack 接口取数:
-#   ①显式 bind；②未 bind 时**惰性试一次** `.abshared.get_memory_pack()`(注册表)，拿到就自动 bind；
-#   用 _TRIED 标记保证只试一次(不每拍打注册表)；都拿不到就降级跳过，不再硬读文件
-# 入口:bind(seed=…, near=…, write=…)/available()/seed_text()/near_lines()/write(group,
-#   text)/_reset_for_test()
+# pulse_memory.py —— MemoryPack 适配层(惰性绑定)
+# 做什么:仅通过 MemoryPack 接口取数——①显式 bind；②未 bind 时惰性试一次 abshared.get_memory_pack()；
+#   用 _TRIED 标记保证同代际只试一次，拿不到就降级跳过，不再硬读文件
+# 入口:bind(seed=…, near=…, write=…)/available()/seed_text()/near_lines()/write(group, text)/_reset_for_test()
 # 判据:桩一个带注册表的 abshared → available()=True、seed_text 取到值、注册表只被调 1 次；
 #       注册表返回 None → available()=False、seed_text=""、near_lines=[]、不报错
-# 变更:2026-10-30 新建(task-70 A-P2)；同日 task-76 补惰性自动 bind(get_memory_pack，_TRIED 只试一次)
 # 踩过:_TRIED 只在未 bind 时置位，bind 过一次就不再打注册表；pack 方法缺失要当「不可用」返回空，不能抛
 # 依赖:同包 abshared(只取 get_memory_pack，缺则视为无注册表)；不 import astr-memory(跨插件不互相 import)
 # 被谁用:pulse_compose._memory_seed/._prior_corpus、pulse_store._write_memory
@@ -15,6 +12,7 @@ import threading
 
 from .pulse_alert import note
 
+# === 全局状态与绑定 ===
 _LOCK = threading.Lock()
 _PACK = None
 _TRIED = False
@@ -38,6 +36,7 @@ def bind(**kw):
         return bool(_PACK)
 
 
+# === 延迟加载与来源查询 ===
 def _gen():
     """注册表代际（abshared 每次 set/clear 都 +1）；没有该接口时返回 None。"""
     from . import abshared
@@ -53,8 +52,7 @@ def _try_lazy():
             return _PACK
         gen = _gen()
         if gen is not None and _GEN is not None and gen != _GEN:
-            # 2026-11-27(MEMPACK2):注册表换过代——旧包作废;没包时也要允许重试,
-            #   否则 memory 后加载/重载之后 pulse 永远拿不到新包
+            # 注册表代际变化——旧包作废，允许重试取新包
             _PACK = None
             _TRIED = False
             _SRC = None
@@ -66,7 +64,7 @@ def _try_lazy():
             from . import abshared  # 同包副本；memory 侧把注册表加进 abshared 后这里才能取到
             getter = getattr(abshared, "get_memory_pack", None)
             if not callable(getter):
-                # A3(task-72):注册表接口缺失不再静默——留一条，便于判断"没包"还是"没接口"
+                # 注册表接口缺失留痕，便于区分"没包"与"没接口"
                 note("memory.pack", "registry_missing", err="get_memory_pack 不存在")
             else:
                 pack = getter()
@@ -92,6 +90,7 @@ def source():
     return _SRC
 
 
+# === 测试重置与可用性 ===
 def _reset_for_test():
     """测试用：清掉缓存，让下一次调用重新试注册表。"""
     global _PACK, _TRIED, _SRC, _GEN
@@ -106,6 +105,7 @@ def available():
     return bool(_try_lazy())
 
 
+# === 记忆读写接口 ===
 def seed_text():
     pack = _try_lazy()
     if not pack or not pack.get("seed"):

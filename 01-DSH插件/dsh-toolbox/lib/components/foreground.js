@@ -1,18 +1,10 @@
 /**
- * 做什么:components/foreground.js —— 前台禁令(原fuck-long-timeouts，2026-10-27 并入dsh-guards)
- * 入口:isForegroundShell、decideForegroundCommand、check、mount
- * 判据:node --check本文件；node test/guards.cases.mjs全PASS；常见短命令(node/npm test/git/pytest及2>&1)放行,明显长耗时命令引导去后台
- * 变更:2026-10-28 样式梳理(task-28):补五段头与「可吞:」注释；行为未改
- * 2026-10-30 R3:拦截时记一行计数到 _logs/fg-ban.log
- * 2026-11-28(Gemini 4 Neon): 修正ARCHIVE_LOG路径跳3层至仓根_logs并补mkdirSync(判据:node --check)
- * 2026-12-01(Gemini 4 Neon): 第二阶段收口——由严苛只读白名单改为长耗时黑名单制,放行node/npm test/git/pytest及2>&1等常见短命令,仅拦包安装/docker build/长驻server/watch等明显长耗时命令
- * 2026-12-01(Gemini 4 Neon): 终检P1收口——nodemon/uvicorn/gunicorn与vite/next/nuxt/astro限定命令位匹配,vite仅拦无子命令或dev/serve/preview,消除文件名与vite build误杀
- * 2026-12-02(Gemini 4 Neon): 改用shared.stripSafeQuoted不再全剥引号(堵住pwsh -Command "npm install"绕过),并补.cmd/.exe后缀匹配(DSH-P1-6)
- * 2026-12-12: 先过stripDocHeredoc、剥离段首KEY=VAL环境变量与壳包装器，并将全部规则收紧到命令位
- * 变更:2026-12-14: ops_bash过期引导改指宿主pwsh的run_in_background/job_output
- * ⚠ 踩过:只读白名单会把node check.mjs、npm test、pytest、2>&1全拦死导致正常写码卡顿；裸词黑名单会误杀cat vite.config.js与cat nodemon.json
- *
- * 逃生口:env FG_BAN_OFF=1(与旧件同名同义)
+ * 做什么:components/foreground.js —— 前台长耗时禁令:拦包安装/容器构建/长驻server/watch等明显长耗时命令,引导走后台作业
+ * 入口:isForegroundShell、LONG_RUNNING、decideForegroundCommand、check、mount
+ * 判据:node --check;node test/guards.cases.mjs 全PASS(常见短命令放行,长耗时命令引导去后台)
+ * 变更:2026-12-20(Gemini 4 Neon): 收敛现役实现——复用COMMAND_TOOLS;黑名单制全部约束在命令位(含.cmd/.exe后缀);经stripDocHeredoc->stripComments->stripSafeQuoted净化并剥离段首环境变量/壳包装器递归判定;ops_bash提示统一指宿主pwsh后台作业;留痕写仓根_logs/fg-ban.log且仅记首词与长度
+ * ⚠ 踩过:严苛只读白名单会挡住node/npm test/pytest/2>&1等正常短命令;裸词黑名单会误杀cat vite.config.js与cat nodemon.json
+ * 逃生口:env FG_BAN_OFF=1
  */
 
 import { appendFileSync, mkdirSync } from "node:fs";
@@ -20,7 +12,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { COMMAND_TOOLS, commandSegments, stripComments, stripDocHeredoc, stripSafeQuoted, shortName } from "./shared.js";
 
-// 2026-12-02(Gemini 4 Neon):复用shared.js的COMMAND_TOOLS(已含terminal_send)
+// === 常量与规则表 ===
+// 复用 shared.js 的 COMMAND_TOOLS(含 terminal_send)
 const FG_SHELL = new Set(COMMAND_TOOLS);
 
 /** 计数字段落点:仓库根 _logs/fg-ban.log(与既有日志同处) */
@@ -46,12 +39,13 @@ const HINT = {
 const BIN_PRE = "^(?:[^\\s;&|]*[\\\\/])?";
 const RUNNER_PRE = "^(?:(?:npx|pnpm(?:\\.(?:cmd|exe))?\\s+exec|yarn|bunx)(?:\\.(?:cmd|exe))?\\s+)?(?:[^\\s;&|]*[\\\\/])?";
 const ENV_PREFIX_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s]*)\s+)+/;
-const SHELL_WRAP_RE = /^(?:[^\s;&|]*[\\/])?(?:pwsh|powershell|bash|sh|zsh|dash|cmd)(?:\.exe)?\s+(?:(?:-\S+|\/\S+)\s+)*?(?:-Command|-command|-c|\/c)\s+(?:"([\s\S]*)"|'([\s\S]*)'|(.+))$/i;
+const SHELL_WRAP_RE = /^(?:"(?:[^"\n]*[\\/])?(?:pwsh|powershell|bash|sh|zsh|dash|cmd)(?:\.exe)?"|'(?:[^'\n]*[\\/])?(?:pwsh|powershell|bash|sh|zsh|dash|cmd)(?:\.exe)?'|(?:[^\s;&|("']*[\\/])?(?:pwsh|powershell|bash|sh|zsh|dash|cmd)(?:\.exe)?)\s+(?:(?:-\S+|\/\S+)\s+)*?(?:-Command|-command|-c|\/c)\s+(?:"([\s\S]*)"|'([\s\S]*)'|(.+))$/i;
 
-/** 2026-12-01(Gemini 4 Neon): 黑名单制——全部规则约束在命令位，仅拦明显长耗时命令(包安装/容器构建/长驻server/watch) */
+/** 黑名单制——全部规则约束在命令位,仅拦明显长耗时命令(包安装/容器构建/长驻server/watch) */
 export const LONG_RUNNING = [
   { label: "pkg-install", re: new RegExp(BIN_PRE + "(?:npm|pnpm|yarn|bun)(?:\\.(?:cmd|exe))?\\s+(?:install|i|ci|add|upgrade|update)\\b", "i") },
   { label: "pkg-install", re: new RegExp(BIN_PRE + "(?:pip3?|pipx|conda|mamba|poetry)(?:\\.exe)?\\s+(?:install|update)\\b", "i") },
+  { label: "pkg-install", re: new RegExp(BIN_PRE + "(?:python3?|py)(?:\\.exe)?(?:\\s+(?:-[XW]\\s+[^\\s;&|]+|-\\S+))*\\s+-m\\s+pip\\s+(?:install|uninstall|download)\\b", "i") },
   { label: "pkg-install", re: new RegExp(BIN_PRE + "uv(?:\\.exe)?\\s+(?:pip\\s+install|sync)\\b", "i") },
   { label: "pkg-install", re: new RegExp(BIN_PRE + "(?:apt-get|apt|brew|choco|winget)(?:\\.exe)?\\s+(?:install|upgrade)\\b", "i") },
   { label: "docker-build", re: new RegExp(BIN_PRE + "(?:docker|podman)(?:\\.exe)?\\s+(?:build|buildx\\s+build|pull)\\b", "i") },
@@ -67,6 +61,7 @@ export const LONG_RUNNING = [
   { label: "heavy-build", re: new RegExp(BIN_PRE + "(?:cargo(?:\\.exe)?\\s+build|cmake(?:\\.exe)?\\s+--build)\\b", "i") },
 ];
 
+// === 分段净化与判定 ===
 function stripSegHead(seg) {
   let s = String(seg || "").trim();
   while (s) {
@@ -96,7 +91,7 @@ function checkSegments(raw, depth = 0) {
   return null;
 }
 
-/** 纯判定(单测入口):返回 { ok, why }。不碰fs，不碰ctx */
+/** 纯判定(单测入口):返回 { ok, why },不碰fs与ctx */
 export function decideForegroundCommand(raw) {
   const cmd = String(raw ?? "").trim();
   if (!cmd) return { ok: false, why: "empty" };
@@ -104,10 +99,11 @@ export function decideForegroundCommand(raw) {
   return hit ? { ok: false, why: hit } : { ok: true, why: "ok" };
 }
 
+// === 留痕与对外入口 ===
 /** 一行留痕:放行与拦截同一张日志、同一种格式 */
 function logLine(verdict, tn, cmd, why) {
   try {
-    // 2026-11-27:只记命令首个词与长度——原来记前80字符,token、连接串、私有prompt全落盘
+    // 只记命令首词与长度,防 token/连接串/私有 prompt 落盘
     const _s = String(cmd || "");
     const brief = (_s.trim().split(/\s+/)[0] || "").slice(0, 24) + " …";
     mkdirSync(dirname(ARCHIVE_LOG), { recursive: true });
@@ -117,7 +113,7 @@ function logLine(verdict, tn, cmd, why) {
       { encoding: "utf8" },
     );
   } catch {
-    // 可吞:留痕用途，写不进去不影响放行/拦截本身(2026-10-30，R3)
+    // 可吞:留痕写入失败不影响放行/拦截本身
   }
 }
 

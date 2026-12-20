@@ -2,12 +2,10 @@
 # 做什么:NapCat/OneBot 底层通道——复用 abshared 基址/配置/token，保留 resolve_bot_id 三层兜底
 # 入口:_token _cfg_path resolve_bot_id _call _ctx _pull
 # 判据:python3 -m compileall -q astr-tools 通过；_call 统一经 abshared._napcat_post 有界读取
-# 变更:2026-10-28 拆出；2026-11-29(deepseek) 目录扫描兜底与 resolve_bot_id
-# 变更:2026-12-02(Gemini 4 Neon): 复用abshared的napcat_base/_napcat_token/napcat_cfg_path，完整保留resolve_bot_id三层兜底链；2026-12-12: _call 收口复用 abshared._napcat_post
 # ⚠ 踩过:abshared.bot_id()仅读环境变量，不可替换resolve_bot_id()的扫描+get_login_info+60s负缓存兜底链
 # 依赖:abshared(_napcat_post/_napcat_token/napcat_cfg_path)、pluginlog、os/re/time
 # 被谁用:tools_napcat.py、tools_recall.py
-"""NapCat（OneBot v11 HTTP）底层：127.0.0.1:3000，基址/token 复用 abshared 真源。"""
+"""NapCat(OneBot v11 HTTP)底层：127.0.0.1:3000，基址/token 复用 abshared 真源。"""
 
 import os
 import re
@@ -19,6 +17,7 @@ from .abshared import _napcat_post, _napcat_token, napcat_cfg_path
 from .pluginlog import exc
 from .tools_gates import session_of
 
+# === 配置与Bot缓存 ===
 _CFG_DIR_DEFAULT = r"C:\ProgramData\NapCatQQ Desktop\components\NapCatQQ\config"
 _CFG_NAME_RE = re.compile(r"^onebot11_(\d+)\.json$", re.IGNORECASE)
 _BOT_LOCK = threading.Lock()
@@ -26,6 +25,7 @@ _BOT_CACHE = {"id": 0, "miss_at": 0.0}
 _BOT_MISS_TTL = 60.0   # seconds:查不到本人号时 60 秒内不再打 NapCat，防每轮狂刷
 
 
+# === 配置定位与解析 ===
 def _cfg_dir() -> str:
     """NapCat 配置目录：环境变量 > napcat_cfg_path 所在目录 > 默认安装位置。"""
     d = (os.environ.get("AB_NAPCAT_CFG_DIR") or "").strip()
@@ -104,6 +104,7 @@ def resolve_bot_id() -> int:
     return bid
 
 
+# === OneBot调用接口 ===
 _MAX_HTTP_BYTES = 2 * 1024 * 1024  # 2MB：OneBot 响应有界上限
 
 
@@ -163,6 +164,7 @@ async def aresolve_bot_id() -> int:
     return bid
 
 
+# === 异步拉取与上下文 ===
 def _ctx(event):
     """返回 (kind, target_id)：group 或 friend；统一经 session_of(umo) 识别 group/temp，无法判定一律失败关闭。"""
     gid = ""

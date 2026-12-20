@@ -15,3 +15,4 @@
 | 2026-12-12 | Windows原子写遇`EPERM`/`EBUSY`或父目录缺失直接落盘失败 | 裸`renameSync`在杀软/并发读时瞬时报错且不建父目录 | 统一复用`_shared/core/atomic-fs.mjs`，自动建父目录并短重试 | 本席 |
 | 2026-12-12 | `textGuard`钩子早于`tools/execute`触发，注册序错位致拦截漏网 | `check-tool-hook-order.mjs`报钩子优先级漂移 | 严守`obs(0)<guards(1)<maid(5)`序，`textGuard`按序前置挂接 | 本席 |
 | 2026-12-12 | `astr-pulse`的`_run_db`单线程池内重入必死锁，卸载后晚到任务重建池 | 池内嵌套`await _run_db`卡死；热卸载后定时器残留再拉起新线程 | 严禁池内重入`_run_db`，卸载置停池标记防重建 | 本席 |
+| 2026-12-20 | 修正(2026-12-12 钩子序行): 文档旧写`maid(5)`与实测漂移 | `check-tool-hook-order.mjs` 实测 `obs(0)<guards(1)<maid(6)` | 现役文档统一改为 `obs(0)<guards(1)<maid(6)` 并以脚本实时读数为准 | 本席 |

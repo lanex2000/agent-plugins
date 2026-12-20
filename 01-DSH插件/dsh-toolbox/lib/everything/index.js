@@ -1,21 +1,12 @@
 /**
- * 做什么:dsh-toolbox/everything —— 本机文件检索工具(Everything的es.exe，只读)
- * 入口:name、inject、apply(apply里注册工具dsh_find)
- * 判据:node --check lib/everything/index.js
- *  node dsh-toolbox/test/everything.cases.mjs 末行CASES PASS
- * 行为判据:dsh_find查E:/Dev下 *.png，能回出路径与修改时间
- * 变更:2026-10-28 新建(大人令:DSH侧没有Everything插件，补一个，与AB侧find_files同口径)
- * 2026-11-01 失败不再静默:es有stderr(如Error 8 IPC not found)一律抛，别把连不上当没找到
- * 变更:2026-12-14: buildArgs补齐args.ext→ext:a;b拼接(校验仅字母数字_-+防注入),非内容检索也生效
- * 2026-12-03(搜索闸白名单化): 内容检索回退(content.js)、结果分页(total/nextOffset)、同参3秒缓存、超时16s→8s;新增paths多目录数组入参
- * 2026-12-12: 删除死壳defineTool与var补丁,拆parseRows/formatRows消除多目录二次JSON编解码与重复IPC正则
- * 2026-12-12: 新增queries[]批量检索(上限10条/去重/batch[]统计)与统一结构化files[]输出,直喂ops_read_files
- * 2026-12-12: queries[]批量模式共享总时间预算(默认10_000ms),透传剩余预算给每次searchContent防止长阻塞
- * 2026-12-17(Gemini 4 Neon): v10 P1——单查模式 OUT_MAX=8192 截断联动 truncated:true;dsh_find Schema补齐depth/maxMatchesPerFile/maxMatchesChars/timeBudgetMs;runBatch 将 remainingBatchMs 透传给 runEs 超时
- * ⚠ 踩过:es.exe输出编码随系统区域变化(UTF-8 / GBK都见过)——解码要两级兜底，不许只写一种
+ * 做什么:dsh-toolbox/everything —— 本机文件检索工具(Everything 的 es.exe,只读)
+ * 入口:name、inject、apply(注册工具 dsh_find)、BATCH_QUERIES_MAX、BATCH_TIME_BUDGET_MS、normalizeQueries、buildArgs、parseRows、formatRows、renderRows
+ * 判据:node --check lib/everything/index.js;node dsh-toolbox/test/everything.cases.mjs 末行 CASES PASS
+ * 变更:2026-12-20(Gemini 4 Neon): 失败不再静默(stderr 一律抛);内容检索回退(content.js)、分页/3s 缓存/paths 多目录数组、queries[] 批量检索(上限 10 条、共享 10s 总预算并透传剩余时间);buildArgs 补 ext:a;b 过滤并防选项注入;统一结构化 files[] 输出;dsh_find Schema 补齐 depth/maxMatchesPerFile/maxMatchesChars/timeBudgetMs;OUT_MAX 下调至 6000(防原生 tool-result-pruner 8192 阈值无落盘腰斩)并联动 truncated:true
+ * ⚠ 踩过:es.exe 输出编码随系统区域变化(UTF-8 / GBK 都见过)——解码要两级兜底,不许只写一种
  *
- * 只读边界:不删、不改、不打开、不起GUI、不重建索引。查询失败只回错误，不动文件系统。
- * 关掉:config enabled:false，或env DSH_EVERYTHING_DISABLED=1。
+ * 只读边界:不删、不改、不打开、不起 GUI、不重建索引。查询失败只回错误,不动文件系统。
+ * 关掉:config enabled:false,或 env DSH_EVERYTHING_DISABLED=1。
  */
 
 import { execFile, spawn } from 'node:child_process';
@@ -29,6 +20,7 @@ export const name = 'dsh-everything';
  */
 export const inject = ['tools'];
 
+// === 常量与缓存配置 ===
 const ES_CANDIDATES = [
   'D:\\Everything\\Everything ES.exe',
   'C:\\Program Files\\Everything\\es.exe',
@@ -47,7 +39,7 @@ export const BATCH_QUERIES_MAX = 10;
 export const BATCH_TIME_BUDGET_MS = 10_000;
 const BATCH_TIME_BUDGET_CAP_MS = 30_000;
 const TIMEOUT_MS = 8000;
-// 2026-12-20: P2-1.2 下调至6000, 拼外壳后仍低于原生 tool-result-pruner 8192 阈值, 防无落盘腰斩
+// 下调至 6000, 拼外壳后仍低于原生 tool-result-pruner 8192 阈值, 防无落盘腰斩
 const OUT_MAX = 6000;
 const CACHE_TTL = 3000;
 const CACHE = new Map();
@@ -64,6 +56,7 @@ function cacheSet(key, r) {
   CACHE.set(key, { t: Date.now(), r });
 }
 
+// === ES进程调用与拉起 ===
 /** 找es.exe:config.esPath → env DSH_EVERYTHING_ES → 常见位置。找不到回空串。 */
 function esPath(config = {}) {
   const fromConfig = typeof config.esPath === 'string' ? config.esPath.trim() : '';
@@ -158,14 +151,17 @@ async function runEsWithRevive(es, argv, timeoutMs = TIMEOUT_MS) {
   }
 }
 
+// === 编码解码与格式化 ===
 /** UTF-8 优先，出现替换符就按GBK再解一次(es的文件名常是ANSI/GBK)。 */
 function utf8OrGbk(buf) {
-  const text = buf.toString('utf8');
-  if (!text.includes('\uFFFD')) return text;
   try {
-    return new TextDecoder('gbk').decode(buf);
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf);
   } catch {
-    return text;
+    try {
+      return new TextDecoder('gb18030').decode(buf);
+    } catch {
+      return buf.toString('utf8');
+    }
   }
 }
 
@@ -235,6 +231,7 @@ function formatFileLine(f) {
   return `${f.path}${tail ? `  (${tail})` : ''}`;
 }
 
+// === 查询参数与结果解析 ===
 /** 校验并清洗批量查询词数组(纯函数) */
 export function normalizeQueries(rawQueries) {
   if (!Array.isArray(rawQueries)) {
@@ -338,7 +335,7 @@ export function buildArgs(args = {}) {
     }
     out.push(...tokens);
   }
-  // 2026-12-14: 补齐ext参数——非内容检索也拼成Everything语法 ext:a;b(内容检索由content.js的extsOf处理)
+  // ext 参数在非内容检索也拼成 Everything 语法 ext:a;b(内容检索由 content.js 的 extsOf 处理)
   const rawExt = args.ext;
   const extList = (Array.isArray(rawExt) ? rawExt : String(rawExt ?? '').split(','))
     .map((x) => String(x).trim().replace(/^\.+|\.+$/g, '').toLowerCase())
@@ -403,6 +400,7 @@ function cmpNum(x, y) {
   }
 }
 
+// === 插件注册与工具挂载 ===
 export function apply(ctx, config = {}) {
   const enabled = config?.enabled !== false && process.env.DSH_EVERYTHING_DISABLED !== '1';
   const logger = ctx?.logger ?? console;
@@ -453,7 +451,7 @@ export function apply(ctx, config = {}) {
         const merged = [];
         const seenFile = new Set();
         const subCap = Math.min(NUM_MAX, offset + limit);
-        // 2026-12-17(Gemini 4 Neon): 多目录循环使用绝对截止时间 deadline 递减剩余预算,超时平滑截断返回部分结果
+        // 多目录循环使用绝对截止时间 deadline 递减剩余预算,超时平滑截断返回部分结果
         for (const dir of paths) {
           if (Date.now() >= deadline) {
             multiTimedOut = true;
@@ -495,7 +493,7 @@ export function apply(ctx, config = {}) {
       const rawBody = lines.join('\n');
       const bodyTruncated = rawBody.length > OUT_MAX;
       const timeoutSuffix = multiTimedOut ? `｜已达时间预算(${budgetMs}ms)提前停止，返回部分目录结果` : '';
-      // 2026-12-17(Gemini 4 Neon): 单查模式 OUT_MAX=8192 正文截断联动 truncated: true
+      // 单查模式 OUT_MAX=6000 正文截断联动 truncated: true
       const done = count
         ? {
             ok: true,
@@ -757,7 +755,7 @@ export function apply(ctx, config = {}) {
         return customSearchContent({ ...safeArgs, content: contentQuery });
       }
       if (contentQuery) return customSearchContent({ ...safeArgs, content: contentQuery });
-      // 2026-12-17(Gemini 4 Neon): 单查路径透传 timeBudgetMs 给 runFilenameQuery
+      // 单查路径透传 timeBudgetMs 给 runFilenameQuery
       return runFilenameQuery(safeArgs, safeArgs.timeBudgetMs);
     },
     presentCall: (args) => ({ card: 'generic', title: 'dsh_find 检索', kind: 'other', rawInput: args }),

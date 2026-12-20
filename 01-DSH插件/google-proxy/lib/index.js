@@ -1,24 +1,17 @@
 /**
- * 做什么:把谷歌域名的fetch交给本地代理,宿主其余请求照旧直连
- * 入口:apply(ctx, config)(宿主载入插件时调用)
- * 判据:重启后谷歌路由能出话;DeepSeek路由不受影响;兼容Request/URL输入与热重载卸载还原;白名单内307/308安全跟随
- * 变更:2026-11-28 首版
- * 2026-11-28(Gemini 4 Neon): 兼容Request与URL对象,改用hostname精确匹配,支持HTTPS_PROXY/HTTP_PROXY覆盖并挂ctx.effect卸载还原
- * 2026-11-29(deepseek):补inject;只代理https;init过滤undefined且headers过undici.Headers;卸载走活动槽+透传
- * 2026-12-07(Gemini 4 Neon): activeAgent 改为 apply() 内局部变量 liveAgent 防热重载链式闭包复活,兼容小写 https_proxy/http_proxy
- * 2026-12-12: 强制 redirect=manual 防跨域名重定向上代理;校验 http:/https: proxyUrl 并设 ProxyAgent 超时;覆盖 body 时取消旧流;保留单槽委托防热重载叠层
- * 变更:2026-12-14: PROXY_HEADERS_TIMEOUT_MS 60s→300s防误杀Gemini长思考首包;热重载existing.active时不再空return,重建agent并更新同槽代理URI
- * 变更:2026-12-14(终审返工): 旧槽未绑定ctx.effect dispose时覆盖/清空前显式close旧ProxyAgent;已绑定dispose的仍由旧cleanup收尾防重复误伤
- * 变更:2026-12-16(Gemini 4 Neon): 补 bodyTimeout=300s 防流式大包中断;扩充 oauth2/storage 白名单主机;对白名单内 307/308 重定向安全跟随(最多3跳);明确提示 socks5 不受支持避免静默直连误判
- * 变更:2026-12-17(Gemini 4 Neon): v10 尊重调用方 redirect 策略(manual/error);isStreamBody 兼容 Symbol.asyncIterator;统一使用 new undici.Headers;apply(ctx, config = {}) 支持 config.proxyUrl 与 config.extraHosts
- * ⚠ 踩过:Node的fetch不读系统代理,直接url.includes会误伤查询参数,覆盖globalThis.fetch不还原会在热重载时叠层
+ * 做什么:把谷歌域名的 fetch 交给本地代理,宿主其余请求照旧直连
+ * 入口:name、inject、apply(ctx, config = {})
+ * 判据:重启后谷歌路由能出话;DeepSeek 路由不受影响;兼容 Request/URL 输入与热重载卸载还原;白名单内 301/302/303/307/308 安全跟随
+ * 变更:2026-12-17(Gemini 4 Neon): hostname 精确匹配 https 域名(含 oauth2/storage 与 config.extraHosts);支持 config.proxyUrl 与大小写 https_proxy/http_proxy(仅允许 http:/https:,明确提示 socks5 不支持);单槽委托热重载重建 agent 并更新配置,未绑定 ctx.effect dispose 的旧 agent 显式 close;headersTimeout/bodyTimeout 放宽至 300s;底层强制 redirect=manual 防跨域名透出,安全跟随层尊重调用方 manual/error 策略并兼容 AsyncIterable 流式 body;统一使用 new undici.Headers
+ * ⚠ 踩过:Node 的 fetch 不读系统代理,直接 url.includes 会误伤查询参数,覆盖 globalThis.fetch 不还原会在热重载时叠层
  */
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 
+// === 代理常量与域名白名单 ===
 const DEFAULT_PROXY_URL = "http://127.0.0.1:7890";
 const PROXY_CONNECT_TIMEOUT_MS = 15_000;
-const PROXY_HEADERS_TIMEOUT_MS = 300_000; // 2026-12-14: 60s过短会误杀Gemini长思考首包,放宽至300s
+const PROXY_HEADERS_TIMEOUT_MS = 300_000; // 60s 过短会误杀 Gemini 长思考首包,放宽至 300s
 const PROXY_BODY_TIMEOUT_MS = 300_000;
 const MAX_WHITELIST_REDIRECTS = 3;
 const PROXIED_HOSTS = new Set([
@@ -46,6 +39,7 @@ const SLOT = Symbol.for("dsh.googleProxy.slot");
 export const name = "google-proxy";
 export const inject = [];
 
+// === 域名判断与代理地址解析 ===
 /** 合并默认白名单主机与 config.extraHosts */
 function buildHostSet(extraHosts) {
   const hosts = new Set(PROXIED_HOSTS);
@@ -79,14 +73,15 @@ function shouldProxy(url, hosts = PROXIED_HOSTS) {
 
 /** 解析并校验代理地址,优先 config.proxyUrl,仅允许合法 http:/https: URL */
 function resolveProxyUrl(configProxyUrl) {
-  const raw = String(
-    configProxyUrl
-    || process.env.HTTPS_PROXY
-    || process.env.https_proxy
-    || process.env.HTTP_PROXY
-    || process.env.http_proxy
-    || DEFAULT_PROXY_URL,
-  ).trim();
+  const candidates = [
+    configProxyUrl,
+    process.env.HTTPS_PROXY,
+    process.env.https_proxy,
+    process.env.HTTP_PROXY,
+    process.env.http_proxy,
+    DEFAULT_PROXY_URL,
+  ];
+  const raw = candidates.map((v) => String(v ?? "").trim()).find(Boolean) || DEFAULT_PROXY_URL;
   let parsed;
   try {
     parsed = new URL(raw);
@@ -129,6 +124,7 @@ function runtimeRequire() {
   throw new Error("google-proxy:没有找到带undici的dsh运行时根目录");
 }
 
+// === 请求构建与安全重定向 ===
 /** 按白名单透传Request字段并叠加init,底层强制 redirect=manual 防 3xx 绕过白名单,同时保留调用方 redirect 策略供安全跟随层执行 */
 function buildUndiciInit(input, init, agent, undici) {
   const merged = {};
@@ -166,7 +162,7 @@ function buildUndiciInit(input, init, agent, undici) {
   return { init: merged, redirectMode: callerRedirect };
 }
 
-/** 在白名单域名内安全跟随 307/308/302/301 重定向(尊重调用方 manual/error 策略,非白名单直接返回原 3xx 防止 SSRF 透出) */
+/** 在白名单域名内安全跟随 301/302/303/307/308 重定向(尊重调用方 manual/error 策略,非白名单直接返回原 3xx 防止 SSRF 透出) */
 async function fetchWithSafeRedirects(url, reqSpec, undici, hosts = PROXIED_HOSTS) {
   let currentUrl = url;
   let currentInit = reqSpec.init;
@@ -193,7 +189,7 @@ async function fetchWithSafeRedirects(url, reqSpec, undici, hosts = PROXIED_HOST
       return res;
     }
     if (!shouldProxy(nextUrl, hosts)) return res;
-    // 按 Fetch 规范: 303 或 POST 遇 301/302 改 GET 并剥 body; 其余保留 body 的 3xx 遇流式 body(ReadableStream 或 AsyncIterable)不可重放则直接返回原响应
+    // 按 Fetch 规范: 303(非 HEAD 改 GET)或 POST 遇 301/302 改 GET 并剥 body; 其余保留 body 的 3xx 遇流式 body(ReadableStream 或 AsyncIterable)不可重放则直接返回原响应
     const curMethod = String(currentInit.method || "GET").toUpperCase();
     const shouldDropBody = status === 303 || ((status === 301 || status === 302) && curMethod === "POST");
     const isStreamBody = Boolean(
@@ -208,7 +204,7 @@ async function fetchWithSafeRedirects(url, reqSpec, undici, hosts = PROXIED_HOST
     const nextInit = { ...currentInit };
     const nextHeaders = new undici.Headers(currentInit.headers || undefined);
     if (shouldDropBody) {
-      nextInit.method = "GET";
+      if (status !== 303 || curMethod !== "HEAD") nextInit.method = "GET";
       delete nextInit.body;
       delete nextInit.duplex;
       nextHeaders.delete("content-length");
@@ -218,6 +214,7 @@ async function fetchWithSafeRedirects(url, reqSpec, undici, hosts = PROXIED_HOST
     try {
       if (new URL(nextUrl).origin !== new URL(currentUrl).origin) {
         nextHeaders.delete("authorization");
+        nextHeaders.delete("proxy-authorization");
         nextHeaders.delete("x-goog-api-key");
         nextHeaders.delete("cookie");
       }
@@ -228,7 +225,7 @@ async function fetchWithSafeRedirects(url, reqSpec, undici, hosts = PROXIED_HOST
   }
 }
 
-/** 安全关闭被替换且无dispose兜底的旧ProxyAgent(失败只记日志,不影响新实例) */
+/** 安全关闭被替换且无dispose兜底的旧ProxyAgent(失败静默吞掉,不影响新实例) */
 function closeAgentQuietly(agent) {
   try {
     if (agent && typeof agent.close === "function") {
@@ -237,9 +234,10 @@ function closeAgentQuietly(agent) {
   } catch { /* 可吞:同步close异常不影响新实例 */ }
 }
 
+// === 插件挂载与fetch劫持 ===
 export function apply(ctx, config = {}) {
   const existing = globalThis[SLOT];
-  // 2026-12-14: 不再因existing.active直接return;热重载重建agent并写回同一slot,代理URI/超时配置才会更新(单槽委托仍防叠层)
+  // 热重载重建 agent 并写回同一 slot,代理 URI/超时配置才会更新(单槽委托仍防叠层)
   try {
     const requireFromRuntime = runtimeRequire();
     const undici = requireFromRuntime("undici");
@@ -252,10 +250,10 @@ export function apply(ctx, config = {}) {
       bodyTimeout: PROXY_BODY_TIMEOUT_MS,
     });
 
-    // 单槽委托:仅当原槽位仍在调用链顶(或处于活跃链)且未被外层直接覆写脱离时复用
+    // 单槽委托:仅当原槽位仍在调用链顶且未被外层直接覆写脱离时复用
     let slot = existing && globalThis.fetch === existing.wrapper ? existing : null;
     if (slot) {
-      // 2026-12-14终审返工: 被替换的旧agent若旧槽未绑定ctx.effect dispose(无effect重复apply),在此显式回收防连接池孤儿;已绑定dispose的交给旧cleanup收尾
+      // 被替换的旧 agent 若旧槽未绑定 ctx.effect dispose(无 effect 重复 apply),在此显式回收防连接池孤儿;已绑定 dispose 的交给旧 cleanup 收尾
       const prevAgent = slot.agent;
       if (prevAgent && prevAgent !== agent && !(slot.disposeBound && slot.disposeBound.has(prevAgent))) closeAgentQuietly(prevAgent);
       slot.agent = agent;

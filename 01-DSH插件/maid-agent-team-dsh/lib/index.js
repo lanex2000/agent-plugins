@@ -2,13 +2,10 @@
  * 做什么:maid-agent-team-dsh —— 桌面端入口(DSH单会话:女仆长一格，拉人走智能体团队)
  * 入口:COMPONENTS、COMPONENT_NAMES、AUXILIARY_MODULES、TOOLS_DIR、GATE_DIR、name、inject、apply
  * 判据:node --check；桩ctx载入无抛且工具面逐名不变；check-surface/check-section-owners/mode-gate-selftest全绿
- * 变更:2026-11-03 桌面优先重构；2026-11-27 前置自检由 core/readiness.js 派生；2026-12-02 接入一次性拉人票
- * 2026-12-07 spawnGate.reserve 复核 <=6 硬上限并持久化 usedSlugs；2026-12-08 maid_mode 接入 standby 待命只读锁
- * 2026-12-09 P0 越权物理硬闸——挂 llm/stream 记用户消息指纹,硬拒 solo->duo/team 同次 standby=false 与同回合自助补票解锁
- * 2026-12-12 改用统一 resolveSessionId 与 extractLastUser；合并 maid_mode 重复 standby 分支；readSpawnTickets 全补 sid；git show 补 timeout:15000
- * 2026-12-12(Neon小姐): 工具面精简合并——maid_change_scope 并入 maid_review(action=verdict|scope)，maid_split 并入 toolface 的 maid_team；消除 spawnGate.sessionId 全局单槽并挂载 tools.register 清理函数到 ctx.effect
- * 2026-12-12(小Neon DSH-C): offTurnAuth 跳过子格流；同 userTurnSeq 仅领票一次；ctx.effect 清理 resetTurnAuth；对齐 maid_mode 描述；_flow.apply 加 try/catch；diff-tree 加 -m --first-parent -z 按 \0 切分；verdict 返回真实落盘相对路径
- * 2026-12-17(Gemini 4 Neon): v10 子格命中 parentSt 时 modeSid=parentSid 统一传给 ensureNameSetIndex 与 renderSection；usedSlugsBySid 与 ticketGrantedTurn 加容量上限并在 ctx.effect 清理 usedSlugsBySid.clear()
+ * 变更:2026-11-03 桌面优先重构，前置自检由 core/readiness.js 派生；2026-12-02~09 接入一次性拉人票、<=6 硬上限、usedSlugs 持久化、standby 待命锁与 P0 越权硬闸(llm/stream 记用户消息指纹)
+ * 2026-12-12(Gemini 4 Neon): 改用统一 resolveSessionId/extractLastUser；合并 maid_change_scope→maid_review(verdict|scope) 与 maid_split→maid_team；offTurnAuth 跳过子格流、同 userTurnSeq 仅领票一次；_flow.apply 加 try/catch；diff-tree 加 -m --first-parent -z；ctx.effect 挂齐清理
+ * 2026-12-17(Gemini 4 Neon): v10 子格命中 parentSt 时 modeSid=parentSid 统一传给 ensureNameSetIndex/renderSection；usedSlugsBySid 与 ticketGrantedTurn 限容并在 ctx.effect 清理
+ * 2026-12-20(Gemini 4 Neon): P2-2.1 接入防早退钩子(默认关闭，antiEarlyExit:true 时挂 agent/turn-stopping)
  * ⚠ 踩过:v0.3.0→0.3.1 不写ctx属性(曾致装配中止)；日志不许先于事实说「已注册」；llm/stream 曾漏取 options?.agent?.session?.id
  */
 import { readFileSync } from 'node:fs';
@@ -32,6 +29,7 @@ import { registerSessionBridge } from './modules/session-bridge.js';
 import { wireSession } from './core/session-wire.js';
 import { PLUGIN_ROOT, DATA_ROOT, TOOLS_DIR, GATE_DIR } from './core/paths.js';
 import * as _flow from './flow/index.js';
+// === 组件注册表 ===
 export { TOOLS_DIR, GATE_DIR };
 
 export const COMPONENTS = [audit, procedure];
@@ -65,6 +63,7 @@ async function approvedOwners(ctx) {
   return [...set];
 }
 
+// === 插件挂载主入口 ===
 export async function apply(ctx, config = {}) {
   const ready = await checkReadiness();
   if (!ready.ok) {
@@ -184,11 +183,16 @@ export async function apply(ctx, config = {}) {
     ledgerRoot: () => LEDGER_ROOT, spawnGate });
 
   const ticketGrantedTurn = new Map();
+  const seenTurnSids = new Set();
   if (typeof ctx.effect === 'function') {
     ctx.effect(() => () => {
+      const sids = new Set([...usedSlugsBySid.keys(), ...ticketGrantedTurn.keys(), ...seenTurnSids]);
       usedSlugsBySid.clear();
       ticketGrantedTurn.clear();
-      division.resetTurnAuth();
+      seenTurnSids.clear();
+      for (const sid of sids) {
+        division.resetTurnAuth(sid);
+      }
     });
   }
 
@@ -209,12 +213,13 @@ export async function apply(ctx, config = {}) {
     }
   } catch (e) { LOGGER.warn('常驻段注入失败:' + String((e && e.message) || e)); }
   if (typeof ctx.on === 'function') {
+    // === 提示词与轮次观察 ===
     const offMode = ctx.on('system-prompt/assemble', async (assembly, context, next) => {
       const out = typeof next === 'function' ? await next() : assembly;
       if (!out || !Array.isArray(out.sections)) return out;
       try {
         const sid = resolveSessionId(context, { fallback: 'global' });
-        // 2026-12-17(Gemini 4 Neon): 复用 _shared/core/session-id.mjs 的 resolveParentSessionId
+        // 复用 _shared/core/session-id.mjs 的 resolveParentSessionId
         const parentSid = resolveParentSessionId(context);
         let st = division.readMode(DATA_ROOT, sid);
         let modeSid = sid;
@@ -252,7 +257,17 @@ export async function apply(ctx, config = {}) {
           if (msgs && msgs.length > 0) {
             const sid = resolveSessionId(options, { fallback: 'global' });
             const { fp, text: utext } = division.extractLastUser(msgs);
-            if (fp) division.noteUserTurn(sid, fp, utext);
+            if (fp) {
+              if (!seenTurnSids.has(sid)) {
+                seenTurnSids.add(sid);
+                while (seenTurnSids.size > MAX_SESSION_CACHE) {
+                  const oldest = seenTurnSids.values().next().value;
+                  if (oldest === undefined) break;
+                  seenTurnSids.delete(oldest);
+                }
+              }
+              division.noteUserTurn(sid, fp, utext);
+            }
           }
         }
       } catch { /* 可吞:用户轮次指纹记录失败不拦流 */ }
@@ -305,6 +320,7 @@ export async function apply(ctx, config = {}) {
 
   try {
     if (typeof ctx.tools?.register === 'function') {
+      // === 模式工具注册 ===
       const offModeTool = ctx.tools.register(defineTool({
         name: 'maid_mode',
         description: '桌面端分工模式:读或切 solo(单格,默认,0票)/duo(长1+助理1+女仆1,默认2票一次起assistant+maid1)/team(长1+助理1+女仆4,固定4工位maid1~4,全体<=6,默认1票);切入 duo/team 默认开启待命双端锁(standby=true:物理禁主格派活与非只读写盘/git提交、禁子格一切读写与执行工具,仅做纸面分工),首次进团强制 standby=true(硬拒同次传 standby=false),大人下开工令后再单独调 maid_mode({ standby: false }) 解锁(不消耗额外拉人票也不清空已占名册);不传 mode 与 standby 时只读;返回 ok/mode/standby/updatedAt/reason/spawnTickets/note',
@@ -332,8 +348,9 @@ export async function apply(ctx, config = {}) {
           render: (_args, value) => [{ type: 'text', text: 'maid_mode｜现行 ' + value.mode + '｜待命锁 ' + (value.standby ? '开(只读)' : '关(可写)') + '｜拉人票 ' + value.spawnTickets + '｜' + value.note }],
         },
         execute(args, context) {
-          const want = String(args.mode || '').trim().toLowerCase();
-          const hasStandbyArg = typeof args.standby === 'boolean';
+          const a = args && typeof args === 'object' ? args : {};
+          const want = String(a.mode || '').trim().toLowerCase();
+          const hasStandbyArg = typeof a.standby === 'boolean';
           const sid = resolveSessionId(context, { fallback: 'global' });
           const preCur = division.readMode(DATA_ROOT, sid);
           if (want && !division.MODE_NAMES.includes(want)) {
@@ -352,12 +369,12 @@ export async function apply(ctx, config = {}) {
             curMode: preCur.mode,
             want,
             hasStandbyArg,
-            standby: args.standby,
+            standby: a.standby,
             sessionId: sid,
           });
           if (!gateCheck.ok) {
             const tk = division.readSpawnTickets(DATA_ROOT, sid);
-            LOGGER.warn('maid_mode blocked ' + gateCheck.code + ' sid=' + sid + ' want=' + (want || '-') + ' standby=' + String(args.standby));
+            LOGGER.warn('maid_mode blocked ' + gateCheck.code + ' sid=' + sid + ' want=' + (want || '-') + ' standby=' + String(a.standby));
             return Promise.resolve({
               ok: false,
               mode: preCur.mode,
@@ -370,7 +387,7 @@ export async function apply(ctx, config = {}) {
           }
           if (!want && !hasStandbyArg) {
             const tk = division.readSpawnTickets(DATA_ROOT, sid);
-            if (args.slots != null || args.confirm === true) {
+            if (a.slots != null || a.confirm === true) {
               return Promise.resolve({
                 ok: false,
                 mode: preCur.mode,
@@ -391,15 +408,15 @@ export async function apply(ctx, config = {}) {
               note: division.MODES[preCur.mode].label + '：' + division.MODES[preCur.mode].who + '（待命锁=' + (preCur.standby ? '开' : '关') + '，剩余拉人票 ' + tk.remaining + ' 张）',
             });
           }
-          if (want && want !== 'solo' && args.confirm !== true) {
+          if (want && want !== 'solo' && a.confirm !== true) {
             const tk = division.readSpawnTickets(DATA_ROOT, sid);
             return Promise.resolve({ ok: false, mode: want, standby: preCur.standby, updatedAt: '', reason: '', spawnTickets: tk.remaining, note: '切到 ' + want + ' 须大人点名：带 confirm=true 才算授权，代码不替你开团' });
           }
           try {
             // 无损切换待命锁:仅传 standby 或已在目标团队模式且未重发 slots 时,不动拉人票也不清空 usedSlugs
-            const isStandbyOnly = hasStandbyArg && (!want || (preCur.mode === want && want !== 'solo' && args.slots == null));
+            const isStandbyOnly = hasStandbyArg && (!want || (preCur.mode === want && want !== 'solo' && a.slots == null));
             if (isStandbyOnly) {
-              const st = division.setStandby(DATA_ROOT, args.standby, sid);
+              const st = division.setStandby(DATA_ROOT, a.standby, sid);
               const tk = division.readSpawnTickets(DATA_ROOT, sid);
               LOGGER.info('maid_mode standby=' + String(st.standby) + ' mode=' + st.mode + ' keepSlots=' + tk.remaining);
               emitPromptChange();
@@ -413,26 +430,48 @@ export async function apply(ctx, config = {}) {
                 note: (st.standby ? '已开启待命双端锁(standby=true,禁主格派活与写盘/git提交、禁子格一切工具)' : '已解锁开工(standby=false,可按写域派活与写盘)') + '(保留拉人票=' + tk.remaining + '张与已占名册)',
               });
             }
-            const shouldResetSlugs = want === 'solo' || (preCur.mode === 'solo' && want !== 'solo');
-            const curSlugs = spawnGate.getSlugs(sid);
-            const keepSlugs = curSlugs.length ? [...curSlugs] : preCur.usedSlugs;
-            const nextStandby = want === 'solo' ? false : (preCur.mode === 'solo' ? true : (hasStandbyArg ? args.standby : undefined));
-            const st = division.writeMode(DATA_ROOT, want, args.reason || '', 'model', shouldResetSlugs ? [] : keepSlugs, nextStandby, sid);
             const wantSlots = want === 'solo'
               ? 0
-              : (args.slots != null ? args.slots : (division.DEFAULT_SLOTS[want] ?? 0));
+              : (a.slots != null ? a.slots : (division.DEFAULT_SLOTS[want] ?? 0));
+            if (want !== 'solo' && (typeof wantSlots === 'boolean' || !Number.isFinite(Number(wantSlots)))) {
+              const tkNow = division.readSpawnTickets(DATA_ROOT, sid);
+              return Promise.resolve({
+                ok: false,
+                mode: preCur.mode,
+                standby: preCur.standby,
+                updatedAt: preCur.updatedAt || '',
+                reason: '',
+                spawnTickets: tkNow.remaining,
+                note: '参数错误：slots 必须是整数',
+              });
+            }
+            const shouldResetSlugs = want === 'solo' || (preCur.mode === 'solo' && want !== 'solo');
+            const curSlugs = spawnGate.getSlugs(sid);
+            const prevSlugs = curSlugs.length ? [...curSlugs] : (Array.isArray(preCur.usedSlugs) ? [...preCur.usedSlugs] : []);
+            const nextStandby = want === 'solo' ? false : (preCur.mode === 'solo' ? true : (hasStandbyArg ? a.standby : undefined));
+            const st = division.writeMode(DATA_ROOT, want, a.reason || '', 'model', shouldResetSlugs ? [] : prevSlugs, nextStandby, sid);
             if (shouldResetSlugs) spawnGate.resetSlugs(sid);
             const curTurnSeq = division.getUserTurnSeq(sid);
-            const skipDupGrant = want !== 'solo' && wantSlots > 0 && curTurnSeq > 0 && ticketGrantedTurn.get(sid) === curTurnSeq;
-            const tk = skipDupGrant
-              ? division.readSpawnTickets(DATA_ROOT, sid)
-              : division.grantSpawnTickets(DATA_ROOT, wantSlots, args.reason || ('maid_mode ' + want), sid);
-            if (!skipDupGrant && want !== 'solo' && wantSlots > 0 && curTurnSeq > 0) {
+            const skipDupGrant = want !== 'solo' && Number(wantSlots) > 0 && curTurnSeq > 0 && ticketGrantedTurn.get(sid) === curTurnSeq;
+            let tk;
+            try {
+              tk = skipDupGrant
+                ? division.readSpawnTickets(DATA_ROOT, sid)
+                : division.grantSpawnTickets(DATA_ROOT, wantSlots, a.reason || ('maid_mode ' + want), sid);
+            } catch (grantErr) {
+              try {
+                division.writeMode(DATA_ROOT, preCur.mode, preCur.reason || '', 'rollback', prevSlugs, preCur.standby, sid);
+                const slotList = spawnGate.getSlugs(sid);
+                if (Array.isArray(slotList)) slotList.splice(0, slotList.length, ...prevSlugs);
+              } catch { /* 可吞:回滚失败不掩盖主错 */ }
+              throw grantErr;
+            }
+            if (!skipDupGrant && want !== 'solo' && Number(wantSlots) > 0 && curTurnSeq > 0) {
               if (ticketGrantedTurn.has(sid)) ticketGrantedTurn.delete(sid);
               ticketGrantedTurn.set(sid, curTurnSeq);
               trimSessionMap(ticketGrantedTurn);
             }
-            LOGGER.info('maid_mode self-grant ' + want + ' confirm=' + String(args.confirm === true) + ' standby=' + String(st.standby) + ' slots=' + tk.remaining + (skipDupGrant ? ' dupGrantSkipped=true' : ''));
+            LOGGER.info('maid_mode self-grant ' + want + ' confirm=' + String(a.confirm === true) + ' standby=' + String(st.standby) + ' slots=' + tk.remaining + (skipDupGrant ? ' dupGrantSkipped=true' : ''));
             emitPromptChange();
             const grantNote = skipDupGrant ? '本回合已领过拉人票，不再重复发放；当前余票=' + tk.remaining + '张' : '一次性拉人票=' + tk.remaining + '张';
             return Promise.resolve({ ok: true, mode: st.mode, standby: st.standby, updatedAt: st.updatedAt, reason: st.reason, spawnTickets: tk.remaining, note: '已切到 ' + division.MODES[st.mode].label + '(已触发刷新;待命双端锁=' + (st.standby ? '开' : '关') + ';' + grantNote + ')' });
@@ -450,6 +489,7 @@ export async function apply(ctx, config = {}) {
 
   try {
     if (typeof ctx.tools?.register === 'function') {
+      // === 评审工具注册 ===
       const offReviewTool = ctx.tools.register(defineTool({
         name: 'maid_review',
         description: '任务级裁决与改动卡统一入口:action=verdict(默认)记 PR Review 裁决(approved|changes_requested|pending,退回 notes 至少 1 条且带 文件:行号,落 reviews-<task>.jsonl);action=scope 跑改动卡(git diff-tree 摘要+声明写作用域命中/越界计数)',
@@ -489,12 +529,13 @@ export async function apply(ctx, config = {}) {
           }],
         },
         async execute(args = {}) {
-          const action = String(args.action || 'verdict').trim().toLowerCase();
+          const a = args && typeof args === 'object' ? args : {};
+          const action = String(a.action || 'verdict').trim().toLowerCase();
           if (action === 'scope') {
             try {
               const cp = await import('node:child_process');
-              const repo = String(args.repo || process.cwd());
-              const commit = String(args.commit || 'HEAD');
+              const repo = String(a.repo || process.cwd());
+              const commit = String(a.commit || 'HEAD');
               if (commit.startsWith('-') || !/^[0-9A-Za-z._/~^-]+$/.test(commit)) {
                 return { ok: false, action: 'scope', commit, files: 0, hit: 0, outOfScope: [], text: '改动卡失败：commit 只接受单个提交名' };
               }
@@ -504,24 +545,24 @@ export async function apply(ctx, config = {}) {
                   (err, out) => (err ? reject(err) : resolve(out)));
               });
               const touched = rawFiles.split('\0').filter(Boolean);
-              const card = review.changeCard({ taskId: String(args.task_id || ''), commit, touched, scopes: Array.isArray(args.scopes) ? args.scopes : [] });
+              const card = review.changeCard({ taskId: String(a.task_id || ''), commit, touched, scopes: Array.isArray(a.scopes) ? a.scopes : [] });
               const MAX_OUT = 30;
               const cappedOut = card.outOfScope.length > MAX_OUT
                 ? [...card.outOfScope.slice(0, MAX_OUT), '...共' + card.outOfScope.length + '项']
                 : card.outOfScope;
               return { action: 'scope', ...card, outOfScope: cappedOut };
             } catch (e) {
-              return { ok: false, action: 'scope', commit: String(args.commit || ''), files: 0, hit: 0, outOfScope: [], text: '改动卡失败：' + String((e && e.message) || e) };
+              return { ok: false, action: 'scope', commit: String(a.commit || ''), files: 0, hit: 0, outOfScope: [], text: '改动卡失败：' + String((e && e.message) || e) };
             }
           }
           if (action !== 'verdict') {
-            return { ok: false, action, taskId: String(args.task_id || ''), verdict: '', round: 0, file: '', note: '未知 action：' + action + '（仅支持 verdict／scope）' };
+            return { ok: false, action, taskId: String(a.task_id || ''), verdict: '', round: 0, file: '', note: '未知 action：' + action + '（仅支持 verdict／scope）' };
           }
           try {
-            const row = review.record(DATA_ROOT, { taskId: String(args.task_id || ''), verdict: String(args.verdict || ''), notes: Array.isArray(args.notes) ? args.notes : [], reviewer: String(args.reviewer || '女仆长') });
+            const row = review.record(DATA_ROOT, { taskId: String(a.task_id || ''), verdict: String(a.verdict || ''), notes: Array.isArray(a.notes) ? a.notes : [], reviewer: String(a.reviewer || '女仆长') });
             return { ok: true, action: 'verdict', taskId: row.taskId, verdict: row.verdict, round: row.round, file: row.file, note: review.completeAllowed(DATA_ROOT, row.taskId).why };
           } catch (e) {
-            return { ok: false, action: 'verdict', taskId: String(args.task_id || ''), verdict: String(args.verdict || ''), round: 0, file: '', note: String((e && e.message) || e) };
+            return { ok: false, action: 'verdict', taskId: String(a.task_id || ''), verdict: String(a.verdict || ''), round: 0, file: '', note: String((e && e.message) || e) };
           }
         },
       }));
@@ -530,6 +571,7 @@ export async function apply(ctx, config = {}) {
     }
   } catch (e) { LOGGER.warn('Review 工具注册失败：' + String((e && e.message) || e)); }
 
+  // === 外设与防早退 ===
   await registerToolFace(ctx, { LOGGER, DATA_ROOT, config });
   try {
     const offBridge = registerSessionBridge(ctx, { LOGGER });
@@ -542,7 +584,7 @@ export async function apply(ctx, config = {}) {
     LOGGER.warn('流程工具挂载失败：' + String((e && e.message) || e));
   }
   try {
-    // 2026-12-20: P2-2.1 防早退钩子, 默认关闭(antiEarlyExit:false); 开启后才挂 ctx.on('agent/turn-stopping')
+    // 防早退钩子默认关闭(antiEarlyExit:false); 开启后才挂 ctx.on('agent/turn-stopping')
     const aee = await import('./core/anti-early-exit.js');
     const offAee = aee.registerAntiEarlyExit(ctx, config?.antiEarlyExit === true ? { enabled: true, maxSteer: config?.maxSteer } : { enabled: false });
     if (typeof ctx.effect === 'function' && typeof offAee === 'function') ctx.effect(() => offAee);

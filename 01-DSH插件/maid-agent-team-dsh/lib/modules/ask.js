@@ -1,18 +1,12 @@
 /**
- * 做什么:ask.js——不阻塞的选项题面板(替代宿主ask_user_question在run_code里被120秒掐死、且超时不回交已答项)
- * 入口:openAsk / answerAsk / skipAsk / statusAsk / closeAsk / prune / renderAsk / readEvents
- * 判据:node --check；scripts/ask-selftest.mjs印ASK SELFTEST PASS；红＝取不回已答项、多选越限、事件断流
- * 变更:2026-11-25新建；同日补原子写与七日过期清理
- *      2026-11-28 校验空id与非法id,answerAsk禁止写入已关闭面板
- *      2026-12-02 M1:五题型(kind)+scope/optional/author/answeredBy、跳过与已答分离、
- *      事件流_events.jsonl、答案CAS独占写、dedupeKey复用同一卡
- *      2026-12-03(Gemini 4 Neon):approval默认补Y/N/D快捷选项并支持Y/N/D及中英文快捷确认映射(判据:scripts/ask-selftest.mjs)
- *      2026-12-07(Gemini 4 Neon):dedupeKey加锁防竞态,EEXIST重读磁盘胜出态,严校入参,prune仅删项重写索引并清孤立侧车
- *      2026-12-12 改用 _shared/core/atomic-fs.mjs 的 atomicWriteJson/atomicWriteText；prune 同步按 7 天/500 行截断 _events.jsonl
- *      2026-12-12(小Neon DSH-C): 落盘 sessionId 与非零 openedTurnSeq(缺省 fail-closed)；answer/skip/close 统一校验同会话且 turnSeq > openedTurnSeq；dedupeKey trim 且跳过已全答并刷新 openedTurnSeq；_index.json 损坏隔离重建；writeLocked 失败清侧车；nextSeq 逆序扫末条合法事件
- *      2026-12-17(Gemini 4 Neon): v10 turnSeq === 0 时落盘 0 而非 Number.MAX_SAFE_INTEGER，防止首轮开卡后永久死卡
- * ⚠ 踩过:宿主ask_user_question的答案只活在一次调用的返回值里,调用被掐就全丢;本件一律落盘
- *      事件流只追加不回改,seq进程内自增,启动时从文件尾恢复,读端只认更大seq
+ * 做什么:ask.js —— 不阻塞的选项题面板(替代宿主 ask_user_question 在 run_code 里超时且不回交已答项)
+ * 入口:TOOL_NAME、openAsk / answerAsk / skipAsk / statusAsk / closeAsk / prune / renderAsk / readEvents / isTeamPanel / summarizeApproval / noteReject / makeDedupeKey
+ * 判据:node --check；scripts/ask-selftest.mjs 印 ASK SELFTEST PASS；红＝取不回已答项、多选越限、事件断流
+ * 变更:2026-11-25~12-02 建面板/原子写/七日清理/五题型/事件流/CAS写/dedupeKey；2026-12-03~07(Gemini 4 Neon) approval Y/N/D 快捷映射、dedupeKey 加锁与孤立侧车清理
+ *      2026-12-12(Gemini 4 Neon) 切 _shared/core/atomic-fs.mjs 并同步截断 _events.jsonl；落盘 sessionId/openedTurnSeq 与跨轮校验；_index.json 损坏重建
+ *      2026-12-17(Gemini 4 Neon) turnSeq === 0 落盘 0 防首轮死卡；2026-12-20 closeAsk 允许同轮作废未答卡(仍校验同会话)
+ * ⚠ 踩过:宿主 ask_user_question 答案只活在单次调用返回值里,超时即丢;本件一律落盘
+ *      事件流只追加不回改,seq 进程内自增,启动时从文件尾逆序恢复,读端只认更大 seq
  */
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -21,6 +15,7 @@ import { DATA_ROOT } from '../core/paths.js';
 import { withLock } from '../flow/lock.js';
 import { atomicWriteJson, atomicWriteText } from '../../../_shared/core/atomic-fs.mjs';
 
+// === 常量与路径定义 ===
 export const TOOL_NAME = 'maid_ask';
 const KEEP_MS = 7 * 24 * 3600 * 1000;
 const MAX_EVENTS = 500;
@@ -41,7 +36,9 @@ const IDX = () => join(DIR(), '_index.json');
 const EVT = () => join(DIR(), '_events.jsonl');
 const panelKey = (id) => 'ask:panel:' + String(id);
 const IDX_KEY = 'ask:index';
+const EVT_KEY = 'ask:events';
 
+// === 状态与索引读写 ===
 function fileOf(id) {
   const raw = String(id ?? '');
   if (!raw || !/^[A-Za-z0-9_-]+$/.test(raw)) throw new Error('ask面板id为空或含非法字符:' + raw);
@@ -103,34 +100,35 @@ function readIndex() {
   }
 }
 
-/** 事件流:只追加,seq进程内自增;重启后逆序扫描末条合法事件恢复 */
+/** 事件流:只追加,持 EVT_KEY 跨进程锁内校验文件尾 seq 并取 max(_seq, tail) + 1 */
 let _seq = null;
-function nextSeq() {
-  if (_seq === null) {
-    let last = 0;
-    try {
-      const lines = readFileSync(EVT(), 'utf8').split('\n');
-      for (let i = lines.length - 1; i >= 0; i -= 1) {
-        const line = lines[i].trim();
-        if (!line) continue;
-        try {
-          const n = Number(JSON.parse(line)?.seq);
-          if (Number.isFinite(n) && n > 0) { last = n; break; }
-        } catch { /* 跳过半截或损坏行继续向前扫 */ }
-      }
-    } catch { last = 0; }
-    _seq = last;
-  }
-  _seq += 1;
-  return _seq;
+function readLastSeq() {
+  let last = 0;
+  try {
+    const lines = readFileSync(EVT(), 'utf8').split('\n');
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      try {
+        const n = Number(JSON.parse(line)?.seq);
+        if (Number.isFinite(n) && n > 0) { last = n; break; }
+      } catch { /* 跳过半截或损坏行继续向前扫 */ }
+    }
+  } catch { last = 0; }
+  return last;
 }
 
+// === 事件流与清理 ===
 function emit(type, state, items) {
-  mkdirSync(DIR(), { recursive: true });
-  const row = { seq: nextSeq(), at: new Date().toISOString(), panelId: state.id, rev: state.rev || 0, type };
-  if (items) row.items = items;
-  appendFileSync(EVT(), JSON.stringify(row) + '\n', 'utf8');
-  return row;
+  return withLock(EVT_KEY, () => {
+    mkdirSync(DIR(), { recursive: true });
+    const tail = readLastSeq();
+    _seq = Math.max(_seq ?? 0, tail) + 1;
+    const row = { seq: _seq, at: new Date().toISOString(), panelId: state.id, rev: state.rev || 0, type };
+    if (items) row.items = items;
+    appendFileSync(EVT(), JSON.stringify(row) + '\n', 'utf8');
+    return row;
+  });
 }
 
 /** 读事件:sinceSeq之后的所有行,按seq升序;读坏的行跳过不炸 */
@@ -150,26 +148,28 @@ export function readEvents(sinceSeq = 0) {
   return out.sort((a, b) => a.seq - b.seq);
 }
 
-/** 按 7 天窗口与 500 行上限同步截断 _events.jsonl（仅在有裁剪时重写） */
+/** 按 7 天窗口与 500 行上限同步截断 _events.jsonl(仅在有裁剪时重写,与 emit 共用 EVT_KEY 锁) */
 function pruneEvents(now) {
-  let raw;
-  try { raw = readFileSync(EVT(), 'utf8'); } catch (e) {
-    if (e && e.code === 'ENOENT') return;
-    throw e;
-  }
-  const origLines = raw.split('\n').filter((l) => l.trim());
-  const kept = [];
-  for (const line of origLines) {
-    let row;
-    try { row = JSON.parse(line); } catch { continue; }
-    const ts = Date.parse(row.at || 0);
-    if (Number.isFinite(ts) && now - ts > KEEP_MS) continue;
-    kept.push(line);
-  }
-  const trimmed = kept.length > MAX_EVENTS ? kept.slice(-MAX_EVENTS) : kept;
-  if (trimmed.length !== origLines.length) {
-    atomicWriteText(EVT(), trimmed.length ? trimmed.join('\n') + '\n' : '');
-  }
+  return withLock(EVT_KEY, () => {
+    let raw;
+    try { raw = readFileSync(EVT(), 'utf8'); } catch (e) {
+      if (e && e.code === 'ENOENT') return;
+      throw e;
+    }
+    const origLines = raw.split('\n').filter((l) => l.trim());
+    const kept = [];
+    for (const line of origLines) {
+      let row;
+      try { row = JSON.parse(line); } catch { continue; }
+      const ts = Date.parse(row.at || 0);
+      if (Number.isFinite(ts) && now - ts > KEEP_MS) continue;
+      kept.push(line);
+    }
+    const trimmed = kept.length > MAX_EVENTS ? kept.slice(-MAX_EVENTS) : kept;
+    if (trimmed.length !== origLines.length) {
+      atomicWriteText(EVT(), trimmed.length ? trimmed.join('\n') + '\n' : '');
+    }
+  });
 }
 
 /** 清理:超过7天的面板连同文件与孤立侧车一起下掉,并同步按7天/500行截断_events.jsonl */
@@ -214,6 +214,7 @@ function newId() {
   return 'ask-' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '-' + randomBytes(3).toString('hex');
 }
 
+// === 题项与答案校验 ===
 function normOptions(options) {
   return (options || []).map((o) => {
     if (typeof o === 'string') return { value: o, label: o, desc: '' };
@@ -263,6 +264,7 @@ function assertTurnAndSession(state, opts, action) {
   }
 }
 
+// === 面板生命周期操作 ===
 export function openAsk(questions, meta = {}) {
   if (!Array.isArray(questions) || !questions.length) throw new Error('questions必须是非空数组');
   prune();
@@ -275,7 +277,7 @@ export function openAsk(questions, meta = {}) {
   const hasTurnCtx = sessionId !== null || meta.turnSeq !== undefined;
   const hasExplicitSeq = meta.turnSeq !== undefined && meta.turnSeq !== null && meta.turnSeq !== '' && typeof meta.turnSeq !== 'boolean';
   const rawSeq = hasExplicitSeq ? Number(meta.turnSeq) : NaN;
-  // 2026-12-17(Gemini 4 Neon): 严校 turnSeq 非空/非null且有限>=0才落盘,否则 fail-closed 落盘 Number.MAX_SAFE_INTEGER
+  // 严校 turnSeq 非空/非 null 且有限 >=0 才落盘, 否则 fail-closed 落盘 Number.MAX_SAFE_INTEGER
   const openedTurnSeq = hasTurnCtx
     ? (Number.isFinite(rawSeq) && rawSeq >= 0 ? Math.trunc(rawSeq) : Number.MAX_SAFE_INTEGER)
     : null;
@@ -476,7 +478,7 @@ export function statusAsk(id) {
 }
 
 export function closeAsk(id, opts = {}) {
-  // 2026-12-20: P2-2.2 路径B 解耦收口与作答——closeAsk 允许同轮作废未答卡(只校验同会话, 不再要求 turnSeq > openedTurnSeq)
+  // 解耦收口与作答——closeAsk 允许同轮作废未答卡(只校验同会话, 不要求 turnSeq > openedTurnSeq)
   return withLock(panelKey(id), () => {
     const state = read(id);
     if (state.sessionId != null) {
@@ -494,6 +496,7 @@ export function closeAsk(id, opts = {}) {
   });
 }
 
+// === 面板渲染与去重 ===
 export function renderAsk(state) {
   const lines = ['# ' + state.id + (state.closed ? '（已收口）' : ''), ''];
   for (const q of state.items) {

@@ -2,8 +2,6 @@
 # 做什么:出口规范器——标点归一、去 Markdown 残迹、尾巴问句、密文打码、同回合去重、跨回合重复闸与思考块兜底
 # 入口:class OutputGuard、normalize/fix_punct/_protect/_restore/_is_dup_send/_close_bracket_has_cjk
 # 判据:python3 -m compileall -q astr-core 通过；仅在 guard 跑单次 normalize，代码块与行内码完好
-# 变更:2026-12-14:修P1-5——tool_respond归档改asyncio.to_thread;修P2-7——_PENDING键兼容tool_call_id并加同会话同工具兜底匹配
-# 变更:2026-12-02(Gemini 4 Neon):vNext 重构；2026-12-03(Gemini 4 Neon):出站句号闸；2026-12-12:围栏掩码前移保护代码块、跨会话直发按目标 session 判闸与缓存、guard 逐段异常兜底、句号双句号收口与 64 键 FIFO 上限/close 清理
 # 踩过:polish_response 与 guard 双跑 normalize 会剥掉围栏并破坏代码块 # 注释；fix_punct 扫整段前缀会误改代码标点
 # 依赖:core_const、core_intimate、core_reply_guard(reply_guard)、abshared(last_user_text/remember_user_text/archive_direct)、pluginlog、标准库
 # 被谁用:main
@@ -50,6 +48,7 @@ from .core_intimate import (
 from .pluginlog import exc, info
 
 # ── 同回合去重与跨回合同内容闸 ────────────────────────────────────────
+# === 常量与正则规则 ===
 _CACHE_MAX = 64
 _SENT: dict[str, tuple[list[str], float]] = {}
 _PENDING: dict = {}
@@ -57,6 +56,51 @@ _PENDING_TTL_S = 120.0
 _RECENT: dict[str, list[str]] = {}
 _RECENT_KEEP = 6
 _LAST_SENT: dict[str, tuple[str, float]] = {}
+_GUARD_GEN: int = 0
+_PAREN_GARBLE_RE = re.compile(r"\(([a-z]{4,16})(?=[\u4e00-\u9fff])")
+_PAREN_TECH_ALLOW = frozenset((
+    "tts", "api", "pdf", "url", "git", "json", "css", "html", "xml", "sql", "http", "https",
+    "ssh", "mcp", "cli", "gui", "log", "cmd", "bat", "exe", "dll", "png", "jpg", "gif",
+    "mp3", "wav", "zip", "tar", "rar", "iso", "csv", "txt", "doc", "xls", "ppt", "lua",
+    "py", "js", "mjs", "ts", "tsx", "jsx", "md", "yml", "yaml", "ini", "cfg", "env",
+    "utf", "gbk", "cpu", "gpu", "ram", "ssd", "hdd", "usb", "lan", "wan", "dns", "tcp",
+    "udp", "ssl", "tls", "jwt", "sdk", "ide", "app", "bot", "llm", "ocr", "asr", "rgb",
+    "hex", "fps", "dpi", "pid", "uid", "gid", "umo", "cid", "sha", "md5", "crc", "eof",
+    "eol", "crlf", "wal", "shm", "bak", "tmp", "dev", "ops", "dsh", "agy", "ron", "pak",
+    "mod", "ue",
+    # 常见英文技术词，避免误删如 (python脚本)/(docker容器)/(linux内核)/(async函数)/(debug日志)
+    "python", "docker", "linux", "async", "await", "debug", "info", "warn", "error", "trace",
+    "redis", "nginx", "mysql", "sqlite", "postgres", "mongo", "kafka", "node", "nodejs",
+    "react", "angular", "flask", "django", "fastapi", "java", "golang", "rust", "ruby",
+    "perl", "bash", "shell", "windows", "macos", "ubuntu", "debian", "centos", "alpine",
+    "android", "chrome", "firefox", "safari", "edge", "vscode", "github", "gitlab",
+    "jenkins", "ansible", "terraform", "kubernetes", "helm", "grpc", "rest", "graphql",
+    "websocket", "oauth", "saml", "ldap", "smtp", "imap", "sftp", "rsync", "cron",
+    "systemd", "daemon", "thread", "process", "socket", "proxy", "cache", "queue",
+    "stack", "heap", "mutex", "lock", "event", "loop", "hook", "plugin", "addon",
+    "patch", "diff", "merge", "branch", "commit", "push", "pull", "clone", "build",
+    "test", "mock", "stub", "lint", "format", "deploy", "compose", "image", "volume",
+    "network", "port", "host", "path", "file", "folder", "root", "sudo", "admin",
+    "user", "token", "cookie", "session", "header", "body", "param", "query", "route",
+    "view", "model", "schema", "table", "index", "column", "field", "type", "class",
+    "func", "method", "prop", "attr", "enum", "dict", "list", "tuple", "array",
+    "string", "char", "byte", "float", "bool", "null", "none", "true", "false",
+    "regex", "glob", "ascii", "base", "hash", "hmac", "uuid", "guid", "time", "date",
+    "zone", "sync", "pipe", "stream", "chunk", "buffer", "batch", "retry", "timeout",
+    "limit", "quota", "rate", "metric", "alert", "backup", "restore", "export", "import",
+    "dump", "load", "save", "read", "write", "open", "close", "exec", "eval", "call",
+    "send", "recv", "ping", "pong", "init", "main", "core", "util", "utils", "helper",
+    "config", "conf", "setting", "option", "flag", "code", "data", "meta", "spec",
+    "plan", "task", "note", "docs", "wiki", "demo", "beta", "alpha", "prod", "stage",
+    "local", "remote", "cloud", "server", "client", "worker", "master", "mesh", "audio",
+    "video", "voice", "text", "font", "icon", "logo", "card", "menu", "tabs", "form",
+    "grid", "flex", "sass", "scss", "less", "vite", "webpack", "babel", "pnpm", "yarn",
+    "cargo", "conda", "venv", "poetry", "pytest", "unittest", "mypy", "ruff", "black",
+    "isort", "pylint", "eslint", "prettier", "curl", "wget", "grep", "find", "chmod",
+    "chown", "tmux", "screen", "emacs", "numpy", "pandas", "scipy", "torch", "keras",
+    "sklearn", "pillow", "opencv", "ffmpeg", "aiohttp", "asyncio", "httpx", "requests",
+    "urllib", "pydantic", "celery", "gunicorn", "uvicorn",
+))
 _REPEAT_ASK_RE = re.compile(r"没看清|没听清|再说一|再说|重复|重发|啥意思|你说啥|说什么")
 _BRACKET_OPEN = {")": "(", "]": "[", "）": "（", "】": "【", "」": "「", "』": "『", "》": "《"}
 _FALLBACK_REPLIES = ("嗯？", "我在听", "刚才走神了，你说")
@@ -116,6 +160,7 @@ _MULTI_SP_RE = re.compile(r"[ \t]{2,}")
 _EMPTY_MARKER_RE = re.compile(r"(?im)^[ \t]*(?:end|END|草稿[:：]|最终回复[:：]|回复[:：])[ \t]*$")
 
 
+# === 泄漏与重复判定 ===
 def _put_fifo(store: dict, key: str, val, cap: int = _CACHE_MAX) -> None:
     """有界 FIFO 写入，超上限淘汰最旧键。"""
     store.pop(key, None)
@@ -340,10 +385,7 @@ def _blank_texts(chain) -> None:
                 exc("OutputGuard.blank_texts", e)
 
 
-def _recent_sent_texts(event) -> list:
-    return list(_RECENT.get(_sess_key(event)) or [])[-_RECENT_KEEP:]
-
-
+# === 标点修复与归一化 ===
 def _protect(text: str):
     """抽出受保护片段（行内代码、URL、路径、专有术语），返回 (占位后文本, 原表)。"""
     holds = []
@@ -508,11 +550,16 @@ def normalize(text: str, intimate: bool = False) -> tuple[str, list[str]]:
     if "（" in body or "）" in body:
         hits.append("全角括号")
     body = body.replace("／", "/").replace("（", "(").replace("）", ")")
-    body, _n_pg = re.subn(
-        r"\((?!(?:tts|api|pdf|url|git|json|css|html|xml|sql|http|https|ssh|mcp|cli|gui|log|cmd|bat|exe|dll|png|jpg|gif|mp3|wav|zip|tar|rar|iso|csv|txt|doc|xls|ppt|lua|py|js|mjs|ts|tsx|jsx|md|yml|yaml|ini|cfg|env|utf|gbk|cpu|gpu|ram|ssd|hdd|usb|lan|wan|dns|tcp|udp|ssl|tls|jwt|sdk|ide|app|bot|llm|ocr|asr|rgb|hex|fps|dpi|pid|uid|gid|umo|cid|sha|md5|crc|eof|eol|crlf|wal|shm|bak|tmp|dev|ops|dsh|agy|ron|pak|mod|ue)(?=[\u4e00-\u9fff]))([a-z]{4,16})(?=[\u4e00-\u9fff])",
-        "(",
-        body,
-    )
+    _n_pg = 0
+
+    def _strip_paren_garble(m: re.Match) -> str:
+        nonlocal _n_pg
+        if m.group(1) in _PAREN_TECH_ALLOW:
+            return m.group(0)
+        _n_pg += 1
+        return "("
+
+    body = _PAREN_GARBLE_RE.sub(_strip_paren_garble, body)
     if _n_pg:
         hits.append("括号乱码词")
 
@@ -548,7 +595,7 @@ def normalize(text: str, intimate: bool = False) -> tuple[str, list[str]]:
     body = _SP_AFTER_BRK_RE.sub(r"\1", body)
     body = _MULTI_SP_RE.sub(" ", body)
 
-    # 仅清非保护段的散落反引号，保护段（代码块/行内码）经 _restore 原样保留
+    # 仅清非保护段的散落反引号，保护段(代码块/行内码)经 _restore 原样保留
     if "`" in body:
         hits.append("反引号")
         body = body.replace("`", "")
@@ -557,12 +604,18 @@ def normalize(text: str, intimate: bool = False) -> tuple[str, list[str]]:
     return out, hits
 
 
+# === 输出守卫主体 ===
 class OutputGuard:
     def __init__(self, context: star.Context) -> None:
+        global _GUARD_GEN
+        _GUARD_GEN += 1
+        self._gen: int = _GUARD_GEN
         self.context = context
 
     async def close(self) -> None:
-        """停机/重载时清理进程内发送去重与历史缓存。"""
+        """停机/重载时清理进程内发送去重与历史缓存；仅当前活跃代际才清空全局表。"""
+        if getattr(self, "_gen", 0) != _GUARD_GEN:
+            return
         _SENT.clear()
         _PENDING.clear()
         _RECENT.clear()
@@ -652,6 +705,7 @@ class OutputGuard:
         out = new if isinstance(new, str) else ""
         return out, list(hits) + list(mk or [])
 
+    # === 发送记录与工具响应 ===
     async def remember_send(self, event: AstrMessageEvent, tool, tool_args) -> None:
         """工具调用前：过闸改写参数并登 _PENDING，待真实回执后再记 _SENT。"""
         try:
@@ -749,7 +803,7 @@ class OutputGuard:
             if pending is not None:
                 break
         if pending is None:
-            # 2026-12-14: 宿主回传的tool_args是拷贝/被改写导致JSON键漂移时,按tool_call_id或同会话同工具最近一条兜底匹配
+            # 宿主回传的 tool_args 是拷贝/被改写导致 JSON 键漂移时，按 tool_call_id 或同会话同工具最近一条兜底匹配
             match_key = None
             if cid:
                 for _k, _v in list(_PENDING.items()):
@@ -797,7 +851,7 @@ class OutputGuard:
             else:
                 merged = list(texts)
             _put_fifo(_SENT, target_skey, (merged, now))
-        # 2026-12-17(Gemini 4 Neon): 跨会话 send_message_to_user 不得误标当前轮已发
+        # 跨会话 send_message_to_user 不得误标当前轮已发
         if pname.endswith("generate_speech") or (pname == "send_message_to_user" and not is_cross):
             set_ex = getattr(event, "set_extra", None)
             if callable(set_ex):
@@ -808,7 +862,7 @@ class OutputGuard:
         _remember_sent_key(target_skey, "\n".join(texts))
         info("gate", rule="output", detail="记下已发：%s %d 段（真实回执后）" % (pname, len(texts)))
         if pname == "send_message_to_user":
-            # 2026-12-14: 修P1-5——归档直写SQLite会持线程锁+sqlite timeout阻塞事件循环,放线程池执行
+            # 归档直写 SQLite 会持线程锁 + sqlite timeout 阻塞事件循环，放线程池执行
             await asyncio.to_thread(self._archive_direct, event, pargs, texts)
 
     def _archive_direct(self, ev, kw, texts) -> None:
@@ -823,6 +877,7 @@ class OutputGuard:
         except Exception as e:  # noqa: BLE001
             exc("OutputGuard._archive_direct", e)
 
+    # === 兜底润色与拦截 ===
     async def empty_reply_fallback(self, event, response) -> None:
         """空正文且非工具/非直发轮时，从 reasoning_content 末标记捞草稿，无可用草稿统一兜底「我在」。"""
         try:

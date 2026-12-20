@@ -1,11 +1,10 @@
 /**
- * 做什么:本包内核载体——技能注册、六段纪律、技能路由与统一 skill 工具(2026-10-28由lane-rules-dsh/skill-router-dsh并入core-skills-dsh,2026-11-23随三包并入本包)
- * 入口:cordis插件lib/index.js；导出name/inject/apply/registerSkillsFrom/applyRulesOnly/applyRouter/enumerateSkills/buildPointer/findSkill/registerSkillTools/SKILL_ROOTS/RULE_GUARD_NAMES
+ * 做什么:本包内核载体——技能注册、六段纪律、技能路由与统一 skill 工具(2026-11-23 随三包并入本包)
+ * 入口:name、inject、apply、registerSkillsFrom、applyRulesOnly、applyRouter、enumerateSkills、buildPointer、findSkill、registerSkillTools、SKILL_ROOTS、RULE_GUARD_NAMES
  * 判据:node --check；apply注册数＝有效技能目录数；路由表点到的技能件数＝skills目录枚举数；check-section-owners与check-surface通过
- * 变更:2026-11-23三包并入maid-agent-team-dsh；2026-11-28 findSkill加白名单与references读取；2026-12-01/08 精简路由并清零注入串全角句号
- * 2026-12-12 抽 bindFoldDispose 合并两处重复折叠卸载包装，合并 applyRouter 重复注入日志
- * 2026-12-12(Neon小姐): 合并 skill/skill_load 为统一入口 skill({name?, load?, maxLines?})，无 name 列清单，有 name 默认加载正文并支持 maxLines 截断
- * 2026-12-12(小Neon DSH-C): registerSkillTools 内 tools.register 外加 try/catch 保护
+ * 变更:2026-11-23~12-08 三包并入、findSkill 加白名单与 references 读取、精简路由并清零注入串全角句号
+ * 2026-12-12(Gemini 4 Neon): 抽 bindFoldDispose 合并折叠卸载包装；合并 skill/skill_load 为统一入口 skill({name?, load?, maxLines?})；tools.register 外加 try/catch
+ * 2026-12-20(Gemini 4 Neon): P2-2.4 支持 config.nativeSkillTool=true 与 router.enabled=false 避免与原生 dsh-tool-skill 冲突
  * ⚠ 踩过:10-28 CJS→ESM合并时漏inject声明 ⇒ 整件activate失败；脱离接收者调用ctx.logger.info会丢this抛TypeError
  */
 import { readFileSync, readdirSync, existsSync } from "node:fs";
@@ -14,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { RULE_SECTIONS, ruleFilePath } from "../../../_shared/core/inject-sections.mjs";
 import { defineTool } from "./define-tool.js";
 
+// === 路径与顺序常量 ===
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SELF = fileURLToPath(import.meta.url);
 const BQ = String.fromCharCode(96);
@@ -30,6 +30,7 @@ const ORDER = {
 };
 
 /** 读frontmatter的单值/折行字段:支持YAML的>与|续行与普通多行标量 */
+// === 技能解析与注册 ===
 function frontField(front, key) {
   const lines = String(front ?? '').split(/\r?\n/);
   const at = lines.findIndex((l) => new RegExp('^' + key + ':\\s*').test(l));
@@ -132,6 +133,7 @@ export function registerSkillsFrom(ctx, dir, provider = NAME, source = "core-ski
   return ok;
 }
 
+// === 规则段挂载 ===
 const readRules = (f) => readFileSync(ruleFilePath(f), "utf8").trimEnd();
 
 export const RULE_GUARD_NAMES = RULE_SECTIONS.map((s) => s.name);
@@ -164,6 +166,7 @@ export async function applyRulesOnly(ctx, config = {}) {
   return 6;
 }
 
+// === 技能枚举与路由 ===
 export const SKILL_ROOTS = [
   { provider: "maid-agent-team-dsh", dir: join(HERE, "..", "..", "skills") },
 ];
@@ -236,6 +239,7 @@ export async function applyRouter(ctx, config = {}) {
 const SKILL_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const SKILL_REF_RE = /^([a-z0-9][a-z0-9._-]{0,63})\/references\/([\p{L}\p{N}._-]{1,128})$/u;
 
+// === 技能查询与工具 ===
 export function findSkill(name, roots = SKILL_ROOTS) {
   const raw = String(name ?? "").trim();
   if (!raw || raw.includes("..") || raw.includes("\\") || raw.includes("\0")) return null;
@@ -302,8 +306,9 @@ export async function registerSkillTools(ctx, logger = console) {
         },
         render: renderText,
       },
-      async execute(args = {}) {
-        const want = String(args.name ?? "").trim();
+      async execute(args) {
+        const a = args && typeof args === "object" ? args : {};
+        const want = String(a.name ?? "").trim();
         if (!want) {
           const groups = enumerateSkills();
           const total = groups.reduce((k, g) => k + g.names.length, 0);
@@ -314,14 +319,20 @@ export async function registerSkillTools(ctx, logger = console) {
         if (!hit) {
           return { ok: true, found: false, text: "找不到技能：" + want + "（扫 " + SKILL_ROOTS.length + " 个技能根）", total: 0, lines: 0, truncated: false };
         }
-        if (args.load === false) {
+        if (a.load === false) {
           let summary = "";
           try { summary = parseSkillFile(readFileSync(hit.file, "utf8"), want).description || ""; } catch { summary = ""; }
           return { ok: true, found: true, text: hit.file, total: 1, file: hit.file, provider: hit.provider, summary };
         }
-        const rawCap = args.maxLines == null || args.maxLines === "" ? NaN : Number(args.maxLines);
+        const rawCap = a.maxLines == null || a.maxLines === "" || typeof a.maxLines === "boolean" ? NaN : Number(a.maxLines);
         const cap = Number.isFinite(rawCap) ? Math.max(1, Math.min(600, Math.trunc(rawCap))) : 300;
-        const lines = readFileSync(hit.file, "utf8").split("\n");
+        let fileText = "";
+        try {
+          fileText = readFileSync(hit.file, "utf8");
+        } catch (e) {
+          return { ok: false, found: false, text: "读取技能文件失败：" + String(e?.message ?? e), total: 0, file: hit.file, provider: hit.provider, lines: 0, truncated: false };
+        }
+        const lines = fileText.split("\n");
         const body = lines.slice(0, cap).join("\n");
         return { ok: true, found: true, text: body, total: 1, file: hit.file, provider: hit.provider, lines: Math.min(cap, lines.length), truncated: lines.length > cap };
       },
@@ -336,6 +347,7 @@ export async function registerSkillTools(ctx, logger = console) {
   }
 }
 
+// === 内核总入口 ===
 export async function apply(ctx, config = {}) {
   registerSkillsFrom(ctx, SKILLS_DIR, NAME);
   // 2026-12-20: P2-2.4 原生 dsh-tool-skill 接管 skill 工具与路由表时, 自建同名工具与 skill-router:map 关闭, 防同名冲突

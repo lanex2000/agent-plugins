@@ -2,9 +2,6 @@
 # 做什么:单类插件壳，收口为唯一 AstrToolsPlugin(star.Star)，方法体一律委托给职责模块
 # 入口:AstrToolsPlugin(唯一 star.Star 子类，位于文件末尾)
 # 判据:python3 -m compileall -q astr-tools 通过；重启后 Loading plugin astr-tools 无 ERROR
-# 变更:2026-10-27 拆模块留壳；2026-11-28/29 补 terminate 与异步线程池
-# 变更:2026-12-02(Gemini 4 Neon): 移除5个冗余Star混入基类收口为单类AstrToolsPlugin，补self.config=config与_gate优先读self.config，移出scene_probe与废弃count参数
-# 变更:2026-12-12: AB 大优化 6a 新增 4 个高频强类型轻工具（qq_get_msg/qq_get_history/qq_list_groups/qq_react）
 # 踩过:多 Star 混入会在 import 期多次触发 Star.__init_subclass__；Star.__init__ 默认不保存 self.config
 # 依赖:tools_napcat/tools_search/tools_files/tools_probe/tools_gates、astrbot.api(star,filter)
 # 被谁用:AstrBot 插件加载器(data.plugins.astr-tools.main)
@@ -30,12 +27,14 @@ except ImportError:
     _star_map = None
 
 
+# === 闸门配置读取 ===
 def _meta_gate_config():
     """插件配置回落源：StarMetadata.config。"""
     meta = _star_map.get(__name__) if _star_map else None
     return getattr(meta, "config", None) if meta is not None else None
 
 
+# === 插件入口类 ===
 class AstrToolsPlugin(star.Star):
     """astr-tools 单一插件类：7 个暴露 llm_tool + 1 个 S12 on_llm_request 钩子。"""
 
@@ -48,8 +47,11 @@ class AstrToolsPlugin(star.Star):
         from .pluginlog import warn
         win = WINDOW_SEC
         if self._gate("recall_scope"):
+            raw_win = self._gate("recall_window_min")
             try:
-                win = int(min(WINDOW_SEC, max(1.0, float(self._gate("recall_window_min"))) * 60))
+                if isinstance(raw_win, bool):
+                    raise TypeError("bool not allowed")
+                win = int(min(WINDOW_SEC, max(1.0, float(raw_win)) * 60))
             except (TypeError, ValueError):
                 warn("gate", rule="config:recall_window_min", hits=0, action="bad_value", umo=umo)
                 win = WINDOW_SEC
@@ -65,6 +67,7 @@ class AstrToolsPlugin(star.Star):
         """S12：非私聊会话不给 future_task 工具。"""
         return await nc.gate_future_task(self, event, req)
 
+    # === 联网与搜索工具 ===
     @filter.llm_tool(name="web_search")
     async def web_search(self, event: AstrMessageEvent, query: str,
                          num_results: int = 5, time_range: str = "all",
@@ -86,6 +89,7 @@ Args:
  max_chars(number): 正文上限，默认 2000（500~20000）"""
         return await se.web_fetch(self, event, url, max_chars)
 
+    # === 撤回与QQ工具 ===
     @filter.llm_tool(name="recall_messages")
     async def recall_messages(self, event: AstrMessageEvent,
                               group_id: str = "",
@@ -115,6 +119,7 @@ Args:
  emoji_id(string): QQ 表情 ID 或常用中文别名"""
         return await nc.qq_react(self, event, message_id, emoji_id)
 
+    # === 文件与会话探针 ===
     @filter.llm_tool(name="find_files")
     async def find_files(self, event: AstrMessageEvent, query: str, path: str = "",
                          max_results: int = 10, mode: str = "name",

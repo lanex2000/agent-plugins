@@ -2,11 +2,7 @@
  * 做什么:dsh-toolbox/inbox —— 外部入站口(MCP over HTTP)
  * 入口:name、inject、apply
  * 判据:node --check本文件;去重带TTL、水合跳过未接受项、prompt带超时、回执关联requestId、超MAX_BODY返413、ctx.effect完整卸载
- * 变更:2026-10-28 样式梳理(task-28):补五段头与「可吞:」注释;行为未改
- * 2026-11-28(Gemini 4 Neon): 增加sendKey 60s TTL、水合过滤accepted===false、ctl.prompt超时保护、requestId关联、413中止与ctx.effect清理(判据:node check.mjs)
- * 2026-11-29(deepseek):入站口四条浏览器硬拦截(Host/Origin/仅POST mcp/Content-Type)、无token默认503、413关连接、dispose补closeAllConnections
- * 2026-12-12: 抽safeResolveToken并回写auth缓存,413复用json()
- * 变更:2026-12-14: 修P1-7——listSessions合并ctl.list与session/event、replies、sends见过的活跃会话(标live/seen);中间工具过渡assistant/message不再提前消费requestId(标interim);new URL加try/catch;disposed后跳过ctx.on订阅
+ * 变更:2026-12-17(Gemini 4 Neon): sendKey 60s TTL、水合过滤 accepted===false、ctl.prompt 超时保护(延迟到 Promise 链防同步异常泄漏)、requestId 关联(中间过渡 assistant/message 标 interim 不提前消费);四条浏览器硬拦截(Host/Origin/仅 POST mcp/Content-Type)、无 token 默认 503 并复用 safeResolveToken 缓存、413 关连接;listSessions 合并 ctl.list 与 seenSessions(live/seen);ctx.effect 完整卸载并 closeAllConnections
  * ⚠ 踩过:无TTL去重会让隔几分钟重发同指令被永久吞掉;req.destroy不置中止标志会继续触发end回400
  */
 import { createServer } from 'node:http';
@@ -17,6 +13,7 @@ import { resolveToken, tokenMatches } from './inbox-auth.js';
 export const name = 'dsh-inbox';
 export const inject = [];
 
+// === 服务常量与限额 ===
 const SERVER_INFO = { name: 'dsh-inbox', version: '0.2.0' };
 const MAX_BODY = 1024 * 1024;
 const DEFAULT_DEDUP_TTL_MS = 60_000;
@@ -24,6 +21,7 @@ const DEFAULT_PROMPT_TIMEOUT_MS = 30_000;
 const MAX_PENDING_REQUESTS_PER_SESSION = 32;
 const MAX_SENT_KEYS = 1024;
 
+// === 消息提取与超时工具 ===
 function extractMessageText(message) {
   if (!message) return '';
   const content = message.content;
@@ -62,6 +60,7 @@ function withTimeout(promise, ms, label) {
   return Promise.race([promise, timeout]).finally(() => { if (timer) clearTimeout(timer); });
 }
 
+// === 插件挂载与HTTP服务 ===
 export function apply(ctx, config = {}) {
   const enabled = config?.enabled !== false && process.env.DSH_INBOX_DISABLED !== '1';
   const logger = ctx?.logger ?? console;
@@ -76,7 +75,7 @@ export function apply(ctx, config = {}) {
   const replies = makeReplyBuffer(50);
   // 按 sessionId 维护有界 FIFO 队列(每会话上限32条),防止并发 queue 投递回执串台
   const pendingRequestsBySession = new Map();
-  // 2026-12-14: 经session/event或replies/sends见过的活跃会话(ctl.list可能漏报桌面端未登记会话)
+  // 经 session/event 或 replies/sends 见过的活跃会话(ctl.list 可能漏报桌面端未登记会话)
   const seenSessions = new Map();
   const MAX_SEEN_SESSIONS = 128;
   function noteSeenSession(sessionId, meta = {}) {
@@ -274,7 +273,7 @@ export function apply(ctx, config = {}) {
     const ts = Date.now();
     const abort = new AbortController();
     enqueuePendingRequest(sessionId, request.requestId, mode, ts);
-    // 2026-12-17(Gemini 4 Neon): v10 P1——延迟到 Promise 链中调用 ctl.prompt,防同步异常跳过 try/catch 泄漏 pendingRequestsBySession
+    // 延迟到 Promise 链中调用 ctl.prompt,防同步异常跳过 try/catch 泄漏 pendingRequestsBySession
     const pending = withTimeout(Promise.resolve().then(() => ctl.prompt(request, abort.signal)), promptTimeoutMs, 'ctl.prompt')
       .catch((e) => { abort.abort(); throw e; });
     setSentKey(key, { at: new Date(ts).toISOString(), ts, key, sessionId, mode, requestId: request.requestId, pending });
@@ -312,7 +311,7 @@ export function apply(ctx, config = {}) {
     if (ctl) {
       try { rows = listSessionRows(await withTimeout(Promise.resolve(ctl.list()), promptTimeoutMs, 'ctl.list')); } catch (e) { listErr = String(e?.message ?? e); }
     }
-    // 2026-12-14: 合并ctl.list()与近期经session/event/replies见过的活跃会话,来源标live/seen;避免inbox_list失明而inbox_read有回执
+    // 合并 ctl.list() 与近期经 session/event/replies 见过的活跃会话,来源标 live/seen;避免 inbox_list 失明而 inbox_read 有回执
     const merged = new Map();
     for (const r of rows) {
       const id = pickSessionId(r);
@@ -547,7 +546,7 @@ export function apply(ctx, config = {}) {
     const text = rawText.length > MAX_REPLY_CHARS ? (rawText.slice(0, MAX_REPLY_CHARS) + '…[已截断]') : rawText;
     const transition = isToolTransitionMessage(event, message);
     const replyTs = Date.parse(event?.at || event?.timestamp || '') || Date.now();
-    // 2026-12-14: 工具调用前的中间过渡语不dequeue,requestId留给最终答复(waitMs才不会拿半截话、最终答复带req)
+    // 工具调用前的中间过渡语不 dequeue,requestId 留给最终答复(waitMs 才不会拿半截话、最终答复带 req)
     const requestId = transition ? null : dequeuePendingRequest(sessionId, event?.data?.requestId ?? null, replyTs);
     const row = { sessionId, requestId, text, at: new Date().toISOString(), ...(transition ? { interim: true } : {}) };
     replies.push(row);

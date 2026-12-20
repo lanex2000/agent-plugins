@@ -2,8 +2,7 @@
  * 做什么:components/team-gate.js —— 开团门禁闸:切 duo/team 必须持有提问工具签发的一次性 team 同意票,confirm=true 不可绕过
  * 入口:NAME、defaultMode、check、mount
  * 判据:node --check;test/guards.cases.mjs team-gate 用例全绿
- * 变更:2026-12-12[Neon小姐] 自 lib/guards/index.js 拆出为独立闸组件并按 {NAME, defaultMode, check, mount} 契约并入 buildChain
- * 2026-12-12: 补 mode.trim() 防止前后空白绕过
+ * 变更:2026-12-12(Gemini 4 Neon): 自 lib/guards/index.js 拆出为独立闸组件并按 {NAME, defaultMode, check, mount} 契约并入 buildChain;mode.trim() 防前后空白绕过
  * ⚠ 踩过:仅切 standby=false 不属开团动作,不得拦截;confirm=true 曾被模型滥用绕过提问工具
  */
 import { resolveSessionId } from "../../../_shared/core/session-id.mjs";
@@ -25,7 +24,7 @@ export function check(exec) {
       fixHint: '先调 ask_user_question(id 以 maid_team 开头,如 maid_team_confirm) 请大人点选同意,再带 confirm=true 切 ' + wantMode,
     };
   }
-  if (gateGuard.consumeAskApproved(sid, "team")) {
+  if (gateGuard.consumeTicketForExec(exec, sid, "team")) {
     exec._teamGateConsumed = true;
     return null;
   }

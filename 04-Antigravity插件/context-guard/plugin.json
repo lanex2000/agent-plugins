@@ -2,7 +2,7 @@
   "name": "context-guard",
   "displayName": "Context Guard (512K)",
   "version": "1.0.0",
-  "description": "512K 上下文窗口护栏：自动收口大文件无切片整读、拦截未修改大文件重复回读、实时监测 512K 水位警戒，并提供一键会话上下文审计脚本。",
+  "description": "512K 上下文窗口与安全护栏：自动收口大文件无切片整读并拦截未修改大文件重复回读（read-guard）、拦截高危命令/三仓本地测试门禁与红线路径（safety-guard）、超 10KB 工具输出写时截断落盘留头尾预览（output-guard）、实时监测 512K 水位警戒（65%/80%/90%），并提供一键会话上下文审计脚本。",
   "author": "LANE, Carbon, Neon & Hydrogen",
   "suggestedPrompts": [
     "审计最近 10 个会话的 512K 上下文水位和异常大块",

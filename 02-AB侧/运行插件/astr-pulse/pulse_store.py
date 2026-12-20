@@ -2,7 +2,7 @@
 # 做什么:存储——启动一次建齐 6 张表与迁移、单轨 CAS save_fields、线程内连接复用、惰性单线程 DB 执行器 _run_db
 # 入口:class StoreMixin、_close_conn、parse_unknown_target、_parse_proactive_batch
 # 判据:python3 -m compileall -q astr-pulse && 离线冒烟测试 _run_db 单线程串行无死锁与优雅关闭
-# 变更:2026-12-12[Neon小姐]: 拆出提醒逻辑至 pulse_remind.py；新增 _run_db 单线程异步执行器；收口 _recent_sent 与 _mark_proactive_replied_log
+# 变更:2026-12-12(Gemini 4 Neon): 拆出提醒逻辑至 pulse_remind.py；新增 _run_db 单线程异步执行器；收口 _recent_sent 与 _mark_proactive_replied_log
 # 踩过:老库可能带 19 个历史废弃列且无 proactive_batch，绝不 DROP/重建表，只幂等 ADD COLUMN 并忽略旧列；严禁在 _run_db 闭包内嵌套调用 _run_db
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
@@ -29,6 +29,7 @@ from .pulse_drives import DEFAULTS, JOY_PEN_DAY_MAX
 from .pulse_rules import DATA_DIR, DB_PATH, SNAPSHOT_SECONDS, slot_bounds, slot_of
 from .pulse_text import _mood_sticky, _now, _parse
 
+# === 连接与迁移辅助 ===
 PROACTIVE_BATCH_MAX = 3
 PROACTIVE_BATCH_HOURS = 8.0
 
@@ -116,6 +117,7 @@ def _dump_schema_before_migrate(db_path):
         return ""
 
 
+# === 写入节流与列定义 ===
 _WRITE_TS_KEYS = frozenset({"last_tick"})
 _WRITE_MIN_GAP_S = 60.0
 SENDS_DAY_MAX = 60
@@ -197,34 +199,44 @@ def parse_unknown_target(raw):
 
 
 class StoreMixin:
-    def _get_db_executor(self):
+    # === 数据库连接与建表 ===
+    def _get_db_executor(self, allow_closing=False):
         """惰性创建单线程 SQLite 执行器；关停或卸载后立即阻断返回与新建，防在途协程重开工作线程连接。"""
-        if getattr(self, "_closing", False) or getattr(self, "_terminated", False):
+        if getattr(self, "_terminated", False):
+            return None
+        if getattr(self, "_closing", False) and not allow_closing:
             return None
         if self._db_executor is not None:
             return self._db_executor
+        if allow_closing:
+            return None
         ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pulse-db")
         self._db_executor = ex
         return ex
 
-    async def _run_db(self, fn, *args, **kwargs):
+    async def _run_db(self, fn, *args, _allow_closing=False, **kwargs):
         """将单个同步 DB 业务闭包提交至单线程执行器；严禁在闭包内嵌套调用 _run_db。"""
-        if getattr(self, "_closing", False) or getattr(self, "_terminated", False):
+        if getattr(self, "_terminated", False):
+            return None
+        if getattr(self, "_closing", False) and not _allow_closing:
             return None
         loop = asyncio.get_running_loop()
-        ex = self._get_db_executor()
+        ex = self._get_db_executor(allow_closing=_allow_closing)
         if ex is None:
             return None
-        if kwargs:
-            return await loop.run_in_executor(ex, functools.partial(fn, *args, **kwargs))
-        return await loop.run_in_executor(ex, fn, *args)
+        try:
+            if kwargs:
+                return await loop.run_in_executor(ex, functools.partial(fn, *args, **kwargs))
+            return await loop.run_in_executor(ex, fn, *args)
+        except RuntimeError:
+            return None
 
     @contextlib.contextmanager
-    def _conn(self):
+    def _conn(self, immediate=False):
         c = getattr(_TLS, "conn", None)
         if c is None or getattr(_TLS, "path", None) != DB_PATH:
             _close_conn()
-            c = sqlite3.connect(DB_PATH, timeout=1.0)
+            c = sqlite3.connect(DB_PATH, timeout=5.0)
             c.row_factory = sqlite3.Row
             try:
                 c.execute("PRAGMA synchronous=NORMAL")
@@ -233,8 +245,19 @@ class StoreMixin:
             _TLS.conn = c
             _TLS.path = DB_PATH
         try:
-            with c:
-                yield c
+            if immediate:
+                if not c.in_transaction:
+                    c.execute("BEGIN IMMEDIATE")
+                try:
+                    yield c
+                    c.commit()
+                except BaseException:
+                    if c.in_transaction:
+                        c.rollback()
+                    raise
+            else:
+                with c:
+                    yield c
         except sqlite3.DatabaseError:
             _close_conn()
             raise
@@ -311,6 +334,7 @@ class StoreMixin:
                           (_now().isoformat(timespec="seconds"),))
 
     @staticmethod
+    # === 状态加载与字段落库 ===
     def _norm_drives(drives):
         """按 DEFAULTS 现键数统一：缺的补基线，多的丢掉，值转 float。"""
         d = dict(drives or {})
@@ -353,7 +377,7 @@ class StoreMixin:
         return st
 
     _SCRATCH_KEYS = frozenset({"step_pending"})
-    _CUM_COLS = frozenset({"drives", "sent_count"})
+    _CUM_COLS = frozenset({"drives", "sent_count", "quota", "over_n"})
 
     def _drives_json(self, v):
         _d = json.loads(v) if isinstance(v, str) else dict(v or {})
@@ -363,8 +387,31 @@ class StoreMixin:
         if base is None or reset:
             return own
         try:
-            if col == "sent_count":
+            if col in ("sent_count", "over_n"):
                 return max(0, int(fresh or 0) + (int(own or 0) - int(base or 0)))
+            if col == "quota":
+                _b = json.loads(base) if isinstance(base, str) else dict(base or {})
+                _o = json.loads(own) if isinstance(own, str) else dict(own or {})
+                _f = json.loads(fresh) if isinstance(fresh, str) else dict(fresh or {})
+                if not isinstance(_f, dict) or not isinstance(_o, dict):
+                    return own
+                if _f.get("date") != _o.get("date"):
+                    return own
+                out = dict(_f)
+                _b_same = isinstance(_b, dict) and _b.get("date") == _o.get("date")
+                for _k, _v in _o.items():
+                    if _k == "date":
+                        continue
+                    if _k == "slots" and isinstance(_v, dict):
+                        _bs = _b.get("slots") if _b_same and isinstance(_b.get("slots"), dict) else {}
+                        _fs = dict(_f.get("slots") if isinstance(_f.get("slots"), dict) else {})
+                        for _sk, _sv in _v.items():
+                            _fs[_sk] = max(0, int(_fs.get(_sk, 0) or 0) + (int(_sv or 0) - int(_bs.get(_sk, 0) or 0)))
+                        out["slots"] = _fs
+                    elif isinstance(_v, (int, float)) and not isinstance(_v, bool):
+                        _bv = _b.get(_k, 0) if _b_same else 0
+                        out[_k] = max(0, int(_f.get(_k, 0) or 0) + (int(_v or 0) - int(_bv or 0)))
+                return json.dumps(out, ensure_ascii=False)
             _b = json.loads(base) if isinstance(base, str) else dict(base or {})
             _o = json.loads(own) if isinstance(own, str) else dict(own or {})
             _f = json.loads(fresh) if isinstance(fresh, str) else dict(fresh or {})
@@ -445,14 +492,27 @@ class StoreMixin:
             _fresh_day = str(_fresh.get("sent_day") or "")
             _day_changed = "sent_day" in kv and _kv_day != _fresh_day
             _midnight_roll = "sent_day" in kv and _base_day != _kv_day and _kv_day == _fresh_day
+            _over_base_day = str(_base.get("over_day") or "")
+            _over_kv_day = str(kv.get("over_day") or "")
+            _over_fresh_day = str(_fresh.get("over_day") or "")
+            _over_day_changed = "over_day" in kv and _over_kv_day != _over_fresh_day
+            _over_midnight_roll = "over_day" in kv and _over_base_day != _over_kv_day and _over_kv_day == _over_fresh_day
             for k in kv:
                 if k in _upd:
                     kv[k] = _upd[k](_fresh)
                 elif k in self._CUM_COLS:
-                    _col_base = 0 if (k == "sent_count" and _midnight_roll) else _base.get(k)
+                    if k == "sent_count":
+                        _col_base = 0 if _midnight_roll else _base.get(k)
+                        _reset = _day_changed
+                    elif k == "over_n":
+                        _col_base = 0 if _over_midnight_roll else _base.get(k)
+                        _reset = _over_day_changed
+                    else:
+                        _col_base = _base.get(k)
+                        _reset = False
                     kv[k] = self._rebase(
                         k, _col_base, _own.get(k), _fresh.get(k),
-                        reset=(k == "sent_count" and _day_changed),
+                        reset=_reset,
                     )
             if "drives" in kv:
                 kv["drives"] = self._drives_json(kv["drives"])
@@ -508,6 +568,7 @@ class StoreMixin:
         except Exception as e:  # noqa: BLE001
             exc("_log_peaks", e)
 
+    # === 未知状态与配额预留 ===
     def _add_unknown(self, reason, umo, text, channel, created_at="", reserved=None):
         req_id = uuid.uuid4().hex
         digest = hashlib.sha256(str(text or "").encode("utf-8", "replace")).hexdigest()
@@ -554,7 +615,7 @@ class StoreMixin:
         release_key = None
         created_at = ""
         try:
-            with self._conn() as c:
+            with self._conn(immediate=True) as c:
                 row = c.execute("SELECT quota_day,quota_win,created_at FROM pulse_unknown "
                                 "WHERE id=? AND (resolution IS NULL OR resolution='')",
                                 (int(uid),)).fetchone()
@@ -582,17 +643,21 @@ class StoreMixin:
                     try:
                         _st = self._load()
                         if isinstance(_st, dict):
-                            _q = json.loads(_st.get("quota") or "{}")
-                            if isinstance(_q, dict) and _q.get("date") == _today:
-                                _win = release_key[1]
-                                _q[_win] = max(0, int(_q.get(_win) or 0) - 1)
-                                _dt = _parse(created_at)
+                            _win = release_key[1]
+                            _dt = _parse(created_at)
+                            _sk = str(slot_of(_dt.hour)) if _dt is not None else None
+
+                            def _rollback_q(cur_st, _t=_today, _w=_win, _s=_sk):
+                                _q = json.loads(cur_st.get("quota") or "{}")
+                                if not isinstance(_q, dict) or _q.get("date") != _t:
+                                    return cur_st.get("quota") or "{}"
+                                _q[_w] = max(0, int(_q.get(_w) or 0) - 1)
                                 _slots = _q.get("slots")
-                                if _dt is not None and isinstance(_slots, dict):
-                                    _sk = str(slot_of(_dt.hour))
-                                    if _sk in _slots:
-                                        _slots[_sk] = max(0, int(_slots.get(_sk) or 0) - 1)
-                                self.save_fields(_st, quota=json.dumps(_q, ensure_ascii=False))
+                                if _s is not None and isinstance(_slots, dict) and _s in _slots:
+                                    _slots[_s] = max(0, int(_slots.get(_s) or 0) - 1)
+                                return json.dumps(_q, ensure_ascii=False)
+
+                            self.save_fields(_st, quota=_rollback_q)
                     except Exception:  # noqa: BLE001
                         swallow("pulse_store._resolve_unknown.state_quota")
             return hit
@@ -653,7 +718,7 @@ class StoreMixin:
 
     def _mark_proactive_replied_log(self, last_proactive_at, reply_min):
         """把最近一条 sent* 日志的 meta 补写 replied=1 与 reply_min。"""
-        with self._conn() as c:
+        with self._conn(immediate=True) as c:
             row = c.execute(
                 "SELECT id, meta FROM pulse_log WHERE kind LIKE 'sent%' "
                 "AND ts <= ? ORDER BY id DESC LIMIT 1",
@@ -669,6 +734,7 @@ class StoreMixin:
                 return True
         return False
 
+    # === 历史日志与记忆写入 ===
     def _record(self, drives, mood=""):
         try:
             _last = getattr(self, "_last_snap_at", None)

@@ -1,12 +1,8 @@
 /**
  * 做什么:components/search-guard.js —— 搜索死闸:只放dsh_find/read与特殊用途命令,其余搜索方式全拦
- * 入口:check、mount、NAME、decide、EXEC_TOOLS、scanInlineCode
- * 判据:node --check；node test/guards.cases.mjs末行CASES PASS；红＝漏拦搜索形态或误拦特殊用途命令/普通目录操作
- * 变更:2026-11-01 新建;11-03转死闸;12-01瘦身;12-02补命令行;12-03补执行词与遍历API
- * 2026-12-03(大人令): 白名单化——判定改为“分段取程序名”:特殊用途命令整类放行,包装器剥壳递归,搜索程序按注册表拦
- * 2026-12-03(Gemini 4 Neon): 4层防绕过收口——抽出公共scanInlineCode同挂cmd/code两路、unwrap支持引号内多段命令递归、先stripSafeQuoted消git commit误杀、补临时脚本/本会话写入脚本(<=64KB)读盘扫描
- * 2026-12-09(Gemini 4 Neon): 拦 ops_load_sdk 动态加载 glob/grep/ops_glob/ops_grep 防止禁用搜索工具回流工具面
- * 2026-12-17(Gemini 4 Neon): v10 P1——detectSpawnSearch补反引号提取并把bash/pwsh/cmd包装器lits交给classifyCommand;splitTop/tokenize不误拦rg=赋值;Get-ChildItem Env:白名单跳过-Filter/-Include/-Exclude值参数;EXEC_WORD_RE同检folded
+ * 入口:NAME、EXEC_TOOLS、scanInlineCode、decide、check、mount
+ * 判据:node --check;node test/guards.cases.mjs 与 STRICT_MATRIX=1 node test/guard-matrix.cases.mjs 全PASS(漏拦搜索形态或误拦特殊用途命令/纯管道过滤即为红)
+ * 变更:2026-12-20(Gemini 4 Neon): 收敛现役实现——按注册表做分段命令位判定与包装器递归剥壳;scanInlineCode同挂cmd/code两路并折叠字符串拼接与方括号访问;detectSpawnSearch解析spawn/exec/subprocess实参;拦ops_load_sdk动态加载搜索工具;读盘扫描临时或本会话写入脚本(<=64KB);放行纯管道过滤、API/HTTP响应管道下游jq及Get-ChildItem纯PS Provider查询;跳过变量赋值(如rg=)防误拦
  * ⚠ 踩过:前缀式字符类会误伤参数(ls规则曾误拦mkdir dir与git ls-files);只认命令位+注册表才治得住
  */
 
@@ -18,6 +14,7 @@ import {
   PKG_EXEC_SUBCOMMANDS, SQLITE_QUERY, EXEC_WORD, apiCallPattern, traversalPatterns,
 } from "./search-registry.js";
 
+// === 常量与规则引用 ===
 export const NAME = "search-guard";
 
 const SAMPLE = "dsh_find({ query: '<名字片段>', path: '<目录>', content: '<内容词>' })";
@@ -28,7 +25,8 @@ const SPAWN_CALL_RE = /\b(?:execSync|exec|execFile|execFileSync|spawnSync|spawn|
 const SPAWN_SEARCH_BIN_RE = /^(?:grep|egrep|fgrep|rg|find|findstr|forfiles|ls|dir|vdir|tree|du|fd|fdfind|ag|ack|locate|plocate|es(?:\.exe)?|everything\s*es(?:\.exe)?)$/i;
 const SAFE_VCS_BIN_RE = /^(?:git|hg|svn)(?:\.exe)?$/i;
 
-/** 2026-12-17(Gemini 4 Neon): 折叠字符串字面量拼接与方括号属性访问,闭合 fs["read"+"dirSync"] 等遍历绕过 */
+// === 代码折叠与调用检测 ===
+/** 折叠字符串字面量拼接与方括号属性访问,闭合 fs["read"+"dirSync"] 等遍历绕过 */
 function foldConcatStrings(text) {
   let s = String(text || "");
   for (let i = 0; i < 6; i += 1) {
@@ -66,7 +64,7 @@ function isSafeVcsBin(s) {
   return SAFE_VCS_BIN_RE.test(base);
 }
 
-/** 2026-12-17(Gemini 4 Neon): 按调用参数判定 spawn/exec/subprocess,放行 git/hg/svn 与变量名 dir,不漏拦真实搜索命令 */
+/** 按调用参数判定 spawn/exec/subprocess,放行 git/hg/svn 与变量名 dir,不漏拦真实搜索命令 */
 function detectSpawnSearch(clean) {
   SPAWN_CALL_RE.lastIndex = 0;
   let m;
@@ -110,9 +108,10 @@ const WRAPPER_VAL_OPTS = {
 };
 const INTERPRETERS = new Set(["python", "python3", "py", "node", "deno", "bun", "pwsh", "powershell", "bash", "sh", "zsh", "ruby", "perl"]);
 const SCRIPT_MAX_BYTES = 64 * 1024;
-// 2026-12-02(Gemini 4 Neon):仅扫描代码/命令类工具,不再误拦maid_peer_send等聊天文本
+// 仅扫描代码/命令类工具,避免误拦聊天文本
 export const EXEC_TOOLS = new Set([...COMMAND_TOOLS, "ops_run_background", "run_code", "code", "python", "node"]);
 
+// === 命令切分与过滤 ===
 /** 取程序名:去路径、去.exe、小写 */
 function progName(tok) {
   const t = String(tok || "").replace(/^["']|["']$/g, "");
@@ -269,7 +268,8 @@ function extractNested(text) {
   return [rest, nested];
 }
 
-/** 2026-12-03(Gemini 4 Neon):统一内联代码/命令扫描(先stripSafeQuoted消git commit/echo误杀,同时挂cmd与code两路) */
+// === 脚本扫描与段分类 ===
+/** 统一内联代码/命令扫描(先stripSafeQuoted消git commit/echo误杀,同时挂cmd与code两路) */
 export function scanInlineCode(text) {
   if (!text) return null;
   const clean = stripSafeQuoted(stripComments(stripDocHeredoc(text)));
@@ -300,7 +300,7 @@ function isTempScriptPath(p) {
   return false;
 }
 
-/** 2026-12-03(Gemini 4 Neon):从解释器命令行提取入口脚本路径(仅识别显式脚本文件,跳过-c/-e/-m) */
+/** 从解释器命令行提取入口脚本路径(仅识别显式脚本文件,跳过-c/-e/-m) */
 function extractScriptPath(tokens) {
   if (!tokens.length) return "";
   const prog = progName(tokens[0]);
@@ -321,7 +321,7 @@ function extractScriptPath(tokens) {
   return "";
 }
 
-/** 2026-12-03(Gemini 4 Neon):仅对本会话写入脚本或临时目录(dsh-scratch/tmpdir//tmp)内<=64KB入口脚本读盘扫描,仓库正式脚本直放 */
+/** 仅对本会话写入脚本或临时目录(dsh-scratch/tmpdir//tmp)内<=64KB入口脚本读盘扫描,仓库正式脚本直放 */
 function inspectTempScript(tokens, writtenScripts) {
   const rawPath = extractScriptPath(tokens);
   if (!rawPath) return null;
@@ -344,7 +344,7 @@ function inspectTempScript(tokens, writtenScripts) {
   return null;
 }
 
-/** 剥包装器并判段:对shell包装器引号内多段命令递归调classifyCommand(depth+1)(Gemini 4 Neon) */
+/** 剥包装器并判段:对shell包装器引号内多段命令递归调classifyCommand(depth+1) */
 function classifySegment(seg, depth = 0, writtenScripts = null, piped = false, prevSeg = "") {
   if (depth > 4) return null;
   let tokens = tokenize(seg);
@@ -354,7 +354,7 @@ function classifySegment(seg, depth = 0, writtenScripts = null, piped = false, p
     hops += 1;
     while (tokens.length && ENV_ASSIGN_RE.test(tokens[0])) tokens.shift();
     if (!tokens.length) return null;
-    // 2026-12-17(Gemini 4 Neon): 跳过带空格的变量赋值(如 rg = 1 / $rg = "x"),不误判为命令位 rg
+    // 跳过带空格的变量赋值(如 rg = 1 / $rg = "x"),不误判为命令位 rg
     if (tokens.length >= 2 && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(tokens[0]) && /^=/.test(tokens[1])) return null;
     const program = progName(tokens[0]);
     if (SPECIAL_PURPOSE.has(program)) return null;
@@ -414,6 +414,12 @@ function classifySegment(seg, depth = 0, writtenScripts = null, piped = false, p
     const args = tokens.slice(1);
     if (program === "sqlite3") return SQLITE_QUERY.test(args.join(" ")) ? { reason: "sqlite3查询" } : null;
     if (piped && hops === 1 && isPurePipeFilter(program, tokens, prevSeg)) return null;
+    // 放行 API/HTTP 响应管道下游的 jq 过滤(如 gh api ... | jq / curl ... | jq),仍拦独立 jq 查本地文件
+    if (piped && hops === 1 && program === "jq") {
+      const prevTok = tokenize(prevSeg);
+      const prevBin = prevTok.length ? progName(prevTok[0]) : "";
+      if (["gh", "curl", "wget", "irm", "iwr", "invoke-restmethod", "invoke-webrequest"].includes(prevBin)) return null;
+    }
     if (SEARCH_PROGRAMS.has(program)) {
       if (["get-childitem", "gci", "ls", "dir"].includes(program)) {
         const providerArgs = [];
@@ -421,7 +427,7 @@ function classifySegment(seg, depth = 0, writtenScripts = null, piped = false, p
           const a = args[ai];
           if (!a) continue;
           const cleanA = a.replace(/^['"]|['"]$/g, "");
-          // 2026-12-17(Gemini 4 Neon): 跳过 -Filter/-Include/-Exclude/-Depth/-Attributes 值参数,避免误伤 Get-ChildItem Env: -Filter "PATH*"
+          // 跳过 -Filter/-Include/-Exclude/-Depth/-Attributes 值参数,避免误伤 Get-ChildItem Env: -Filter "PATH*"
           if (/^-(?:filter|include|exclude|depth|attributes)$/i.test(cleanA)) { ai += 1; continue; }
           if (/^-(?:filter|include|exclude|depth|attributes):/i.test(cleanA)) continue;
           const mPref = /^-(?:path|literalpath|lp):(.+)$/i.exec(cleanA);
@@ -435,7 +441,7 @@ function classifySegment(seg, depth = 0, writtenScripts = null, piped = false, p
       return { reason: SEARCH_PROGRAMS.get(program) + "(" + program + ")" };
     }
     if (INTERPRETERS.has(program)) {
-      // 2026-12-20: gemini7 移除 node --check 豁免, 本地零检查由 gate-guard 统一拦
+      // 不豁免 node --check;本地语法检查统一由 gate-guard 判定
       const scriptHit = inspectTempScript(tokens, writtenScripts);
       if (scriptHit) return scriptHit;
     }
@@ -465,12 +471,13 @@ function textOf(exec, keys) {
   return keys.map((k) => (typeof a[k] === "string" ? a[k] : "")).filter(Boolean).join("\n");
 }
 
+// === 对外检查与挂载 ===
 /** 纯判定:返回null或{ kind, reason, sample } */
 export function decide(exec) {
   const short = exec._tool;
   if (ALLOWED_TOOLS.has(short)) return null;
   if (short && SEARCH_TOOL_NAMES.has(short)) return { kind: "tool", reason: short, sample: SAMPLE };
-  // 2026-12-09(Gemini 4 Neon): 收紧 ops_load_sdk 白名单,拦截动态加载 glob/grep 类搜索工具回流工具面
+  // 收紧 ops_load_sdk 白名单,拦截动态加载 glob/grep 类搜索工具回流工具面
   if (short === "ops_load_sdk") {
     const a = exec.arguments;
     const reqList = [];

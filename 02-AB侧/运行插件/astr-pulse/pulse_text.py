@@ -3,7 +3,7 @@
 # 入口:boost_*、taste_peak_*、_window/_daypart/_now/_parse、_scene/_mood_of/_mood_sticky、_open_keys
 # 判据:python3 -m compileall -q astr-pulse 通过；五档心情与五轴情境渲染一致
 # 变更:2026-12-02(Gemini 4 Neon): 彻底移除旧语料池装配函数与 _scene 对 LEFTOVER_POOL/desc_pick/DESC_GATE 的依赖，切换导入至 pulse_drives/pulse_rules
-# 踩过:往返 pulse_arbiter 转发走 __getattr__ 防循环导入；_parse 必须统一补 TZ 防 naive/aware 相减炸裂
+# 踩过:_parse 必须统一补 TZ 防 naive/aware 相减炸裂
 from datetime import datetime, timedelta
 
 from .abshared import swallow
@@ -40,6 +40,7 @@ from .pulse_text_guards import (  # noqa: F401
     prior_unsourced,
 )
 
+# === 峰值与增益文案 ===
 _PUNCT = "，。、！？：；,.!?:;…·—-\"'“”‘’()（）[]【】 \t\n"
 
 _SWALLOW_STRESS = max(TASTE_SWALLOW_STRESS, 50.0)
@@ -75,6 +76,7 @@ def boost_factor(boost):
     return 1.0 + BOOST_GAIN * b if b > 0.0 else 1.0
 
 
+# === 窗口与语气描述 ===
 def _window(hour=None):
     """三时段：day 白天 / night 夜晚 / dawn 凌晨。"""
     h = _now().hour if hour is None else hour
@@ -118,6 +120,7 @@ def _tone_line(drives):
     return ""
 
 
+# === 驱动分档与间隔检查 ===
 _BAND_LOW_K = 2.0
 _BAND_HIGH_K = 3.8
 
@@ -158,6 +161,7 @@ def min_interval_ok(last_send_iso, now=None, need=MIN_INTERVAL_S):
     return gap >= need, gap
 
 
+# === 场景解析与拼装 ===
 def _parse(ts):
     """把库里的时间串解析成带时区的 datetime。"""
     if isinstance(ts, datetime):
@@ -225,6 +229,7 @@ def _scene(st, drives, desc_ok=False) -> str:
 
 
 # ── 对外五档心情与十分钟粘滞 ──────────────────────────────────────────────
+# === 情绪档位与粘性 ===
 MOOD_TIERS = ("暖", "温", "平", "冷", "闷")
 MOOD_TIER_MINUTES = 10
 

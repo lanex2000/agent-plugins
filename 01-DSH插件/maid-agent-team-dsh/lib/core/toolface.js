@@ -1,13 +1,9 @@
 /**
- * 做什么:工具面注册——maid_git/maid_team(board+split)/maid_ask
+ * 做什么:工具面注册——maid_git、maid_team(board|split)、maid_ask
  * 入口:registerToolFace(ctx, { LOGGER, DATA_ROOT, config })
- * 判据:桩ctx抓注册名单与check-surface.mjs输出一致;红=注册名单漂移
- * 变更:2026-11-25加maid_ask(不阻塞选项题面板,替代宿主ask_user_question)
- * 2026-12-01(Gemini 4 Neon): maid_board描述staleMinutes默认值对齐deskassist的24分钟(判据:check-surface.mjs)
- * 2026-12-02(Gemini 4 Neon): vNext第1剪——移除toolface-collab(8件)、maid_target、maid_assign
- * 2026-12-03(Gemini 4 Neon): 优化maid_ask工具描述,明确多题/慢看优先用maid_ask与approval快捷Y/N/D确认
- * 2026-12-12(Neon小姐): 合并低频只读团队工具 maid_split 与 maid_board 为统一入口 maid_team(action=split|board)
- * 2026-12-12(小Neon DSH-C): maid_ask 全分支统一出参(approval/teamApproved/dedupeKey)并透传 sessionId+turnSeq，对齐描述与 schema
+ * 判据:桩ctx抓注册名单与check-surface.mjs输出一致；红＝注册名单漂移
+ * 变更:2026-11-25 加 maid_ask；2026-12-01~03(Gemini 4 Neon): staleMinutes 对齐 24 分钟、移除旧 collab 工具与 maid_target/maid_assign、优化 maid_ask 描述
+ * 2026-12-12(Gemini 4 Neon): 合并 maid_split 与 maid_board 为 maid_team(action=board|split)；maid_ask 统一出参(approval/teamApproved/dedupeKey)并透传 sessionId+turnSeq
  * 2026-12-17(Gemini 4 Neon): v10 maid_team(board) 透出 danglingCount 与 danglingIds
  * ⚠ 踩过:工具注册必须经由ctx.tools.register，否则调用不进calls日志(本仓早期漏包过，审计面整段空)
  */
@@ -19,8 +15,9 @@ import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 import { toolSpec } from './tool-spec.js';
 import { defineTool } from './define-tool.js';
 
+// === 工具面注册入口 ===
 export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
-  // ── git嵌入:把「读数/分类/受控提交」收成一个工具 ──
+  // === Git受控提交工具 ===
   try {
     if (typeof ctx.tools?.register === 'function') {
       const offGit = ctx.tools.register(defineTool(toolSpec(
@@ -63,7 +60,7 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
     }
   } catch (e) { LOGGER.warn('maid_git 注册失败：' + String((e && e.message) || e)); }
 
-  // ── 团队只读辅助:分工四判据闸(split) + 任务板汇总(board) 合一 ──
+  // === 团队分工与看板 ===
   try {
     if (typeof ctx.tools?.register === 'function') {
       const offTeam = ctx.tools.register(defineTool({
@@ -136,7 +133,7 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
     }
   } catch (e) { LOGGER.warn('团队辅助工具注册失败：' + String((e && e.message) || e)); }
 
-  // ── 选项题面板:不阻塞,开完就走,答案随时回填,不会因超时丢已答项 ──
+  // === 选项题面板工具 ===
   try {
     if (typeof ctx.tools?.register === 'function') {
       const askReply = (ok, action, id, text, state = null) => {

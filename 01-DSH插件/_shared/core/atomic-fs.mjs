@@ -1,13 +1,12 @@
 /**
- * 做什么:跨插件统一原子写盘原语（临时文件 + Windows 句柄短重试 rename + 失败清理 .tmp）
+ * 做什么:跨插件统一原子写盘原语(临时文件 + Windows 句柄短重试 rename + 失败清理 .tmp)
  * 入口:atomicWriteText、atomicWriteJson
- * 判据:node --check；写盘失败不遗留 .tmp 孤儿文件，不破坏原目标文件
- * 变更:2026-12-12[Neon小姐] 自 maid-agent-team-dsh/lib/modules/division.js 上浮至 _shared/core/ 供全仓状态/索引落盘共用
- * 2026-12-12: atomicWriteJson 校验序列化结果为 string 否则抛 TypeError；退避等待改用 Atomics.wait 替代忙等自旋
- * ⚠ 踩过:Windows 下并发读或杀软扫盘可能瞬时触发 EBUSY/EPERM/EACCES，需短重试并在 finally 清理临时件
+ * 判据:node --check;写盘失败不遗留 .tmp 孤儿文件,不破坏原目标文件
+ * 变更:2026-12-12(Gemini 4 Neon): 自 maid-agent-team-dsh/lib/modules/division.js 上浮至 _shared/core/ 供全仓状态/索引落盘共用;atomicWriteJson 校验序列化结果为 string 否则抛 TypeError;退避等待采用 Atomics.wait 替代忙等自旋
+ * ⚠ 踩过:Windows 下并发读或杀软扫盘可能瞬时触发 EBUSY/EPERM/EACCES,需短重试并在 finally 清理临时件
  */
 import { mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 
 const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
 
@@ -17,7 +16,11 @@ function sleepSync(delayMs) {
 
 /** 原子文本写盘:3次 EBUSY/EPERM/EACCES 短重试 + finally 清理残留 .tmp */
 export function atomicWriteText(target, text) {
-  const tmp = target + '.tmp.' + process.pid + '.' + Math.random().toString(36).slice(2, 8);
+  const suffix = Math.random().toString(36).slice(2, 8);
+  const defaultTmp = target + '.tmp.' + process.pid + '.' + suffix;
+  const tmp = (process.platform === 'win32' && (target.length >= 240 || defaultTmp.length >= 256))
+    ? join(dirname(target), `.tmp.${process.pid}.${suffix.slice(0, 4)}`)
+    : defaultTmp;
   let renamed = false;
   try {
     mkdirSync(dirname(target), { recursive: true });

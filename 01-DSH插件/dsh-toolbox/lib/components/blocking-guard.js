@@ -1,19 +1,21 @@
 /**
- * 做什么:components/blocking-guard.js —— 长等待闸:放行sleep 1~15s等短等,拦sleep>=60s、长定时器与死循环等待,须经提问工具一次性审批放行
+ * 做什么:components/blocking-guard.js —— 长等待闸:禁前台干睡(>=3s或单独成句>=1s)、sleep>=60s、长定时器、死循环等待及cmd /k与pwsh编码载荷,豁免后台作业(run_in_background:true),须经提问工具一次性审批放行
  * 入口:NAME、defaultMode、decide、check、mount
- * 判据:node --check;node test/guards.cases.mjs全PASS;红=该拦未拦、裸填BLOCKING_OK=1绕过或该放未放
+ * 判据:node --check;node test/guards.cases.mjs全PASS;红=该拦未拦、无票绕过或后台作业误拦
  * 变更:2026-11-25建(实测长sleep与循环下载卡死会话)
- * 2026-12-12: 移除自填BLOCKING_OK=1改为一次性提问票;补多参sleep求和、无/t timeout、cat -Wait与Python while True+sleep
- * 变更:2026-12-14: 修P1-9——for里做下载改为解析for循环体后只判循环体内是否含下载调用,无关片段不再同现即误判
- * 变更:2026-12-14(终审返工): 括号/花括号深度扫描跳过引号字面量(含转义与模板串),循环体内字符串带}不再截断漏拦
- * 变更:2026-12-16: 抽出extractLoopBodies,封堵for/while/forEach循环内串行调用spawnSync/execFileSync/execSync,收紧timeout字面量正则防60*1000绕过,并兼容方括号属性调用
- * ⚠ 踩过:wait-agent-guard曾对sleep>1s一刀切导致与本闸互锁,现两闸统一>=60s口径
+ * 2026-12-12(Gemini 4 Neon): 改为一次性提问票;补多参sleep求和、无/t timeout、cat -Wait与Python while True+sleep
+ * 2026-12-14(Gemini 4 Neon): for里做下载改为解析for循环体后再判定;深度扫描跳过引号字面量防截断漏拦
+ * 2026-12-16(Gemini 4 Neon): 抽出extractLoopBodies,封堵for/while/forEach循环内同步子进程并收紧timeout<=30000字面量正则(兼容方括号属性调用)
+ * 2026-12-17(Gemini 4 Neon): check()补传resolveRootCallId保证PTC同根调用幂等
+ * 2026-12-20(Gemini 4 Neon): 禁前台干睡(>=3s或单独成句>=1s,含run_code内setTimeout>=3s,放行GNU timeout <n> <cmd>);拦cmd /k与pwsh -EncodedCommand;豁免run_in_background:true与localhost/127.0.0.1循环探活
+ * ⚠ 踩过:wait-agent-guard曾对sleep>1s一刀切导致互锁,现前台干睡统一由本闸管控(>=3s或单独成句>=1s),定时长等待阈值>=60s
  */
 import { resolveRootCallId } from '../../../_shared/core/obs-writer.mjs';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 import * as gateGuard from './gate-guard.js';
-import { COMMAND_TOOLS, SHELL_TOOLS, stripComments, stripSafeQuoted } from './shared.js';
+import { COMMAND_TOOLS, SHELL_TOOLS, commandSegments, stripCodeLiterals, stripComments, stripSafeQuoted } from './shared.js';
 
+// === 常量与时长换算 ===
 export const NAME = 'blocking-guard';
 export const defaultMode = 'block';
 
@@ -44,10 +46,11 @@ function isShortPollLoop(t) {
   return all.length > 0 && all.every((n) => n <= SHORT_POLL_MS);
 }
 
-/** 计算单条sleep/Start-Sleep语句总等待毫秒(支持GNU多参求和如sleep 30 30) */
+/** 计算单条sleep/Start-Sleep语句总等待毫秒(支持GNU多参求和如sleep 30 30;兼容整段或纯参数串) */
 function sleepSegmentMs(seg) {
-  const isMsFlag = /-\s*(?:Milliseconds|ms)\b/i.test(seg);
-  const tokens = seg.replace(/[()'"`]/g, ' ').trim().split(/\s+/).filter(Boolean);
+  const cleaned = String(seg || '').replace(/^\s*(?:[^\s;&|]*[\\/])?(?:sleep|Start-Sleep)(?:\.exe)?\b/i, '');
+  const isMsFlag = /-\s*(?:Milliseconds|ms)\b/i.test(cleaned);
+  const tokens = cleaned.replace(/[()'"`]/g, ' ').trim().split(/\s+/).filter(Boolean);
   let totalMs = 0;
   for (const tok of tokens) {
     if (/^-/.test(tok)) continue;
@@ -58,6 +61,53 @@ function sleepSegmentMs(seg) {
   return totalMs;
 }
 
+// 仅匹配 Windows timeout(/t / /nobreak / 负数 / 后无子命令),放行 GNU timeout <n> <cmd>
+const WIN_TIMEOUT_SOURCE = '(?:^|[\\s;&|(`"\'])timeout(?:\\.exe)?\\s+(?:(?:\\/[a-z]+\\s+)*\\/t\\s+(-?\\d+)|(?:\\/[a-z]+\\s+)+(-?\\d+)|(-1)(?=\\s|$|[;&|)])|(\\d+)(?=\\s*(?:$|[;&|)\\n])))';
+
+/** 按已脱引号的命令段累加前台等待毫秒数(含多段sleep求和/Thread.Sleep/ping双向顺序/choice/Wait-Event/time.sleep/setTimeout;放行 GNU timeout <n> <cmd>) */
+function foregroundSleepMs(clean) {
+  let totalMs = 0;
+  for (const seg of commandSegments(clean)) {
+    let m;
+    const sleepRe = /(?:^|[\s;&|('"])(?:sleep|Start-Sleep)(?:\.exe)?\b([^|;&\n]*)/gi;
+    while ((m = sleepRe.exec(seg))) {
+      totalMs += sleepSegmentMs(m[1] || '');
+    }
+    const pySleepRe = /\b(?:time|asyncio)\s*\.\s*sleep\s*\(\s*(\d+(?:\.\d+)?)\s*\)/gi;
+    while ((m = pySleepRe.exec(seg))) {
+      totalMs += Number(m[1]) * 1000;
+    }
+    const jsTimerRe = /\bset(?:Timeout|Interval)\s*\([\s\S]{0,160}?,\s*(\d+)\s*\)/g;
+    while ((m = jsTimerRe.exec(seg))) {
+      totalMs += Number(m[1]);
+    }
+    const winTimeoutRe = new RegExp(WIN_TIMEOUT_SOURCE, 'gi');
+    while ((m = winTimeoutRe.exec(seg))) {
+      const sec = Number(m[1] ?? m[2] ?? m[3] ?? m[4]);
+      totalMs += sec < 0 ? LIMIT_MS : sec * 1000;
+    }
+    const threadRe = /(?:^|[\s;&|(])\[(?:System\.)?Threading\.Thread\]::Sleep\(\s*(\d+)\s*\)/gi;
+    while ((m = threadRe.exec(seg))) {
+      totalMs += Number(m[1]);
+    }
+    const pingRe = /(?:^|[\s;&|(])ping(?:\.exe)?\b[^\n;&|]*(?:\s-n\s+(\d+)\b[^\n;&|]*(?:127\.0\.0\.1|localhost|::1)\b|(?:127\.0\.0\.1|localhost|::1)\b[^\n;&|]*\s-n\s+(\d+)\b)/gi;
+    while ((m = pingRe.exec(seg))) {
+      const n = Number(m[1] || m[2]);
+      if (n >= 4) totalMs += (n - 1) * 1000;
+    }
+    const choiceRe = /(?:^|[\s;&|(])choice(?:\.exe)?\b[^\n;&|]*\s\/t\s+(\d+)\b/gi;
+    while ((m = choiceRe.exec(seg))) {
+      totalMs += Number(m[1]) * 1000;
+    }
+    const waitEventRe = /(?:^|[\s;&|(])Wait-Event\b[^\n;&|]*\s-Timeout\s+(\d+)\b/gi;
+    while ((m = waitEventRe.exec(seg))) {
+      totalMs += Number(m[1]) * 1000;
+    }
+  }
+  return totalMs;
+}
+
+// === 循环体与同步子进程 ===
 /** 跳过引号字面量(支持反斜杠转义;单双引号遇裸换行按未闭合截止,模板串可跨行),返回字面量之后的下标 */
 function skipQuotedLiteral(s, i) {
   const q = s[i];
@@ -71,22 +121,28 @@ function skipQuotedLiteral(s, i) {
   return j;
 }
 
-/** 2026-12-16: 共享循环体提取(跳过引号字面量防字符串里的括号/花括号截断) */
+/** 从开括号后的下标起扫描至配对闭括号之后(跳过引号字面量),返回 { end, closed } */
+function findMatchingParenEnd(t, startIdx) {
+  let i = startIdx;
+  let depth = 1;
+  while (i < t.length && depth > 0) {
+    const c = t[i];
+    if (c === '"' || c === "'" || c === '`') { i = skipQuotedLiteral(t, i); continue; }
+    if (c === '(') depth += 1;
+    else if (c === ')') depth -= 1;
+    i += 1;
+  }
+  return { end: i, closed: depth === 0 };
+}
+
+/** 提取循环体(跳过引号字面量防字符串里的括号/花括号截断) */
 function extractLoopBodies(t, re) {
   const bodies = [];
   let m;
   while ((m = re.exec(t))) {
-    let i = m.index + m[0].length;
-    let depth = 1;
-    while (i < t.length && depth > 0) {
-      const c = t[i];
-      if (c === '"' || c === "'" || c === '`') { i = skipQuotedLiteral(t, i); continue; }
-      if (c === '(') depth += 1;
-      else if (c === ')') depth -= 1;
-      i += 1;
-    }
-    if (depth !== 0) continue;
-    let j = i;
+    const { end, closed } = findMatchingParenEnd(t, m.index + m[0].length);
+    if (!closed) continue;
+    let j = end;
     while (j < t.length && /\s/.test(t[j])) j += 1;
     if (t[j] === '{') {
       let d = 0;
@@ -117,16 +173,9 @@ function extractForEachBodies(t) {
   const bodies = [];
   let m;
   while ((m = re.exec(t))) {
-    let i = m.index + m[0].length;
-    let depth = 1;
-    while (i < t.length && depth > 0) {
-      const c = t[i];
-      if (c === '"' || c === "'" || c === '`') { i = skipQuotedLiteral(t, i); continue; }
-      if (c === '(') depth += 1;
-      else if (c === ')') depth -= 1;
-      i += 1;
-    }
-    bodies.push(t.slice(m.index + m[0].length, depth === 0 ? i - 1 : i));
+    const start = m.index + m[0].length;
+    const { end, closed } = findMatchingParenEnd(t, start);
+    bodies.push(t.slice(start, closed ? end - 1 : end));
   }
   return bodies;
 }
@@ -140,14 +189,20 @@ function loopBodyHasLongWait(t) {
   return false;
 }
 
+const LOOPBACK_URL_RE = /https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|['"`\s)]|$)/i;
+const EXTERNAL_URL_RE = /https?:\/\/(?!(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|['"`\s)]|$))/i;
+
 function forLoopHasDownload(t) {
   for (const body of extractLoopBodies(t, /\bfor\s*\(/g)) {
-    if (/(https?\.(get|request)|curl\.exe|Invoke-WebRequest|Start-BitsTransfer)/i.test(body)) return true;
+    if (!/(https?\.(get|request)|curl\.exe|Invoke-WebRequest|Start-BitsTransfer)/i.test(body)) continue;
+    // 放行纯本地回环端口探活(如 http://127.0.0.1:6185/ 健康检查),仍拦外部下载或落盘写入
+    if (LOOPBACK_URL_RE.test(body) && !EXTERNAL_URL_RE.test(body) && !/(?:Start-BitsTransfer|DownloadFile|-OutFile\b)/i.test(body)) continue;
+    return true;
   }
   return false;
 }
 
-/** 2026-12-16: run_code内同步子进程(spawnSync/execFileSync/execSync,含方括号属性调用)禁止在循环内串行调,且单次必须显式设置timeout<=30000字面量 */
+/** run_code内同步子进程(spawnSync/execFileSync/execSync,含方括号属性调用)禁止在循环内串行调,且单次必须显式设置timeout<=30000字面量 */
 const SYNC_PROC_MAX_MS = 30000;
 const SYNC_PROC_NAMES = 'spawnSync|execFileSync|execSync';
 const SYNC_PROC_CALL_SOURCE = '(?:\\b(?:' + SYNC_PROC_NAMES + ')|\\[\\s*[\'\"`](?:' + SYNC_PROC_NAMES + ')[\'\"`]\\s*\\])\\s*\\(';
@@ -167,16 +222,9 @@ function checkSyncChildProcessTimeout(t) {
   const re = new RegExp(SYNC_PROC_CALL_SOURCE, 'g');
   let m;
   while ((m = re.exec(t))) {
-    let i = m.index + m[0].length;
-    let depth = 1;
-    while (i < t.length && depth > 0) {
-      const c = t[i];
-      if (c === '"' || c === "'" || c === '`') { i = skipQuotedLiteral(t, i); continue; }
-      if (c === '(') depth += 1;
-      else if (c === ')') depth -= 1;
-      i += 1;
-    }
-    const argsText = t.slice(m.index + m[0].length, depth === 0 ? i - 1 : i);
+    const start = m.index + m[0].length;
+    const { end, closed } = findMatchingParenEnd(t, start);
+    const argsText = t.slice(start, closed ? end - 1 : end);
     const tm = /\btimeout\s*:\s*(\d+)\s*(?=[,}])/.exec(argsText);
     const ms = tm ? Number(tm[1]) : NaN;
     if (!Number.isFinite(ms) || ms <= 0 || ms > SYNC_PROC_MAX_MS) {
@@ -189,6 +237,7 @@ function checkSyncChildProcessTimeout(t) {
   return null;
 }
 
+// === 核心阻断判定 ===
 function timedHit(t, isShell = true) {
   const sleepRe = /(?:(?:^|[\s;&|('"])(sleep|Start-Sleep)\b|\.\s*(sleep)\s*(?=\())([^|;&\n]*)/gi;
   let m;
@@ -199,10 +248,9 @@ function timedHit(t, isShell = true) {
       return { why: 'sleep ' + label };
     }
   }
-  // 覆盖Windows timeout /t 120、timeout 120、timeout /nobreak 120、timeout -1
-  const winTimeoutRe = /(?:^|[\s;&|(`"'])timeout(?:\.exe)?\s+(?:\/[a-z]+\s+)*(?:\/t\s+)?(-?\d+)(?=\s|$|[;&|)])/gi;
+  const winTimeoutRe = new RegExp(WIN_TIMEOUT_SOURCE, 'gi');
   while ((m = winTimeoutRe.exec(t))) {
-    const sec = Number(m[1]);
+    const sec = Number(m[1] ?? m[2] ?? m[3] ?? m[4]);
     if (sec < 0 || sec >= LIMIT_S) return { why: 'timeout ' + sec + '秒' };
   }
   if (/(?:^|[;&|\n]\s*)(?:Get-Content|gc|cat|type)\b[^\n;&|]*\s-Wait\b/i.test(t)) {
@@ -234,22 +282,41 @@ function timedHit(t, isShell = true) {
 function findHit(exec) {
   const name = exec._tool;
   if (!SHELL_TOOLS.has(name)) return null;
-  // 2026-12-20: P2-2.3 后台作业(run_in_background:true)本就非阻塞, 豁免长等待闸, 防按规走后台反被硬拦
+  // 后台作业(run_in_background:true)本就非阻塞,豁免长等待闸,防按规走后台反被硬拦
   const a = exec && exec.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
   if (a.run_in_background === true || a.runInBackground === true || a.background === true) return null;
   const text = exec._cmd;
   if (!text) return null;
-  // 2026-12-20: gemini7 无条件禁前台干睡: 不限 gh/git, 只要前台(非后台)出现 >=3s 或单独成句睡眠即硬拦
-  if (name !== 'run_code') {
-    const sleepHit = /\b(?:Start-Sleep|timeout(?:\.exe)?\s+\/[a-z]+\s*\/t|timeout(?:\s+\/[a-z]+)*\s+\d+|sleep\s+\d+|\[Threading\.Thread\]::Sleep\(\s*\d+\s*\))\b/i.test(text);
-    if (sleepHit) {
-      const waitMs = sleepSegmentMs(text);
-      const alone = !/[;&|]\s*\S/.test(text.trim());
-      if (waitMs >= 3000 || alone) return { reason: '前台等待禁止(>=3s或单独成句), 请用 run_in_background:true 跑 gh run watch', pollWait: true, sample: text.replace(/\s+/g, ' ').slice(0, 90) };
+  const clean = stripSafeQuoted(stripComments(text));
+  // 拦 cmd /k 交互壳(会挂死前台)与 pwsh -EncodedCommand 编码载荷
+  if (/(?:^|[\s;&|(])(?:"(?:[^"\n]*[\\/])?cmd(?:\.exe)?"|'(?:[^'\n]*[\\/])?cmd(?:\.exe)?'|(?:[^\s;&|("']*[\\/])?cmd(?:\.exe)?)\s+(?:\/\S+\s+)*\/k(?=\s|$)/i.test(clean)) {
+    return { reason: 'cmd /k 交互壳会挂死前台执行,请改用 cmd /c', sample: text.replace(/\s+/g, ' ').slice(0, 90) };
+  }
+  if (/(?:^|[\s;&|(])(?:"(?:[^"\n]*[\\/])?(?:pwsh|powershell)(?:\.exe)?"|'(?:[^'\n]*[\\/])?(?:pwsh|powershell)(?:\.exe)?'|(?:[^\s;&|("']*[\\/])?(?:pwsh|powershell)(?:\.exe)?)\s+(?:[^\n;&|]*\s)?-(?:e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\b/i.test(clean)) {
+    return { reason: 'PowerShell -EncodedCommand 编码载荷不可审计且易绕闸,请改为明文命令', sample: text.replace(/\s+/g, ' ').slice(0, 90) };
+  }
+  // 无条件禁前台干睡(先过 stripComments+stripSafeQuoted 防误杀 commit/echo 文案; >=3s 或 >=1s单独成句硬拦)
+  if (name !== 'run_code' && name !== 'code') {
+    const waitMs = foregroundSleepMs(clean);
+    if (waitMs > 0) {
+      const alone = commandSegments(clean).length <= 1;
+      if (waitMs >= 3000 || (alone && waitMs >= 1000)) {
+        return { reason: '前台等待禁止(>=3s或单独成句), 禁止原地干睡等CI或后台结果', pollWait: true, sample: text.replace(/\s+/g, ' ').slice(0, 90) };
+      }
     }
   }
-  const clean = stripSafeQuoted(stripComments(text));
   if (name === 'run_code' || name === 'code') {
+    // run_code 内直写 setTimeout/setInterval(>=3s,含数字分隔符如 8_000)同样属于前台干睡;先剥离字符串字面量防误杀后台脚本串
+    const codeOnly = stripCodeLiterals(clean);
+    let rcTimerMs = 0;
+    const rcTimerRe = /\bset(?:Timeout|Interval)\s*\([\s\S]{0,160}?,\s*(\d[\d_]*)\s*\)/g;
+    let rcm;
+    while ((rcm = rcTimerRe.exec(codeOnly))) {
+      rcTimerMs += Number(rcm[1].replace(/_/g, ''));
+    }
+    if (rcTimerMs >= 3000) {
+      return { reason: '前台等待禁止(run_code内setTimeout>=3s), 禁止原地干睡等CI或后台结果', pollWait: true, sample: text.replace(/\s+/g, ' ').slice(0, 90) };
+    }
     const loopSyncHit = loopBodyHasSyncChildProcess(clean);
     if (loopSyncHit) return { reason: loopSyncHit.why, syncProcLoop: true, sample: text.replace(/\s+/g, ' ').slice(0, 90) };
     const syncHit = checkSyncChildProcessTimeout(clean);
@@ -259,8 +326,8 @@ function findHit(exec) {
   return hit ? { reason: hit.why, sample: text.replace(/\s+/g, ' ').slice(0, 90) } : null;
 }
 
+// === 对外检查与挂载 ===
 export function decide(exec) {
-  if (process.env.BLOCKING_OK === '1') return null;
   const hit = findHit(exec);
   if (!hit) return null;
   if (gateGuard.hasRecentAsk(resolveSessionId(exec), 'blocking')) return null;
@@ -268,11 +335,11 @@ export function decide(exec) {
 }
 
 export function check(exec) {
-  if (process.env.BLOCKING_OK === '1') return null;
   const hit = findHit(exec);
   if (!hit) return null;
-  // 2026-12-17(Gemini 4 Neon): v10 P1——补传 resolveRootCallId(exec) 保证 PTC 同根调用幂等
-  if (gateGuard.consumeAskApproved(resolveSessionId(exec), 'blocking', Date.now(), resolveRootCallId(exec))) return null;
+  const sid = resolveSessionId(exec);
+  const rid = resolveRootCallId(exec);
+  if (gateGuard.consumeTicketForExec(exec, sid, 'blocking', rid)) return null;
   return {
     source: NAME,
     detail: 'BLOCK wait ' + hit.reason + ' :: ' + hit.sample,

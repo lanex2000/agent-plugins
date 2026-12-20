@@ -1,16 +1,8 @@
 /**
  * 做什么:components/dedupe.js —— 请求装配边界的上下文治理(system去重、DSML剥离、阶梯式整块折旧)
- * 入口:mountDedupe(ctx, config)(导出fpOf/stripLeakedDsml/compactHistory供探针直接测)
- * 判据:node --check本文件；node dsh-toolbox/test/ctx-compact.cases.mjs末行CASES PASS；红＝用例FAIL或rc≠0
- * 变更:2026-10-27 自ctx-dedupe-dsh合入dsh-stream(业务未改，判据＝旧用例读数不变)
- * 2026-11-30(Gemini 4 Neon): RE_PAIR改用标签名反向引用\1并优先剥最内层,防未闭合DSML开标签跨段吞正常正文
- * 2026-12-02(Gemini 4 Neon): 补阶梯式整块折旧compactHistory(跨user回合清旧思考链+锚点水位线冻结前缀折旧长工具结果,保Prefix Cache)
- * 2026-12-03(Gemini 4 Neon): 修空数组/纯空白text纯思考补占位、AI SDK非text对象型output保对象形态、配置Number.isFinite校验、热区首条tool配对assistant保护与跨回合清思考记账
- * 2026-12-07(Gemini 4 Neon): dedupeMessages改为正序保留首次出现防打穿KV Prefix Cache;sessionStates记lastStrippedUserIdx防同回合重复记账与写jsonl
- * 2026-12-09(Gemini 4 Neon): stepToolTurns温和调至120,并在水位线推进时折叠热区外assistant中超长run_code的code入参(>1200字)保留description
- * 2026-12-12: 抽统一工具块迭代器iterAssistantToolCalls与toolIdsOf;修hotThinkStart边界防热区首条run_code误折;foldRunCodeArgs统一兼容字符串与对象型入参;清理step/minWatermarkStep同为120的死分支
- * 2026-12-14: 修P1-9——foldToolPayload对象型折旧保留原type(含error-json);会话状态lastStrippedUserIdx改存末条user消息指纹lastStrippedUserFp,宿主前裁历史不再错位
- * 2026-12-16(Gemini 4 Neon): 修混合tool_result+<time-context>/text块误推进lastUserIdx打穿KV缓存;修stripLeakedDsml误毁thinking/image/OpenAI tool_calls;修stripThinkingFromAssistant残留空text块或空content:[];收窄foldToolPayload AI SDK判定;防sessionKeyOf 120字撞车与锚点劫持;fp:锚点就近逆序防倒退;卸载清sessionStates并复用getDshHome
+ * 入口:NAME、fpOf、dedupeMessages、stripLeakedDsml、compactHistory、mountDedupe
+ * 判据:node --check 本文件;node dsh-toolbox/test/ctx-compact.cases.mjs 末行 CASES PASS
+ * 变更:2026-12-20(Gemini 4 Neon): system 正序去重保 KV Prefix Cache;RE_PAIR 反向引用 \1 防未闭合 DSML 吞正文并保护 thinking/image/tool_calls;阶梯式整块折旧(stepToolTurns=120,锚点就近逆序防倒退,折叠热区外超长 run_code 入参,对象型折旧保留原 type);混合 tool_result+正文不推进 lastUserIdx;卸载清 sessionStates 并复用 getDshHome;compaction 摘要请求直接透传保住摘要前缀 KV-Cache
  * ⚠ 踩过:见文内带 ⚠ 的段落(逐条都在注释里)
  *
  * 依赖:../stream-hook.js(只此一份)
@@ -27,6 +19,7 @@ import { makeJsonlWriter } from '../../../../_shared/core/obs-writer.mjs'
 import { resolveSessionId } from '../../../../_shared/core/session-id.mjs'
 import { join } from 'node:path'
 
+// === 常量与豁免表配置 ===
 /** 组件名只用于日志前缀(沿用旧件名，读数与旧件逐字可比) */
 export const NAME = 'ctx-dedupe-dsh'
 
@@ -53,6 +46,7 @@ function isCompactExemptTool(name) {
   return /^maid_/i.test(n) || /^todo_/i.test(n)
 }
 
+// === 消息指纹与去重 ===
 function fnv1a32(str) {
   let h = 2166136261
   for (let i = 0; i < str.length; i += 1) {
@@ -101,6 +95,7 @@ const logDir = () => process.env.DSH_OBS_LOG_DIR ?? join(getDshHome(), 'ctx-dedu
 /** 一行JSONL:走 _shared/core/obs-writer.mjs 的单一真源(日片名＋北京时间戳)，IO失败由写入器吞掉 */
 const record = makeJsonlWriter({ dir: logDir, prefix: 'ctx-dedupe' })
 
+// === DSML标记清洗 ===
 /** 2026-10-24(大人实测 + GitHub #1678讨论):模型会把原生工具调用标记
  * <｜｜DSML｜｜ calls>…</｜｜DSML｜｜ calls>当正文吐出来；它被记成普通assistant文本，
  * 下一轮又随历史重发 ⇒ 模型学自己的样子继续漏。这里在**装配边界**把这类块删掉。
@@ -187,6 +182,7 @@ export function stripLeakedDsml(messages) {
   return stats
 }
 
+// === 回合识别与锚点定位 ===
 function estimateTextLen(val) {
   if (val == null) return 0
   if (typeof val === 'string') return val.length
@@ -353,6 +349,7 @@ function hasVisibleBlock(blocks) {
   })
 }
 
+// === 思考链剥离与折旧 ===
 function stripThinkingFromAssistant(msg) {
   let changed = false
   let savedChars = 0
@@ -609,6 +606,7 @@ function userTurnFp(msg) {
   return 'h:' + raw.length.toString(36) + ':' + fnv1a32(raw)
 }
 
+// === 历史压缩与插件挂载 ===
 /**
  * 阶梯式整块折旧(纯函数,不修改原messages与元素对象)
  */
@@ -804,7 +802,7 @@ export function mountDedupe(ctx, config = {}) {
   /** 只改options.messages，随后原样放行(不改流)。 */
   const wrap = (options, next) => {
     try {
-      // 2026-12-20: P2-0.2 compaction 摘要请求直接透传, 不推进状态也不剥跨轮 thinking, 保住摘要前缀的 KV-Cache
+      // compaction 摘要请求直接透传, 不推进状态也不剥跨轮 thinking, 保住摘要前缀的 KV-Cache
       if (options?.purpose === 'compaction') return next(options)
       const msgs = options?.messages
       if (Array.isArray(msgs)) {

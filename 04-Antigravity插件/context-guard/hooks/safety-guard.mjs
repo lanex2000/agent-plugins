@@ -3,7 +3,7 @@
  * 入口:node safety-guard.mjs(stdin PreToolUse JSON: {toolCall:{name,args},...})
  * 判据:node --check hooks/safety-guard.mjs;强制push/reset --hard/clean -f/branch -D/删.git与红线路径/三仓本地测deny;普通push与动态执行ask;引号/注释内假阳性allow
  * 契约:stdout严格JSON,仅{decision:'allow'|'ask'|'deny', reason?};不对正常干活加限制
- * 变更:2026-12-14架构升级新建;2026-12-14复审补刀:引号感知分词+纯打印跳过+嵌套shell拆壳;2026-12-17 P0-8:补齐10类绕过修复与三仓禁本地测硬拦
+ * 变更:2026-12-14架构升级新建(引号感知分词+纯打印跳过+嵌套shell拆壳);2026-12-17 P0-8:补齐10类绕过修复与三仓禁本地测硬拦;2026-12-17(Gemini 4 Neon):前置白名单防绕过、补齐门禁脚本清单、双引号转义与PS调用符处理、剥离.exe/.cmd/.bat与cwd兜底
  */
 import { posix } from "node:path";
 import { readStdinJson } from "./lib.mjs";
@@ -12,6 +12,7 @@ function out(obj) {
   process.stdout.write(JSON.stringify(obj) + "\n");
 }
 
+// === 常量与正则规则表 ===
 const MAX_SHELL_DEPTH = 8;
 const BACKTICK = String.fromCharCode(96);
 const LEAD_PUNCT = "$" + BACKTICK + "{(";
@@ -19,7 +20,7 @@ const PRINT_COMMANDS = new Set([
   "echo", "echo.", "printf", "print", "write", "write-output", "write-host",
   "write-verbose", "write-debug", "write-information",
 ]);
-// 2026-12-17(Gemini 4 Neon): 对齐 gate-guard 三仓特征与门禁脚本清单，区分三仓专属脚本与通用命名门禁脚本
+// 对齐 gate-guard 三仓特征与门禁脚本清单，区分三仓专属脚本与通用命名门禁脚本
 const THREE_REPO_RE = /(?:dsh-ab-plugins|agent-plugins|DSH-Plugins|dsh-toolbox|maid-agent-team-dsh|AstrBot|\.astrbot|Antigravity|01-DSH插件|02-AB侧|04-Antigravity插件|chief-partner|context-guard|everything-search)/i;
 const PWSH_CMD_FLAG_RE = /^-(?:c|cm|cmd|co|com|comm|comma|comman|command)$/i;
 const PWSH_ENC_FLAG_RE = /^-(?:e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand|ec)$/i;
@@ -29,6 +30,7 @@ const REPO_UNIQUE_GATE_SCRIPT_RE = /(?:^|[\\/])(?:verify-agy-plugins\.mjs|verify
 const REPO_GATE_SCRIPT_RE = /(?:^|[\\/])(?:[^\\/]+\.cases\.mjs|[^\\/]+-selftest\.mjs|check-[^\\/]+\.mjs|check\.mjs)$/i;
 
 /** 只剥注释(引号内#与<#不误当注释),引号与参数值原样保留给引号感知分词 */
+// === Shell词法切分与剥离 ===
 function stripShellComments(src) {
   const s = String(src || "");
   let out = "";
@@ -121,6 +123,7 @@ function lexShellSegments(src) {
 }
 
 /** 读取一个 $() 命令替换的配对内容(支持嵌套与引号);返回 null 表示未闭合 */
+// === 命令替换与反引号提取 ===
 function readCommandSubstitution(s, start) {
   let i = start + 2;
   let depth = 1;
@@ -128,7 +131,7 @@ function readCommandSubstitution(s, start) {
   while (i < s.length && depth > 0) {
     const ch = s[i];
     if (q) {
-      // 2026-12-17(Gemini 4 Neon): 双引号内识别反斜杠与反引号转义，防 \" 误闭合引号漏掉 $(...)
+      // 双引号内识别反斜杠与反引号转义，防 \" 误闭合引号漏掉 $(...)
       if (q === '"' && (ch === "\\" || ch === BACKTICK) && i + 1 < s.length) { i += 2; continue; }
       if (ch === q) q = "";
       i += 1;
@@ -154,7 +157,7 @@ function extractCommandSubstitutions(src) {
   while (i < s.length) {
     const ch = s[i];
     if (q) {
-      // 2026-12-17(Gemini 4 Neon): 双引号内识别 \" 等反斜杠转义，避免 echo "a\" '$(...)'" 错位进入单引号漏检
+      // 双引号内识别 \" 等反斜杠转义，避免 echo "a\" '$(...)'" 错位进入单引号漏检
       if (q === '"' && (ch === "\\" || ch === BACKTICK) && i + 1 < s.length) { i += 2; continue; }
       if (q === '"' && ch === "$" && s[i + 1] === "(") {
         const sub = readCommandSubstitution(s, i);
@@ -173,6 +176,23 @@ function extractCommandSubstitutions(src) {
     i += 1;
   }
   return out;
+}
+
+/** 读取从 start 开始的成对反引号替换;未闭合返回 null */
+function readBacktickSubstitution(s, start) {
+  let j = start + 1;
+  let inner = "";
+  while (j < s.length) {
+    if (s[j] === "\\" && j + 1 < s.length && (s[j + 1] === BACKTICK || s[j + 1] === "\\" || s[j + 1] === "$")) {
+      inner += s[j + 1];
+      j += 2;
+      continue;
+    }
+    if (s[j] === BACKTICK) return { inner, end: j + 1 };
+    inner += s[j];
+    j += 1;
+  }
+  return null;
 }
 
 /** 提取 POSIX 反引号 `...` 命令替换(跳过单引号与注释;仅收集成对闭合反引号,不影响PowerShell单反引号转义) */
@@ -196,22 +216,10 @@ function extractBacktickSubstitutions(src) {
       }
       if (ch === '"') { q = ""; i += 1; continue; }
       if (ch === BACKTICK) {
-        let j = i + 1;
-        let inner = "";
-        let closed = false;
-        while (j < s.length) {
-          if (s[j] === "\\" && j + 1 < s.length && (s[j + 1] === BACKTICK || s[j + 1] === "\\" || s[j + 1] === "$")) {
-            inner += s[j + 1];
-            j += 2;
-            continue;
-          }
-          if (s[j] === BACKTICK) { closed = true; break; }
-          inner += s[j];
-          j += 1;
-        }
-        if (closed) {
-          if (inner.trim()) out.push(inner);
-          i = j + 1;
+        const sub = readBacktickSubstitution(s, i);
+        if (sub) {
+          if (sub.inner.trim()) out.push(sub.inner);
+          i = sub.end;
           continue;
         }
       }
@@ -230,22 +238,10 @@ function extractBacktickSubstitutions(src) {
     if (ch === '"' || ch === "'") { q = ch; i += 1; continue; }
     if (ch === "\\" && i + 1 < s.length) { i += 2; continue; }
     if (ch === BACKTICK) {
-      let j = i + 1;
-      let inner = "";
-      let closed = false;
-      while (j < s.length) {
-        if (s[j] === "\\" && j + 1 < s.length && (s[j + 1] === BACKTICK || s[j + 1] === "\\" || s[j + 1] === "$")) {
-          inner += s[j + 1];
-          j += 2;
-          continue;
-        }
-        if (s[j] === BACKTICK) { closed = true; break; }
-        inner += s[j];
-        j += 1;
-      }
-      if (closed) {
-        if (inner.trim()) out.push(inner);
-        i = j + 1;
+      const sub = readBacktickSubstitution(s, i);
+      if (sub) {
+        if (sub.inner.trim()) out.push(sub.inner);
+        i = sub.end;
         continue;
       }
     }
@@ -255,8 +251,9 @@ function extractBacktickSubstitutions(src) {
 }
 
 /** 省去sudo/env/变量赋值等前缀,让真正的可执行文件回到tokens[0] */
+// === 令牌归一与壳层解包 ===
 function normalizeSegmentTokens(rawTokens) {
-  // 2026-12-17(Gemini 4 Neon): 剥离 PowerShell 调用符 &("git") / ("reset") 的成对括号并清除残余右括号 token
+  // 剥离 PowerShell 调用符 &("git") / ("reset") 的成对括号并清除残余右括号 token
   const tokens = rawTokens
     .map((t) => {
       let s = String(t);
@@ -346,6 +343,7 @@ function isExplicitExternalPath(p) {
 }
 
 /** 三仓禁本地跑测试/门禁硬拦(保留前置 node --check / -m py_compile / gen-persona --write 白名单; 2026-12-17 Gemini 4 Neon) */
+// === 三仓门禁与写盘校验 ===
 function checkLocalTestBlock(bare, tokens, inThreeRepos, cwd = "") {
   const args = tokens.slice(1);
   const externalCwd = Boolean(String(cwd || "").trim()) && !THREE_REPO_RE.test(String(cwd || ""));
@@ -472,7 +470,7 @@ function checkCommand(rawCmd, depth, cwd = "") {
     const tokens = normalizeSegmentTokens(rawTokens);
     if (!tokens.length) continue;
     const exe = basenameToken(tokens[0]);
-    // 2026-12-17(Gemini 4 Neon): 剥离 .exe/.cmd/.bat 后缀，防止 npm.cmd / node.bat 等绕过
+    // 剥离 .exe/.cmd/.bat 后缀，防止 npm.cmd / node.bat 等绕过
     const bare = exe.replace(/\.(?:exe|cmd|bat)$/, "");
     if (PRINT_COMMANDS.has(bare)) continue;
     if (bare === "iex" || bare === "invoke-expression") {
@@ -578,13 +576,14 @@ function checkWritePath(rawPath) {
   return null;
 }
 
+// === 安全守卫主入口 ===
 function main() {
   const payload = readStdinJson();
   const toolCall = payload?.toolCall || {};
   const name = String(toolCall?.name || "");
   const args = toolCall?.args || {};
   if (name === "run_command") {
-    // 2026-12-17(Gemini 4 Neon): cwd 依次兜底 payload.cwd / payload.workspacePath
+    // cwd 依次兜底 payload.cwd / payload.workspacePath
     const cwd = args.Cwd ?? args.cwd ?? payload?.cwd ?? payload?.workspacePath ?? "";
     const res = checkRunCommand(args.CommandLine ?? args.command ?? "", cwd);
     if (res) return out({ decision: res.action, reason: res.reason });

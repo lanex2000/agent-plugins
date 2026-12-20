@@ -1,12 +1,10 @@
 # -*- coding: utf-8 -*-
 # main.py —— astr-tts 插件入口:注册 DeepSeek 语音合成适配器
-# 做什么:给 AstrBot 装一个 DeepSeek 语音合成适配器(类型 deepseek_tts_api)，零共享依赖单文件
+# 做什么:给 AstrBot 装一个 DeepSeek 语音合成适配器(类型 deepseek_tts_api)，按需借用 abnet 共享连接池
 # 入口:AstrTTS(加载即注册适配器)/ProviderDeepSeekTTS.get_audio(text)
 # 判据:python3 -m compileall -q astr-tts 通过；重启后日志出现 deepseek_tts_api 注册成功
-# 变更:2026-11-22/27/29 建适配器、有界流读与原子写、terminate 撤适配器与文本硬上限
-# 变更:2026-12-02(Gemini 4 Neon): 补self.config=config，修复_strip_stage_parens 4项契约(保留\n/放行中文序号/迭代剥嵌套/剥空括号)；2026-12-12: 新增 _parse_retry_after 支持 Retry-After 秒数与 HTTP-date 解析
 # 踩过:中文间去空白用\s+会吞掉多行中文间的换行停顿，必须限定为[ \t\f\v]+
-# 依赖:aiohttp(AstrBot自带)、astrbot核心provider接口；标准库asyncio/contextlib/datetime/email.utils/math/os/re/uuid
+# 依赖:aiohttp(AstrBot自带)、astrbot核心provider接口、.abnet/.abshared；标准库asyncio/contextlib/math/os/re/sys/time/uuid
 # 被谁用:AstrBot的provider管理(按配置type=deepseek_tts_api实例化)与provider_tts_settings选的provider_id
 # 不许做:不改AstrBot内核、不写别人的目录、不碰密钥——api_key写$ENV_NAME时由本件自己解析环境变量
 import asyncio
@@ -30,18 +28,8 @@ from astrbot.core.utils.datetime_utils import generate_timestamp_id
 from . import abnet as _pkg_abnet
 from .abshared import env_or_winreg
 
+# === 常量与正则定义 ===
 ADAPTER_TYPE = "deepseek_tts_api"
-
-
-def _get_abnet():
-    """获取同进程共享 abnet 模块（优先 sys.modules，否则使用包内同源 .abnet）。"""
-    mod = sys.modules.get("abnet_shared")
-    if mod is not None and hasattr(mod, "get_http_session"):
-        return mod
-    for name, m in list(sys.modules.items()):
-        if m is not None and (name == "abnet" or name.endswith(".abnet")) and hasattr(m, "get_http_session"):
-            return m
-    return _pkg_abnet
 MAX_TEXT_CHARS = 2000      # chars:单次合成文本硬上限，超了截断
 DEFAULT_API_BASE = "https://api.deepseek.com"
 DEFAULT_VOICE = "stella"
@@ -57,6 +45,18 @@ _MD_TABLE_RE = re.compile(r"(?:^|\n)\|[^\n]+\|\s*\n\|\s*[-:| ]+\|")
 _LAST_WAV_CLEAN_TS = 0.0
 
 
+def _get_abnet():
+    """获取同进程共享 abnet 模块（优先 sys.modules，否则使用包内同源 .abnet）。"""
+    mod = sys.modules.get("abnet_shared")
+    if mod is not None and hasattr(mod, "get_http_session"):
+        return mod
+    for name, m in list(sys.modules.items()):
+        if m is not None and (name == "abnet" or name.endswith(".abnet")) and hasattr(m, "get_http_session"):
+            return m
+    return _pkg_abnet
+
+
+# === 文本清洗与截断 ===
 def _strip_stage_parens(text: str) -> str:
     """剥离代码块/裸链接与动作括号旁白，放行带短数字中文动作描写使其被剥除，保留换行停顿与纯中文序号。"""
     cleaned = str(text or "")
@@ -104,28 +104,16 @@ def _soft_truncate_tts(spoken: str, max_chars: int = 220, hard_skip: int = SOFT_
         return ""
     head = s[:max_chars]
     min_cut = max_chars // 3
-    # 2026-12-17(Gemini 4 Neon): 补全句号句界并要求 cut>=max_chars//3，过早时回退逗号/顿号/分号再回退硬截
-    cut = -1
-    for ch in ("。", "！", "？", "…", "\n"):
-        pos = head.rfind(ch)
-        if pos > cut:
-            cut = pos
-    if cut >= min_cut:
-        out = head[:cut + 1].strip()
-        if out:
-            return out
-    cut2 = -1
-    for ch in ("，", "、", "；"):
-        pos = head.rfind(ch)
-        if pos > cut2:
-            cut2 = pos
-    if cut2 >= min_cut:
-        out = head[:cut2 + 1].strip()
-        if out:
-            return out
+    for seps in (("。", "！", "？", "…", "\n"), ("，", "、", "；")):
+        cut = max((head.rfind(ch) for ch in seps), default=-1)
+        if cut >= min_cut:
+            out = head[:cut + 1].strip()
+            if out:
+                return out
     return head.strip()
 
 
+# === 音频校验与清理 ===
 async def _read_bounded(content, limit: int, chunk_size: int = 65536) -> bytes:
     """循环分块读流至EOF或超limit+1字节，避免aiohttp.StreamReader.read单次只返一包造成静默截断。"""
     cap = max(0, int(limit)) + 1
@@ -217,6 +205,7 @@ def resolve_key(raw) -> str:
     return env_or_winreg(name) if name else ""
 
 
+# === TTS适配器实现 ===
 class ProviderDeepSeekTTS(TTSProvider):
     """DeepSeek TTS：POST /v1/tools/tts，整段返回 audio/wav。"""
 
@@ -270,13 +259,18 @@ class ProviderDeepSeekTTS(TTSProvider):
         }
         timeout = aiohttp.ClientTimeout(total=self.timeout)
         audio = b""
-        # 复用 abnet 引用计数共享连接池（无 acquire 时回退 get_http_session，独立运行时回落局部 ClientSession）
+        # 复用 abnet 引用计数共享连接池(无 acquire 时回退 get_http_session，独立运行时回落局部 ClientSession)
         _abnet = _get_abnet()
         _brk_chk = getattr(_abnet, "_breaker_check", None) if _abnet is not None else None
         _brk_ok = getattr(_abnet, "_breaker_note_ok", None) if _abnet is not None else None
         _brk_fail = getattr(_abnet, "_breaker_note_fail", None) if _abnet is not None else None
         _brk_rel = getattr(_abnet, "_breaker_release_probe", None) if _abnet is not None else None
         _is_probe = _brk_chk("deepseek_tts") if callable(_brk_chk) else False
+
+        def _note_fail():
+            if callable(_brk_fail):
+                _brk_fail("deepseek_tts")
+
         _shared_sess = None
         _acquired = False
         if _abnet is not None:
@@ -313,30 +307,29 @@ class ProviderDeepSeekTTS(TTSProvider):
                                         delay = _parse_retry_after((resp.headers or {}).get("Retry-After"))
                                     await asyncio.sleep(delay)
                                     continue
-                                if resp.status >= 500 and callable(_brk_fail):
-                                    _brk_fail("deepseek_tts")
+                                if resp.status >= 500 or (resp.status == 429 and _is_probe):
+                                    _note_fail()
                                 raise RuntimeError("DeepSeek TTS 失败(%s) HTTP %s：%s"
                                                  % (http_hint(resp.status), resp.status, detail))
                             ctype = str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
                             if ctype not in _WAV_TYPES:
+                                _note_fail()
                                 raise RuntimeError("DeepSeek TTS 返回类型不是 WAV：Content-Type=%r" % ctype)
                             try:
                                 declared = int(resp.headers.get("Content-Length") or 0)
                             except (TypeError, ValueError):
                                 declared = 0
                             if declared > MAX_AUDIO_BYTES:
+                                _note_fail()
                                 raise RuntimeError("DeepSeek TTS 音频过大：Content-Length=%d > %d"
                                                  % (declared, MAX_AUDIO_BYTES))
                             audio = await _read_bounded(resp.content, MAX_AUDIO_BYTES)
-                            if callable(_brk_ok):
-                                _brk_ok("deepseek_tts")
                             break
                     except (getattr(aiohttp, "ClientError", OSError), OSError, asyncio.TimeoutError):
                         if _attempt == 0:
                             await asyncio.sleep(0.3)
                             continue
-                        if callable(_brk_fail):
-                            _brk_fail("deepseek_tts")
+                        _note_fail()
                         raise
         finally:
             if _is_probe and callable(_brk_rel):
@@ -347,11 +340,16 @@ class ProviderDeepSeekTTS(TTSProvider):
                     with contextlib.suppress(Exception):
                         await _rel()
         if not audio:
+            _note_fail()
             raise RuntimeError("DeepSeek TTS 返回空音频")
         if len(audio) > MAX_AUDIO_BYTES:
+            _note_fail()
             raise RuntimeError("DeepSeek TTS 音频过大：> %d bytes" % MAX_AUDIO_BYTES)
         if not _wav_ok(audio):
+            _note_fail()
             raise RuntimeError("DeepSeek TTS 返回的不是 RIFF/WAVE")
+        if callable(_brk_ok):
+            _brk_ok("deepseek_tts")
         temp_dir = get_astrbot_temp_path()
         path = os.path.join(temp_dir, "deepseek_tts_api_%s_%s.wav"
                             % (generate_timestamp_id(), uuid.uuid4().hex))
@@ -360,6 +358,7 @@ class ProviderDeepSeekTTS(TTSProvider):
         return path
 
 
+# === 注册与插件入口 ===
 def _actual_cls(existing):
     """从 provider_cls_map 的条目取实际类：框架存 ProviderMetaData，真类在 cls_type。"""
     return getattr(existing, "cls_type", existing)
@@ -409,5 +408,5 @@ class AstrTTS(star.Star):
     async def terminate(self) -> None:
         if _is_our_adapter(provider_cls_map.get(ADAPTER_TYPE)):
             provider_cls_map.pop(ADAPTER_TYPE, None)
-        # astr-tts 仅借用进程级共享池（回退连接由 get_audio 的 AsyncExitStack 自行回收），
+        # astr-tts 仅借用进程级共享池(回退连接由 get_audio 的 AsyncExitStack 自行回收)，
         # 单独重载/卸载时不得关闭另 4 个插件共用的 abnet ClientSession。

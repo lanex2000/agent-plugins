@@ -11,16 +11,16 @@ description: 本仓「高质量代码」与AI写码护栏判据集：防幻觉�
 
 ## 输入
 - 一句话目标、改动面与调用点清单
-- 校验入口(T0零命令档＝纯文档/注释免跑命令,改人设只跑`node 01-DSH插件/maid-agent-team-dsh/scripts/gen-persona.mjs --write`;直通车＝优先跑现役`cases`/`selftest`或局部检查,严禁跑`CI 检查`;重量改动＝跑仓内关联自测＋按需触发`.github/workflows/checks.yml`)
+- 校验入口(T0零命令档＝纯文档/注释免跑命令,改人设只跑`node 01-DSH插件/maid-agent-team-dsh/scripts/gen-persona.mjs --write`;直通车与重量改动均本地零检查,严禁跑本地语法/Lint/单测/干跑,统一推仓后经大人批准触发`.github/workflows/checks.yml`)
 - 现场锚：改前`git -C <仓> status --porcelain`与HEAD；质量真源：`_shared/core/rules/code-maid.quality.md`
 
 ## 步骤
 1. 写码前五问：改哪儿(含调用点)｜什么算对(命令＋读数)｜怎么退｜同源点｜最小改动；引路径前先用`dsh_find`核实存在，禁凭记忆编造路径
-2. 批处理成批落盘：先批量取证再按文件成批改写(独立读改尽量合并为单批，避免逐行零碎往返)，整批落盘后统一核`git diff`与单测
-3. 收口五检：逐行核对`git diff`删除行去向(防修A抹B)；已有`cases`/`selftest`优先直跑套件，无套件再对被改函数或正则跑`node -e`三样本手测；重量改动复跑固定集；报告按「现象→根因→修法→读数→可否回退→未验」落盘
+2. 批处理成批落盘：先批量取证再按文件成批改写(独立读改尽量合并为单批，避免逐行零碎往返)，整批落盘后统一核`git diff`
+3. 收口五检：逐行核对`git diff`删除行去向(防修A抹B)；本地零检查(禁跑`cases`/`selftest`/`node -e`干跑校验)，推完报 commit hash 标「待 CI」；报告按「现象→根因→修法→读数→可否回退→未验」落盘
 
 ## 判据
-- T0零命令档严禁跑`CI 检查`,改人设只跑`node 01-DSH插件/maid-agent-team-dsh/scripts/gen-persona.mjs --write`;直通车小改只跑局部检查,严禁跑`CI 检查`;重量改动跑固定集并按需触发`.github/workflows/checks.yml`(手动触发)核全绿
+- 本地严禁一切语法/Lint/类型/单测/干跑检查(仅允许`node 01-DSH插件/maid-agent-team-dsh/scripts/gen-persona.mjs --write`)；CI校验须经大人批准手动触发`.github/workflows/checks.yml`
 - `git -C <仓> status --porcelain`只含本批文件，收尾干净(直通车不强制`判据:`行，重量改动补齐完整`判据:`行)
 - 空catch＝0、死代码＝0、同源点已改；未跑项必须显式标`skipped`或「未验」，禁静默跳过冒充全绿
 - 报告含「文件:行 + 原文读数 + 未验」
@@ -32,14 +32,14 @@ description: 本仓「高质量代码」与AI写码护栏判据集：防幻觉�
 4. **先劈词再判语境**：split剥掉句尾问号后再判问句，或按空白劈碎引号路径 → 用保留尾标点切句、按引号分词
 5. **裸单字与无边界正则**：单字暖、贴、腿入表，或无边界的Move-Item、带/i的-D → 双字成词或加正负环视，大小写开关分写
 6. **贪婪或未闭合吞全文**：单标签就让后半段全被吃掉 → 配对块要求真闭合，残单标签单独定长剥
-7. **改量纲漏同源**：改阈值漏下游、各写各的会话键或改`abshared.py`漏同步 → 全仓扫消费方，会话键复用`_shared/core/session-id.mjs`，AB改后必跑`shared-sync.py --check`
+7. **改量纲漏同源**：改阈值漏下游、各写各的会话键或改`abshared.py`漏同步 → 全仓扫消费方，会话键复用`_shared/core/session-id.mjs`，AB同步核验走 CI
 8. **外层回滚记账或DB并发重入**：校验晚于落账或`astr-pulse`绕池并发/池内重入 → 校验前置或失败撤账，SQLite写库走`_run_db`单线程串行且禁重入与卸载重建
-9. **热重载叠层或钩子错序**：卸载乱删全局标记或破坏钩子优先级 → 加实例级`active`对称还原，工具钩子守`obs(0)<guards(1)<maid(5)`序并跑`check-tool-hook-order.mjs`
+9. **热重载叠层或钩子错序**：卸载乱删全局标记或破坏钩子优先级 → 加实例级`active`对称还原，工具钩子守`obs(0)<guards(1)<maid(6)`序(校验走 CI)
 10. **脚本批替换毁注释**：用未验捕获组的正则脚本批改多文件 → 严禁脚本批改源码注释，一律逐处精确编辑并跑`git diff`
 
 ## 防幻觉与静默跳过红线(自ai-code-guard并入)
 - **幻觉路径**：未用`dsh_find`或读盘核实就引用路径或符号，判据一跑即断
-- **假绿**：重量改动只跑「看起来相关」的一条单测而不跑仓内固定集(直通车小改只跑改动文件局部检查即可)
+- **假绿**：重量改动只跑「看起来相关」的一条单测而不跑 CI 固定集(未获准触发 CI 时标「待 CI」)
 - **静默跳过**：没跑的检查不标`skipped`/「未验」，在报告里混作全绿
 - **吞异常**：空`catch {}`或只记异常类型不留痕，掩盖真实故障
 

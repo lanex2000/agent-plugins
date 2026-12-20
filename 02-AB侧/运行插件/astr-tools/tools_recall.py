@@ -4,12 +4,10 @@
 #   _fallback_after_model parse_judge_ids _why_no_target _txt_sim _rule_dup_block judge_recall
 #   execute_recheck model_recall_judge ledger_claim ledger_record
 # 判据:python3 -m compileall -q astr-tools 通过；ID 严格解析与两段式撤回判读链一致
-# 变更:2026-10-28 拆出；2026-10-29 三级判读；2026-11-27 原子认领(120s锁)
-# 变更:2026-12-02(Gemini 4 Neon): 补导tools_gates.safe_int使委托生效，recall_ledger.db开启WAL并异常close连接；2026-12-12: collect_recall_candidates 整型解析统一复用 safe_int
 # ⚠ 踩过:离线校验可能单独按 AST 编译 _id_int，独立兜底段不可依赖模块常量
 # 依赖:tools_const.py、tools_gates.py(safe_int)、pluginlog、asyncio/json/os/re/sqlite3/time
 # 被谁用:tools_napcat.py(recall_messages 调本件判读链与记账)
-"""撤回：判读（规则＋模型）与执行（复核）分离；禁止末尾数 N 条。"""
+"""撤回：判读(规则＋模型)与执行(复核)分离；禁止末尾数 N 条。"""
 
 import asyncio
 import difflib
@@ -25,10 +23,11 @@ from .tools_const import (
     RECALL_CONCL_MARKS, RECALL_JUDGE_SYS,
 )
 from .tools_gates import safe_int
+# === 撤回账本存储 ===
 RECALL_LEDGER_DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "recall_ledger.db")
 
 
-# 2026-12-07(Gemini 4 Neon): 模块级 _SCHEMA_READY 缓存，避免批量撤回重复跑 ALTER TABLE
+# 模块级 _SCHEMA_READY 缓存，避免批量撤回重复跑 ALTER TABLE
 _SCHEMA_READY = set()
 
 
@@ -38,7 +37,7 @@ def _ledger_conn():
     os.makedirs(os.path.dirname(db_abs), exist_ok=True)
     con = sqlite3.connect(db_abs, timeout=5)
     try:
-        # 2026-12-02(Gemini 4 Neon): 开启 WAL 模式并在初始化异常时显式关闭连接防泄漏
+        # 开启 WAL 模式并在初始化异常时显式关闭连接防泄漏
         con.execute("PRAGMA journal_mode=WAL")
         con.execute("PRAGMA busy_timeout=5000")
         if not existed or db_abs not in _SCHEMA_READY:
@@ -112,6 +111,7 @@ def ledger_record(cmd_mid, msg_id, ok, text="", at_iso="", umo=""):
 
 
 # 此处必须字面量:离线校验可能单独编译本函数，运行期委托 safe_int(strict_digits=True)，脱离模块时走内置兜底
+# === 目标ID与命令解析 ===
 def _id_int(value, default=0, lo=0, hi=10 ** 18):
     """message_id 解析：运行期委托 tools_gates.safe_int(strict_digits=True)，拒 '123.5'。"""
     fn = globals().get("safe_int")
@@ -127,7 +127,7 @@ def _id_int(value, default=0, lo=0, hi=10 ** 18):
             n = int(value)
     else:
         s = str(value).strip()
-        if s.isdigit():
+        if s.isascii() and s.isdigit():
             n = int(s)
     if n is None:
         n = default
@@ -179,6 +179,7 @@ def _cmd_mid(event):
     return "" if mid is None else str(mid)
 
 
+# === 分类与候选采集 ===
 RECALL_FALLBACK_N = 1
 
 RECALL_SINGLE_WORDS = (
@@ -233,7 +234,7 @@ def collect_recall_candidates(msgs, cmd_mid, now, win, bot_id, cap=None, skip_co
         age = now - _ts
         if age > win:
             skip["expired"] += 1
-            break
+            continue
         text = str(raw)
         _src = str(m.get("src") or "")
         if not _src:
@@ -264,7 +265,8 @@ def collect_recall_candidates(msgs, cmd_mid, now, win, bot_id, cap=None, skip_co
     return cands, skip
 
 
-# 2026-12-07(Gemini 4 Neon): parse_judge_ids 与候选 message_id 统一按 str 比对，兼容 str/int 混用
+# parse_judge_ids 与候选 message_id 统一按 str 比对，兼容 str/int 混用
+# === 去重判读与规则 ===
 def parse_judge_ids(reply, valid_ids):
     """从模型回复里抠 id，只保留候选内 id；抠不出/越界 ⇒ 空。"""
     valid_map = {str(v): v for v in (valid_ids or ())}
@@ -351,6 +353,7 @@ def _fallback_after_model(cands, scope, why):
     return {"ids": [], "reason": why, "conf": 0.0, "level": "none"}
 
 
+# === 判读执行与复核 ===
 async def judge_recall(user_text, cands, model_call=None, timeout=JUDGE_TIMEOUT_S, scope=None):
     """第一段·判（快）：规则 → 模型 → 规则再判或复数兜底。"""
     if not cands:
@@ -379,7 +382,7 @@ async def judge_recall(user_text, cands, model_call=None, timeout=JUDGE_TIMEOUT_
 
 def execute_recheck(ids, cands, win):
     """第二段·执行前的硬守卫复检。返回 (通过 [(age, id)], [{"id","why"}])。"""
-    # 2026-12-07(Gemini 4 Neon): 候选 message_id 统一按 str 索引比对
+    # 候选 message_id 统一按 str 索引比对
     by_id = {str(c["id"]): c for c in cands}
     ok, bad = [], []
     for i in ids:

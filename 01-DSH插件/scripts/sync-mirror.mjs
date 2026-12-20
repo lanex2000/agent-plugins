@@ -3,9 +3,7 @@
  * 做什么:sync-mirror —— 把本地若干文件一次性原子推到 GitHub 镜像仓(单 commit)
  * 入口:node scripts/sync-mirror.mjs --repo owner/name --manifest list.json [--message "..." --ci checks.yml] [--allow-protected]
  * 判据:退出码 0 且输出新 commit 短号;清单里每个文件都出现在该 commit 的 tree 里
- * 变更:2026-12-06(Neon V7 第4条) 新建——逐文件走 contents API 会拆成多条单文件 commit
- * 2026-12-08(Gemini 4 Neon): 构建 tree 前加硬护栏，拒推/改 _logs/、.bak、.log 路径，拒删 dsh-toolbox/test/*.cases.mjs(除非显式传 --allow-protected)
- * 2026-12-12: remote 路径统一 \→/ 并剥离前导 ./ 与 /，护栏检查与建 tree 共用同一归一化路径
+ * 变更:2026-12-12(Gemini 4 Neon): Git Data API 单 commit 原子同步;构建 tree 前硬护栏拒推/改 _logs/、.bak、.log 并拒删受保护 CI 用例(除非传 --allow-protected);remote 路径统一 \\→/ 并剥离前导 ./ 与 /
  * ⚠ 踩过:contents API 逐文件推既慢又碎,且中途失败会留半个镜像;这里走 Git Data API 一次成型
  */
 import { execFileSync } from "node:child_process";

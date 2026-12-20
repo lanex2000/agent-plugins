@@ -2,10 +2,7 @@
 # 做什么:本机文件检索，走 Everything 命令行只读查询，私聊门禁+白名单根+敏感段过滤
 # 入口:_es_path _run _filetime_to_dt _fmt_size find_files
 # 判据:py -3 -m compileall -q astr-tools + 私聊可检索白名单目录
-# 变更:2026-10-28 新建；2026-11-28(Gemini 4 Neon) realpath白名单与CLI选项注入拦截
-# 变更:2026-12-02(Gemini 4 Neon): 接入统一safe_int，保留私聊门禁、白名单根、敏感段全段拦截与线程内过滤；2026-12-12: find_files 白名单根目录判定复用 _under
 # 踩过:先按条数截断再过滤黑名单会把正常结果挤掉，需放大取回条数后再过滤截断
-# 变更:2026-12-14: 修P0-1——regex的-regex与q紧贴前置(不再被/a-d当表达式);非正则按引号切词逐token校验空格=与;解码补UTF-16 BOM/UTF-8-SIG
 # 依赖:abshared(BJ_TZ)、tools_gates(safe_int)、pluginlog、asyncio/os/shutil/subprocess/json/datetime
 # 被谁用:main.py(AstrToolsPlugin.find_files 委托到这里)
 # 不许做:不删文件、不打开文件、不起 GUI、不改索引、不写库；只读查询
@@ -25,6 +22,7 @@ from .abshared import BJ_TZ
 from .pluginlog import exc, warn
 from .tools_gates import _is_master, _is_private, safe_int
 
+# === 常量与路径候选 ===
 ES_CANDIDATES = (
     r"D:\Everything\Everything ES.exe",
     r"C:\Program Files\Everything\es.exe",
@@ -38,6 +36,7 @@ OUT_MAX = 6000
 FILETIME_EPOCH = 116444736000000000
 
 
+# === ES调用与格式转换 ===
 def _es_path() -> str:
     """找 es.exe：环境变量 → 常见位置 → PATH。"""
     env = (os.environ.get("EVERYTHING_ES") or "").strip()
@@ -65,7 +64,7 @@ def _run(args, timeout: float = TIMEOUT) -> str:
         err_txt = err_raw.decode("utf-8", "replace")[:200]
         raise RuntimeError("es.exe 退出码 %d：%s" % (cp.returncode, err_txt))
     raw = cp.stdout or b""
-    # 2026-12-14: 优先识别BOM(UTF-16LE/BE与UTF-8-SIG),无BOM再按utf-8/gbk试
+    # 优先识别 BOM(UTF-16LE/BE 与 UTF-8-SIG)，无 BOM 再按 utf-8/gbk 试
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         return raw.decode("utf-16").lstrip("\ufeff")
     if raw.startswith(b"\xef\xbb\xbf"):
@@ -97,7 +96,7 @@ def _filetime_to_dt(v) -> str:
         return ""
     ts = (n - FILETIME_EPOCH) / 1e7
     try:
-        # 2026-12-07(Gemini 4 Neon): 显式传入 UTC+8 时区 BJ_TZ
+        # 显式传入 UTC+8 时区 BJ_TZ
         return datetime.datetime.fromtimestamp(ts, tz=BJ_TZ).strftime("%Y-%m-%d %H:%M")
     except (OverflowError, OSError, ValueError):
         # 可吞:时间戳超出可表示范围，列留空
@@ -117,6 +116,7 @@ def _fmt_size(n) -> str:
     return ""
 
 
+# === 路径安全过滤 ===
 _DENY_PARTS = frozenset({".ssh", ".gnupg", ".aws", "appdata", ".astrbot", ".dsh", "napcatqq", ".git"})
 
 
@@ -160,6 +160,7 @@ def _filter_rows(rows: list, real_p: str, fetch: int, limit: int):
     return lines, dropped
 
 
+# === 文件检索入口 ===
 async def find_files(self, event: AstrMessageEvent, query: str, path: str = "",
                      max_results: int = NUM_DEFAULT, mode: str = "name",
                      dirs: str = "no", sort: str = "path",
@@ -179,7 +180,7 @@ async def find_files(self, event: AstrMessageEvent, query: str, path: str = "",
 
     m = (mode or "name").strip().lower()
     if m == "regex":
-        # 2026-12-14: es.exe只认紧跟-regex后的那个参数为表达式;必须先挂-regex与q,之后再挂/a-d、-path、-sort
+        # es.exe 只认紧跟 -regex 后的那个参数为表达式；必须先挂 -regex 与 q，之后再挂 /a-d、-path、-sort
         if q.startswith(("-", "/")):
             return "搜索词不能以 - 或 / 开头（防止命令行选项注入）。"
         args += ["-regex", q]
@@ -218,7 +219,7 @@ async def find_files(self, event: AstrMessageEvent, query: str, path: str = "",
         args += ["-sort", "path"]
 
     if m != "regex":
-        # 2026-12-14: 非正则按引号感知切词后逐token传argv,空格=与才生效;逐token拦 - / 防注入
+        # 非正则按引号感知切词后逐 token 传 argv，空格=与才生效；逐 token 拦 - / 防注入
         tokens = [(x[1:-1] if len(x) >= 2 and x[0] == x[-1] and x[0] in "\"'" else x)
                   for x in re.findall(r'(?:[^\s"\']|"[^"]*"|\'[^\']*\')+', q)]
         tokens = [t for t in tokens if t]
@@ -245,6 +246,8 @@ async def find_files(self, event: AstrMessageEvent, query: str, path: str = "",
     try:
         rows = json.loads(text)
     except json.JSONDecodeError:
+        return text[:OUT_MAX] or "没找到。"
+    if not isinstance(rows, list):
         return text[:OUT_MAX] or "没找到。"
     if not rows:
         return "没找到。"

@@ -3,7 +3,6 @@
 # 入口:prior_markers_in/prior_corpus_set/prior_unsourced/_is_warm/_scene_only_guard/_strip_lead_action
 # 判据:python3 -m compileall -q astr-pulse 通过；前情核验与括号闭合守卫一致
 # 变更:2026-12-02(Gemini 4 Neon): 彻底移除旧语料池/跨档混排词表依赖，切换导入至 pulse_rules，保留前情核验与括号闭合守卫
-# 踩过:_tier_by_state 转发走函数内 import pulse_arbiter 防加载期成环
 import re
 from .pulse_gates import _debt_step  # noqa: F401
 from .abshared import bigrams as _bigrams
@@ -14,11 +13,13 @@ from .pulse_rules import (
     _WARM_RE,
 )
 
+# === 动作与标点常量 ===
 _ACT_PAIRS = {"(": ")", "（": "）", "[": "]", "【": "】"}
 _ACT_CLOSERS = frozenset(_ACT_PAIRS.values())
 _BRACKET_PERIOD_RE = re.compile(r"。\s*(?=[）)\]】」])")
 
 
+# === 先验引用校验 ===
 def _norm_prior_pronoun(text):
     """前情匹配前将「您」「主人」归一化为「你」。"""
     return str(text or "").replace("您", "你").replace("主人", "你")
@@ -56,6 +57,7 @@ def prior_unsourced(text, corpus_grams, need=None):
     return out
 
 
+# === 暖意与括号整理 ===
 def _is_warm(text: str) -> bool:
     """这条消息算不算「靠得近」——只认亲近字面。"""
     return bool(_WARM_RE.search(str(text or "")))
@@ -66,6 +68,7 @@ def _tidy_bracket_period(text):
     return _BRACKET_PERIOD_RE.sub("", str(text or ""))
 
 
+# === 场景与前置动作守卫 ===
 def _scene_only_guard(text, kind="daily", act=None):
     """发前轻量守卫：整理右括号前句号并按栈式 LIFO 补全未闭合括号。返回 (新文本, 是否改写)。"""
     s0 = str(text or "").strip()

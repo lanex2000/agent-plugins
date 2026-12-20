@@ -2,10 +2,7 @@
  * 做什么:components/wait-agent-guard.js —— 等待闸:专注禁wait_agent与阻塞job_output(shell长等待与tail/wait已统一收口blocking-guard)
  * 入口:check、mount、NAME、presetOf
  * 判据:node --check;node test/guards.cases.mjs全PASS;红=该拦没拦或该放被拦
- * 变更:2026-11-01 大人令新建(BMPT第一条「禁wait_agent」的机器化)
- * 2026-11-07 修参数口径:宿主job_output声明wait/timeout_ms,两种写法都放行
- * 2026-12-03(Gemini 4 Neon): 减法去重——删除与blocking-guard重复的shell阻塞检测(sleep/timeout/Get-Content -Wait/tail/wait),仅保留wait_agent与阻塞job_output
- * 2026-12-12: wait_ms>0纳入blocking判定;waitMs0严格仅认数值0或非空字符串'0'
+ * 变更:2026-12-12(Gemini 4 Neon): 机器化禁 wait_agent 与阻塞 job_output(shell 长等待与 tail/wait 已收口 blocking-guard);wait_ms>0 纳入 blocking 判定,waitMs0 严格仅认数值 0 或 '0'
  * ⚠ 踩过:run_code内部调用不经tools/execute,这里只能拦模型直接发起的调用
  */
 import { JOB_TOOLS } from './shared.js';

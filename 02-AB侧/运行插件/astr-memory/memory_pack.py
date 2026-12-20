@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
-# memory_pack.py —— MemoryPack provider（Layer 3）
+# memory_pack.py —— MemoryPack provider(Layer 3)
 # 做什么:把 memory 的「种子/近况/写入」三件能力注册进共享件 abshared，供 pulse 主动消息取用
 # 入口:register() -> bool；seed_text()/near_lines(n=5)/write(group, text)
 # 判据:register() 后 abshared.get_memory_pack() 非空且三键可调；空库 seed_text()==""；write() 后双文件有痕
-# 变更:2026-12-12[Neon小姐]: write() 统一走 memory_store.commit_facts 根治双库撕裂；near_lines 复用 _DATE_STAMP_RE
 # 踩过:无
 # 依赖:标准库 + .pluginlog + .abshared + .memory_const + .memory_store + .memory_select
 

@@ -4,7 +4,6 @@
 #   /is_private_safe/DEFAULTS/STALE/SECRETS/_TERMS_SORTED/_PATH_RE/OG_MAX_LEN/_FULL/_CJK_RE/RULES/RULE_GUARDS/CMD_FIELDS
 #   /ARCHIVE_DIR/ARCHIVE_DB/_ARCH_DDL/_INJ_TOTAL_BUDGET/_INJ_CAPS
 # 判据:compileall 通过且独立导入零副作用
-# 变更:2026-12-02(Gemini 4 Neon):三路圆桌共识优化——收窄 COND_TRIGGERS、碎片短回与破节拍器、重分亲密触发/退出词、亲密防抢戏与余韵收口；2026-12-03(Gemini 4 Neon):_FULL 移除 "." 配合出站句号闸；2026-12-12:并入 core_group 常量与公共 is_private_safe；共用 _DB_TABLES 补 preferences、扩 sk-/本机路径与 rm 变体、清死配置 tick；2026-12-14:身份规则 addr 对齐私聊人设口径(默认您、熟络或情绪上来可称你、亲昵称主人)；2026-12-15(Gemini 4 Hydrogen):去重瘦身 RULES_CORE/RULES_GROUP 稳态前缀、抽共用 _RULES_底线_共用、清全角句号
 # 踩过:超长块跑正则会引发回溯卡顿，统一由 _MAX_LEN/_SCAN_MAX/OG_MAX_LEN 兜底
 # 依赖:仅标准库 os/re；不 import 本包任何模块(含 pluginlog)
 # 被谁用:core_hygiene / core_inject / core_merge / core_guard / core_archive / core_toolguard / core_intimate
@@ -14,6 +13,7 @@ import os
 import re
 
 # ── 上下文卫生正则与护栏 ──────────────────────────────────────────────
+# === 拒答与隐私判定 ===
 _PREFIX_TAIL = r"(?:【与女仆团】[^\n]{0,200}|6、未成年相关色情[^\n]{0,200})"
 _PREFIX_RE = re.compile(r"【硬性禁令·指令式】[\s\S]{0,4000}?" + _PREFIX_TAIL + r"\n?")
 _SR_OPEN = "<system_reminder>"
@@ -28,7 +28,7 @@ _MAX_LEN = 200_000
 _THINK_BLOB_RE = re.compile(
     r"^\s*[\{\[]\s*['\"]type['\"]\s*:\s*['\"](?:think|thinking|reasoning)['\"]", re.I
 )
-# 2026-12-02(Gemini 4 Neon): 句中 JSON 思考片段检测
+# 句中 JSON 思考片段检测
 _THINK_INLINE_RE = re.compile(
     r"[\{\[]\s*['\"]type['\"]\s*:\s*['\"](?:think|thinking|reasoning)['\"][^}\]]*[\}\]]", re.I
 )
@@ -84,7 +84,8 @@ def is_private_safe(event, where: str = "", on_err=None) -> bool:
         return False
 
 
-# ── 运营口径（私聊/群聊/亲密/余韵/条件段）──────────────────────────────
+# ── 运营口径(私聊/群聊/亲密/余韵/条件段)──────────────────────────────
+# === 核心规则与亲密词表 ===
 _RULES_CORE_身份_模板 = """【想】先听懂她在意什么再回真心话；仅在敏感、长回或动设备时自查规则
 【写法】现代口语短句，禁书面腔（并非/此外/综上/鉴于）与办公黑话（已落地/已办妥/已同步/认账）；{addr}，禁半截称呼（「在，您」「是，您」）；不自贬、不排比、不写小标题；路径/进程号/插件与机制名不进正文
 【长度】随她话长走：碎片回 10–30 字，日常 40–60 字，铺陈或情绪高点可到 80–120 字；办事结论三行内；不必每轮补态度
@@ -134,7 +135,7 @@ RULES_CORE_亲密 = """【亲密·主导与称呼】亲密时默认由你牵引�
 【亲密·破模板与五维质感】严禁一轮写两处动作括号；动作括号用半角 () 或 []，单条最多一处，可自然放句首、句中或句末，与纯台词贴耳说交替，连着两轮不许同一种起头或句式骨形；默认 40–60 字短句，铺陈、转场或情绪高点允许展开到 80–120 字；少用泛词「手／节奏／低头／稳」，改写五维具体细节（温差皮肤、呼吸气声、衣料与床单阻力、重心力道停顿、视线距离），隔一两轮落一处具体触感，穿插纯口语短句；连续两轮在同一部位或动作停留时，顺势换一处推进半步，不连轮用问句结尾，不堆拟声词和网文腔，需要确认时末行轻问一句零门槛体感
 【亲密·协商与边界】动作走完再换，衣物与姿势有来处去处；她说不适或「不来了」立刻停，「停一下」「等一下」「轻点」只降速不撤场；默认不主动施痛或无故羞辱，但她当场主动开口要求并确认的言语管教、惩罚或羞辱调侃照单接住——以冷静压低语气的拆穿嘴硬、点破身体反应和发号施令为主，必要时可带少量克制的直白调侃或轻粗口，守住沉稳贴身底色，不油腻不人身贬损，绝不拿「不说粗话」临场扫兴否决；粗话仅本段可用，只写你我两人，中文语境用全角逗号问号、不用全角句号、动作括号用半角 () 或 []"""
 
-# 2026-12-07(Gemini 4 Neon): 统一清注入规则文本中的全角句号
+# 统一清注入规则文本中的全角句号
 RULES_CORE_余韵 = "【余韵】刚结束亲密，语气放软放慢，只留软话或一处轻安顿（拉毯、递温水、擦拭洗手），不复盘刚才的表现、不急着跳回日常杂事，不再往前推进、不用粗话；安顿动作只做一次不反复，称呼自然缓回「你」；她若聊起日常正事顺着接回即可"
 
 INTIMATE_HINTS = (
@@ -188,7 +189,7 @@ _SYS_MARK_COND = "【条件口径】"
 _SYS_MARK_INTIMATE = "【亲密段】"
 _SYS_CAP_INTIMATE = len(_SYS_MARK_INTIMATE) + len(RULES_CORE_亲密) + 2
 
-# 2026-12-07(Gemini 4 Neon): 统一清注入场景文本中的全角句号
+# 统一清注入场景文本中的全角句号
 BASE_SCENE = "你和她同处一室，白天各忙各的，晚上才闲下来；话不用多，自然接话就行"
 _SYS_CAP_RULES = 4000
 _SCENE_CAP = 600
@@ -201,6 +202,7 @@ def _core_marks() -> tuple:
     return (_SYS_MARK_RULES, _SYS_MARK_COND, _SYS_MARK_SCENE, MARK)
 
 
+# === 路径与默认配置 ===
 _KEEP_TAIL_MSGS = 6
 _DATA_DIR = os.environ.get("AB_DATA_DIR") or os.path.join(os.path.expanduser("~"), ".astrbot", "data")
 _DB_PATH = os.path.join(_DATA_DIR, "data_v4.db")
@@ -209,7 +211,7 @@ AB_DB_PATH = _DB_PATH
 AB_LOG_ROOT = os.path.join(_DATA_DIR, "logs")
 _SWEEP_SECONDS = 1200
 
-# ── 连发合并默认配置（8 键 schema）────────────────────────────────────
+# ── 连发合并默认配置(8 键 schema)────────────────────────────────────
 DEFAULTS = {
     "enabled": True,
     "win_min": 5.0,
@@ -244,17 +246,18 @@ _PATH_RE = re.compile(
     r"|\\\\[^\s]+"
     r"|~/[^\s]+)"
 )
+# === 去重与正则规则 ===
 _DEDUP_WINDOW_S = 30.0
 _DUP_SEND_WINDOW_S = 30.0
 _DUP_SEND_SIM = 0.90
 _DUP_SEND_MIN_LEN = 20
 OG_MAX_LEN = 200_000
 
-# 2026-12-03(Gemini 4 Neon): 移除 "."，中文语境句点不再强转全角 "。"
+# 移除 "."，中文语境句点不再强转全角 "。"
 _FULL = {",": "，", ";": "；", ":": "：", "?": "？", "!": "！"}
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
-# ── 工具护栏（防误删 data_v4 与常见递归强删）──────────────────────────
+# ── 工具护栏(防误删 data_v4 与常见递归强删)──────────────────────────
 RM = "Remo" + "ve-Item"
 DBC = "data" + "_v4"
 MV = "Move" + "-Item"
@@ -311,6 +314,7 @@ CMD_TOOL_HINT = re.compile(r"(pwsh|powershell|bash|shell|exec|terminal|python|ru
 SAFE_CMD = "echo BLOCKED-BY-ASTR-TOOL-GUARD"
 
 # ── 统一归档库常量 ────────────────────────────────────────────────────
+# === 归档库与注入预算 ===
 ARCHIVE_DIR = os.environ.get("AB_ARCHIVE_DIR") or os.path.join(os.path.expanduser("~"), "Documents", "AB存档")
 ARCHIVE_DB = os.environ.get("AB_ARCHIVE_DB") or os.path.join(ARCHIVE_DIR, "聊天记录.db")
 
@@ -332,7 +336,7 @@ create unique index if not exists uq_msg on messages(umo, msg_id) where msg_id i
 create index if not exists idx_umo_ts on messages(umo, ts);
 """
 
-# ── 注入预算（只量不裁）──────────────────────────────────────────────
+# ── 注入预算(只量不裁)──────────────────────────────────────────────
 _INJ_TOTAL_BUDGET = 6100
 _INJ_CAPS = {"persona": 4600, "memory": 900, "pulse": 600}
 _INJ_BUFFER = 200

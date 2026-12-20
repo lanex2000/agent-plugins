@@ -1,20 +1,10 @@
 #!/usr/bin/env node
 /**
- * 做什么：budget-report —— 读当日budget-<yyyymmdd>.jsonl出水位数(只读，不写任何文件)
- * 入口：summarize
- * 判据：node --check本文件；行为判据见文内「判据」段(如有)；红＝rc≠0 或输出与预期不符
- * 变更：2026-10-28 样式梳理(task-28)：补五段头与「可吞：」注释；行为未改
- * 2026-12-01(Gemini 4 Neon): 去除硬编码盘符路径,改环境变量优先回退相对包根../_logs(判据:node --check)
- * ⚠ 踩过：见文内带 ⚠ 的段落(逐条都在注释里)
- */
-/**
- * budget-report —— 读当日budget-<yyyymmdd>.jsonl出水位数(只读，不写任何文件)
- *
- * 四组：① 调用次数 ② prompt的p50/p90/max ③ cacheRead/prompt ④ completion均值 + delta趋势
- * 口径：p50/p90 最近秩法；cacheRead/prompt用两列总量相除(不是逐行比值再平均，避免小分母放大)
- *
- * 用法：node scripts/budget-report.mjs [--date 20261027 | --file <path>] [--json]
- * 判据：空文件出 0 不出NaN；--file不存在退出码 2
+ * 做什么:budget-report.mjs —— 读当日 budget-<yyyymmdd>.jsonl 出四组水位读数(只读;p50/p90 最近秩法,cacheRead/prompt 总量相除)
+ * 入口:summarize；CLI: node scripts/budget-report.mjs [--date YYYYMMDD | --file <path>] [--json] [--assert] [--max-first N]
+ * 判据:node --check 本文件；空文件出 0 不出 NaN；--file 不存在退出码 2；--assert 超阈值或 cache 比值 <0.8 退出码 1
+ * 变更:2026-10-28 补五段头；2026-12-01(Gemini 4 Neon) 去硬编码盘符路径改 env > ../_logs；2026-12-02(Gemini 4 Neon) 循环求 maxDelta；2026-12-20 增 --assert/--max-first
+ * ⚠ 踩过:file:// + 反斜杠替换在 Windows 下对不上,主入口改用 pathToFileURL 比较
  */
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -69,7 +59,7 @@ function main(argv) {
   // 2026-12-20: --assert 预算断言(首轮 prompt.first 超阈值或 cache 比值异常返回非 0)
   const assertOn = argv.includes("--assert");
   const maxFirst = (() => { const i = argv.indexOf("--max-first"); return i >= 0 ? Number(argv[i + 1]) : 0 })();
-  const assertFail = assertOn && ((maxFirst > 0 && s.prompt.first > maxFirst) || s.cache.ratio < 0.8)
+  const assertFail = assertOn && ((maxFirst > 0 && s.prompt.first > maxFirst) || (s.calls > 0 && s.cache.ratio < 0.8))
   if (argv.includes("--json")) { console.log(JSON.stringify(assertOn ? { ...s, assert: { ok: !assertFail, maxFirst } } : s, null, 2)); return assertFail ? 1 : 0; }
   console.log("文件：" + file);
   console.log(`① 调用次数：${s.calls}`);

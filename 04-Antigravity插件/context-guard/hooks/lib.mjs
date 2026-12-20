@@ -1,3 +1,10 @@
+/**
+ * 做什么: context-guard 公共基础库——stdin 解析、会话状态原子读写、轻量跨进程文件锁、transcript 增量 CHECKPOINT 扫描与文件尾切片读取
+ * 入口: import { readStdinJson, loadState, saveState, acquireStateLock, syncCompactions, countCompactions, normalizeFilePath, readTailText } from "./lib.mjs"
+ * 判据: node --check hooks/lib.mjs; 由 verify-agy-plugins.mjs 中 read-guard/budget-watch 探针联合验证
+ * 变更: 2026-12-14 架构升级: 跨进程文件锁 + tx* 持久化增量偏移; 2026-12-17(Gemini 4 Neon): 陈旧锁接管改 renameSync 成功才重试, 加 Windows EPERM/EBUSY 重试
+ * ⚠ 踩过: saveState 在未持锁时直接跳过(fail-open),避免覆盖其他会话或二次等锁; transcript 临时缺失时保留已有 tx* 偏移防误重置
+ */
 import {
   closeSync,
   existsSync,
@@ -14,6 +21,7 @@ import { tmpdir } from "node:os";
 import { StringDecoder } from "node:string_decoder";
 import { join, normalize } from "node:path";
 
+// === 输入读取与状态路径 ===
 export function readStdinJson() {
   try {
     const raw = readFileSync(0, "utf8").trim();
@@ -35,12 +43,19 @@ export function getStatePath(conversationId) {
   return join(getStateDir(), `${safe}.json`);
 }
 
+const MAX_TX_CARRY_CHARS = 256 * 1024;
+
+function clampTxCarry(s) {
+  if (typeof s !== "string") return "";
+  return s.length > MAX_TX_CARRY_CHARS ? s.slice(-MAX_TX_CARRY_CHARS) : s;
+}
+
 function txFieldsOf(data) {
   return {
     txPath: typeof data?.txPath === "string" ? data.txPath : "",
     txSize: Number.isFinite(Number(data?.txSize)) ? Number(data.txSize) : 0,
     txMtimeMs: Number.isFinite(Number(data?.txMtimeMs)) ? Number(data.txMtimeMs) : 0,
-    txCarry: typeof data?.txCarry === "string" ? data.txCarry : "",
+    txCarry: clampTxCarry(data?.txCarry),
   };
 }
 
@@ -60,9 +75,10 @@ export function loadState(conversationId) {
   }
 }
 
-// ── 轻量跨进程文件锁 + 原子读写(2026-12-14终审返工; 2026-12-17 TOCTOU+Windows重试) ──
+// ── 轻量跨进程文件锁 + 原子读写(含陈旧锁 TOCTOU 接管与 Windows 重试) ──
 const heldLocks = new Map();
 const waitCell = new Int32Array(new SharedArrayBuffer(4));
+// === 文件锁与原子写入 ===
 function waitSync(ms) { Atomics.wait(waitCell, 0, 0, ms); }
 
 function renameWithRetry(from, to) {
@@ -80,20 +96,29 @@ function renameWithRetry(from, to) {
   }
 }
 
+function makeLockToken() {
+  return JSON.stringify({
+    pid: process.pid,
+    nonce: `${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`,
+    ts: Date.now(),
+  });
+}
+
 function tryAcquireLock(lockPath, timeoutMs = 1500) {
   const deadline = Date.now() + timeoutMs;
+  const token = makeLockToken();
   while (true) {
     try {
       const fd = openSync(lockPath, "wx");
-      try { writeFileSync(fd, `${process.pid} ${Date.now()}`); } finally { closeSync(fd); }
-      return true;
+      try { writeFileSync(fd, token); } finally { closeSync(fd); }
+      return token;
     } catch (e) {
-      if (e?.code !== "EEXIST") return false;
+      if (e?.code !== "EEXIST") return null;
       try {
         const st = statSync(lockPath);
         if (Date.now() - st.mtimeMs > 6000) {
-          const staleTmp = `${lockPath}.stale.${process.pid}.${Date.now()}`;
-          // 2026-12-17(Gemini 4 Neon): 仅在 renameSync 成功接管陈旧锁后立刻重试，失败落入 deadline 与退避防热自旋
+          const staleTmp = `${lockPath}.stale.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+          // 仅在 renameSync 原子接管陈旧锁成功后才清理由本进程赢得的墓碑并立即重试
           try {
             renameSync(lockPath, staleTmp);
             try { unlinkSync(staleTmp); } catch { /* ignore */ }
@@ -101,28 +126,44 @@ function tryAcquireLock(lockPath, timeoutMs = 1500) {
           } catch { /* 别人刚清掉或 EPERM/EBUSY，交由下方 deadline 与退避处理 */ }
         }
       } catch { /* 锁文件刚消失,立刻重试 */ }
-      if (Date.now() >= deadline) return false;
+      if (Date.now() >= deadline) return null;
       waitSync(8 + Math.floor(Math.random() * 16));
     }
   }
 }
 
-function releaseLockFile(lockPath) {
-  try { unlinkSync(lockPath); } catch { /* 锁已不存在 */ }
+function releaseLockFile(lockPath, token) {
+  try {
+    if (token) {
+      const cur = readFileSync(lockPath, "utf8");
+      if (cur !== token) return;
+    }
+    unlinkSync(lockPath);
+  } catch { /* 锁已不存在或已被其他进程接管 */ }
 }
 
 /** 借出会话状态锁;必须在finally里调用返回的release。同进程已持有时只加计数不再嵌套加锁 */
 export function acquireStateLock(conversationId) {
   const lockPath = getStatePath(conversationId) + ".lock";
   if (heldLocks.has(lockPath)) {
-    heldLocks.set(lockPath, heldLocks.get(lockPath) + 1);
-    const release = () => { const n = heldLocks.get(lockPath) || 0; if (n > 1) heldLocks.set(lockPath, n - 1); else heldLocks.delete(lockPath); };
+    const rec = heldLocks.get(lockPath);
+    rec.count += 1;
+    const release = () => {
+      if (rec.count > 1) rec.count -= 1;
+      else heldLocks.delete(lockPath);
+    };
     release.acquired = true;
     return release;
   }
-  const ok = tryAcquireLock(lockPath);
-  if (ok) heldLocks.set(lockPath, 1);
-  const release = () => { if (!ok) return; heldLocks.delete(lockPath); releaseLockFile(lockPath); };
+  const token = tryAcquireLock(lockPath);
+  const ok = Boolean(token);
+  if (ok) heldLocks.set(lockPath, { count: 1, token });
+  const release = () => {
+    if (!ok) return;
+    const rec = heldLocks.get(lockPath);
+    heldLocks.delete(lockPath);
+    releaseLockFile(lockPath, rec?.token || token);
+  };
   release.acquired = ok;
   return release;
 }
@@ -143,6 +184,7 @@ export function saveState(conversationId, state) {
   }
 }
 
+// === 路径归一与压缩计数 ===
 export function normalizeFilePath(p) {
   if (!p) return "";
   const norm = normalize(String(p));
@@ -171,7 +213,7 @@ function applyTranscriptIncrement(tx, transcriptPath) {
     let start = 0, carry = "", count = 0;
     if (samePath && st.size > prevSize && prevSize >= 0) {
       start = prevSize;
-      carry = typeof tx.txCarry === "string" ? tx.txCarry : "";
+      carry = clampTxCarry(tx.txCarry);
       count = prevCount;
     }
     if (st.size > start) {
@@ -194,16 +236,17 @@ function applyTranscriptIncrement(tx, transcriptPath) {
             if (!line.includes('"CHECKPOINT"')) continue;
             try { if (JSON.parse(line)?.type === "CHECKPOINT") count += 1; } catch { /* ignore malformed line */ }
           }
+          if (carry.length > MAX_TX_CARRY_CHARS) carry = carry.slice(-MAX_TX_CARRY_CHARS);
         }
         carry += decoder.end();
         tx.txSize = pos;
-        tx.txCarry = carry;
+        tx.txCarry = clampTxCarry(carry);
       } finally {
         try { closeSync(fd); } catch { /* ignore */ }
       }
     } else {
       tx.txSize = start;
-      tx.txCarry = carry;
+      tx.txCarry = clampTxCarry(carry);
     }
     tx.txPath = pathStr;
     tx.txMtimeMs = mtimeMs;
@@ -239,6 +282,7 @@ export function countCompactions(transcriptPath) {
 /**
  * Read the tail slice of a file (default 128KB) without loading the entire file.
  */
+// === 尾部文本读取工具 ===
 export function readTailText(filePath, maxBytes = 131072) {
   if (!filePath || !existsSync(filePath)) return "";
   let fd = -1;

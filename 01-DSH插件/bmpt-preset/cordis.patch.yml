@@ -81,16 +81,9 @@
           - id: tool-cordis
             name: '@deepseek-ai/dsh-tool-cordis'
 
-          # ── 技能(原生 dsh-tool-skill; 2026-12-20 P2-2.4 迁移, 自建 skill 工具由 nativeSkillTool 开关关闭)──
-          - id: tool-skill
-            name: '@deepseek-ai/dsh-tool-skill'
-
           # ── 提问 ──
           - id: tool-ask-user
             name: '@deepseek-ai/dsh-tool-ask-user'
-            # 2026-12-20: P2-2.2 路径B 定时模式, 避免 run_code 内被 120 秒掐死
-            config:
-              mode: timed
 
           # ── 分工：仅补团队spawn_teammate，不挂subagent/subagent_fork/workflow/ralph ──
           - id: tool-subagent-control
@@ -102,14 +95,6 @@
             config:
               provider: spawn
               toolName: spawn_teammate
-          # 2026-12-20: P2-1.1 双静态派单工具; reasoningEffort 只许 off/low/high/max, 严禁 medium
-          - id: tool-subagent-off
-            name: '@deepseek-ai/dsh-tool-subagent'
-            config:
-              provider: spawn
-              toolName: spawn_worker_off
-              agentOptions:
-                reasoningEffort: 'off'
 
           # ── 压缩(L3兜底+L1单条裁剪)：与dedupe.js(L2阶梯折旧)分层协作，保留0.7阈值保护99%+ KV缓存 ──
           - id: compaction

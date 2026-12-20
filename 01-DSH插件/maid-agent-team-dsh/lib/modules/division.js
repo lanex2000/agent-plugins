@@ -1,15 +1,11 @@
 /**
- * 做什么:division.js —— 桌面端(DSH单会话档)女仆分工:模式状态 + 判据 + 注入段 + 两级轮次授权硬闸
- * 入口:NAME、MODES、MODE_NAMES、MAX_MEMBERS、DEFAULT_SLOTS、atomicWriteText、atomicWriteJson、readMode、writeMode、setStandby、writeUsedSlugs、judge、renderSection、normalizeScope、scopesOverlap、firstOverlap、memberGate、writeMembers、readMemberCount、scopesGateEnabled、memberGateEnabled、TICKET_TTL_MS、readSpawnTickets、grantSpawnTickets、consumeSpawnTicket、refundSpawnTicket、extractLastUser、extractLastUserFp、extractLastUserText、getGrantLevel、isSpawnGrantText、getUserGrantLevel、isUserGranted、noteUserTurn、markSpawnBlocked、isSelfGrantLocked、resetTurnAuth、checkMaidModeGate
+ * 做什么:division.js —— 桌面端(DSH 单会话档)女仆分工:模式状态 + 判据 + 注入段 + 两级轮次授权硬闸
+ * 入口:NAME、MODES、MODE_NAMES、MAX_MEMBERS、DEFAULT_SLOTS、atomicWriteText、atomicWriteJson、readMode、ensureNameSetIndex、writeMode、setStandby、writeUsedSlugs、judge、renderSection、normalizeScope、scopesOverlap、firstOverlap、memberGate、writeMembers、readMemberCount、scopesGateEnabled、memberGateEnabled、TICKET_TTL_MS、readSpawnTickets、grantSpawnTickets、consumeSpawnTicket、refundSpawnTicket、extractLastUser、extractLastUserFp、extractLastUserText、getGrantLevel、isSpawnGrantText、getUserGrantLevel、getUserTurnSeq、isUserGranted、noteUserTurn、noteStructuredGrant、markSpawnBlocked、isSelfGrantLocked、resetTurnAuth、checkMaidModeGate
  * 判据:node --check 本文件；scripts/mode-gate-selftest.mjs 全绿；红＝语法错误或导出/授权契约不符
- * 变更:2026-11-04 大人令「长不执行」:注入加 H0 硬规则、judge 失败回 hold；2026-11-23 大人令「默认自己动手」:删只读档口径
- * 变更:2026-12-02 新增一次性拉人票状态与原子落盘；2026-12-03 清零全角句号
- * 变更:2026-12-07 持久化 usedSlugs 防重启重名；2026-12-08 持久化 standby(待命只读锁)并导出 setStandby
- * 变更:2026-12-09 新增按会话用户轮次指纹与 spawn 被拦同回合锁
- * 变更:2026-12-12[Neon小姐] 合并三套 division.json 写盘为 patchModeState；合并 messages 扫描为 extractLastUser；改由 _shared/core/atomic-fs.mjs 导入并透出 atomicWriteJson/atomicWriteText；授权拆为 level 1(进团待命)/level 2(开工写盘)并先排否定词再收窄白名单；修正「等他一句话」为「等大人一句话」
- * 变更:2026-12-12(小Neon DSH-C) 收紧 WORK_GRANT_RE/SPAWN_GRANT_RE、扩展 GRANT_NEG_RE；拉人票按 sessionId 分桶加锁且 fail-closed；extractLastUser 指纹去下标 i
- * 变更:2026-12-14: 修P1-9——WORK_GRANT_RE移除「放开」「动手」过宽词,只认明确开工指令
- * ⚠ 踩过:单一布尔授权会让 level 1(叫一格/开团)在同回合先 duo(standby=true) 再 maid_mode({standby:false}) 绕过待命锁；未排否定词会把「别叫/不要开团/名叫」误判为授权
+ * 变更:2026-11-04~12-09 H0 硬规则、默认自己动手、拉人票、usedSlugs/standby 持久化、轮次指纹与同回合锁
+ *      2026-12-12(Gemini 4 Neon) 合并 patchModeState/extractLastUser；切 _shared/core/atomic-fs.mjs；授权拆 level 1/2 并先排否定词；拉人票按 sessionId 分桶加锁
+ *      2026-12-14 WORK_GRANT_RE 移除「放开」「动手」过宽词,只认明确开工指令
+ * ⚠ 踩过:单一布尔授权会让 level 1 在同回合先 duo(standby=true) 再 maid_mode({standby:false}) 绕过待命锁；未排否定词会把「别叫/不要开团/名叫」误判为授权
  */
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync } from 'node:fs';
@@ -18,10 +14,11 @@ import { withLock } from '../flow/lock.js';
 import { assignName, rosterLine } from '../persona/naming.js';
 import { join } from 'node:path';
 
+// === 模式常量与开关 ===
 export const NAME = 'division';
 
 export const MODES = {
-  solo: { label: '单格', who: '只有长一格', rule: '默认自己动手,规划写码跑判据交付都由本人完成;唯一例外是大人点名开团' },
+  solo: { label: '单格', who: '只有长一格', rule: '默认自己动手,规划写码交付都由本人完成(本地零检查,CI须获批);唯一例外是大人点名开团' },
   duo: { label: '小组', who: '女仆长1+女仆助理1+女仆1', rule: '长定计划并终审、助理钉3行口径与初验清卡(不代落approved)、女仆执行报账' },
   team: { label: '女仆组', who: '女仆长1+女仆助理1+女仆4(全体6)', rule: '同小组三级链路,固定maid1~4四工位,按写域切块并在派前建共享任务' },
 };
@@ -56,6 +53,7 @@ function clampSlots(count) {
 
 export { atomicWriteJson, atomicWriteText };
 
+// === 拉人票存储管理 ===
 function ticketsLockKey(dataRoot) {
   return 'division:tickets:' + String(dataRoot || '');
 }
@@ -248,6 +246,7 @@ function normUsedSlugs(list) {
   return out;
 }
 
+// === 会话模式状态 ===
 const MODE_DEFAULT_BUCKET = 'global';
 const MAX_MODE_SESSIONS = 128;
 
@@ -322,6 +321,10 @@ function patchModeState(dataRoot, patch = {}, sessionId = null) {
     const key = modeBucketKey(sessionId);
     const sessions = readModeStoreRaw(dataRoot);
     const cur = sessions[key] || defaultModeState();
+    const curNameSetIndex = normNameSetIndex(cur.nameSetIndex);
+    if (patch.ensureNameSet === true && patch.noopIfNameSetExists === true && curNameSetIndex !== null) {
+      return cur;
+    }
     const mode = patch.mode ?? cur.mode;
     if (!MODE_NAMES.includes(mode)) {
       throw new Error('未知模式：' + mode + '（可用：' + MODE_NAMES.join('/') + '）');
@@ -329,6 +332,10 @@ function patchModeState(dataRoot, patch = {}, sessionId = null) {
     const standby = mode === 'solo'
       ? false
       : (typeof patch.standby === 'boolean' ? patch.standby : cur.standby);
+    let nameSetIndex = 'nameSetIndex' in patch ? normNameSetIndex(patch.nameSetIndex) : curNameSetIndex;
+    if (patch.ensureNameSet === true && nameSetIndex === null) {
+      nameSetIndex = normNameSetIndex(assignName({ sessionId }).setIndex);
+    }
     const nextEntry = {
       mode,
       standby,
@@ -336,7 +343,7 @@ function patchModeState(dataRoot, patch = {}, sessionId = null) {
       reason: 'reason' in patch ? String(patch.reason || '') : cur.reason,
       by: 'by' in patch ? String(patch.by || '') : cur.by,
       usedSlugs: 'usedSlugs' in patch ? normUsedSlugs(patch.usedSlugs) : normUsedSlugs(cur.usedSlugs),
-      nameSetIndex: 'nameSetIndex' in patch ? normNameSetIndex(patch.nameSetIndex) : normNameSetIndex(cur.nameSetIndex),
+      nameSetIndex,
     };
     sessions[key] = nextEntry;
     const pruned = pruneModeSessions(sessions);
@@ -348,20 +355,14 @@ function patchModeState(dataRoot, patch = {}, sessionId = null) {
 }
 
 export function ensureNameSetIndex(dataRoot, sessionId = null) {
-  const cur = readMode(dataRoot, sessionId);
-  if (normNameSetIndex(cur.nameSetIndex) !== null) return cur;
-  const idx = assignName({ sessionId }).setIndex;
-  return patchModeState(dataRoot, { nameSetIndex: idx, preserveUpdatedAt: true }, sessionId);
+  return patchModeState(dataRoot, { ensureNameSet: true, noopIfNameSetExists: true, preserveUpdatedAt: true }, sessionId);
 }
 
 export function writeMode(dataRoot, mode, reason = '', by = '', usedSlugs = [], standby = undefined, sessionId = null) {
   const nextStandby = mode === 'solo' ? false : (typeof standby === 'boolean' ? standby : true);
   const patch = { mode, standby: nextStandby, reason, by, usedSlugs };
   if (mode !== 'solo') {
-    const cur = readMode(dataRoot, sessionId);
-    if (normNameSetIndex(cur.nameSetIndex) === null) {
-      patch.nameSetIndex = assignName({ sessionId }).setIndex;
-    }
+    patch.ensureNameSet = true;
   }
   return patchModeState(dataRoot, patch, sessionId);
 }
@@ -377,6 +378,7 @@ export function writeUsedSlugs(dataRoot, usedSlugs, sessionId = null) {
 }
 
 /** 写作用域归一:反斜杠→斜杠、小写、去尾斜杠、去 ./ 前缀;仓根 "."/"/" 归一为 "." */
+// === 范围重叠与成员 ===
 export function normalizeScope(scope) {
   const raw = String(scope == null ? '' : scope).trim().replace(/\\/g, '/');
   if (!raw) return '';
@@ -442,6 +444,7 @@ export function memberGate(count) {
 }
 
 /** 分工判据闸:四条输入 → 结论 + 违规项;纯函数，不读盘 */
+// === 分工判定与渲染 ===
 export function judge(v = {}) {
   const blocks = Number(v.blocks || 0);
   const allWrite = Boolean(v.allWrite);
@@ -489,7 +492,7 @@ export function renderSection(state) {
     '【女仆·分工模式】现行=`' + state.mode + '`(' + m.label + '):' + m.who + ';' + m.rule,
     isTeam ? '· 硬规则H0(长不执行):女仆长不做执行性改盘(写码/改配置/跑构建/批量替换/删文件);执行落女仆,长只做规划、派单、验收、汇报' : '',
     isStandby ? '· [待命只读锁] standby=true(待命/分工期):物理禁主格派活与写盘/git提交、禁子格一切读写/执行工具,仅做纸面分工并报「人齐待命」;等大人下开工令并由女仆长调 `maid_mode({ standby: false })` 解锁后再派活' : '',
-    (isTeam && !isStandby) ? '· [执行态禁早退] 子格吐纯文本即刻休眠;收到派单后把单内能修的项一次性改完验绿再汇报,严禁每改一点就写「下一步…」停步交权;女仆长见一次骂一次' : '',
+    (isTeam && !isStandby) ? '· [执行态禁早退] 子格吐纯文本即刻休眠;收到派单后把单内能修的项按范围改完并核 git diff(本地零检查,标「待 CI」)再汇报,严禁每改一点就写「下一步…」停步交权;女仆长见一次骂一次' : '',
     '· 叫人三判据(**同时**成立才叫):①可切互不依赖的块 ②每块都改盘 ③单人串行明显更慢;全体≤6,**同文件禁双写**,缺验收标准不派',
     '· 三级链路:长定计划与终审→助理进门钉3行口径(范围上限/明确不动区/完工判据)→女仆执行报账→助理出门初验打回或关悬空子卡(**不代落最终 `approved`**);女仆长紧急纠偏可直插点名叫停女仆',
     '· 桌面分工:`spawn_teammate`由长调(固定4工位`maid1~4`,duo=长1+助理1+女仆1默认2票);`team_task_create`/`send_message`可由助理执行;任务板为唯一进度真源;助理禁写源码/禁重`pwsh`/禁高频轮询且不对用户开口',
@@ -499,7 +502,7 @@ export function renderSection(state) {
   ].filter(Boolean).join('\n');
 }
 
-// ── P0 越权物理硬闸：按会话追踪用户轮次指纹、两级授权(1=进团待命/2=开工写盘)与 spawn 被拦同回合锁 ──
+// === 轮次授权硬闸 ===
 const TURN_AUTH = new Map();
 const MAX_TURN_AUTH_SESSIONS = 64;
 

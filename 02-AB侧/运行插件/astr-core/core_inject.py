@@ -2,7 +2,6 @@
 # 做什么:往 req.system_prompt 仅注入稳定的运营口径与私聊基础场景，轮次易变的亲密/余韵/衔接/条件口径改经 push_turn 追加至 req.prompt 尾部保护 KV Prefix Cache
 # 入口:push_system / class Inject(inject_rules_tail / inject_detail / inject_cond)
 # 判据:python3 -m compileall -q astr-core 通过；群聊绝不注入私域 BASE_SCENE 与亲密段；system_prompt 前缀稳定
-# 变更:2026-12-02(Gemini 4 Neon):纯图/表情包保留 BASE_SCENE、办事态牢骚轻过滤、亲密 dom 角色锁注入、静音断联一次性软着陆衔接；2026-12-12:易变段下沉至 req.prompt 尾部(push_turn)保护 KV Cache，push_system 注入前剥除已有同标记旧段
 # 踩过:群/私聊判定异常一律 fail-closed(_priv=False)，防止私域设定漏进群聊；purge_marks 必传 never=_NEVER_PURGE
 # 依赖:core_const、core_intimate、abshared(purge_marks/push_turn)、pluginlog
 # 被谁用:main
@@ -40,13 +39,14 @@ from .core_intimate import (
 )
 from .pluginlog import exc, info
 
+# === 注入词表与标记 ===
 _HARD_OPS_TRIGGERS = (
     "删掉", "删除", "删了", "修改", "重装", "卸载",
     "重启", "插件", "配置", "数据库", "报错", "日志", "脚本",
 )
 _VENT_EMO_WORDS = ("烦", "累", "头疼", "难受", "崩溃")
 _EXPLICIT_CMD_WORDS = ("帮我", "查", "看", "改", "搜", "修")
-# 2026-12-07(Gemini 4 Neon): 统一清注入文本中的全角句号
+# 统一清注入文本中的全角句号
 _DOM_LOCK_LINE = "本段角色已锁：她已交出主动权，全程只称「你」，绝不喊「主人」或「您」"
 _ABANDON_BRIDGE_MARK = "【衔接】"
 _ABANDON_BRIDGE_LINE = (
@@ -64,6 +64,7 @@ _SECTION_STOP_MARKS = (
 )
 
 
+# === 系统块写入工具 ===
 def _strip_system_mark(cur: str, mark: str) -> str:
     """剥除 system_prompt 中已有的同标记旧段（至下一个顶层块标记或文末）。"""
     while mark in cur:
@@ -99,6 +100,7 @@ def push_system(req, block, cap=0):
 _push_system = push_system
 
 
+# === 注入组件逻辑 ===
 class Inject:
     def __init__(self, context: star.Context) -> None:
         self.context = context

@@ -1,18 +1,9 @@
 /**
- * 做什么:tools/execute钩子本体(工序闸P1/P2/P5、F3写盘识别、改件留痕、拉人票扣减与调用日志)
+ * 做什么:tools/execute钩子本体(工序闸P1/P2/P5、F3写盘识别、待命只读锁、助理轻分层、改件留痕、拉人票扣减与调用日志)
  * 入口:touchedPath、summarizeArgs、isMaidSubagent、mountCallGate
- * 判据:node --check；桩ctx里tools/execute钩子仍在且事件名单不变；改一次文件后台账多一行
- * 变更:2026-11-03 桌面优先重构:删「叫格死闸」与「收口门禁」两段(回件线专用，桌面无消费方)
- * 2026-11-27(C组):调用日志只记argKeys/长度/脱敏类别，不再落args正文、目标正文或错误原文
- * 2026-11-28(Gemini 4 Neon): 用AsyncLocalStorage局部上下文替代全局TOUCHED_PATH消除并发竞态(判据:node --check)
- * 2026-12-02(Gemini 4 Neon): 接入spawn_teammate一次性拉人票运行期硬扣减;抽safeRun/safeNote/safeCallLog消除旁路重复try
- * 2026-12-08(Gemini 4 Neon): 接入待命只读锁(standby=true硬拦子格写盘/改码/git写操作/run_code写盘);writeGate缺省兜底改为warn
- * 2026-12-09(Gemini 4 Neon): spawn_teammate 被拦时调用 division.markSpawnBlocked(sid) 锁定同回合 maid_mode 自助授权
- * 2026-12-12 统一改用 resolveSessionId；主格角色白名单补 'head'；将 suspect 纳入子格待命硬拦
- * 2026-12-12(小Neon DSH-C): team_task_update 进待命派发锁；standby 同步拦主格非 read 写盘；全格硬拦 SUBAGENT_TOOL_NAMES 及子格 spawn；slug 满员硬拒且回滚落盘
- * 变更:2026-12-14: 修P0-4否定词(不开团/否/稍后/延后/defer);修P1-8已占用slug先拒不耗票、宿主isError/ok:false错误信封按失败退票回滚slug;终审返工:writeGate纯文件工具判定改逐hit核对,混写fs-write不再绕过
- * 变更:2026-12-17(Gemini 4 Neon): v10 P0-1/P1 isMaidSubagent与isAssistantAgent兼容exec.scope(对象形态)并补查agent.id/slug/subagents.namesOf;助理复用完整ASSISTANT_SRC_EXT_RE、硬拦apply_patch/ops_batch/maid_git(commit)/终审approved/串联命令,收窄git branch为只读并支持git -C/--no-pager;ASSISTANT_WARNED_ONCE改有界Set并随dispose清理
- * ⚠ 踩过:钩子里的日志/审计失败可以吞，但不许反过来拦活；只有「工序闸·拦」与「待命只读锁」向外抛
+ * 判据:node --check;桩ctx里tools/execute钩子仍在且事件名单不变;改一次文件后台账多一行
+ * 变更:2026-12-20(Gemini 4 Neon) 收敛:AsyncLocalStorage消除TOUCHED_PATH并发竞态;调用日志脱敏只记argKeys/长度/类别;待命锁(standby=true)双端硬拦子格全工具与主格派活/非read写盘;全格硬拦通用子代理工具及子格spawn;spawn拉人票一次性硬扣减(已占slug先拒不耗票,isError/ok:false错误信封退票回滚slug,被拦锁定maid_mode自助授权);isMaidSubagent与isAssistantAgent兼容exec.scope对象并查subagents.namesOf;助理禁写源码/apply_patch/ops_batch/maid_git(commit)/终审approved/串联命令,白名单仅放行只读git并拦截--output/-o/文件重定向(放行2>&1);ASSISTANT_WARNED_ONCE有界Set随dispose清理;writeGate纯文件工具判定逐hit核对
+ * ⚠ 踩过:钩子里的日志/审计失败可以吞,但不许反过来拦活;只有「工序闸·拦」与「待命只读锁」向外抛
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { gateSection } from '../../../_shared/gate-modes.mjs';
@@ -24,6 +15,7 @@ import { classifyWrite } from '../modules/write-scan.js';
 import { resolveSessionId, resolveParentSessionId } from '../../../_shared/core/session-id.mjs';
 import { SUBAGENT_TOOL_NAMES } from './tool-strip.js';
 
+// === 角色与命令正则 ===
 const SUBAGENT_NAME_RE = /(?:^|[\s:/_-])(?:assistant|maid[-_]?\d+|subagent|worker)(?:$|[\s:/_-])|女仆助理|女仆\d+|支援\d+/i;
 const LEAD_ROLES = new Set(['lead', 'main', 'master', 'primary', 'head', '女仆长']);
 const SUBAGENT_TOOL_RE = new RegExp('(?:^|[:/.])(?:' + SUBAGENT_TOOL_NAMES.join('|') + ')$', 'i');
@@ -34,14 +26,17 @@ const STANDBY_LEAD_WRITE_BLOCK_MSG = '[待命只读锁] 当前团队处于待命
 const ASSISTANT_NAME_RE = /(?:^|[\s:/_-])assistant(?:$|[\s:/_-])|女仆助理/i;
 const ASSISTANT_SRC_EXT_RE = /\.(?:js|mjs|cjs|ts|tsx|jsx|py|go|rs|java|cs|cpp|c|h|vue|svelte|css|scss|html|json|ya?ml|toml)(?=$|[\s"'`),;:|&>])/i;
 const ASSISTANT_CHAIN_CMD_RE = /[;&|\r\n`]|(?:\$\()/;
+// 拦截 git diff --output=pwn.js / -o / > / >> 等写文件输出参数与重定向(放行 2>&1)
+const ASSISTANT_WRITE_REDIRECT_RE = /(?:^|\s)(?:--output(?:=|\s+)|-o\s+)\S|(?:^|[^<>])>>?(?!\s*&)\s*\S/i;
 const GIT_GLOBAL_OPTS = '(?:\\s+(?:-[Cc]\\s+(?:"[^"]+"|\'[^\']+\'|\\S+)|--no-pager|--paginate|--bare|--git-dir=\\S+|--work-tree=\\S+))*';
 const GIT_BRANCH_READONLY = 'branch(?:\\s+(?:--show-current|--all|--remotes|--list|--verbose|--merged|--no-merged|--contains|--sort=\\S+|-[arlv]+))*\\s*$';
 const ASSISTANT_ALLOW_CMD_RE = new RegExp(
-  '^(?:git(?:\\.exe)?' + GIT_GLOBAL_OPTS + '\\s+(?:(?:status|diff|log|show|rev-parse|describe|ls-files)(?:\\s|$)|' + GIT_BRANCH_READONLY + ')|node(?:\\.exe)?\\s+--check\\b|python3?(?:\\.exe)?\\s+-m\\s+py_compile\\b)',
+  '^(?:git(?:\\.exe)?' + GIT_GLOBAL_OPTS + '\\s+(?:(?:status|diff|log|show|rev-parse|describe|ls-files)(?:\\s|$)|' + GIT_BRANCH_READONLY + '))',
   'i'
 );
 
 /** 统一提取工具执行上下文中的 Agent 对象(兼容 exec.agent 与对象形态 exec.scope) */
+// === 身份识别与授权 ===
 function resolveExecAgent(exec) {
   return exec?.agent ?? (exec?.scope && typeof exec.scope === 'object' ? exec.scope : null);
 }
@@ -102,7 +97,7 @@ function maybeGrantFromAskUserQuestion(toolName, res, sid) {
   if (teamYes) division.noteStructuredGrant(sid, 1);
 }
 
-/** 识别女仆子格(非主格),供待命只读锁精准拦截(2026-12-17 Gemini 4 Neon: 复用 resolveParentSessionId 并查 subagents.namesOf) */
+/** 识别女仆子格(非主格),供待命只读锁精准拦截(复用 resolveParentSessionId 并查 subagents.namesOf) */
 export function isMaidSubagent(exec, ctx = null) {
   if (!exec || typeof exec !== 'object') return false;
   const agent = resolveExecAgent(exec);
@@ -138,6 +133,7 @@ export function isMaidSubagent(exec, ctx = null) {
   return false;
 }
 
+// === 参数脱敏摘要 ===
 const SENSITIVE_KEY = /(token|secret|pass(word|wd)?|api[-_]?key|authorization|cookie|credential|private[-_]?key|session)/i;
 const PAYLOAD_KEYS = new Set(['content', 'text', 'oldstring', 'newstring', 'newtext', 'oldtext', 'prompt', 'command', 'cmd', 'script', 'code', 'body', 'message', 'messages', 'answers', 'questions', 'data', 'value']);
 const PATH_KEYS = new Set(['file_path', 'path', 'filepath', 'dir', 'directory', 'repo', 'cwd', 'target']);
@@ -187,10 +183,17 @@ function markAssistantWarned(key) {
 /** 单一来源:改件路径由本钩子局部上下文写,审计侧只读 */
 export function touchedPath() { return TOUCHED_STORE.getStore()?.path ?? null; }
 
+// === 调用闸门挂载 ===
 export function mountCallGate(ctx, config, deps) {
   const { LOGGER, RECORDER, CALLS, procedure, DATA_ROOT, ledgerRoot, spawnGate } = deps;
   const safeRun = (fn) => { try { fn(); } catch { /* 可吞:旁路留痕/告警失败不许反过来拦活 */ } };
   const safeNote = (msg) => safeRun(() => RECORDER.note(String(msg).slice(0, 300)));
+  const inFlightSlugsBySid = new Map();
+  const getInFlightSet = (sid) => {
+    const k = sid != null && String(sid).trim() ? String(sid).trim() : 'global';
+    if (!inFlightSlugsBySid.has(k)) inFlightSlugsBySid.set(k, new Set());
+    return inFlightSlugsBySid.get(k);
+  };
   try {
     if (typeof ctx.on === 'function') {
       const dispose = ctx.on('tools/execute', (exec, next) => TOUCHED_STORE.run({ path: null }, async () => {
@@ -247,7 +250,7 @@ export function mountCallGate(ctx, config, deps) {
             if (localTouch) localTouch.path = gatePath;
           }
           const maidModes = sharedMaidModes();
-          // ── F3写盘识别(三档:确定写拦/opaque warn/读放行，含 maid_git commit)──
+          // === F3写盘识别 ===
           const wr = classifyWrite(tn, args);
           // 待命全锁:非 solo 且 standby=true 时,双端物理硬拦(主格禁派活与非 read 写盘/commit + 子格禁一切工具执行)
           const isStandbyDispatch = !isSub && (
@@ -266,7 +269,7 @@ export function mountCallGate(ctx, config, deps) {
               throw new Error(msg);
             }
           }
-          // 2026-12-17(Gemini 4 Neon): v10 assistant 轻分层与闭环——硬拦源码写入/apply_patch/ops_batch/maid_git(commit)/终审approved/串联命令;白名单放行只读 git/node --check/py_compile
+          // assistant 轻分层与闭环:硬拦源码写入/apply_patch/ops_batch/maid_git(commit)/终审approved/串联命令;白名单仅放行只读 git
           if (isAssistantAgent(exec, ctx)) {
             const shortTn = String(tn || '').split(/[:/.]/).pop().toLowerCase();
             const rawVerdict = String(args.verdict ?? '').trim().toLowerCase();
@@ -293,18 +296,23 @@ export function mountCallGate(ctx, config, deps) {
                 CALLS?.tool(tn, '拦下', 'assistant-chain-cmd ' + summarizeArgs(args));
                 throw new Error('[工序闸·拦] 女仆助理禁执行多命令串联/管道/命令替换(含 ; & | 换行 反引号 $()),请拆为单条只读命令或交女仆执行');
               }
+              if (ASSISTANT_WRITE_REDIRECT_RE.test(trimmedCmd)) {
+                safeNote(`工序闸｜block｜assistant-write-redirect｜${tn}`);
+                CALLS?.tool(tn, '拦下', 'assistant-write-redirect ' + summarizeArgs(args));
+                throw new Error('[工序闸·拦] 女仆助理禁执行带文件输出/重定向的命令(--output/-o/>/>>),请交女仆(maid1~4)处理');
+              }
               if (!ASSISTANT_ALLOW_CMD_RE.test(trimmedCmd)) {
                 const warnKey = 'asst-pwsh:' + String(execSid || 'global');
                 if (markAssistantWarned(warnKey)) {
                   safeNote(`工序闸｜warn｜assistant-heavy-cmd｜${tn}`);
-                  LOGGER?.warn?.('[assistant-hint] 助理轻分层:重 pwsh/命令执行建议交女仆(maid1~4),助理仅保留只读 git / node --check / py_compile');
+                  LOGGER?.warn?.('[assistant-hint] 助理轻分层:重 pwsh/命令执行建议交女仆(maid1~4),助理仅保留只读 git');
                 }
               }
             }
           }
           if (wr.verdict === 'write') {
             const why = 'F3写盘：' + wr.hits.join(',');
-            // 2026-12-14终审返工: 仅当命中全部是纯文件工具(宿主file-tool或run_code内tools.write/edit)才免告警;混入fs-write等仍按writeGate warn/block
+            // 仅当命中全部是纯文件工具(宿主file-tool或run_code内tools.write/edit)才免告警;混入fs-write等仍按writeGate warn/block
             const isPureFileTool = wr.hits.length > 0 && wr.hits.every((h) => h === 'file-tool' || h === 'tools-write' || h === 'tools-write-bracket');
             if (!isPureFileTool) {
               const wgPolicy = String(config?.writeGate || maidModes.writeGate || 'warn').toLowerCase();
@@ -335,15 +343,19 @@ export function mountCallGate(ctx, config, deps) {
           LOGGER?.warn(`工序闸自身出错（不拦活，已留痕）：${msg}`);
         }
         let pendingSlot = null;
+        const readCommittedSlugs = (createIfMissing = false) => {
+          if (typeof spawnGate.getSlugs === 'function') return spawnGate.getSlugs(execSid);
+          if (Array.isArray(spawnGate.usedSlugs)) return spawnGate.usedSlugs;
+          return createIfMissing ? (spawnGate.usedSlugs = []) : [];
+        };
         if (isSpawnCall && spawnGate && typeof spawnGate.reserve === 'function') {
           const modeForRoster = division.readMode(DATA_ROOT, modeSid || execSid);
           const roster = rosterForWindow({ setIndex: modeForRoster.nameSetIndex, sessionId: modeSid || execSid });
           const rawName = String(args.name ?? '').trim().toLowerCase();
-          const sessionSlugs = typeof spawnGate.getSlugs === 'function'
-            ? spawnGate.getSlugs(execSid)
-            : (Array.isArray(spawnGate.usedSlugs) ? spawnGate.usedSlugs : []);
-          const used = new Set(sessionSlugs);
-          // 2026-12-14: 点名已占用slug时先拒,不能耗票重名拉人
+          const committedSlugs = readCommittedSlugs();
+          const inFlightSet = getInFlightSet(execSid);
+          const used = new Set([...committedSlugs, ...inFlightSet]);
+          // 点名已占用 slug 时先拒, 不能耗票重名拉人
           if (rawName && used.has(rawName)) {
             const why = '名号 ' + rawName + ' 已被占用，禁止重名拉人；请复用现有格或改用未占用名号';
             safeNote(`工序闸｜block｜spawn-slug-occupied｜${why}`);
@@ -370,11 +382,10 @@ export function mountCallGate(ctx, config, deps) {
         try {
           if (pendingSlot) {
             const rawName = String(args.name ?? '').trim().toLowerCase();
-            const targetSlugs = typeof spawnGate.getSlugs === 'function'
-              ? spawnGate.getSlugs(execSid)
-              : (Array.isArray(spawnGate.usedSlugs) ? spawnGate.usedSlugs : (spawnGate.usedSlugs = []));
-            if (!targetSlugs.includes(pendingSlot.slug)) {
-              targetSlugs.push(pendingSlot.slug);
+            const committedSlugs = readCommittedSlugs();
+            const inFlightSet = getInFlightSet(execSid);
+            if (!inFlightSet.has(pendingSlot.slug) && !committedSlugs.includes(pendingSlot.slug)) {
+              inFlightSet.add(pendingSlot.slug);
               spawnSlot = pendingSlot;
             }
             // 防宿主传入冻结/只读 args 抛 TypeError 吞票: 优先浅拷贝替换 exec.arguments，不可写时温和跳过注签不阻断拉人
@@ -384,8 +395,7 @@ export function mountCallGate(ctx, config, deps) {
             const isStandbySpawn = Boolean(curModeForSpawn && curModeForSpawn.mode !== 'solo' && curModeForSpawn.standby === true);
             const standbyPrompt = tag + '\n[待命只读锁] 你刚被唤入团队，当前处于待命阶段(standby=true)，大人尚未下开工令;严禁调用任何工具、严禁开始分析或干活，请只用一句话简短报到「已到位待命」，等大人下开工令并由女仆长解锁后再接收任务';
             const promptFields = ['prompt', 'task', 'instructions', 'message', 'description'].filter((k) => typeof args[k] === 'string');
-            const standbyFields = ['prompt', 'task', 'instructions', 'message'].filter((k) => typeof args[k] === 'string');
-            const standbyTargets = standbyFields.length > 0 ? standbyFields : (promptFields.length > 0 ? promptFields : ['prompt']);
+            const standbyTargets = promptFields.length > 0 ? promptFields : ['prompt'];
             const field = promptFields[0] || (isStandbySpawn ? 'prompt' : null);
             const needName = pendingSlot.slug !== rawName;
             const needTag = Boolean(!isStandbySpawn && field && !args[field].includes('[本窗名号]'));
@@ -431,24 +441,24 @@ export function mountCallGate(ctx, config, deps) {
           const spawnResultError = Boolean(res && typeof res === 'object' && (res.isError === true || res.ok === false));
           if (spawnReserved || spawnSlot) {
             if (spawnResultError) {
-              // 2026-12-14: 宿主以{isError:true}错误信封返回(不抛异常)时不能commit烧票;按失败退票并回滚slug
+              // 宿主以 {isError:true} 错误信封返回(不抛异常)时不能 commit 烧票; 按失败退票并回滚 slug
               if (spawnReserved && spawnGate && typeof spawnGate.refund === 'function') {
                 safeRun(() => spawnGate.refund(tn, execSid));
               }
-              if (spawnSlot && spawnGate) {
-                const rollbackSlugs = typeof spawnGate.getSlugs === 'function'
-                  ? spawnGate.getSlugs(execSid)
-                  : (Array.isArray(spawnGate.usedSlugs) ? spawnGate.usedSlugs : null);
-                if (Array.isArray(rollbackSlugs)) {
-                  const i = rollbackSlugs.indexOf(spawnSlot.slug);
-                  if (i >= 0) rollbackSlugs.splice(i, 1);
-                  safeRun(() => division.writeUsedSlugs(DATA_ROOT, rollbackSlugs, execSid));
-                }
+              if (spawnSlot) {
+                getInFlightSet(execSid).delete(spawnSlot.slug);
               }
               safeNote(`工序闸｜spawn-result-error｜${tn}｜已按失败退票并回滚slug`);
               spawnReserved = false;
               spawnSlot = null;
             } else {
+              if (spawnSlot && spawnGate) {
+                getInFlightSet(execSid).delete(spawnSlot.slug);
+                const committedSlugs = readCommittedSlugs(true);
+                if (Array.isArray(committedSlugs) && !committedSlugs.includes(spawnSlot.slug)) {
+                  committedSlugs.push(spawnSlot.slug);
+                }
+              }
               spawnReserved = false;
               if (spawnGate && typeof spawnGate.commit === 'function') {
                 safeRun(() => spawnGate.commit(tn, execSid));
@@ -503,15 +513,8 @@ export function mountCallGate(ctx, config, deps) {
               LOGGER?.warn(`拉人票退票失败(${tn})：${rmsg}`);
             }
           }
-          if (spawnSlot && spawnGate) {
-            const rollbackSlugs = typeof spawnGate.getSlugs === 'function'
-              ? spawnGate.getSlugs(execSid)
-              : (Array.isArray(spawnGate.usedSlugs) ? spawnGate.usedSlugs : null);
-            if (Array.isArray(rollbackSlugs)) {
-              const i = rollbackSlugs.indexOf(spawnSlot.slug);
-              if (i >= 0) rollbackSlugs.splice(i, 1);
-              safeRun(() => division.writeUsedSlugs(DATA_ROOT, rollbackSlugs, execSid));
-            }
+          if (spawnSlot) {
+            getInFlightSet(execSid).delete(spawnSlot.slug);
           }
           CALLS?.tool(tn, '异常', `ms=${Date.now() - t0} err=${String(e?.name ?? 'Error')} msgLen=${String(e?.message ?? e).length}`);
           throw e;
@@ -522,6 +525,7 @@ export function mountCallGate(ctx, config, deps) {
         if (typeof ctx.effect === 'function') {
           ctx.effect(() => () => {
             ASSISTANT_WARNED_ONCE.clear();
+            inFlightSlugsBySid.clear();
             if (typeof dispose === 'function') dispose();
           });
         }

@@ -21,6 +21,7 @@ import {
 import { join } from "node:path";
 import { readStdinJson } from "./lib.mjs";
 
+// === 截断常量与输出辅助 ===
 const DEFAULT_MAX = 10240;
 const LARGE_FILE_BYTES = 2 * 1024 * 1024;
 const SLICE_BYTES = 64 * 1024;
@@ -48,6 +49,35 @@ function clipTail(s, max) {
   return s.length > max ? "… " + s.slice(-max) : s;
 }
 
+// === 大文件首尾读取与清理 ===
+function trimUtf8End(buf) {
+  let end = buf.length;
+  let back = 0;
+  while (end > 0 && back < 4 && (buf[end - 1] & 0xc0) === 0x80) {
+    end -= 1;
+    back += 1;
+  }
+  if (end > 0) {
+    const lead = buf[end - 1];
+    let needed = 0;
+    if ((lead & 0xe0) === 0xc0) needed = 2;
+    else if ((lead & 0xf0) === 0xe0) needed = 3;
+    else if ((lead & 0xf8) === 0xf0) needed = 4;
+    if (needed > 0 && (buf.length - (end - 1)) < needed) {
+      return buf.subarray(0, end - 1);
+    }
+  }
+  return buf;
+}
+
+function trimUtf8Start(buf) {
+  let start = 0;
+  while (start < buf.length && start < 3 && (buf[start] & 0xc0) === 0x80) {
+    start += 1;
+  }
+  return buf.subarray(start);
+}
+
 function readHeadTail(filePath, size) {
   let fd = -1;
   try {
@@ -55,13 +85,16 @@ function readHeadTail(filePath, size) {
     const headLen = Math.min(SLICE_BYTES, size);
     const headBuf = Buffer.allocUnsafe(headLen);
     const hn = readSync(fd, headBuf, 0, headLen, 0);
+    const headSlice = hn < size ? trimUtf8End(headBuf.subarray(0, hn)) : headBuf.subarray(0, hn);
     const tailLen = Math.min(SLICE_BYTES, size);
     const tailStart = Math.max(0, size - tailLen);
     const tailBuf = Buffer.allocUnsafe(tailLen);
     const tn = readSync(fd, tailBuf, 0, tailLen, tailStart);
+    const tailSlice = tailStart > 0 ? trimUtf8Start(tailBuf.subarray(0, tn)) : tailBuf.subarray(0, tn);
     return {
-      headText: headBuf.subarray(0, hn).toString("utf8"),
-      tailText: tailBuf.subarray(0, tn).toString("utf8"),
+      headText: headSlice.toString("utf8"),
+      tailText: tailSlice.toString("utf8"),
+      sampleBytes: headSlice.length + tailSlice.length,
     };
   } finally {
     if (fd >= 0) {
@@ -84,6 +117,7 @@ function pruneOldSpills(spillDir, keepPath) {
   } catch { /* ignore */ }
 }
 
+// === 输出截断主入口 ===
 function main() {
   const payload = readStdinJson();
   const artifactDir = typeof payload?.artifactDirectoryPath === "string" ? payload.artifactDirectoryPath.trim() : "";
@@ -112,16 +146,24 @@ function main() {
   let lineLabel = "";
   try {
     if (bytes > LARGE_FILE_BYTES) {
-      const { headText, tailText } = readHeadTail(outputPath, bytes);
+      const { headText, tailText, sampleBytes } = readHeadTail(outputPath, bytes);
       if (!headText || headText.startsWith(TRUNC_MARK) || headText.startsWith("[output-guard 已截断")) return out({});
-      const headLogical = headText.replace(/\r\n/g, "\n").split("\n");
-      const tailLogical = tailText.replace(/\r\n/g, "\n").split("\n");
+      const headNorm = headText.replace(/\r\n/g, "\n");
+      const tailNorm = tailText.replace(/\r\n/g, "\n");
+      const headLogical = headNorm.split("\n");
+      const tailLogical = tailNorm.split("\n");
       if (tailLogical.length > 0 && tailLogical[tailLogical.length - 1] === "") tailLogical.pop();
       head = clip(headLogical.slice(0, HEAD_LINES).join("\n"), HEAD_CHARS);
       tail = clipTail(tailLogical.slice(-TAIL_LINES).join("\n"), TAIL_CHARS);
-      const sampleLines = Math.max(1, headLogical.length + tailLogical.length);
-      const estLines = Math.max(sampleLines, Math.round(bytes / ((SLICE_BYTES * 2) / sampleLines)));
-      lineLabel = `~${estLines}`;
+      const hasNewline = headNorm.includes("\n") || tailNorm.includes("\n");
+      if (!hasNewline) {
+        lineLabel = "1（单行超长）";
+      } else {
+        const sampleLines = Math.max(1, headLogical.length + tailLogical.length);
+        const denom = Math.max(1, sampleBytes || (SLICE_BYTES * 2));
+        const estLines = Math.max(sampleLines, Math.round(bytes / (denom / sampleLines)));
+        lineLabel = `~${estLines}`;
+      }
     } else {
       const text = readFileSync(outputPath, "utf8");
       if (!text || text.startsWith(TRUNC_MARK) || text.startsWith("[output-guard 已截断")) return out({});

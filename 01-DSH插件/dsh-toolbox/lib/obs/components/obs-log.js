@@ -1,14 +1,8 @@
 /**
  * 做什么:components/obs-log.js —— 观测日志组件(原dsh-obs-log，2026-10-27 并入dsh-obs)。
  * 入口:mountObsLog
- * 判据:与旧dsh-obs-log逐字一致——片名obs-YYYYMMDD.jsonl、；红＝用例FAIL或rc≠0
- * 键序ts,pid,tag,ev(及plugin/version/profileFromArgv/profileFromEnv/pane/cwd)、北京时间戳；
- * ⚠ 2026-10-28 校：`memoFile:true` **仍会按日换片**(写入器按filedDay校验，见`_shared/core/obs-writer.mjs`)，旧文「跨零点不换片」已作废；
- * 仅plugin字段为dsh-obs属预期
- * 变更:2026-10-28 样式梳理(task-28):补五段头与「可吞:」注释；行为未改
- * 2026-11-28(Gemini 4 Neon): 修正package.json跳3层路径,将SELF改为引用计数消除并发竞态,挂ctx.effect对称还原reg.get/register与定时器(判据:node check.mjs)
- * 2026-11-29(deepseek):自调用抑制改AsyncLocalStorage(计数在并发下会串);两处ctx.on的解绑函数收进cleanups
- * 2026-12-16(Gemini 4 Neon): 卸载置 disposed 标志防外层二次包装时热重载叠包泄漏;error 字段凭据脱敏与限长;wrap 补同步异常 skill-result 补记;支持 read-cache 旁路 Symbol 元数据避免污染 res.value
+ * 判据:片名 obs-YYYYMMDD.jsonl、键序 ts/pid/tag/ev 及北京时间戳;`memoFile:true` 仍按日换片(写入器按 filedDay+filedDir 校验);仅 plugin 字段为 dsh-obs 属预期
+ * 变更:2026-12-16(Gemini 4 Neon): 写入器改复用 _shared/core/obs-writer.mjs;自调用抑制改 AsyncLocalStorage 并发安全;卸载置 disposed 标志并统一回收 ctx.on/reg.get/register/定时器;error 字段凭据脱敏与限长;wrap 补同步异常 skill-result 补记;支持 read-cache 旁路 Symbol 元数据避免污染 res.value
  * ⚠ 踩过:见文内带 ⚠ 的段落(逐条都在注释里)
  *
  * 记什么(五类，写进单一JSONL:<dir>/obs-<yyyymmdd>.jsonl，默认E:\Dev\DSH-Plugins\_logs):
@@ -33,6 +27,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { makeJsonlWriter, resolveRootCallId, runWithRootCallId, sanitizeFixHint } from '../../../../_shared/core/obs-writer.mjs'
 
+// === 常量与日志目录 ===
 /** 包名(自识别用):旧件与自身那条plugin-load都不用重复记。 */
 const SELF_NAME = 'dsh-obs'
 const TAG = SELF_NAME
@@ -50,11 +45,13 @@ const SKILLS_POLL_MS = 50
 const SKILLS_POLL_MAX = 100 // 合计约 5 s
 const MAX_ERROR_CHARS = 400
 
+// === 脱敏与摘要工具函数 ===
 /** 脱敏并截断错误文本，防止 Bearer/API Key/超长 stdout 写入明文 JSONL */
 function sanitizeError(e, maxLen = MAX_ERROR_CHARS) {
   const raw = String(e?.message ?? e ?? '')
     .replace(/[\r\n]+/g, ' ')
-    .replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [REDACTED]')
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [REDACTED]')
+    .replace(/(["'])(api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|secret)\1\s*:\s*(["'])((?:\\.|(?!\3).)*)\3/gi, '$1$2$1:$3[REDACTED]$3')
     .replace(/\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|secret)\s*([=:])\s*([^\s,&;"']+)/gi, '$1$2[REDACTED]')
     .replace(/([?&](?:key|api_key|apikey|token|access_token|secret)=)[^&\s]+/gi, '$1[REDACTED]')
     .trim()
@@ -83,6 +80,7 @@ function brief(s) {
   }
 }
 
+// === 观测挂载与钩子埋点 ===
 /**
  * 挂观测日志组件
  * @param {any} ctx cordis上下文
@@ -367,6 +365,7 @@ export function mountObsLog(ctx, config = {}) {
   }
 }
 
+// === 方法包装辅助函数 ===
 /** 包一个对象上的方法:入口记skill-call，出口记skill-result。
  * ⚠ 回调只返回载荷(不含ev)——ev一律由本函数设，避免展开覆盖。 */
 function wrap(obj, method, write, onIn, onOut, isDisposed) {

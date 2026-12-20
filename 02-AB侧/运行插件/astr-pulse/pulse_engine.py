@@ -2,8 +2,7 @@
 # 做什么:EngineMixin 保留状态演化/触碰/启动自报等核心方法；每拍编排在 pulse_beat
 # 入口:class EngineMixin；_beat 与拍内方法在 pulse_beat.BeatMixin
 # 判据:python3 -m compileall -q astr-pulse && 离线冒烟测试 _run_db 与开机自报
-# 变更:2026-12-02(Gemini 4 Neon): 切换导入至 pulse_drives/pulse_rules，_boot_notice 接入统一 _call_llm 入口
-# 变更:2026-12-12[Neon小姐]: _boot_notice 写库经 _run_db 串行提交，SEND_* 切至 pulse_send
+# 变更:2026-12-12(Gemini 4 Neon): 接入 pulse_drives/pulse_rules/pulse_send；_boot_notice 经 _call_llm 生成并经 _run_db 串行落库
 # 踩过:_boot_notice 必须先置进程内 _boot_notice_fired 再落库，防库写失败时每拍重报
 import asyncio
 import time
@@ -37,6 +36,7 @@ from .pulse_send import SEND_OK, SEND_UNKNOWN
 from .pulse_text import _now, _parse
 from .pulse_tick import _RUN_ID, DRIVE_TABLE, balance_table, tick_table
 
+# === 兼容导出与触碰阻尼 ===
 _REEXPORT_FOR_SPEC = (over_hits_table, resolve_table, tier_table, DRIVE_TABLE, BEAT_TIMEOUT_S)
 
 TOUCH_GAIN = 0.55
@@ -55,6 +55,7 @@ def _damp_up(old_v, raw_add):
 
 class EngineMixin(BeatMixin):
     @property
+    # === 基础工具与驱动推进 ===
     def _umo(self):
         """历史/落库的唯一出口：私聊优先、群兜底。"""
         return self._umo_private or self._umo_group
@@ -68,6 +69,7 @@ class EngineMixin(BeatMixin):
         """驱动条一拍（tick_table）。"""
         return tick_table(drives, quiet_hours, dt_hours, quiet_raw, boost=boost, bias=bias)
 
+    # === 阶段更新与触碰响应 ===
     def _stage_update(self, st):
         """关系阶段日级慢判定：每日首次 _beat 更新 st['stage']，逐拍只读。"""
         day = _now().strftime("%Y-%m-%d")
@@ -158,6 +160,7 @@ class EngineMixin(BeatMixin):
         """互斥压值（balance_table）。"""
         return balance_table(d)
 
+    # === 启动通知与重试 ===
     async def _boot_notice(self, st, drives):
         """新进程起来后自报平安：统一走 _call_llm 生成，不拼台词池。"""
         if str(st.get("boot_run_id") or "") == _RUN_ID:
@@ -167,7 +170,9 @@ class EngineMixin(BeatMixin):
         if getattr(self, "_boot_notice_fired", False):
             return False
         _now_dt = _now()
-        if QUIET_HOURS[0] <= _now_dt.hour < QUIET_HOURS[1]:
+        _qlo, _qhi = QUIET_HOURS[0], QUIET_HOURS[1]
+        _in_quiet = (_qlo <= _now_dt.hour < _qhi) if _qlo < _qhi else ((_now_dt.hour >= _qlo or _now_dt.hour < _qhi) if _qlo > _qhi else False)
+        if _in_quiet:
             return False
         _prev = _parse(st.get("last_boot_notice_at") or "")
         if _prev:

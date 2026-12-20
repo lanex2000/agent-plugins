@@ -1,28 +1,16 @@
 #!/usr/bin/env node
 /**
- * 做什么：判据：九块逐字比对`lib/persona/persona.js`八常量与`lib/persona/bmpt-rules.js`的`BMPT_RULES`与`docs/persona/sisters-persona.md`对应段落(core/common/mode/voice/namecolor/chain/scene/lang/bmpt)
- * ；任一不符exit 1；反证：改 6 字→红、删一条原则→红、删整块→红、还原→绿
- * 入口：无导出(模块内私有，由同件其它模块import)
- * 判据：node --check本文件；行为判据见文内「判据」段(如有)；红＝rc≠0 或输出与预期不符
- * 变更：2026-10-28 样式梳理(task-28)：补五段头与「可吞：」注释；行为未改
- * 变更：2026-12-01(Gemini 4 Neon)：补查bmpt-rules.js与gate:bmpt一致性，修正FAIL提示路径与单向生成口径
- * ⚠ 踩过：见文内带 ⚠ 的段落(逐条都在注释里)
- * verify-sister-persona.mjs —— 人设真源/运行时副本一致性门禁(2026-10-27 重建)
- *
- * 背景：旧件曾在Lane-DSH-TUI\scripts\，两仓皆查无；文档却一直写着「门禁兜底 / npm run verify:persona PASS」，
- * 属于死承诺；2026-10-27 实测：运行时比文档新(核心段多一行、甲组 10 条vs文档 16 条、名号色层整节缺)，
- * 而没有任何东西在拦；本件按「文档＝真源、persona.js/bmpt-rules.js＝副本」重建，比对机制如下
- *
- * 比对口径：文档里每个 <!-- gate:NAME --> 标记之后紧跟的第一个```text块，逐字等于运行时同名常量
- * 九个块：core / common / mode / voice / namecolor / chain / scene / lang / bmpt
- * ⚠ 不按行号锚(行号随编辑漂移)；不按汉字区间(区间只防臃肿、挡不住不同步——这正是这次的坑)
- *
- * 用法：node scripts/verify-sister-persona.mjs；任一不符exit 1
+ * 做什么:verify-sister-persona.mjs —— 人设真源(docs/persona/sisters-persona.md 的 <!-- gate:NAME --> 块)与运行时副本(persona.js/bmpt-rules.js)九块逐字一致性门禁
+ * 入口:node scripts/verify-sister-persona.mjs(CLI 门禁,无导出)
+ * 判据:九块(core/common/mode/voice/namecolor/chain/scene/lang/bmpt)逐字相等、共通原则条数一致、名号色层存在、L0 预算 <=1800 字符；任一不符 exit 1
+ * 变更:2026-10-28 补五段头；2026-12-01(Gemini 4 Neon) 补查 bmpt-rules.js 与 gate:bmpt 并改用 pathToFileURL；2026-12-20 增 L0 1800 字符上限断言
+ * ⚠ 踩过:不按行号锚(随编辑漂移),不按汉字区间(挡不住不同步),一律按 gate 标记后的首个 text 代码块逐字比对
  */
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
+// === 路径与目标表 ===
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = process.env.SISTER_MODE_ROOT || join(HERE, '..')
 const DOC = join(ROOT, 'docs', 'persona', 'sisters-persona.md')
@@ -48,6 +36,7 @@ const WANT = [
 ]
 
 /** 从gate:NAME标记之后取第一个```text块的内容；没有就返回null */
+// === 文档块提取 ===
 function docBlock(name) {
   const at = docLines.findIndex(l => l.includes('<!-- gate:' + name))
   if (at < 0) return null
@@ -64,6 +53,7 @@ const han = s => (s.match(/[\u4e00-\u9fff]/g) || []).length
 const countBullets = s => s.split('\n').filter(l => l.startsWith('- ')).length
 
 let bad = 0
+// === 逐项一致性核对 ===
 const row = (name, rt, dk, extra) => {
   const ok = dk !== null && rt === dk
   if (!ok) bad++

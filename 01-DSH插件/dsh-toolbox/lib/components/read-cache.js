@@ -1,12 +1,9 @@
 /**
- * 做什么:components/read-cache.js —— 顶层直调与 PTC 内层重复读短路缓存(P0降噪保窗,防与dedupe折旧撞车)
- * 入口:NAME、READ_CACHE_TOOLS、WRITE_INVALIDATE_TOOLS、DEFAULT_HOT_WINDOW、noteTopCall、invalidateWrite、invalidateSession、maybeShortCircuit、maybeInnerShortCircuit、reset、extractWritePaths
- * 判据:node --check本文件;node test/read-cache.cases.mjs末行CASES PASS;红=同revision未短路/写后未失效/超热窗误短路/二次逃生失效/破坏PTC内层value.data.items[].content契约
- * 变更:2026-12-07(Gemini 4 Neon): 新建顶层重复读短路组件(热窗18<dedupe 24、写盘失效、连续第2次/REPEAT_OK=1逃生放行)
- * 2026-12-12(Gemini 4 Neon): 复用shared.js的READ_TOOLS/WRITE_INVALIDATE_TOOLS/extractWritePaths与hasOkFlag(兼容repeat_ok=1/'1')
- * 2026-12-12: 新增 maybeInnerShortCircuit(exec, res) 支持 PTC 内层结构化标记,严守宿主 value 对象契约
- * 2026-12-12: P0修复——内层PTC仅附加非破坏性统计标记绝不剥离data.items[].content;安全区间包含(fail-closed,<8192无截断才标真full)并保留按请求键consecutiveHits逃生阀;顶层ops_read_files支持逐项部分短路
- * ⚠ 踩过:顶层 post-execute 返回可读短提示,PTC 内层 execute 严禁替换 res.value 剥离 data/items[].content(否则脚本 x.content.split('\n') 抛 TypeError);短路时不刷新lastTurn,保证原文出热窗后必放行重读
+ * 做什么:components/read-cache.js —— 顶层直调与PTC内层重复读短路缓存(P0降噪保窗,防与dedupe折旧撞车)
+ * 入口:NAME、READ_CACHE_META、READ_CACHE_TOOLS、WRITE_INVALIDATE_TOOLS、DEFAULT_HOT_WINDOW、noteTopCall、invalidateWrite、invalidateSession、maybeShortCircuit、maybeInnerShortCircuit、reset、clear、extractWritePaths
+ * 判据:node --check本文件;node test/read-cache.cases.mjs末行CASES PASS;红=同revision未短路/写后未失效/超热窗误短路/二次逃生失效/破坏PTC内层value契约
+ * 变更:2026-12-20(Gemini 4 Neon) 收敛:顶层热窗18(<dedupe 24)、写盘失效、escapeHits默认1(短路1次后第2次命中放行,可配)及REPEAT_OK=1逃生;复用shared.js工具表与路径提取;ops_read_files支持逐项部分短路;内层PTC严守value契约并通过不可枚举Symbol(READ_CACHE_META)旁路挂载元数据,不向res.value注入未声明字段;安全区间包含fail-closed(<8192无截断才标真full)
+ * ⚠ 踩过:顶层post-execute返回可读短提示,PTC内层execute严禁替换res.value剥离data/items[].content或注入额外字段;短路时不刷新lastTurn,保证原文出热窗后必放行重读
  */
 import { createHash } from 'node:crypto';
 import { statSync } from 'node:fs';
@@ -23,6 +20,7 @@ import {
 
 export { READ_TOOLS as READ_CACHE_TOOLS, WRITE_INVALIDATE_TOOLS, extractWritePaths };
 
+// === 常量与会话桶 ===
 export const NAME = 'read-cache';
 export const READ_CACHE_META = Symbol.for('dsh.readCache.meta');
 export const DEFAULT_HOT_WINDOW = 18;
@@ -57,6 +55,7 @@ function getBucket(st, scope) {
   return scope === 'inner' ? st.buckets.inner : st.buckets.top;
 }
 
+// === 参数规范化与版本 ===
 const IGNORED_EXTRA_KEYS = new Set([
   'path', 'file_path', 'filePath', 'AbsolutePath', 'target_file',
   'offset', 'start_line', 'startLine', 'StartLine',
@@ -155,12 +154,18 @@ function extractReadSpecs(tool, exec) {
 function statFallbackRevision(resolvedPath) {
   if (!resolvedPath) return '';
   try {
-    const st = statSync(resolvedPath);
-    if (!st.isFile()) return '';
-    return String(st.mtimeMs) + ':' + String(st.size);
+    const st = statSync(resolvedPath, { bigint: true });
+    if (!st.isFile() || st.mtimeNs <= 0n) return '';
+    return String(st.mtimeNs) + ':' + String(st.size);
   } catch {
-    /* 可吞:测试虚拟路径或无权限文件无法stat时回落结构化revision */
-    return '';
+    try {
+      const st = statSync(resolvedPath);
+      if (!st.isFile() || !Number.isFinite(st.mtimeMs) || st.mtimeMs <= 0) return '';
+      return String(st.mtimeMs) + ':' + String(st.size);
+    } catch {
+      /* 可吞:测试虚拟路径或无权限文件无法stat时回落结构化revision */
+      return '';
+    }
   }
 }
 
@@ -250,6 +255,7 @@ function isTrueFullResult(spec, idx, totalSpecs, result, blocks) {
   return false;
 }
 
+// === 缓存查找与评估 ===
 function findMatchingEntry(bucket, turn, sp, hotWindow) {
   const exact = bucket.entries.get(sp.key);
   if (exact && exact.revision === sp.revision && (turn - exact.lastTurn) <= hotWindow) {
@@ -307,7 +313,7 @@ function evaluateCache({ sessionId, tool, exec, result, blocks, config = {}, all
     ? Math.min(MAX_HOT_WINDOW, Math.trunc(rawWin))
     : DEFAULT_HOT_WINDOW;
   const escapeOk = hasOkFlag('REPEAT_OK', exec?.arguments);
-  // 2026-12-20: P2-1.2 逃生阀默认连中2次才放行(可配 escapeHits)
+  // 逃生阀默认短路1次后第2次命中放行(可配 escapeHits)
   const rawEscape = Number(config?.escapeHits);
   const escapeHits = Number.isFinite(rawEscape) && rawEscape >= 1 ? Math.trunc(rawEscape) : 1;
 
@@ -361,6 +367,7 @@ function evaluateCache({ sessionId, tool, exec, result, blocks, config = {}, all
   return { hit: false, partialHit: false, tn, resolvedSpecs, itemHits: resolvedSpecs.map(() => false) };
 }
 
+// === 短路响应构造 ===
 function shortItemMessage(sp) {
   return '[read-cache 重复读短路] 文件未变(' + sp.displayPath + ', 行段:' + sp.rangeDesc + ', revision:' + sp.revision + '); 内容仍在近期上下文热区内; 若确需重看再读一次将放行全文';
 }
@@ -412,6 +419,7 @@ function buildPartialBlocks(resolvedSpecs, itemHits, result, blocks) {
   return null;
 }
 
+// === 对外接口与出口 ===
 /** 每次顶层工具调用出口递增会话热窗计数 */
 export function noteTopCall(sessionId) {
   const st = getSession(sessionId);
@@ -539,7 +547,7 @@ export function maybeInnerShortCircuit(exec, res, opts = {}) {
 
   const hasHostEnvelope = Object.hasOwn(res, 'isError') && Object.hasOwn(res, 'value');
   const origVal = Object.hasOwn(res, 'value') ? res.value : res;
-  // 2026-12-16(Gemini 4 Neon): 绝不向 res.value 注入未声明枚举字段(防宿主 Zod 校验报 INVALID_TOOL_OUTPUT);
+  // 绝不向 res.value 注入未声明枚举字段(防宿主 Zod 校验报 INVALID_TOOL_OUTPUT);
   // 缓存命中元数据通过不可枚举 Symbol 旁路挂载供 obs-log 与观测消费
   const preservedValue = origVal;
 

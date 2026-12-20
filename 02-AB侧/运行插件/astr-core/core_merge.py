@@ -2,7 +2,6 @@
 # 做什么:同会话连发防抖，窗口内只放行最后一条，前面几条正文并进 prompt 前缀并支持孤儿池接回
 # 入口:class MsgMerge(on_msg / inject / close / _flush_into / _sync_merged_text)
 # 判据:python3 -m compileall -q astr-core 通过；群昵称前缀下不重复拼接 abmerge_pre；取消时桶主文本转孤儿池
-# 变更:2026-12-02(Gemini 4 Neon):vNext 重构；2026-12-12:显式捕获 asyncio.CancelledError 桶主转孤儿并 _kill+pop+raise，抽 _append_pre 消除 3 处重复，新增 close()
 # 踩过:满桶与 GC 散桶必须转孤儿池由放行事件接回；abmerge_synced 标记防止重复叠加
 # 依赖:core_const(DEFAULTS/STALE)、pluginlog、标准库 asyncio/time
 # 被谁用:main
@@ -17,7 +16,9 @@ from .core_const import DEFAULTS, STALE
 from .pluginlog import error, exc, info, warn
 
 
+# === 消息合并类 ===
 class MsgMerge:
+    # === 初始化与过滤判断 ===
     def __init__(self, context, config=None):
         self.context = context
         self._st = {}
@@ -115,6 +116,7 @@ class MsgMerge:
         return False
 
     @staticmethod
+    # === 缓冲管理与清理 ===
     def _kill(st: dict) -> None:
         st["ver"] = int(st.get("ver") or 0) + 1
         st["dead"] = True
@@ -123,9 +125,13 @@ class MsgMerge:
             _ev.set()
 
     async def close(self) -> None:
-        """卸载/停机时唤醒并清空全部在途防抖桶。"""
+        """卸载/停机时标记 shutdown 并唤醒全部在途防抖桶，让等待中的最新消息刷出放行。"""
         for st in list(self._st.values()):
-            self._kill(st)
+            st["shutdown"] = True
+            st["dead"] = True
+            _ev = st.get("ev")
+            if _ev is not None and not _ev.is_set():
+                _ev.set()
         self._st.clear()
 
     _ORPHAN_PER_KEY = 20
@@ -190,6 +196,7 @@ class MsgMerge:
                 self._kill(st)
                 self._st.pop(k, None)
 
+    # === 合并与注入入口 ===
     async def on_msg(self, event: AstrMessageEvent):
         mine_buffered = False
         key = None
@@ -256,7 +263,12 @@ class MsgMerge:
             win_max = float(self._cfg["win_max"])
             quiet = float(self._cfg["quiet"])
             while True:
-                if st.get("dead") or st.get("ver") != my:
+                if st.get("ver") != my:
+                    event.stop_event()
+                    return
+                if st.get("dead"):
+                    if st.get("shutdown"):
+                        break
                     event.stop_event()
                     return
                 now = time.monotonic()
@@ -273,7 +285,12 @@ class MsgMerge:
                     await asyncio.wait_for(_ev.wait(), timeout=wait_s)
                 except asyncio.TimeoutError:
                     pass
-                if st.get("dead") or st.get("ver") != my:
+                if st.get("ver") != my:
+                    event.stop_event()
+                    return
+                if st.get("dead"):
+                    if st.get("shutdown"):
+                        break
                     event.stop_event()
                     return
                 now = time.monotonic()
@@ -281,7 +298,7 @@ class MsgMerge:
                         or (now - st["first"] >= win_max)):
                     break
 
-            if st.get("dead") or st.get("ver") != my:
+            if st.get("ver") != my or (st.get("dead") and not st.get("shutdown")):
                 event.stop_event()
                 return
             self._adopt_orphans(event, key)
@@ -290,7 +307,8 @@ class MsgMerge:
                 info("[astr-msg-merge] 合并 %d 条消息" % (n + 1))
             self._sync_merged_text(event)
             self._kill(st)
-            self._st.pop(key, None)
+            if self._st.get(key) is st:
+                self._st.pop(key, None)
         except asyncio.CancelledError:
             if mine_buffered and key is not None and st is not None:
                 if self._st.get(key) is st and not st.get("dead") and st.get("ver") == my:

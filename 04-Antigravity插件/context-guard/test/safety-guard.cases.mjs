@@ -9,6 +9,7 @@ import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+// === 测试常量与用例清单 ===
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GUARD = process.env.AGY_GUARD || path.join(HERE, "..", "hooks", "safety-guard.mjs");
 const B = (...parts) => parts.join("");
@@ -37,6 +38,7 @@ const commandCases = [
   ["bypass-echo-cmdsub-reset", "deny", "echo $(" + G + " " + RS + " " + HD + ")"],
   ["bypass-bash-c-extra-arg", "deny", "bash -c '" + G + " " + CL + " -fd' _ -n"],
   ["bypass-removeitem-colon-git", "deny", "Remove-Item -Path:" + DOTGIT],
+  // === 绕过与复审回归用例 ===
   // 2026-12-17 P0-8: 10 类新绕过与三仓禁本地测
   ["bypass-pwsh-encodedcommand", "ask", "pwsh -EncodedCommand Z2l0IHJlc2V0IC0taGFyZA=="],
   ["bypass-pwsh-ec-short", "ask", "powershell -ec Z2l0IHB1c2ggLWY="],
@@ -93,6 +95,7 @@ const pathCases = [
   ["edit_file", "C:/Users/demo/.astrbot/data/plugins/astr-memory/main.py", "allow"],
 ];
 
+// === 守卫执行与断言汇总 ===
 function runGuard(toolCall, extraPayload = {}) {
   const r = spawnSync(process.execPath, [GUARD], { input: JSON.stringify({ ...extraPayload, toolCall }), encoding: "utf8", windowsHide: true, timeout: 5000 });
   if (r.error) return { decision: "ERROR", reason: String(r.error.message || r.error) };

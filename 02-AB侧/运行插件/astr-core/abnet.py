@@ -1,9 +1,7 @@
-# abnet.py —— 四件共用异步外部通道层(单一真源＝astr-core，经 scripts/shared-sync.py 同步至各件，勿手改副本)
+# abnet.py —— 五件共用异步外部通道层(单一真源＝astr-core，经 scripts/shared-sync.py 同步至各件，勿手改副本)
 # 做什么:统一异步 HTTP 连接池、并发限流、短窗熔断、有界流读、读重试/写不重试红线、Token mtime 缓存与 NapCat 异步封装
 # 入口:read_token_cached/get_http_session/acquire_http_session/release_http_session/close_http_session/ahttp_post/ahttp_get/anapcat_post/anapcat_send/CircuitOpenError
-# 判据:四份副本 sha256 相同(shared-sync.py --check exit 0)；compileall 与离线冒烟验证通过
-# 变更:2026-12-12:新建统一异步外部通道层(AB 大优化 4)
-# 变更:2026-12-14:修P0-3——_ahttp_request改用acquire_http_session/release_http_session引用计数;acquire选池与refs++并入同一把锁处理session_closing;retire task保留引用;release归零时同锁摘取待关会话直接关闭
+# 判据:五份副本 sha256 相同(shared-sync.py --check exit 0)；compileall 与离线冒烟验证通过
 # 踩过:跨插件同进程存在多份模块副本，会话池/限流/熔断/Token 缓存须存进程级公共格(sys.modules["abnet_state"])并自动感知事件循环切换
 # 依赖:标准库 asyncio/datetime/email.utils/json/logging/math/os/pathlib/sys/threading/time/types；可选 aiohttp(AstrBot 运行时自带)
 # 被谁用:astr-core / astr-memory / astr-pulse / astr-tools / astr-tts
@@ -29,6 +27,7 @@ try:
 except ImportError:  # pragma: no cover - 离线最小环境无 aiohttp 时允许导入纯函数与打桩测试
     aiohttp = None  # type: ignore[assignment]
 
+# === 配置与熔断异常 ===
 _log = logging.getLogger("abnet")
 
 _STATE_MOD = "abnet_state"
@@ -50,6 +49,7 @@ class CircuitOpenError(RuntimeError):
     """短窗熔断开启时直接拒绝外呼，不发出网络请求。"""
 
 
+# === 令牌缓存与并发控制 ===
 def _state():
     """进程级共享状态格：确保四件副本与 astr-tts 共用同一连接池、熔断表与 Token 缓存。"""
     with _INIT_LOCK:
@@ -170,6 +170,7 @@ def _get_semaphore() -> asyncio.Semaphore:
         return box.sem
 
 
+# === 会话池管理 ===
 async def _safe_close_session(sess) -> None:
     if sess is None or getattr(sess, "closed", True):
         return
@@ -262,7 +263,7 @@ def acquire_http_session():
     old_sess = None
     old_loop = None
     with box.lock:
-        # 2026-12-14: 会话选择与refs++合并在同一把锁内,不再get_http_session后再单独加计数(消除与release/close的TOCTOU)
+        # 会话选择与 refs++ 合并在同一把锁内，不再 get_http_session 后再单独加计数(消除与 release/close 的 TOCTOU)
         sess = box.session
         alive = sess is not None and not getattr(sess, "closed", True) and box.session_loop is loop
         if alive:
@@ -288,7 +289,7 @@ async def release_http_session() -> bool:
     box = _state()
     sess_to_close = None
     with box.lock:
-        # 2026-12-14: 归零判定与摘取待关会话在同锁内完成并直接关闭该session,不再二次调force=True误关新借用的池
+        # 归零判定与摘取待关会话在同锁内完成并直接关闭该 session，不再二次调 force=True 误关新借用的池
         cur = int(getattr(box, "session_refs", 0))
         nxt = max(0, cur - 1)
         box.session_refs = nxt
@@ -332,6 +333,7 @@ async def close_http_session(force: bool = False) -> bool:
     return True
 
 
+# === 熔断与重试机制 ===
 def _parse_retry_after(raw, default: float = RETRY_BASE_S, cap: float = RETRY_CAP_S) -> float:
     """解析 Retry-After(支持非负秒数与 HTTP-date)，夹取到 [0, cap]；无效回落 default。"""
     ra = str(raw or "").strip()
@@ -452,6 +454,7 @@ def _make_timeout(timeout: float):
     return t
 
 
+# === HTTP请求封装 ===
 async def _ahttp_request(
     method: str,
     url: str,
@@ -476,7 +479,7 @@ async def _ahttp_request(
         for attempt in range(max_attempts):
             try:
                 async with sem:
-                    # 2026-12-14: 接入引用计数借用/归还;重载关池会等在途请求全部归零,不再拔掉在途连接
+                    # 接入引用计数借用/归还；重载关池会等在途请求全部归零，不再拔掉在途连接
                     session = acquire_http_session()
                     try:
                         req_kw: dict = {"timeout": req_timeout}
@@ -517,7 +520,7 @@ async def _ahttp_request(
                         delay = base_delay
                     await asyncio.sleep(delay)
                     continue
-                if 500 <= status < 600:
+                if 500 <= status < 600 or (status == 429 and is_probe):
                     _breaker_note_fail(breaker_key)
                     settled = True
                 return status, raw, resp_headers
@@ -578,6 +581,7 @@ async def ahttp_get(
     )
 
 
+# === NapCat通信接口 ===
 def _resolve_napcat_base(base_url: str = "") -> str:
     if base_url and str(base_url).strip():
         return str(base_url).strip().rstrip("/")

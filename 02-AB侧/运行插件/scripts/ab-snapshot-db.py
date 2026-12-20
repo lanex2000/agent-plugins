@@ -2,22 +2,26 @@
 # 做什么：把正在被后端占用的库走 sqlite3 backup API 复制到暂存目录，躲开「文件被锁」
 # 入口：py -3 scripts/ab-snapshot-db.py <暂存目录>
 # 判据：退出码 0＝每个库都出了副本且能 select 一行；1＝有库备份失败
-# 变更：2026-11-01(02-034)新建；2026-12-12 去除硬编码路径改 ~/环境变量，补 SQLite URI 转义与 finally 关库
 import os
 from pathlib import Path
 import sqlite3
 import sys
 
+# === 路径配置 ===
 DATA = (os.environ.get("AB_DATA_DIR") or os.environ.get("ASTRBOT_DATA_DIR") or "").strip() or os.path.join(
     os.path.expanduser("~"), ".astrbot", "data"
 )
 PLUG = os.path.join(DATA, "plugins")
 
 
+# === 库识别与目标收集 ===
 def is_sqlite(path):
     """插件树里混着浏览器缓存一类的 .db（非 sqlite），按文件头认，别看扩展名"""
-    with open(path, "rb") as fh:
-        return fh.read(16) == b"SQLite format 3\x00"
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(16) == b"SQLite format 3\x00"
+    except OSError:
+        return False
 
 
 def archive_target():
@@ -44,6 +48,7 @@ def targets():
     return res
 
 
+# === 快照执行入口 ===
 def main():
     if len(sys.argv) < 2 or not sys.argv[1].strip():
         print("用法：py -3 scripts/ab-snapshot-db.py <暂存目录>", file=sys.stderr)
@@ -63,18 +68,10 @@ def main():
         s = d = None
         try:
             uri = Path(os.path.abspath(src)).as_uri() + "?mode=ro"
+            s = sqlite3.connect(uri, uri=True, timeout=5.0)
             d = sqlite3.connect(dst, timeout=5.0)
-            try:
-                s = sqlite3.connect(uri, uri=True, timeout=5.0)
-                with d:
-                    s.backup(d, pages=100, sleep=0.05)
-            except sqlite3.OperationalError:
-                if s is not None:
-                    s.close()
-                    s = None
-                s = sqlite3.connect(src, timeout=5.0)
-                with d:
-                    s.backup(d, pages=100, sleep=0.05)
+            with d:
+                s.backup(d, pages=100, sleep=0.05)
             n = d.execute("select count(*) from sqlite_master").fetchone()[0]
             print("DB %s objects=%d" % (rel, n))
         except Exception as e:

@@ -3,7 +3,7 @@
  * 做什么: 反重力自研三插件统一回归门禁(一条命令,目标<=15秒):全量node --check + everything-search/context-guard/chief-partner 离线探针与stdio JSON-RPC契约
  * 入口: node verify-agy-plugins.mjs
  * 判据: 全部PASS且exit 0;任一FAIL打印细节并exit 1;临时状态全隔离在系统tmp末尾清理
- * 变更: 2026-12-14架构升级新建;2026-12-16 safety-guard 9类绕过回归接入;2026-12-17: lockFlow串行+160行文件真测、runNode超时控制、P0-8 45条安全用例、chief-partner零全角句号与Opus/Sonnet 5.5对齐校验
+ * 变更: 2026-12-14架构升级新建;2026-12-16 safety-guard 9类绕过回归接入;2026-12-17(Gemini 4 Neon): lockFlow串行+160行文件真测、runNode超时控制、safety-guard 66条用例、es-circuit-open与schema预算检查、chief-partner零全角句号与Opus/Sonnet 5.5对齐校验
  */
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+// === 测试常量与辅助工具 ===
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const B = (...parts) => parts.join("");
 const T0 = Date.now();
@@ -63,6 +64,7 @@ function parseOut(res) {
 
 function mkdirp(p) { fs.mkdirSync(p, { recursive: true }); }
 
+// === 语法与Everything验证 ===
 async function verifySyntax() {
   const files = JS_FILES.map((rel) => path.join(HERE, rel));
   const res = await Promise.all(files.map((file) => runNode(["--check", file])));
@@ -126,7 +128,7 @@ async function verifyEverything() {
   const props = tool?.inputSchema?.properties || {};
   check("mcp tools/list depth+queries", props.depth?.type === "integer" && props.queries?.type === "array" && props.queries?.items?.type === "string" && !/闸|拆分调用/.test(tool?.description || ""));
   const toolData = (id) => { try { return JSON.parse(msgs.get(id)?.result?.content?.[0]?.text || "null"); } catch { return null; } };
-  // 2026-12-17(Gemini 4 Neon): 校验 schema 放行 timeBudgetMs/maxMatchesPerFile/maxMatchesChars 及 es-circuit-open 熔断映射
+  // 校验 schema 放行 timeBudgetMs/maxMatchesPerFile/maxMatchesChars 及 es-circuit-open 熔断映射
   const schemaExtraOk = props.timeBudgetMs?.type === "integer" && props.maxMatchesPerFile?.type === "integer" && props.maxMatchesChars?.type === "integer";
   const extraCall = toolData(8);
   check("mcp schema budget+match limits", schemaExtraOk && extraCall?.ok === true && extraCall.count >= 1, `props=${schemaExtraOk} count=${extraCall?.count}`);
@@ -156,7 +158,7 @@ async function verifyEverything() {
     const fakeEs = path.join(TMP, "fake-es-ipc.sh");
     fs.writeFileSync(fakeEs, "#!/bin/sh\necho \"IPC not found\" >&2\nexit 1\n", "utf8");
     fs.chmodSync(fakeEs, 0o755);
-    // 2026-12-17(Gemini 4 Neon): 串行喂入3次失败触发熔断器后，再发批量查询验证 es-circuit-open 立即中止
+    // 串行喂入 3 次失败触发熔断器后，再发批量查询验证 es-circuit-open 立即中止
     const cbBatch = await new Promise((resolve) => {
       const cp = spawn(process.execPath, [path.join(server, "everything-mcp.mjs")], {
         env: { ...process.env, AGY_EVERYTHING_ES: fakeEs },
@@ -202,6 +204,7 @@ async function verifyEverything() {
   }
 }
 
+// === context-guard全量验证 ===
 async function verifyContextGuard() {
   const root = path.join(HERE, "context-guard");
   const hooks = path.join(root, "hooks");
@@ -400,6 +403,7 @@ async function verifyContextGuard() {
   check("audit path-normalize + DupFullRead", auditR.status === 0 && auditR.dup === 2, `dup=${auditR.dup}`);
 }
 
+// === chief-partner全量验证 ===
 async function verifyChiefPartner() {
   const root = path.join(HERE, "chief-partner");
   const hook = path.join(root, "hooks", "model-identity.mjs");

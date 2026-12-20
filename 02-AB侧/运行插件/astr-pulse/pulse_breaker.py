@@ -3,13 +3,9 @@
 # 入口:FAIL_LIMIT/PAUSE_HOURS/BOOT_MAX_ATTEMPTS/napcat_login_ok/probe_transport/breaker_active/note_fail/note_ok/
 #   beat_gate/boot_should_send/boot_note_attempt
 # 判据:连续 note_fail 三次后 beat_gate 返回 skip；probe 传 False 且 context 不可用时 beat_gate 也返回 skip
-# 变更:2026-11-22 建(空转诊断 §四:熔断＋探活＋开机通知去重)
-# 变更:2026-12-02(Gemini 4 Neon): breaker_active 对 naive 时间补 now.tzinfo 并捕获 (ValueError, TypeError)
-# 变更:2026-12-12[Neon小姐]: 承接 abshared.napcat_login_ok 下沉实现，仅依赖 abshared._napcat_post
-# 变更:2026-12-14: 修P1-4——异步探活retry_read=False不再放大成3次重试;探活失败日志状态跳变打首条+离线期30s/60s/300s/600s指数退避降频,恢复打INFO
-# 变更:2026-12-14(终审返工): warn_n封顶改为len(PROBE_WARN_BACKOFF_S)=4,修off-by-1使600s档可达(30,60,300,600,600...)
+# 变更:2026-12-14(Gemini 4 Neon): 承接 napcat_login_ok 下沉实现；异步探活 retry_read=False；探活失败按 30/60/300/600s 指数退避降频；breaker_active 兼容 naive 时间
 # 踩过:原来用 TCP 连端口——端口开着不代表登录有效；现在只读 get_login_info，要求 status/retcode/user_id
-# 依赖:abshared._napcat_post；标准库 logging/time/datetime
+# 依赖:abnet.anapcat_post / abshared._napcat_post；标准库 logging/threading/time/datetime
 # 被谁用:pulse_beat(拍首闸)、pulse_send(发送成败记数)、pulse_engine(开机通知)
 # 不许做:不发消息、不写库、不碰文案与配额；状态一律由调用方存进 st
 import logging
@@ -20,6 +16,7 @@ from datetime import datetime, timedelta
 from .abnet import anapcat_post
 from .abshared import _napcat_post
 
+# === 阈值常量与状态 ===
 _log = logging.getLogger(__name__)
 
 FAIL_LIMIT = 3          # 连续失败三次就熔断(空转诊断 §四-1)
@@ -29,13 +26,14 @@ PROBE_TIMEOUT_S = 0.5   # 一次探活的耗时上限(秒)
 #   常量取 1 而不是 2:一次外呼 × 内部最多两次退避 = 最多两条，与「最多两次」对齐
 BOOT_MAX_ATTEMPTS = 1
 
-PROBE_CACHE_S = 30.0    # 2026-11-24:拍长 5 秒，探活结果缓存 30 秒，别每拍都请求一次
-# 2026-12-14: 探活失败日志节流——在线→离线跳变打首条WARNING,持续离线期按30s/60s/300s/600s指数退避再报汇总
+PROBE_CACHE_S = 30.0    # 当前拍长 15 秒(原 5 秒)，探活结果缓存 30 秒，别每拍都请求一次
+# 探活失败日志节流——在线→离线跳变打首条WARNING,持续离线期按30s/60s/300s/600s指数退避再报汇总
 PROBE_WARN_BACKOFF_S = (30.0, 60.0, 300.0, 600.0)
 _probe_log_lock = threading.Lock()
 _probe_log_state = {"online": None, "last_warn_at": None, "offline_rounds": 0, "warn_n": 0}
 
 
+# === 探测日志与缓存 ===
 def _probe_note_result(ok: bool, detail: str = "") -> bool:
     """记录探活结果并节流日志:状态跳变打首条,离线期按指数退避降频,恢复只打INFO。"""
     now = time.monotonic()
@@ -66,8 +64,7 @@ def _probe_note_result(ok: bool, detail: str = "") -> bool:
             st["warn_n"] = min(int(st["warn_n"] or 0) + 1, len(PROBE_WARN_BACKOFF_S))
         st["online"] = False
         return False
-# 2026-12-06(Neon P0): 初值 at 从 0.0 改为 None——开机/新容器不满 30 秒时
-# monotonic() < 30 会命中这条初始假缓存, 直接判 NapCat 离线(CI test-s3 红即此因)
+# 初值 at 设为 None——避免启动不满 30 秒时 monotonic() < 30 命中初始假缓存
 _probe_lock = threading.Lock()
 _probe_cache = {"at": None, "ok": False}
 
@@ -90,6 +87,7 @@ def _probe_cache_set(ok: bool) -> bool:
     return val
 
 
+# === 登录与通道探测 ===
 def _check_login_payload(payload) -> bool:
     """校验 get_login_info 返回体：status=ok 且 retcode=0 且 data.user_id>0 才 True。"""
     if not isinstance(payload, dict):
@@ -148,6 +146,7 @@ def probe_transport(timeout=PROBE_TIMEOUT_S):
     return _probe_cache_set(ok)
 
 
+# === 熔断器与启动闸门 ===
 def breaker_active(st, now):
     """熔断期内返回 True；到期或时间戳读不出返回 False（到期即恢复）。"""
     raw = str((st or {}).get("send_pause_until") or "")
@@ -155,8 +154,12 @@ def breaker_active(st, now):
         return False
     try:
         until = datetime.fromisoformat(raw)
-        if until.tzinfo is None and getattr(now, "tzinfo", None) is not None:
-            until = until.replace(tzinfo=now.tzinfo)
+        u_tz = until.tzinfo
+        n_tz = getattr(now, "tzinfo", None)
+        if u_tz is None and n_tz is not None:
+            until = until.replace(tzinfo=n_tz)
+        elif u_tz is not None and n_tz is None:
+            now = now.replace(tzinfo=u_tz)
         return 0.0 < (until - now).total_seconds() <= PAUSE_HOURS * 3600 + 60
     # 可吞:截止时间写坏或时区不兼容就当没暂停，与"从未暂停"同一后果
     except (ValueError, TypeError):

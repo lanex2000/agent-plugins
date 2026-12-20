@@ -1,13 +1,12 @@
 # -*- coding: utf-8 -*-
-# memory_const.py —— 记忆层常量、正则与纯函数（Layer 0）
+# memory_const.py —— 记忆层常量、正则与纯函数(Layer 0)
 # 做什么:集中记忆层全部常量、正则与零状态纯函数，作为 5 层单向无环 DAG 的底层真源
 # 入口:SECTIONS MAX_ENTRIES CAP_SELF CAP_ADULT JINKUANG_TTL DAILY_CAP MAX_NEW_PER_RUN MIN_BLOB
 #   MAX_INJECT MAX_CHARS MAX_CHARS_HARD MEM_MARK PUB_MARK EXTRACT_EVERY KNOW_PROMPT WRITE_OFF
 #   _DATE_STAMP_RE extract_terms has_neg squeeze_punct pub_stripped mid count_key topic_key
 #   similar umo_hash entry_weight days_since bigrams
 # 判据:python3 -m compileall -q astr-memory
-# 变更:2026-12-12[Neon小姐]: 下沉公共 _DATE_STAMP_RE 与 extract_terms 滑窗词抽取；扩展 _SENSITIVE_RE 捕获敏感词后跟随值
-# 踩过:2026-10-26 场景正则过宽误伤正常句；mid 若内部剥 [[公]] 会导致老盘 stale.json/assertions.jsonl 键失配
+# 踩过:场景正则过宽会误伤正常句；mid 若内部剥 [[公]] 会导致老盘 stale.json/assertions.jsonl 键失配
 # 依赖:标准库 + .abshared(bigrams)；不 import 本插件任何其他业务模块
 
 import difflib
@@ -17,9 +16,10 @@ import re
 from .abshared import bigrams  # noqa: F401
 
 
+# === 注入预算与提示词 ===
 MAX_INJECT = 3          # count：每轮最多注入几条(2026-11-23 大人令 1-3 条)
 MAX_CHARS = 200         # chars：注入总长上限(2026-11-23 大人令 600→200)
-# 2026-10-30(S4 A-M3):注入优先级——数字小的先占预算，超预算先砍大的；KEEP_GROUPS 永不裁
+# 注入优先级——数字小的先占预算，超预算先砍大的；KEEP_GROUPS 永不裁
 INJECT_PRIORITY = {
     "事实": 0, "偏好": 1, "近况": 1, "大人": 2, "我们": 2, "她自己": 2,
     "事务": 3, "世界书": 3, "日常": 3,
@@ -54,6 +54,7 @@ KNOW_PROMPT = (
     "最多 3 条；没有值得记的就只输出：无"
 )
 
+# === 分区容量与正则 ===
 SECTIONS = ["大人", "她自己", "我们", "偏好", "近况", "事务", "世界书", "日常", "事实"]
 MAX_ENTRIES = 768       # count：总条数上限＝CAP_SELF 256 + CAP_ADULT 512
 CAP_SELF = 256          # count：「她自己」通道上限
@@ -69,7 +70,7 @@ _DURABLE_RE = re.compile(
     r"身体|过敏|忌口|感冒|发烧|吃药|生病|不舒服|胃疼|头疼|约定|答应|待办|方案|施工图|开会|出差"
 )
 _SCENE_RE = re.compile(r"舔|插入|高潮|夹紧|小穴|乳头|射精|做爱|脱光|床上做|插进")
-# 捕获敏感词后跟随值（置前优先匹配），防止 _scrub_upstream 只遮蔽标签而漏掉值本身
+# 捕获敏感词后跟随值(置前优先匹配)，防止 _scrub_upstream 只遮蔽标签而漏掉值本身
 _SENSITIVE_RE = re.compile(
     r"1[3-9]\d{9}|\d{17}[\dXx]|sk-[A-Za-z0-9_-]{8,}|"
     r"(?:密码|口令|password|api[_-]?key|微信号|银行卡号?|身份证号?)\s*(?:[:：=]|是)?\s*[^\s，。、；！？,\"'（）()【】]{4,32}|"
@@ -78,14 +79,14 @@ _SENSITIVE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# 2026-12-02(Gemini 4 Neon): 自 memory_extract 下沉至 Layer 0，供 extract 与 pack 共同复用
+# 供 extract 等模块共同复用
 _SELF_LOOK_RE = re.compile(r"一米七|偏瘦|女仆装|罩杯|腰细|住在这台机器|来历|十九岁|短发|疤")
-# 2026-12-07(Gemini 4 Neon): 收窄 \d+\s*分 为明确机制词搭配，避免误杀「电影打了9分」「7点30分」
+# 收窄 \d+\s*分 为明确机制词搭配，避免误杀「电影打了9分」「7点30分」
 _MECH_RE = re.compile(
     r"数值|档位|维度|阈值|闷气\s*\d|安稳\s*\d|(?:情绪|驱动|心情|评分|好感)\s*\d+\s*分|prompt|token",
     re.IGNORECASE,
 )
-# 2026-12-03(Gemini 4 Neon): 收窄 _LIMIT_RE 至真实敏感边界语境，放行「坚持早起/不接受香菜/拒绝加班」等日常偏好
+# 收窄 _LIMIT_RE 至真实敏感边界语境，放行「坚持早起/不接受香菜/拒绝加班」等日常偏好
 _LIMIT_RE = re.compile(
     r"底线|露骨|分寸|边界|守住|"
     r"(?:亲密|色情|隐私|越界|尺度|身体).{0,8}(?:拒绝|不许|不碰|改口|劝说|不同意|不愿意)|"
@@ -139,6 +140,7 @@ _PUNCT_RE = re.compile(r"[\s，。、；：！？,.;:!?“”\"'（）()【】\[
 _DATE_STAMP_RE = re.compile(r"^〔(\d{2})-(\d{2})〕")
 
 
+# === 词项与相似度工具 ===
 def extract_terms(text: str, *, en_min: int = 3, max_n: int = 3, by_run: bool = False, stop=None) -> set:
     """抽取中英文滑窗词项：英文/数字按 >=en_min 整词提取，中文按 2..max_n 字滑窗。"""
     s = str(text or "").lower()
@@ -167,6 +169,11 @@ def pub_stripped(body: str) -> str:
     """去掉 [[公]] 前缀及紧随空白，返回实际正文。"""
     b = str(body or "")
     return b[len(PUB_MARK):].lstrip() if b.startswith(PUB_MARK) else b
+
+
+def strip_date_stamp(body: str) -> str:
+    """去掉 [[公]] 与起首 〔MM-DD〕 日期戳，仅用于去重/覆写语义比较，不影响 mid() 哈希。"""
+    return _DATE_STAMP_RE.sub("", pub_stripped(body)).strip()
 
 
 def mid(body: str) -> str:
@@ -224,6 +231,7 @@ def days_since(ts, now_ts):
         return None
 
 
+# === 隐私判定与同义词 ===
 def is_private_event(event, on_err=None) -> bool:
     """单主人轻量私聊判定：排除群聊与 temp 群临时会话；仅当 AB_MASTER_ID 显式配置时才比对发送者 ID。"""
     try:
@@ -255,7 +263,7 @@ def is_private_event(event, on_err=None) -> bool:
             return False
     return True
 
-# 15 组轻个人高频同义词小表（仅作 1 跳扩展召回，单别名计 1 分防误召回）
+# 15 组轻个人高频同义词小表(仅作 1 跳扩展召回，单别名计 1 分防误召回)
 SYNONYM_GROUPS = (
     ("感冒", "发烧", "着凉", "流鼻涕", "生病"),
     ("头疼", "头痛", "偏头痛", "脑袋疼"),

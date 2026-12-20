@@ -1,11 +1,9 @@
 /**
  * 做什么:本插件的路径口径(插件根、运行数据根、工具目录、门禁作用域目录)
- * 为什么单独成件:四个根各有一段踩坑史(数据根搬出插件包、GATE_DIR不许回落cwd否则枚举 123 秒被杀)，单列才看得见
- * 判据:node --check；index导出仍 16 名；默认值与拆分前逐字相同(env覆盖优先)；红＝导出少名或默认值有一字不同
- * ⚠ 2026-10-28 T08:自index.js原样搬出(行为未改)
- * 入口:PLUGIN_ROOT/DATA_ROOT/TOOLS_DIR/GATE_DIR
- * 变更:2026-10-30 补「入口」「变更」「⚠ 踩过」(行为未改)
- * ⚠ 踩过:GATE_DIR不许回落cwd(枚举 123 秒被杀)；数据根在插件包外(_logs/maid-agent-team-dsh)
+ * 入口:PLUGIN_ROOT、DATA_ROOT、TOOLS_DIR、GATE_DIR
+ * 判据:node --check；默认值与 env 覆盖优先语义不变；红＝导出少名或默认值偏移
+ * 变更:2026-10-28 自 index.js 拆出(行为未改)；2026-11-23 修 PLUGIN_ROOT 路径深度(两跳至包根)
+ * ⚠ 踩过:GATE_DIR不许回落cwd(枚举 123 秒被杀)；数据根在插件包外(_logs/maid-agent-team-dsh)；HERE 是 lib/core，一跳会落到 lib/skills
  */
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';

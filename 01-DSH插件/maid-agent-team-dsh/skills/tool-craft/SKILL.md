@@ -39,13 +39,15 @@ const [a, b] = await Promise.all([
 console.log(JSON.stringify({ a: a.lines.length, b: b.lines.length }))
 ```
 
-## 范式 C 改完当场验
+## 范式 C 改完当场核状态
 
 ```ts
 await tools.edit({ file_path: f, old_string: "x", new_string: "y" })
-const chk = await tools.pwsh({ command: "node --check " + f, description: "syntax check" })
-console.log(JSON.stringify({ exitCode: chk.exitCode }))
+const st = await tools.pwsh({ command: "git status -s " + f, description: "check status" })
+console.log(JSON.stringify({ exitCode: st.exitCode }))
 ```
+
+> 注：范式 C 仅限 `git status`/`git diff` 等状态核对，严禁在 `run_code` 内夹带本地语法/Lint/单测命令(`node --check`、`pytest`、`npm run check` 等)
 
 ## 范式 D 大输出在沙箱内自筛
 
@@ -76,5 +78,5 @@ console.log(rows.join("\n"))
 ## 判据（对齐 `ptc-monitor.js`）
 
 - 一个 `run_code` 里子调用数 ≥2 且闭环（搜到就读、改完就验）
-- 连续 2 次 `run_code` 各仅 1 个常规子调用时，`ptc-monitor.js` 尾注 `[ptc-hint]` 软提醒（每会话上限 8 条）
-- 同一轮内重复读记 `dsh-guards.log` 的 `read:repeat`，12 轮热窗内重复读触发 `[ptc-hint] 重复读:`；内层写工具（含 `apply_patch`）会自动失效对应路径读缓存，写后重读不误报
+- 连续 2 次 `run_code` 各仅 1 个常规子调用时，`ptc-monitor.js`（需 `PTC_HINT_SINGLE=1`）尾注 `[ptc-hint]` 软提醒（每 30 轮窗口上限 8 条）
+- 同一轮内重复读记 `dsh-guards.log` 的 `read:repeat`，18 轮热窗内重复读触发 `[ptc-hint] 重复读:`（上限 23 轮）；内层写工具（含 `apply_patch`）会自动失效对应路径读缓存，写后重读不误报

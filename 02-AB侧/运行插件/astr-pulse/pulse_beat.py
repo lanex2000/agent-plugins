@@ -2,8 +2,7 @@
 # 做什么:BeatMixin 的每拍编排；演化在 pulse_tick、仲裁在 pulse_arbiter、生成在 pulse_compose、外发在 pulse_send
 # 入口:class BeatMixin(_beat 与拍内各闸门方法)
 # 判据:python3 -m compileall -q astr-pulse && 离线冒烟测试 _run_db 串行与提醒取消防重发
-# 变更:2026-12-02(Gemini 4 Neon): 透传本拍 _over 给 _compose 与 _scene_only_guard，早闸统一引用 QUIET_HOURS
-# 变更:2026-12-12[Neon小姐]: 异步热路径 DB 读写收口至单线程 _run_db 闭包，外发常量/门禁切至 pulse_send
+# 变更:2026-12-12(Gemini 4 Neon): 异步热路径 DB 读写收口至 _run_db 闭包，外发常量/门禁切至 pulse_send，透传 _over 给 _compose 与 _scene_only_guard
 # 踩过:连发补句须透传启动前快照的 tier/reason_src，断网跳拍不累加 veto_streak
 import asyncio
 from datetime import timedelta
@@ -86,6 +85,7 @@ from .pulse_text import (
 )
 from .pulse_tick import balance_table, daily_bias, eff_need, limit_step
 
+# === 常量与截止判定 ===
 DAY_CAP = DAILY_SEND_CAP
 
 
@@ -97,6 +97,7 @@ def _deadline_active(ts, now, max_sec):
 class BeatMixin:
     """单拍执行链。"""
 
+    # === 节拍主流程 ===
     async def _beat(self, force=False):
         """单拍整体超时闸：超时落 WARN 并原样抛出 TimeoutError。"""
         _lock = getattr(self, "_beat_lock", None)
@@ -197,7 +198,7 @@ class BeatMixin:
             _d2 = self._beat_penalize_ignored(st, _d1, _prev_drives, _dth)
             return _d2, _qh, _dth
 
-        # 2026-12-17(Gemini 4 Neon): 关停期 _run_db 返回 None 时直接收拍
+        # 关停期 _run_db 返回 None 时直接收拍
         _stepped = await self._run_db(_step_and_penalize)
         if _stepped is None:
             return
@@ -230,6 +231,7 @@ class BeatMixin:
             return
         await self._beat_deliver(st, drives, reason, _over, force, quiet_hours, _mark_over)
 
+    # === 离线演化与闸门 ===
     def _evolve_offline(self, st):
         """断网期本地演化：只推 tick 与 last_tick，不发消息、不调模型。"""
         try:
@@ -301,7 +303,7 @@ class BeatMixin:
 
     async def _beat_preempt(self, st, drives):
         """到点提醒优先于一切：四态分别结算；取消时先标 uncertain 防 600s stale 重发。"""
-        # 2026-12-17(Gemini 4 Neon): 关停期 _run_db 返回 None 时跳过提醒抢占
+        # 关停期 _run_db 返回 None 时跳过提醒抢占
         due_rows = await self._run_db(self._due_reminders)
         if not due_rows:
             return False
@@ -438,7 +440,7 @@ class BeatMixin:
         return False, reason, _mark_over
 
     async def _beat_allowed_gate(self, st, drives, reason, _over, force, quiet_hours):
-        # 2026-12-17(Gemini 4 Neon): 关停期 _run_db 返回 None 时 fail-closed 拒放行
+        # 关停期 _run_db 返回 None 时 fail-closed 拒放行
         _allow = await self._run_db(
             self._allowed, st, quiet_hours,
             relax_presence=bool(_over and _over.get("key") == "over_taste"),
@@ -483,6 +485,7 @@ class BeatMixin:
             info("skip", reason=_blocked, **_meta)
         return _blocked
 
+    # === 投递与连发处理 ===
     async def _beat_deliver(self, st, drives, reason, _over, force, quiet_hours, _mark_over):
         """第二关 + LLM 直生 + 轻量守卫 + 发送 + 连发。"""
         veto = int(st.get("veto_streak") or 0)
@@ -495,7 +498,7 @@ class BeatMixin:
                     and 0.0 <= (_now() - _prev_at).total_seconds() < FLOOR_TOPIC_GAP_SEC):
                 debug("[astr-pulse] 保底同话题去重：%s 刚说过，跳过本拍" % reason)
                 return
-        # 2026-12-17(Gemini 4 Neon): 关停期 _run_db 返回 None 时必须 fail-closed 拦截，不得绕过早闸
+        # 关停期 _run_db 返回 None 时必须 fail-closed 拦截，不得绕过早闸
         _gate = await self._run_db(
             self._beat_early_send_gate, st, force=force,
             relax_presence=bool(_over and _over.get("key") == "over_taste"),
@@ -586,6 +589,7 @@ class BeatMixin:
         except Exception as e:  # noqa: BLE001
             exc("pulse_beat._burst_follow", e)
 
+    # === 动因选择与余波 ===
     def _beat_dt_hours(self, st):
         """本拍实际经过时长（小时）——停机 >30s 按 3:1 压缩，钳位 [15s, 7200s]。"""
         _lt = _parse(st.get("last_tick") or "")
@@ -833,6 +837,7 @@ class BeatMixin:
         except (TypeError, ValueError, AttributeError):
             return over
 
+    # === 配额与允许判定 ===
     def _quota(self, st):
         try:
             q = json.loads(st.get("quota") or "{}")

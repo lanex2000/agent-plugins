@@ -1,11 +1,10 @@
 #!/usr/bin/env node
 /**
- * 做什么:git commit-msg钩子——强制 ①首行type(scope): 摘要 ②正文有「判据:」行。
- * 用法:由 .git/hooks/commit-msg调用，参数 1 是提交信息文件路径。
+ * 做什么:git commit-msg钩子——强制 ①首行 type(scope): 摘要 ②正文有「判据:」行
+ * 入口:git commit-msg钩子；参数 1＝提交信息文件路径(由 .git/hooks/commit-msg 调用)
  * 判据:缺任一 → 退出码 1 并打印怎么改；红＝node --check失败或状态机断言不符
- * 入口:git commit-msg钩子:参数 1＝提交信息文件路径(由 .git/hooks/commit-msg调用)。
- * 变更:2026-10-30 补「入口」「变更」「⚠ 踩过」(行为未改)。
- * ⚠ 踩过:首行type(scope) 与正文「判据:」缺任一即rc=1；放宽等于闸静默消失。
+ * 变更:2026-10-30 补五段头；2026-11-30 scope 放行 / 与 !，收紧「判据:」须行首且冒号后有内容
+ * ⚠ 踩过:首行type(scope) 与正文「判据:」缺任一即rc=1；放宽等于闸静默消失
  */
 import { readFileSync } from 'node:fs';
 const file = process.argv[2];

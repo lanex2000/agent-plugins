@@ -13,6 +13,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CHAIN_POINTER_LINE } from '../lib/core/text-blocks.js';
 
+// === 路径与参数配置 ===
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const DOC = join(ROOT, 'docs', 'persona', 'sisters-persona.md');
 const PERSONA = join(ROOT, 'lib', 'persona', 'persona.js');
@@ -23,6 +24,7 @@ const CHECK = argv.includes('--check');
 const WRITE = argv.includes('--write');
 
 const lines = readFileSync(DOC, 'utf8').replace(/\r\n/g, '\n').split('\n');
+// === 文档块提取 ===
 function docBlock(name) {
   const at = lines.findIndex((l) => l.includes('<!-- gate:' + name));
   if (at < 0) return null;
@@ -55,6 +57,7 @@ for (const [gate, name] of STRINGS) {
 const bmpt = docBlock('bmpt');
 if (bmpt === null) throw new Error('缺 gate 块：bmpt');
 
+// === 代码生成逻辑 ===
 function arrSource(name, text) {
   const rows = text.split('\n').map((l) => (l === CHAIN_POINTER_LINE ? 'CHAIN_POINTER_LINE' : JSON.stringify(l)));
   return 'export const ' + name + ' = [\n' + rows.map((r) => '  ' + r + ',').join('\n') + '\n].join("\\n")\n';
@@ -82,6 +85,7 @@ const bmptSource = '/**\n * 做什么:BMPT段(生成件，勿手改)\n * 入口:
 const personaText = personaSource();
 const bmptText = bmptSource;
 
+// === 一致性校验执行 ===
 async function runCheck() {
   let bad = 0;
   const bust = '?t=' + Date.now();

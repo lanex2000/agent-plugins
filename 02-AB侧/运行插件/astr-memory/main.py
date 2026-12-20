@@ -1,13 +1,12 @@
 # -*- coding: utf-8 -*-
-# main.py —— astr-memory 插件壳与生命周期管理（Layer 4）
-# 做什么:薄壳装配与宿主钩子注册（inject/after_response/mem_cmd/terminate），无 bind() 注入
+# main.py —— astr-memory 插件壳与生命周期管理(Layer 4)
+# 做什么:薄壳装配与宿主钩子注册(inject/after_response/mem_cmd/terminate)，无 bind() 注入
 # 入口:AstrMemory(on_llm_request / on_llm_response / /mem / terminate)
 # 判据:python3 -m compileall -q astr-memory
-# 变更:2026-12-12[Neon小姐]: 去除与 memory_store 重复的 WRITE_OFF 留痕样板，统一复用 _write_off_skip
 # 踩过:Star.__init_subclass__ 要求唯一 Star 子类位于文件末尾，terminate 必须为类体直接方法
 # 依赖:标准库 + astrbot.api + .pluginlog + .abshared + .memory_const/.memory_store/.memory_select/.memory_extract/.memory_pack
 
-"""astr-memory —— AB 侧轻量长期记忆（vNext 5 层无环 DAG 架构）"""
+"""astr-memory —— AB 侧轻量长期记忆(5 层无环 DAG 架构)"""
 
 import asyncio
 from collections import OrderedDict
@@ -29,6 +28,7 @@ from .memory_select import apply_inject, purge_injected_turns as _purge_turns
 from .memory_extract import run_extract
 from .memory_pack import register as _register_pack
 
+# === 常量与清理工具 ===
 _NO_PROVIDER_WARNED = False
 _MAX_SESSIONS = 128
 _CHAT_TIMEOUT_S = 30.0
@@ -65,7 +65,9 @@ def _purge_only(req, umo: str = "") -> None:
     )
 
 
+# === 记忆插件主体 ===
 class AstrMemory(star.Star):
+    # === 初始化与生命周期 ===
     def __init__(self, context, config=None):
         super().__init__(context, config)
         self.config = config
@@ -73,10 +75,11 @@ class AstrMemory(star.Star):
         _ensure()
         self._turns = OrderedDict()
         self._pairs = OrderedDict()
-        # 2026-12-17(Gemini 4 Neon): 单调序号防并发滑窗丢裁剪 + 失败单次重试状态
+        # 单调序号防并发滑窗丢裁剪 + 失败单次重试状态
         self._pair_seq = 0
         self._extract_retry_pending = OrderedDict()
         self._extract_retry_count = OrderedDict()
+        self._extract_gen = OrderedDict()
         if WRITE_OFF:
             _write_off_skip("register_pack")
         else:
@@ -114,6 +117,7 @@ class AstrMemory(star.Star):
             exc("AstrMemory.terminate.stale_flush", e)
 
     @filter.on_llm_response(priority=-20)
+    # === 提取与注入入口 ===
     async def after_response(self, event: AstrMessageEvent, resp) -> None:
         """每 EXTRACT_EVERY(9) 轮后台抽一次事实写进 memory.md。"""
         if WRITE_OFF:
@@ -153,24 +157,29 @@ class AstrMemory(star.Star):
             _snap_last_seq = _snap_entries[-1][0]
             _snap_pairs = [(u, a) for _, u, a in _snap_entries]
 
-            # 2026-12-17(Gemini 4 Neon): 按单调 seq 精确裁剪已抽对话，失败仅挂单次重试
-            async def _run_bg(pairs, snap_last_seq, umo_k):
+            _gen = int(self._extract_gen.get(_umo_key, 0)) + 1
+            _set_bounded(self._extract_gen, _umo_key, _gen)
+
+            # 按单调 seq 精确裁剪已抽对话，失败仅挂单次重试；代次保护防旧任务覆盖新重试标记
+            async def _run_bg(pairs, snap_last_seq, umo_k, gen):
                 try:
                     await run_extract(pairs, umo_k, chat_fn=self._chat)
                 except Exception as _be:  # noqa: BLE001
                     exc("AstrMemory.run_extract_bg", _be)
-                    cnt = int(self._extract_retry_count.get(umo_k, 0))
-                    if cnt < 1:
-                        _set_bounded(self._extract_retry_count, umo_k, cnt + 1)
-                        _set_bounded(self._extract_retry_pending, umo_k, True)
+                    if self._extract_gen.get(umo_k) == gen:
+                        cnt = int(self._extract_retry_count.get(umo_k, 0))
+                        if cnt < 1:
+                            _set_bounded(self._extract_retry_count, umo_k, cnt + 1)
+                            _set_bounded(self._extract_retry_pending, umo_k, True)
                     return
-                _set_bounded(self._extract_retry_pending, umo_k, False)
-                _set_bounded(self._extract_retry_count, umo_k, 0)
+                if self._extract_gen.get(umo_k) == gen:
+                    _set_bounded(self._extract_retry_pending, umo_k, False)
+                    _set_bounded(self._extract_retry_count, umo_k, 0)
                 cur = list(self._pairs.get(umo_k) or ())
                 tail = [item for item in cur if item[0] > snap_last_seq]
                 _set_bounded(self._pairs, umo_k, tail[-EXTRACT_EVERY:])
 
-            _t = asyncio.create_task(_run_bg(_snap_pairs, _snap_last_seq, _umo_key))
+            _t = asyncio.create_task(_run_bg(_snap_pairs, _snap_last_seq, _umo_key, _gen))
             self._extract_tasks.add(_t)
             _t.add_done_callback(self._extract_tasks.discard)
         except Exception as e:  # noqa: BLE001

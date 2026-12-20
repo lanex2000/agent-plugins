@@ -2,14 +2,11 @@
 # 做什么:网页搜索与抓取，直连 DeepSeek /v1/tools/{search,fetch}，返回紧凑结构化投影并做短窗 TTL 缓存
 # 入口:_get_key _redact _mask_query _post _time_clause _short_date project_search_results project_fetch_result _format_results web_search web_fetch
 # 判据:py -3 -m compileall -q astr-tools ＋ 重启后 web_search/web_fetch 可用
-# 变更:2026-10-27/11-28/29 搬出方法体、对齐默认条数20、web_fetch目标主机校验
-# 变更:2026-12-02(Gemini 4 Neon): 复用abshared.env_or_winreg移除重复winreg实现，接入safe_int；_time_clause 改用 now_bj().date()
-# 变更:2026-12-12: AB 大优化 5 引入搜索/抓取结构化投影与 TTLCache，异步 HTTP 接入 abnet.ahttp_post（未同步时回落 urllib）
 # 踩过:web_fetch 必须先检 URL 长度再异步解析 DNS，收口 ipv4_mapped 与 is_global 防 SSRF
 # 依赖:abshared.py(env_or_winreg)、tools_cache.py、tools_const.py、tools_gates.py(safe_int)、pluginlog、abnet(懒导入)
 # 被谁用:main.py(AstrToolsPlugin 的 web_search/web_fetch 委托到这里)
 # 不许做:不定义 star.Star 子类、不碰 NapCat、不写库
-"""DeepSeek 网页搜索/抓取（/v1/tools/search、/v1/tools/fetch），投影缓存 + 懒导入 abnet。"""
+"""DeepSeek 网页搜索/抓取(/v1/tools/search、/v1/tools/fetch)，投影缓存 + 懒导入 abnet。"""
 
 import asyncio
 import datetime
@@ -34,6 +31,7 @@ from .tools_const import (
 )
 from .tools_gates import safe_int
 
+# === 缓存与密钥配置 ===
 MAX_BYTES = 2 * 1024 * 1024   # bytes:上游搜索/抓取响应体硬上限，防异常巨型包撑爆内存
 
 _SEARCH_CACHE = TTLCache(max_items=32, default_ttl=180.0)
@@ -54,6 +52,7 @@ def _get_key() -> str:
     return env_or_winreg("DEEPSEEK_API_KEY", "DS_API_KEY", ttl=60.0)
 
 
+# === 脱敏与HTTP请求 ===
 def _redact(text: str) -> str:
     """把 key 遮成 ***（同时覆盖 _get_key 与环境变量来源）。"""
     keys = []
@@ -170,12 +169,13 @@ async def _post(url: str, payload: dict):
     return None, _format_http_err(int(status), raw_b)
 
 
+# === 结果投影与格式 ===
 def _time_clause(time_range: str) -> str:
     tr = (time_range or "all").strip().lower()
     days = {"day": 1, "week": 7, "month": 30}.get(tr)
     if not days:
         return ""
-    # 2026-12-02(Gemini 4 Neon): 改用 abshared.now_bj().date() 对齐 UTC+8
+    # 改用 abshared.now_bj().date() 对齐 UTC+8
     d = now_bj().date() - datetime.timedelta(days=days)
     return "after:" + d.isoformat()
 
@@ -238,6 +238,7 @@ def _format_results(query: str, results: list, time_filtered: bool) -> str:
     return text
 
 
+# === 搜索与网页抓取 ===
 async def web_search(self, event: AstrMessageEvent, query: str,
                      num_results: int = NUM_DEFAULT, time_range: str = "all",
                      site: str = "") -> str:

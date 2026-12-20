@@ -2,7 +2,6 @@
 # 做什么:插件入口薄壳，只做合成类的多重继承与钩子注册
 # 入口:class AstrCorePlugin(本模块唯一的 star.Star 子类，必须最后定义)
 # 判据:python3 -m compileall -q astr-core 通过；重启后 Loading plugin astr-core 无 ImportError
-# 变更:2026-12-02(Gemini 4 Neon):vNext 重构；2026-12-12:terminate() 隔离各模块 close() 并清理 OutputGuard 缓存、移除未借用的 abnet.close_http_session()；显式设定 guard(10)/archive_out(-10) 优先级；补 mark_intimate 与 tool_respond 顶层异常兜底
 # 踩过:本模块只能有一个 star.Star 子类且必须定义在末尾；terminate 必须写在类体中不挂装饰器
 # 依赖:core_hygiene / core_inject / core_merge / core_guard / core_reply_guard / core_archive / core_toolguard / core_intimate / abshared / pluginlog
 # 被谁用:AstrBot 插件加载器(模块路径 data.plugins.astr-core.main)
@@ -13,6 +12,7 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.event.filter import EventMessageType
 
 from .abshared import (
+    _pack_box,
     register_intimate_abandon_consumer,
     register_intimate_phase_checker,
     register_outgoing_normalizer,
@@ -24,6 +24,7 @@ from .core_hygiene import Hygiene
 from .core_inject import Inject
 from .core_intimate import (
     consume_abandoned as intimate_consume_abandoned,
+    flush_sync as intimate_flush_sync,
     mark as mark_intimate,
     phase as intimate_phase,
 )
@@ -33,9 +34,11 @@ from .core_toolguard import ToolGuard
 from .pluginlog import exc
 
 
+# === 插件主体类 ===
 class AstrCorePlugin(Hygiene, Inject, OutputGuard, ToolGuard, MsgMerge, ChatArchive, star.Star):
     """⚠ 必须最后定义：Star.__init_subclass__ 每个子类都会覆写本模块的 star_cls_type。"""
 
+    # === 初始化与生命周期 ===
     def __init__(self, context, config=None):
         star.Star.__init__(self, context)
         self.config = config
@@ -45,6 +48,10 @@ class AstrCorePlugin(Hygiene, Inject, OutputGuard, ToolGuard, MsgMerge, ChatArch
         ToolGuard.__init__(self, context)
         MsgMerge.__init__(self, context, config)
         ChatArchive.__init__(self, context, config)
+        box = _pack_box()
+        self._slot_owner = int(getattr(box, "_astr_core_slot_gen", 0)) + 1
+        box._astr_core_slot_gen = self._slot_owner
+        box._astr_core_slot_owner = self._slot_owner
         register_outgoing_normalizer(normalize)
         register_reply_guard(reply_guard)
         register_intimate_phase_checker(intimate_phase)
@@ -55,10 +62,13 @@ class AstrCorePlugin(Hygiene, Inject, OutputGuard, ToolGuard, MsgMerge, ChatArch
         await Hygiene._start_sweeper(self, *args, **kwargs)
 
     async def terminate(self) -> None:
-        register_outgoing_normalizer(None)
-        register_reply_guard(None)
-        register_intimate_phase_checker(None)
-        register_intimate_abandon_consumer(None)
+        box = _pack_box()
+        if getattr(box, "_astr_core_slot_owner", None) == getattr(self, "_slot_owner", None):
+            register_outgoing_normalizer(None)
+            register_reply_guard(None)
+            register_intimate_phase_checker(None)
+            register_intimate_abandon_consumer(None)
+            box._astr_core_slot_owner = None
         for _name, _fn in (
             ("MsgMerge.close", MsgMerge.close),
             ("Hygiene.close", Hygiene.close),
@@ -69,8 +79,13 @@ class AstrCorePlugin(Hygiene, Inject, OutputGuard, ToolGuard, MsgMerge, ChatArch
                 await _fn(self)
             except Exception as e:  # noqa: BLE001
                 exc(f"AstrCorePlugin.terminate.{_name}", e)
+        try:
+            intimate_flush_sync(timeout=2.0)
+        except Exception as e:  # noqa: BLE001
+            exc("AstrCorePlugin.terminate.intimate_flush_sync", e)
 
     @filter.event_message_type(EventMessageType.ALL, priority=10)
+    # === 消息接收与注入 ===
     async def on_msg(self, event: AstrMessageEvent):
         await MsgMerge.on_msg(self, event)
         _stopped = getattr(event, "is_stopped", None)
@@ -103,6 +118,7 @@ class AstrCorePlugin(Hygiene, Inject, OutputGuard, ToolGuard, MsgMerge, ChatArch
         Hygiene._warn_inject_budget(self, req)
 
     @filter.on_using_llm_tool()
+    # === 输出防护与归档 ===
     async def remember_send(self, event: AstrMessageEvent, tool, tool_args) -> None:
         await OutputGuard.remember_send(self, event, tool, tool_args)
 

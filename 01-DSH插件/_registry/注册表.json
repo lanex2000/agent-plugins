@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-16T12:00:00+08:00",
+  "generatedAt": "2026-12-20T12:00:00+08:00",
   "caliber": {
     "root": "<DSH_PLUGINS_ROOT>",
     "profiles": "~/.dsh/profiles",
@@ -121,7 +121,7 @@
       ],
       "calls": {},
       "skills": [],
-      "tests": 11
+      "tests": 12
     },
     {
       "name": "@local/dsh-google-proxy",
@@ -145,7 +145,7 @@
     {
       "name": "maid-agent-team-dsh",
       "version": "1.1.0",
-      "purpose": "女仆内核(2026-11-23合并):五面合一——人设注入、团务(分工/任务板/裁决/工具面)、改动记录(maid_flow)、内核载体与工序闸;技能件随包注册",
+      "purpose": "女仆内核(2026-11-23合并):五面合一——人设注入、团务(分工/任务板/裁决/工具面)、改动记录(maid_flow)、内核载体与工序闸;技能件随包注册(桌面档 cordis.patch.yml 启用 nativeSkillTool:true 由原生 dsh-tool-skill 接管,antiEarlyExit:false 默认关闭)",
       "path": "<DSH_PLUGINS_ROOT>/maid-agent-team-dsh",
       "bundlePatch": "./cordis.patch.yml",
       "loadedIn": [
@@ -209,6 +209,15 @@
           "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         },
         {
+          "name": "dev-workflow-tiers",
+          "description": "工序轻重分流与开团规矩按需详规:T0微调/直通车/完整流程判定、何时开团、派单写域与验收标准,以及6段工程纪律(rules/*.md)全文与按需加载索引",
+          "bodyLines": 23,
+          "chars": 857,
+          "source": "maid-agent-team-dsh",
+          "path": "<DSH_PLUGINS_ROOT>/maid-agent-team-dsh/skills/dev-workflow-tiers/SKILL.md",
+          "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
+        },
+        {
           "name": "maid-ab-restart",
           "description": "AB侧(AstrBot)后端静默重启流程——含四条判据、一次停启纪律与四项回退动作",
           "bodyLines": 32,
@@ -254,12 +263,30 @@
           "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         },
         {
+          "name": "maid-namecolor",
+          "description": "女仆名号色层规则按需详规:同窗名号+色稳定、插件label格式、固定四工位maid1~4与英文slug命名约定",
+          "bodyLines": 10,
+          "chars": 258,
+          "source": "maid-agent-team-dsh",
+          "path": "<DSH_PLUGINS_ROOT>/maid-agent-team-dsh/skills/maid-namecolor/SKILL.md",
+          "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
+        },
+        {
           "name": "maid-review",
           "description": "任务级裁决(对应GitHub PR Review)——审什么、怎么写裁决、可跑判据与T0/直通车局部检查口径",
           "bodyLines": 33,
           "chars": 1152,
           "source": "maid-agent-team-dsh",
           "path": "<DSH_PLUGINS_ROOT>/maid-agent-team-dsh/skills/maid-review/SKILL.md",
+          "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
+        },
+        {
+          "name": "maid-scene",
+          "description": "场·工程格定义按需详规:本域负责执行协作留痕,职分三级(女仆长规划终审/女仆助理口径验收/女仆执行上报)",
+          "bodyLines": 10,
+          "chars": 217,
+          "source": "maid-agent-team-dsh",
+          "path": "<DSH_PLUGINS_ROOT>/maid-agent-team-dsh/skills/maid-scene/SKILL.md",
           "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         },
         {
@@ -272,7 +299,7 @@
           "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         }
       ],
-      "tests": 7
+      "tests": 9
     },
     {
       "name": "dsh-plugins-shared-tools",

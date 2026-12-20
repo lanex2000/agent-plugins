@@ -1,16 +1,15 @@
-# abshared.py —— 四件共用纯函数(单一真源＝astr-core，经 scripts/shared-sync.py 同步至各件，勿手改副本)
-# 做什么:四件共用纯函数与进程级公共格——push_turn/cut_injected_suffix/purge_marks/bigrams/swallow/outgoing_text/napcat_send/archive_direct/MemoryPack
+# abshared.py —— 五件共用纯函数(单一真源＝astr-core，经 scripts/shared-sync.py 同步至各件，勿手改副本)
+# 做什么:五件共用纯函数与进程级公共格——push_turn/cut_injected_suffix/purge_marks/bigrams/swallow/outgoing_text/napcat_send/archive_direct/MemoryPack
 # 入口:env_or_winreg/now_bj/bigrams/swallow/SWALLOWED/push_turn/note_turn_injected/cut_injected_suffix/purge_marks
 #   /bot_id/napcat_base/napcat_cfg_path/_napcat_token/_napcat_post/napcat_send/last_napcat_sent_text
 #   /archive_db_path/_archive_state/archive_direct/register_outgoing_normalizer/register_reply_guard/outgoing_text
 #   /remember_user_text/last_user_text/last_time_tell_ts/mark_time_tell/register_intimate_phase_checker
 #   /intimate_phase/register_intimate_abandon_consumer/consume_intimate_abandoned
 #   /set_memory_pack/get_memory_pack/unload_memory_pack/pack_generation
-# 判据:四份副本 sha256 相同(shared-sync.py --check exit 0)；各件 compileall 与单元测试通过
+# 判据:五份副本 sha256 相同(shared-sync.py --check exit 0)；各件 compileall 与单元测试通过
 # 踩过:purge_marks 必须收紧为 role=system＋前缀；outgoing_text 在 reply_guard 未注册时安全透传
-# 变更:2026-12-12[Neon小姐]:方案2深度瘦身——下沉 sha12/purge_injected_turns/push_system、移除 pulse 专用函数、槽位化 reply_guard(register_reply_guard)
-# 依赖:hashlib/json/logging/os/re/sys/time/types/urllib/sqlite3/threading/uuid(仅标准库)
-# 被谁用:astr-core / astr-memory / astr-pulse / astr-tools(各一份逐字节相同的副本)
+# 依赖:atexit/datetime/hashlib/json/logging/os/re/sqlite3/sys/threading/time/types/urllib/uuid(仅标准库)
+# 被谁用:astr-core / astr-memory / astr-pulse / astr-tools / astr-tts(各一份逐字节相同的副本)
 # 不许做:不碰 req 以外的外部业务状态、不 import 插件模块、不做业务编排
 
 import atexit
@@ -30,6 +29,7 @@ from datetime import datetime, timedelta, timezone
 
 
 _ENV_CACHE: dict[str, tuple[str, float]] = {}
+# === 时间与环境工具 ===
 BJ_TZ = timezone(timedelta(hours=8))
 
 
@@ -96,7 +96,8 @@ def push_turn(req, block, cap=0, umo=""):
     return len(blk)
 
 
-# ── 四要素注入来源证明（进程级 + 轻量原子落盘）────────────────────────
+# ── 四要素注入来源证明(进程级 + 轻量原子落盘)────────────────────────
+# === 轮次注入记录 ===
 _TURN_MAX = 256
 _SR_DATETIME_TAIL_RE = re.compile(
     r"\s*<system_reminder>Current datetime:\s*\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s*\([^)]+\),\s*Weekday:\s*[^\s<]+</system_reminder>\s*$"
@@ -281,6 +282,7 @@ def cut_injected_suffix(text, umo=""):
     return text
 
 
+# === 标记清理与吞错 ===
 def purge_marks(contexts, marks, never=()):
     """清历史里由本插件注入的 system 副本：role=system 且 lstrip 后以任一 mark 开头；返回删掉的条数。"""
     if not isinstance(contexts, list):
@@ -324,7 +326,8 @@ def swallow(where):
     logging.getLogger("abshared").debug("swallow %s #%d", where, SWALLOWED[where])
 
 
-# ── NapCat 直发（仅标准库，不依赖各插件 const）─────────────────────────
+# ── NapCat 直发(仅标准库，不依赖各插件 const)─────────────────────────
+# === NapCat发送接口 ===
 _DEFAULT_NAPCAT_BASE = "http://127.0.0.1:3000"
 _NAPCAT_CFG = (os.environ.get("AB_NAPCAT_CFG") or "").strip()
 _NAPCAT_BASE = (os.environ.get("AB_NAPCAT_BASE") or os.environ.get("NAPCAT_BASE") or _DEFAULT_NAPCAT_BASE).rstrip("/")
@@ -457,7 +460,8 @@ def last_napcat_sent_text(mid=None) -> str:
         return str(rec[1] or "")
 
 
-# ── 统一归档写入口（11 列 messages 表）────────────────────────────────
+# ── 统一归档写入口(11 列 messages 表)────────────────────────────────
+# === 归档与出站文本 ===
 _ARCHIVE_DDL = """
 create table if not exists messages (
   id         integer primary key autoincrement,
@@ -554,7 +558,7 @@ def archive_direct(umo, role, text, receipt="", src="ab-shared") -> str:
     return mid
 
 
-# ── 会话上一轮用户原话缓存（供出口闸判第三方「她」）────────────────────
+# ── 会话上一轮用户原话缓存(供出口闸判第三方「她」)────────────────────
 _LAST_USER_MAX = 32
 
 
@@ -631,6 +635,7 @@ def outgoing_text(text, umo_kind="friend", recent=(), umo=""):
 
 
 # ── 进程级公共格与 MemoryPack 注册表 ──────────────────────────────────
+# === 跨插件状态桥接 ===
 _PACK_MOD = "abshared_mempack"
 _INIT_LOCK = threading.Lock()
 

@@ -9,6 +9,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+// === 路径常量与目标函数 ===
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVER = join(HERE, "..", "server");
 const WIN_DSH_ROOT = "E:/Dev/DSH-Plugins/dsh-toolbox/lib/everything";
@@ -18,6 +19,7 @@ const DSH_CONTENT = process.env.DSH_EVERYTHING_CONTENT || join(DSH_ROOT, "conten
 const DSH_INDEX = process.env.DSH_EVERYTHING_INDEX || join(DSH_ROOT, "index.js");
 const KEY_FUNCTIONS = ["buildArgs", "decode", "parseRows", "formatRows", "normalizeQueries"];
 
+// === 文本归一与函数提取 ===
 function normalizeNewlines(s) {
   return String(s || "").replace(/\r\n?/g, "\n");
 }
@@ -48,6 +50,7 @@ function firstDiff(a, b) {
   return null;
 }
 
+// === 漂移比对主入口 ===
 function main() {
   const failures = [];
   const checks = [];

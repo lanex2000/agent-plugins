@@ -1,5 +1,5 @@
 /**
- * 做什么:components/repeat-guard.js —— 重复调用闸:A轨同参连发第5次硬拦;B轨跨模型轮次碎步压缩与空轮询硬闸
+ * 做什么:components/repeat-guard.js —— 重复调用闸:A轨同参连发第5次/A-B交替6次硬拦;B轨跨模型轮次碎步压缩、空轮询与网络失败熔断硬闸
  * 入口:decide、check、noteOutcome、mount、reset、NAME
  * 判据:node --check;node test/guards.cases.mjs与test/irreversible-repeat.cases.mjs全PASS
  * 变更:2026-11-25建(本会话dsh_find同参重复触发)
@@ -11,6 +11,7 @@
  * 2026-12-08(Gemini 4 Neon): Track B 的 find-fragment/read-narrow/edit-fragment 改为 warn 不再硬拦多步重构;hasRepeatOk 兼容 args.REPEAT_OK/repeat_ok
  * 2026-12-12(Gemini 4 Neon): 复用shared.js的READ_TOOLS/WRITE_INVALIDATE_TOOLS/hasOkFlag并合并重复warn分支
  * 2026-12-17(Gemini 4 Neon): v10 P0-3——新指纹分支改samePolls:0消除Track B首轮误报;maid_session(read)按requestId/会话分桶;BOARD_RESET_TOOLS补maid_session(send);outcomeDigest剔除ts/timestamp/requestId/durationMs等易变元字段
+ * 2026-12-20(Gemini 4 Neon): 新增网络熔断(3min内git push/pull/fetch/clone、gh、curl/wget/iwr/irm连续失败2次即硬拦,先于REPEAT_OK=1生效,补纯文本curl超时识别)
  * ⚠ 踩过:计累计会把正常反复读文件误伤,故A轨只计连续同参,B轨严格区分模型轮次与阶段穿插重置
  */
 import { createHash } from 'node:crypto';
@@ -22,16 +23,19 @@ import {
   WRITE_INVALIDATE_TOOLS,
   commandSegments,
   hasOkFlag,
+  stripComments,
+  stripSafeQuoted,
   trimMap,
 } from './shared.js';
 
+// === 常量与状态表 ===
 export const NAME = 'repeat-guard';
-// 2026-12-01(Gemini 4 Neon): A轨阈值5,正常调试连跑3-4次不打扰,第5次刹住真死循环
+// A轨阈值5,正常调试连跑3-4次不打扰,第5次刹住真死循环
 const LIMIT = 5;
 const TURN_GAP_MS = 250;
 const DECAY_MS = 90_000;
 const SHORT_CMD_MAX = 120;
-// 2026-12-03(Gemini 4 Neon): job_output/ops_job_output移出永久EXEMPT,交由B轨空轮询硬闸治理
+// job_output/ops_job_output移出永久EXEMPT,交由B轨空轮询硬闸治理
 const EXEMPT = new Set(['maid_ask', 'inbox_read']);
 const CMD_SET = new Set(COMMAND_TOOLS);
 const READONLY_BIN = new Set([
@@ -47,6 +51,7 @@ const VOLATILE_DIGEST_KEYS = new Set([
 ]);
 const STATES = new Map();
 
+// === 摘要与状态辅助 ===
 function isBoardResetCall(name, args) {
   if (BOARD_RESET_TOOLS.has(name)) return true;
   if (name === 'maid_session') {
@@ -65,7 +70,7 @@ function boardPollKind(name, args) {
   if (name === 'maid_session') {
     const act = String(args?.action ?? '').trim().toLowerCase();
     if (act !== 'read') return null;
-    // 2026-12-17(Gemini 4 Neon): 按 requestId/会话标识分桶,避免不同会话或请求读回执互相串台
+    // 按 requestId/会话标识分桶,避免不同会话或请求读回执互相串台
     const bucket = String(
       args?.requestId ?? args?.request_id ?? args?.sessionId ?? args?.session_id ?? args?.target ?? args?.id ?? '',
     ).trim();
@@ -74,7 +79,7 @@ function boardPollKind(name, args) {
   return null;
 }
 
-/** 2026-12-17(Gemini 4 Neon): 递归序列化并剔除 ts/timestamp/requestId/durationMs 等易变元字段 */
+/** 递归序列化并剔除 ts/timestamp/requestId/durationMs 等易变元字段 */
 function stableDigestJson(v, seen = new WeakSet()) {
   if (v === null || typeof v !== 'object') return JSON.stringify(v) ?? 'null';
   if (seen.has(v)) return '"[Circular]"';
@@ -126,7 +131,7 @@ function stableJson(v) {
 }
 
 function keyOf(exec, name) {
-  // 2026-11-30(修):整份参数做哈希,不再截前2000字——大文件只改末尾原来被误判重复
+  // 对整份参数做哈希,避免大文件只改末尾时被误判重复
   const args = exec?.arguments ?? {};
   let raw;
   try { raw = stableJson(args); } catch { raw = String(args); }
@@ -179,6 +184,7 @@ function recordUndo(st, exec, bucket, fn) {
   }
 }
 
+// === 碎步与参数解析 ===
 function isNewTurn(bucket, turnId, now) {
   if (!bucket) return true;
   if (turnId || bucket.lastTurnId) return turnId !== bucket.lastTurnId;
@@ -226,7 +232,7 @@ function isShortReadOnlyCmd(rawCmd) {
   const bin = toks[0].replace(/^["']|["']$/g, '').split(/[\\/]/).pop().replace(/\.exe$/i, '').toLowerCase();
   if (READONLY_BIN.has(bin)) return true;
   if (bin === 'git') return GIT_READONLY_SUB.has((toks[1] || '').toLowerCase());
-  if (bin === 'node' && toks.some((t) => t === '-v' || t === '--version' || t === '--check')) return true;
+  if (bin === 'node' && toks.some((t) => t === '-v' || t === '--version')) return true;
   if ((bin === 'python' || bin === 'python3' || bin === 'npm') && toks.some((t) => t === '-v' || t === '-V' || t === '--version')) return true;
   return false;
 }
@@ -275,6 +281,7 @@ function trackBHit(action, kind, name, count, detail, message, extra = null) {
   return { track: 'B', action, kind, name, count, ...(extra || {}), detail, message };
 }
 
+// === B轨碎步与轮询 ===
 function checkTrackB(st, exec, name, turnId, now) {
   const args = exec?.arguments ?? {};
   clearUndo(st, exec);
@@ -481,12 +488,12 @@ function checkTrackB(st, exec, name, turnId, now) {
     prev.lastTs = now;
     recordUndo(st, exec, 'edit', () => { st.edit = prevSnap; });
     if (prev.count >= 3) {
-      const advice = prev.count >= 5 ? '建议整批梳理完再改或先跑一次校验' : '建议合并改动或先跑一次校验';
+      const advice = prev.count >= 5 ? '建议整批梳理完再改' : '建议合并改动';
       return trackBHit(
         'warn', 'edit-fragment', name, prev.count,
         'WARN edit-fragment ' + target + ' x' + prev.count,
-        '[重复闸]跨轮连续第' + prev.count + '次改同一文件(' + target + ')且未穿插校验;' + advice,
-        { fixHint: '合并 ' + target + ' 剩余修改或先运行语法/单测校验再继续改' },
+        '[重复闸]跨轮连续第' + prev.count + '次改同一文件(' + target + ');' + advice,
+        { fixHint: '合并 ' + target + ' 剩余修改一次性写入,改完直接提交推送走 CI' },
       );
     }
     return null;
@@ -498,19 +505,38 @@ function checkTrackB(st, exec, name, turnId, now) {
   return null;
 }
 
+// === 网络熔断与总判定 ===
 const NET_FUSE_WINDOW_MS = 3 * 60 * 1000;
-const NET_CMD_RE = /\b(?:git(?:\s+(?:push|pull|fetch|clone)|\s+.*\s+(?:push|pull|fetch|clone))|gh)\b/i;
-function netFuseKey(exec) {
-  const cmd = String(exec?._cmd || exec?.arguments?.command || exec?.arguments?.code || '');
-  const m = cmd.match(NET_CMD_RE);
-  return m ? m[0].replace(/\s+/g, ' ').trim() : '';
+const NET_FAIL_ERR_RE = /Could not connect|Connection reset|Failed to connect|Connection was reset|timed out|after \d+ ms|TLS handshake timeout|unable to access|ECONNRESET|ECONNREFUSED|ETIMEDOUT|SSL_ERROR|schannel|Could not resolve host/i;
+const GH_LOCAL_ONLY_RE = /^\s*(?:[^\s;&|]*[\\/])?gh(?:\.exe)?\s+(?:--version|-v|--help|-h|help|completion|alias|config)\b/i;
+function netFuseKeys(exec) {
+  const raw = String(exec?._cmd || exec?.arguments?.command || exec?.arguments?.code || '');
+  if (!raw) return [];
+  const cleaned = stripSafeQuoted(stripComments(raw));
+  const keys = new Set();
+  for (const seg of commandSegments(cleaned)) {
+    const s = seg.trim().replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)+/, '').replace(/^(?:sudo|env|doas|nohup|command)\s+/i, '');
+    if (!s) continue;
+    const gm = /^(?:[^\s;&|]*[\\/])?git(?:\.exe)?\s+(?:(?:-[A-Za-z](?:\s+\S+)?|--[a-zA-Z0-9-]+(?:=\S+)?)\s+)*(push|pull|fetch|clone)\b/i.exec(s);
+    if (gm) { keys.add('git ' + gm[1].toLowerCase()); continue; }
+    if (/^(?:[^\s;&|]*[\\/])?gh(?:\.exe)?(?:\s|$)/i.test(s) && !GH_LOCAL_ONLY_RE.test(s)) {
+      keys.add('gh');
+      continue;
+    }
+    if (/^(?:[^\s;&|]*[\\/])?(?:curl|wget|Invoke-WebRequest|iwr|Invoke-RestMethod|irm)(?:\.exe)?(?:\s|$)/i.test(s)) {
+      keys.add('http-net');
+    }
+  }
+  return [...keys];
 }
 function netFuseCheck(st, exec, now) {
-  const key = netFuseKey(exec);
-  if (!key) return null;
-  const rec = st.netFails.get(key);
-  if (rec && (now - rec.lastTs) <= NET_FUSE_WINDOW_MS && rec.count >= 2) {
-    return { track: 'B', action: 'block', kind: 'net-fuse', name: exec._tool, count: rec.count + 1, detail: 'BLOCK net-fuse ' + key + ' x' + (rec.count + 1), message: '[网络熔断] ' + key + ' 已连续 ' + rec.count + ' 次连接失败,禁止原地 Start-Sleep 重试,请立即停止并向大人汇报网络/代理故障', fixHint: '停止原地重试,向大人汇报网络/代理故障' };
+  const keys = netFuseKeys(exec);
+  if (!keys.length) return null;
+  for (const key of keys) {
+    const rec = st.netFails.get(key);
+    if (rec && (now - rec.lastTs) <= NET_FUSE_WINDOW_MS && rec.count >= 2) {
+      return { track: 'B', action: 'block', kind: 'net-fuse', name: exec._tool, count: rec.count + 1, detail: 'BLOCK net-fuse ' + key + ' x' + (rec.count + 1), message: '[网络熔断] ' + key + ' 已连续 ' + rec.count + ' 次连接失败,禁止原地 Start-Sleep 重试,请立即停止并向大人汇报网络/代理故障', fixHint: '停止原地重试,向大人汇报网络/代理故障' };
+    }
   }
   return null;
 }
@@ -529,10 +555,12 @@ export function decide(exec) {
   STATES.set(sid, st);
   trimMap(STATES, 256);
 
-  if (hasOkFlag('REPEAT_OK', exec)) return null;
+  // 网络熔断必须在 REPEAT_OK=1 之前生效, 防止环境变量绕过2次熔断
   const nowFuse = tsOf(exec);
   const netHit = netFuseCheck(st, exec, nowFuse);
   if (netHit) return netHit;
+
+  if (hasOkFlag('REPEAT_OK', exec)) return null;
 
   const turnId = turnOf(exec);
   const now = tsOf(exec);
@@ -561,6 +589,7 @@ export function decide(exec) {
   return hitB || null;
 }
 
+// === 结果回传与挂载 ===
 function isFailedResult(res) {
   if (!res) return false;
   if (res instanceof Error) return true;
@@ -608,23 +637,35 @@ function analyzeJobOutcome(res) {
   return { running: false, hasOutput: true, status: 'done' };
 }
 
-/** 2026-12-03(Gemini 4 Neon):执行结果回传——失败重试回滚碎步计数,job_output回传是否空轮询/状态变更 */
+/** 执行结果回传——失败重试回滚碎步计数,job_output回传是否空轮询/状态变更 */
 export function noteOutcome(exec, res) {
   const name = exec._tool;
   if (EXEMPT.has(name)) return;
   const sid = sessionOf(exec);
   const st = STATES.get(sid);
   if (!st) return;
-  // 2026-12-20: 记录网络命令连接失败(连接超时/Connection reset/Could not connect)
-  const netKey = netFuseKey(exec);
-  if (netKey) {
-    const txt = typeof res === 'string' ? res : JSON.stringify(res ?? '');
+  // 记录网络命令连接失败(多段遍历 netFuseKeys;补齐纯文本 curl: (28) Connection timed out)
+  const netKeys = netFuseKeys(exec);
+  if (netKeys.length) {
+    let txt = '';
+    if (typeof res === 'string') {
+      txt = res;
+    } else {
+      try { txt = JSON.stringify(res ?? '') ?? ''; }
+      catch { txt = String(res ?? ''); }
+    }
     const nowN = tsOf(exec);
-    if (/Could not connect|Connection reset|Failed to connect|Connection was reset|timed out|after \d+ ms/i.test(txt) && isFailedResult(res)) {
-      const prev = st.netFails.get(netKey);
-      const count = prev && (nowN - prev.lastTs) <= NET_FUSE_WINDOW_MS ? prev.count + 1 : 1;
-      st.netFails.set(netKey, { count, lastTs: nowN });
+    const hasNetErr = NET_FAIL_ERR_RE.test(txt);
+    const impliedFail = isFailedResult(res) || /\brc=[1-9]\d*\b|fatal:\s*unable to access|TLS handshake timeout|\bcurl:\s*\((?!0\))\d+\)|\bConnection timed out\b/i.test(txt);
+    if (hasNetErr && impliedFail) {
+      for (const netKey of netKeys) {
+        const prev = st.netFails.get(netKey);
+        const count = prev && (nowN - prev.lastTs) <= NET_FUSE_WINDOW_MS ? prev.count + 1 : 1;
+        st.netFails.set(netKey, { count, lastTs: nowN });
+      }
       trimMap(st.netFails, 16);
+    } else if (!impliedFail) {
+      for (const netKey of netKeys) st.netFails.delete(netKey);
     }
   }
 

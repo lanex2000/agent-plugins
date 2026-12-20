@@ -1,31 +1,24 @@
 /**
- * 做什么:按窗格序定职分/抽名号/配色层;**不是纯函数层**:读env(DSH_HOME/WEZTERM_*)
- * 并写游标文件`name-set-cursor.json`(rotateSetIndex)；纯函数部分＝resolvePost/assignName/formatLabel/resolveRole
- * 入口:resolvePost | assignName | formatLabel | resolveRole | ROLE_VOICE_CARDS | voiceCardFor | TEAM_SLUGS | rosterForWindow | rosterLine
- * 判据:node --check；行为判据见 scripts/verify-sister-persona.mjs 与 scripts/check-chain-pointer.mjs；红＝任一脚本非零退出
- * 变更:2026-10-28 第二次全面更新:自index.js拆出(纯搬移，逻辑未改)
- * 2026-11-28(Gemini 4 Neon): 为6个职分内置1行25字极简语态卡供智能体团队角色注入(判据:node --check)
- * 2026-12-01(Gemini 4 Neon): 游标文件改原子写并裁剪map上限100条；修复voiceCardFor('headSolo')大小写失配回退maid1的缺陷
- * 2026-12-01(Gemini 4 Neon): 重写8张职分语态卡，还原女仆脾气与管家气质(均<=25字)
- * 2026-12-07(Gemini 4 Neon): 清除 ROLE_VOICE_CARDS 里的全角句号
- * 2026-12-08(Gemini 4 Neon): 调整 head/headSolo/assistant 语态卡为克制语态,不诱导越权也不诱导过度刹车(判据:node --check)
- * 2026-12-17(Gemini 4 Neon): v10 drawSetIndex 优先使用传入 sessionId 而非 WEZTERM_UNIX_SOCKET,消除花名 pid- 回退与桌面端跨会话撞套
- * ⚠ 踩过：2026-10-28 拆出时**漏搬`node:fs`导入**——`rotateSetIndex`里三个fs符号未定义，
- * 运行期ReferenceError被catch吞掉，表现为「名号恒第 0 套、游标文件永不更新」，`node --check`抓不到
- * 复核(B组)揪出后已补,教训:**拆件时按「整件用到的模块」重列import,别只搬看起来相关的**
+ * 做什么:按窗格序定职分/抽名号/配色层；非纯函数层(读 env 并写游标文件 name-set-cursor.json)，纯函数部分为 resolvePost/assignName/formatLabel/resolveRole
+ * 入口:resolvePost、assignName、formatLabel、resolveRole、ROLE_VOICE_CARDS、voiceCardFor、TEAM_SLUGS、rosterForWindow、rosterLine
+ * 判据:node --check；verify-sister-persona.mjs；check-chain-pointer.mjs；红＝任一脚本非零退出
+ * 变更:2026-10-28 自 index.js 拆出；2026-11-28~12-08(Gemini 4 Neon): 内置 8 张 <=25 字职分语态卡(克制语态、清零全角句号)，游标文件改原子写并限容 100 条，修 headSolo 大小写匹配
+ * 2026-12-17(Gemini 4 Neon): v10 drawSetIndex 优先使用传入 sessionId 而非 WEZTERM_UNIX_SOCKET，消除花名 pid- 回退与跨会话撞套
+ * ⚠ 踩过:2026-10-28 拆出时漏搬 node:fs 导入，rotateSetIndex 运行期 ReferenceError 被 catch 吞掉导致名号恒第 0 套；拆件时须按整件依赖重列 import
  */
 import { readFileSync, mkdirSync } from 'node:fs'
 import { atomicWriteJson } from '../../../_shared/core/atomic-fs.mjs'
 import { join } from 'node:path'
-// 2026-10-29(task-31 收口重复):原来这里与index.js:39 各写一份同一推导(注释自己都写了「同一推导」)
-// ⇒ 改引 _shared/core/dsh-paths.mjs，两处不可能再走岔(走岔＝游标文件写到别处、名号恒第 0 套)
+// 引用 _shared/core/dsh-paths.mjs 作为唯一路径来源，防止游标文件写偏
 import { DSH_HOME } from '../../../_shared/core/dsh-paths.mjs'
+import { withLock } from '../flow/lock.js'
 
+// === 角色常量定义 ===
 const ROLE_HEAD = '女仆长'
 const ROLE_ASSISTANT = '女仆助理'
 const ROLE_MAID = '女仆'
-const MAX_CURSOR_MAP = 100 // 2026-12-01(Gemini 4 Neon):限制游标映射表条数，防止 pid-* 键无限增长
-/* ===== 名号池(命名规范v2.1 §二)· 2026-10-01 定稿:正名成套抽、按序发 ===== */
+const MAX_CURSOR_MAP = 100 // 限制游标映射表条数，防止 pid-* 键无限增长
+// === 名号池与花色 ===
 // 正名池:九十六字,一格一字、六格成一套,共十六套(96÷6＝16);色层池与之一一对应
 const MAID_NAME_SETS = [
   ['棠', '禾', '苓', '茗', '槿', '榆'], // 草木套
@@ -76,6 +69,7 @@ const SHARD_ASSISTANT = 'Seek'
 const SHARD_MAID_POOL = ['De', 'ep', 'Se', 'ek']
 
 /** 窗格集合 → 种子:同集合同结果，六格算出来是同一套 */
+// === 套系抽签与轮转 ===
 function nameSeed(ids) {
   let h = 2166136261
   const key = ids.join('-')
@@ -92,40 +86,42 @@ function nameSeed(ids) {
 /** 轮转游标(2026-10-24):窗口 → 套号,落盘保证「新窗口就换下一套」
  * 为什么不再用哈希取模:当时只有 4 套,两个窗口 25% 概率撞同一套(实测 106088/106228 都撞到「妃色」;现为十六套,概率降到 1/16) */
 function rotateSetIndex(key) {
-  const N = MAID_NAME_SETS.length
-  const file = join(DSH_HOME, 'name-set-cursor.json')
-  let st = { cursor: 0, map: {} }
-  try { st = Object.assign(st, JSON.parse(readFileSync(file, 'utf8'))) } catch { /* 可吞：首次 */ }
-  if (!st.map || typeof st.map !== 'object') st.map = {}
-  // 2026-12-01(Gemini 4 Neon): 用Object.hasOwn防原型链键并归一st.cursor为非负整数
-  const cur = Number.isInteger(st.cursor) && st.cursor >= 0 ? st.cursor : 0
-  if (!Object.hasOwn(st.map, key)) {
-    st.map[key] = cur % N
-    st.cursor = (cur + 1) % N
-    // 2026-12-01(Gemini 4 Neon):超上限时裁剪最早记录并保留当前key，再走临时件+rename原子写防并发写坏
-    const keys = Object.keys(st.map)
-    if (keys.length > MAX_CURSOR_MAP) {
-      let drop = keys.length - MAX_CURSOR_MAP
-      for (const k of keys) {
-        if (drop <= 0) break
-        if (k === String(key)) continue
-        delete st.map[k]
-        drop -= 1
+  return withLock('naming:cursor', () => {
+    const N = MAID_NAME_SETS.length
+    const file = join(DSH_HOME, 'name-set-cursor.json')
+    let st = { cursor: 0, map: {} }
+    try { st = Object.assign(st, JSON.parse(readFileSync(file, 'utf8'))) } catch { /* 可吞：首次 */ }
+    if (!st.map || typeof st.map !== 'object') st.map = {}
+    // 用 Object.hasOwn 防原型链键并归一 st.cursor 为非负整数
+    const cur = Number.isInteger(st.cursor) && st.cursor >= 0 ? st.cursor : 0
+    if (!Object.hasOwn(st.map, key)) {
+      st.map[key] = cur % N
+      st.cursor = (cur + 1) % N
+      // 超上限时裁剪最早记录并保留当前 key，再走临时件+rename 原子写防并发写坏
+      const keys = Object.keys(st.map)
+      if (keys.length > MAX_CURSOR_MAP) {
+        let drop = keys.length - MAX_CURSOR_MAP
+        for (const k of keys) {
+          if (drop <= 0) break
+          if (k === String(key)) continue
+          delete st.map[k]
+          drop -= 1
+        }
       }
+      try {
+        mkdirSync(DSH_HOME, { recursive: true })
+        atomicWriteJson(file, st, 1)
+      } catch { /* 可吞:游标落盘失败不影响当次抽名 */ }
     }
-    try {
-      mkdirSync(DSH_HOME, { recursive: true })
-      atomicWriteJson(file, st, 1)
-    } catch { /* 可吞:游标落盘失败不影响当次抽名 */ }
-  }
-  return st.map[key]
+    return st.map[key]
+  })
 }
 
 function drawSetIndex(ids, opts = {}) {
   if (Number.isInteger(opts.setIndex) && opts.setIndex >= 0) {
     return opts.setIndex % MAID_NAME_SETS.length
   }
-  // 2026-12-17(Gemini 4 Neon): v10 优先使用传入 sessionId 而非 WEZTERM_UNIX_SOCKET,防桌面端与终端共用 GUI 套接字撞套或回退 pid-
+  // 优先使用传入 sessionId 而非 WEZTERM_UNIX_SOCKET, 防桌面端与终端共用 GUI 套接字撞套或回退 pid-
   const sid = opts.sessionId != null ? String(opts.sessionId).trim() : ''
   if (sid) return rotateSetIndex('sid-' + sid)
   const m = /gui-sock-(\d+)/.exec(process.env.WEZTERM_UNIX_SOCKET || '')
@@ -137,6 +133,7 @@ function drawSetIndex(ids, opts = {}) {
 
 
 /** C4-① 纯函数·职分面:按「启动时窗格数」定职分(**input驱动·不读env**·可自测) */
+// === 岗位与名号分配 ===
 export function resolvePost(input) {
   const src = input || {}
   const ids = Array.isArray(src.paneIds)
@@ -208,9 +205,8 @@ export function resolveRole(input) {
   return { role: post.role, label: formatLabel(post, nm), paneId: post.paneId, paneIds: post.paneIds, count: post.count, override: post.override, names: { flower: flower, shard: shard, set: nm.set, color: nm.color } }
 }
 
-/** 职分1行极简语态卡(<=25字,2026-12-01 Gemini 4 Neon:还原女仆脾气与管家气质，对齐设定-女仆团成员.md) */
-// 2026-12-07(Gemini 4 Neon): 清除注入语态卡里的全角句号
-// 2026-12-08(Gemini 4 Neon): 调整 head/headSolo/assistant 语态卡为克制语态,不诱导越权也不诱导过度刹车
+/** 职分1行极简语态卡(<=25字,克制语态并清零全角句号;2026-12-01~08 Gemini 4 Neon) */
+// === 角色声线与名册 ===
 export const ROLE_VOICE_CARDS = {
   head: '稳重护短、统筹收口，对大人带轻敬语，按令把关不越界',
   headSolo: '温和利落、称大人带轻敬语，按令收口把分内事办妥',
@@ -223,7 +219,7 @@ export const ROLE_VOICE_CARDS = {
 }
 
 export function voiceCardFor(role) {
-  // 2026-12-01(Gemini 4 Neon):用Object.hasOwn拦截原型链键(如toString/__proto__),先精确匹配原始键再小写归一
+  // 用 Object.hasOwn 拦截原型链键(如 toString/__proto__), 先精确匹配原始键再小写归一
   const raw = String(role || 'head')
   if (Object.hasOwn(ROLE_VOICE_CARDS, raw)) return ROLE_VOICE_CARDS[raw]
   const key = raw.toLowerCase()

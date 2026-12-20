@@ -2,8 +2,7 @@
 # 做什么:插件壳——注册钩子/命令/后台心跳，把 store/remind/engine/send/compose 五个 mixin 拼成 AstrPulse
 # 入口:class AstrPulse；is_intimate；on_tick/on_select/on_send
 # 判据:python3 -m compileall -q astr-pulse && 离线冒烟测试单线程异步与优雅退出
-# 变更:2026-12-02(Gemini 4 Neon): __init__ 显式保存 self.config，terminate 移除已删 pulse_archive 清理，/pulse ack 停写废弃列，切换导入至 pulse_drives/pulse_rules
-# 变更:2026-12-12[Neon小姐]: 承接 abshared.is_intimate；Mixin 链扩充至 5 件；__init__ 释放主线程连接，terminate 优雅关闭单线程 DB 池；_MainModule 补 pulse_send/pulse_remind
+# 变更:2026-12-12(Gemini 4 Neon): 承接 is_intimate；Mixin 链扩充至 5 件；__init__ 显式保存 self.config 并释放主线程连接；terminate 优雅关闭 DB 池；_MainModule 补 pulse_send/pulse_remind
 # 踩过:卸载钩子必须是类体内的 async def terminate(self)；__init__ 须显式设 self.config = config
 from datetime import timedelta
 import asyncio
@@ -48,6 +47,7 @@ from .pulse_store import StoreMixin, _close_conn, _parse_proactive_batch, parse_
 from .pulse_text import _is_warm, _now, _parse, _scene
 
 
+# === 辅助工具函数 ===
 def is_intimate(umo="") -> bool:
     """统一查询当前是否处于亲密态（余韵期不算）；未注册或异常一律 fail-closed 返回 False。"""
     return intimate_phase(umo) == "intimate"
@@ -68,6 +68,7 @@ def format_unknown_rows(rows_u, rows_r):
     return "\n".join(lines)
 
 
+# === 插件主类与初始化 ===
 class AstrPulse(StoreMixin, RemindMixin, EngineMixin, SendMixin, ComposeMixin, star.Star):
     """轻量 16 维驱动条与 LLM 直生主动搭话插件。"""
 
@@ -127,6 +128,7 @@ Args:
     async def scene_shape_on_reply(self, event: AstrMessageEvent, response) -> None:
         return await _hooks.scene_shape_on_reply(self, event, response)
 
+    # === 主循环与生命周期 ===
     async def _loop(self):
         while True:
             _cancelled = False
@@ -164,21 +166,25 @@ Args:
 
     async def terminate(self) -> None:
         self._stopping = True
+        self._closing = True
         tasks = [t for t in (self._task, self._burst_task, *list(self._manual_tasks))
                  if t is not None and not t.done()]
         for task in tasks:
             task.cancel()
         if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=5.0)
+            except asyncio.TimeoutError:
+                note("unload", "gather_timeout", count=len(tasks))
         self._task = None
         self._burst_task = None
         self._manual_tasks.clear()
-        self._closing = True
         self._terminated = True
         self._last_reply_asked = False
         try:
             from . import abshared as _abs, pulse_memory as _pm
-            _abs.SWALLOWED.clear()
+            for _k in [k for k in list(_abs.SWALLOWED) if str(k).startswith("pulse_")]:
+                _abs.SWALLOWED.pop(_k, None)
             _pm._reset_for_test()
             ex = self._db_executor
             self._db_executor = None
@@ -195,6 +201,7 @@ Args:
         except Exception as e:  # noqa: BLE001
             note("unload", "cleanup_failed", err=str(e)[:80])
 
+    # === 消息事件处理 ===
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def _on_msg(self, event: AstrMessageEvent):
         """大人说话＝一次触碰：驱动条往松的方向走，保留 proactive_batch 不清、仅置 last_proactive_replied=1。"""
@@ -384,6 +391,7 @@ Args:
             except Exception as e:  # noqa: BLE001
                 exc("_on_msg.reminder", e)
 
+    # === 命令入口处理 ===
     @filter.command("pulse")
     async def pulse_cmd(self, event: AstrMessageEvent, arg: str = ""):
         """/pulse 看状态 ｜ on / off / now / recall / unknown / ack / got / miss / week"""
@@ -393,14 +401,21 @@ Args:
         if callable(_stop):
             _stop()
         a = (arg or "").strip().lower()
-        st = await self._run_db(self._load) or {}
+        st = await self._run_db(self._load)
+        if st is None:
+            await event.send(MessageChain([Plain("状态库正在关闭，稍后再试.")]))
+            return
         drives = json.loads(st.get("drives") or "{}")
         if a == "on":
-            await self._run_db(self.save_fields, st, enabled=1)
+            if await self._run_db(self.save_fields, st, enabled=1) is None:
+                await event.send(MessageChain([Plain("状态库正在关闭，稍后再试.")]))
+                return
             await event.send(MessageChain([Plain("开着了.")]))
             return
         if a == "off":
-            await self._run_db(self.save_fields, st, enabled=0)
+            if await self._run_db(self.save_fields, st, enabled=0) is None:
+                await event.send(MessageChain([Plain("状态库正在关闭，稍后再试.")]))
+                return
             await event.send(MessageChain([Plain("先闭着.")]))
             return
         if a == "now":
@@ -421,7 +436,7 @@ Args:
             await event.send(MessageChain([Plain("撤了." if _ok else "没撤成：" + _why)]))
             return
         if a in ("unknown", "待对账"):
-            # 2026-12-17(Gemini 4 Neon): 关停期 _run_db 返回 None 时优雅返回
+            # 关停期 _run_db 返回 None 时优雅返回
             _res_u = await self._run_db(
                 lambda: (self._list_unknown(only_pending=True), self._list_reminder_unknown(limit=200))
             )
@@ -492,6 +507,7 @@ Args:
             _scene(st, drives), mood, "开" if st.get("enabled") else "关"))]))
 
 
+# === 兼容导出与动态代理 ===
 def on_tick(drives, st, dt_hours):
     return drives
 

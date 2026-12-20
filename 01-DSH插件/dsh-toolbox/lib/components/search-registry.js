@@ -1,12 +1,12 @@
 /**
- * 做什么:components/search-registry.js —— 搜索闸的规则真源:搜索工具/搜索程序/特殊用途命令/包装器/读盘API
- * 入口:SEARCH_TOOL_NAMES、SEARCH_PROGRAMS、SPECIAL_PURPOSE、WRAPPERS、ALLOWED_TOOLS、API_CALL、EXEC_WORD
- * 判据:node --check；node test/guards.cases.mjs的注册表覆盖断言(每个程序/别名至少一例)
- * 变更:2026-12-03 新建(搜索闸白名单化):规则从search-guard.js抽出,加一个搜索程序只改这里
- * 2026-12-03(Gemini 4 Neon): 移除readFileSync/statSync/lstatSync消除误杀,补forfiles、for /r、PowerShell [IO.Directory]::Enumerate*与Python subprocess调搜索
+ * 做什么:components/search-registry.js —— 搜索闸规则真源:搜索工具/搜索程序/特殊用途命令/包装器/目录遍历API
+ * 入口:SEARCH_TOOL_NAMES、ALLOWED_TOOLS、SEARCH_PROGRAMS、SQLITE_QUERY、SPECIAL_PURPOSE、WRAPPERS、PKG_EXEC_SUBCOMMANDS、API_NAMES、EXEC_WORD、apiCallPattern、traversalPatterns
+ * 判据:node --check;node test/guards.cases.mjs 的注册表覆盖断言(每个程序/别名至少一例)
+ * 变更:2026-12-20(Gemini 4 Neon): 收敛现役实现——规则从search-guard.js抽离为单一真源;API_NAMES仅拦目录遍历API(不拦readFileSync/statSync/lstatSync);遍历规则补cmd for /r与PowerShell [IO.Directory]/[IO.DirectoryInfo]枚举
  * ⚠ 踩过:规则原先散在守卫与测试两处,同一工具漏改一处就漂移;真源只留这一份
  */
 
+// === 工具名白黑名单 ===
 /** 工具层:直接判为搜索的工具名(精确名,不含易撞的find) */
 export const SEARCH_TOOL_NAMES = new Set([
   'glob', 'grep', 'rg', 'ripgrep', 'ag', 'ack', 'fd',
@@ -16,6 +16,7 @@ export const SEARCH_TOOL_NAMES = new Set([
 /** 允许的工具:检索唯一入口与按已知路径读文件 */
 export const ALLOWED_TOOLS = new Set(['dsh_find', 'read', 'read_image']);
 
+// === 搜索与特殊命令表 ===
 /**
  * 命令行:程序名 -> 类别。键为小写程序名(不含.exe与路径)。
  * ls/dir/vdir另在守卫里做"仅命令位"判定;这里登记只为名称集合完整。
@@ -46,6 +47,7 @@ export const SPECIAL_PURPOSE = new Map(Object.entries({
   svn: { label: '版本控制', allow: 'all' },
 }));
 
+// === 包装器与API清单 ===
 /** 包装器:必须剥壳后递归判被包命令(bash -c / cmd /c / env / xargs / npx等) */
 export const WRAPPERS = new Set([
   'sh', 'bash', 'zsh', 'dash', 'pwsh', 'powershell',
@@ -56,7 +58,7 @@ export const WRAPPERS = new Set([
 /** 包管理器的子命令:exec/run/dlx/x之后跟的是被包程序 */
 export const PKG_EXEC_SUBCOMMANDS = new Set(['exec', 'run', 'run-script', 'dlx', 'x', 'create']);
 
-/** 2026-12-03(Gemini 4 Neon):仅拦目录遍历API,移出readFileSync/statSync/lstatSync(绝不追封Python open()) */
+/** 仅拦目录遍历API,不拦readFileSync/statSync/lstatSync(也不封Python open()) */
 export const API_NAMES = [
   'readdirSync', 'readdir', 'opendirSync', 'opendir', 'readdirp', 'walkSync', 'globSync',
 ];
@@ -64,6 +66,7 @@ export const API_NAMES = [
 /** execSync一律禁(代码层与命令行层各判一次) */
 export const EXEC_WORD = 'execSync';
 
+// === 遍历模式生成 ===
 /** 生成"API名 + 左括号"的调用正则(括号在这里拼,源码不出现紧邻形式) */
 export function apiCallPattern() {
   return new RegExp('\\b(?:' + API_NAMES.join('|') + ')\\s*\\(');
@@ -77,8 +80,9 @@ export function traversalPatterns() {
     [/\bDeno\.readDir\b|\bfdir\s*\(|\bwalk\s*\(/, '代码内遍历目录'],
     [/\b(?:glob|iglob)\s*\(/, '裸glob调用'],
     [/(?:from|require\s*\()\s*['"](?:fast-glob|globby|tinyglobby|node-glob|glob)['"]/, 'glob库导包'],
-    // 2026-12-03(Gemini 4 Neon):补cmd for /r、PowerShell [IO.Directory]::Enumerate*(subprocess调搜索移入search-guard.js参数解析防git/dir误杀)
+    // subprocess 调搜索已移入 search-guard.js 参数解析,防 git/变量名 dir 误杀
     [/(?:^|[;&|\n]\s*)for\s+\/r\b/i, 'cmd递归遍历(for /r)'],
-    [/\[(?:System\.)?IO\.Directory\]::Enumerate\w*\s*\(/i, 'PowerShell目录枚举'],
+    [/\[(?:System\.)?IO\.Directory\]::(?:Enumerate\w*|GetFiles|GetDirectories|GetFileSystemEntries)\s*\(/i, 'PowerShell目录枚举'],
+    [/\[(?:System\.)?IO\.DirectoryInfo\]::new\s*\([^)]*\)\s*\.\s*(?:Enumerate\w*|GetFiles|GetDirectories|GetFileSystemInfos)\s*\(/i, 'PowerShell目录枚举(DirectoryInfo)'],
   ];
 }

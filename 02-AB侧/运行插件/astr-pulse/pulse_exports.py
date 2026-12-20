@@ -3,9 +3,8 @@
 # 入口:MOOD_STATE_PATH / register_sink(fn) / publish_mood(tier, hint, until, drives)
 # 判据:调用后 data/mood_state.json 可 json.load，键含 tier/until/updated_at/drives
 # 变更:2026-12-02(Gemini 4 Neon): 改用 abshared.now_bj() 与唯一 .tmp 原子替换
-# 变更:2026-11-22 建(总纲 v3 第 42、45 行:发起源交上游排程，她这边只留否决权)
 # 踩过:写文件走临时件再 os.replace，别就地覆盖——读方可能正好在读半截
-# 依赖:标准库 json/os/time
+# 依赖:标准库 json/os/uuid；abshared(now_bj/swallow)；pulse_rules(DATA_DIR)
 # 被谁用:pulse_hooks(算完心情发一次)；当前无下游消费者:mood_state.json 与 register_sink 待上游接,P6 定接或删
 # 不许做:不写库、不发消息、不改 st
 import json
@@ -16,6 +15,7 @@ from .abshared import now_bj, swallow
 from .pulse_rules import DATA_DIR
 
 # ⚠ 未接上游:这份 json 目前只写不读(no consumer)，P6 定接或删
+# === 状态路径与接收器 ===
 MOOD_STATE_PATH = os.path.join(DATA_DIR, "mood_state.json")
 
 _SINKS = []
@@ -33,6 +33,7 @@ def register_sink(fn):
     return True
 
 
+# === 事件分发出口 ===
 def emit(kind, payload, path):
     """把一份载荷写到 path（临时件再 os.replace）并叫一遍回调；返回写下的载荷。"""
     out = dict(payload or {})
@@ -61,7 +62,8 @@ def emit(kind, payload, path):
     return out
 
 
-# 2026-12-07(Gemini 4 Neon): 缓存上次写入的 (path, mood, until)，未变化时跳过冗余 mood_state.json fsync
+# 缓存上次写入的 (path, mood, until)，未变化时跳过冗余 mood_state.json fsync
+# === 情绪状态发布 ===
 _LAST_MOOD_KEY = None
 _LAST_MOOD_OUT = None
 

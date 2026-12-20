@@ -1,30 +1,25 @@
 /**
- * 做什么:write-scan.js —— 工序闸F3的写盘识别(只判不拦，调用方决定拦/警告)
- * 入口:classifyWrite(tool, args) → { verdict: 'write'|'suspect'|'read', hits: string[] }
- * 依据:事项总账/方案/写盘识别规则.md(2026-11-02，14 天calls日志实测)
- * 判据:node --check；rm/mkdir/fs.write判write，ls/echo "rm" 判read，脚本执行(含script_path)判suspect；红＝node --check失败或导出契约不符
- * 变更:2026-11-02 T76补头
- * 2026-11-28(Gemini 4 Neon): 补齐bash/pwsh_local/terminal_send与ops_*写盘工具识别(判据:node --check)
- * 2026-12-12(小Neon DSH-C): 工具名按[:/.]取末段；补maid_git(commit)、git.exe(/i)、node --eval/--print、heredoc与独立fs/promises写规则
- * 边界:不做IO、不改状态；规则只判文本
- * 变更:2026-12-14: codeHits先剥JS注释/字符串/regex字面量再判(依赖引号文本的规则对去注释文本判);模板字面量插值表达式递归保留进bare防绕过
- * 变更:2026-12-14(终审返工): 取消codeHits无条件塞file-tool;纯文件工具判定移交call-gate,混写fs写盘时不再绕过writeGate
- * 变更:2026-12-17(Gemini 4 Neon): v10 补 execFile/spawn 数组参数拼接检查、writeSync|symlinkSync|linkSync 与回调版 fs.rm/unlink/rename/mkdir 规则
+ * 做什么:write-scan.js —— 工序闸 F3 的写盘识别(纯函数只判不拦,调用方决定拦/警告;依据 事项总账/方案/写盘识别规则.md)
+ * 入口:classifyWrite(tool, args) → { verdict: 'write'|'suspect'|'read', hits: string[] }、_rules
+ * 判据:node --check；rm/mkdir/fs.write 判 write,ls/echo "rm" 判 read,脚本执行(含 script_path)判 suspect；红＝node --check 失败或导出契约不符
+ * 变更:2026-11-28(Gemini 4 Neon) 补 bash/pwsh_local/terminal_send 与 ops_*；2026-12-12(Gemini 4 Neon) 工具名取末段,补 maid_git/git.exe/node -e/heredoc 与 fs/promises 写规则
+ *      2026-12-14 codeHits 先剥 JS 注释/静态字面量(保留模板插值)并移交纯 file-tool 判定给 call-gate；2026-12-17(Gemini 4 Neon) 补 execFile/spawn 数组参数与回调版 fs 规则
  * ⚠ 踩过:(暂无)
  */
 
+// === 写入特征规则 ===
 const SHELL = [
   ['redirect', /(?<![=\-])>{1,2}\s*[^\s&|>]/],
   ['amp-redirect', /&>>?\s*\S/],
   ['heredoc', /(?<!<)<<(?!<)-?\s*(?:''|""|[A-Za-z_]\w*)/],
-  // 2026-12-02(Gemini 4 Neon):verb补/i与PowerShell写盘别名ri/ni/sc,补[IO.File]::Write*
+  // verb 支持大小写不敏感、PowerShell 写盘别名 ri/ni/sc 与 [IO.File]::Write*
   ['verb', /(?:^|[;&|\r\n])\s*(?:[A-Za-z_]\w*=\S+\s+)*(?:sudo\s+)?(rm|del|erase|rmdir|rd|mv|move|cp|copy|xcopy|robocopy|mkdir|touch|tee|truncate|ln|chmod|chown|attrib|icacls|unzip|ri|ni|sc(?:\.exe)?(?!\s+(?:query|queryex|qc|qdescription|qsidtype|qfailure|qtriggerinfo|enumdepend|getdisplayname|getkeyname)\b))\b/i],
   ['tar-extract', /\btar\b[^\n]*\s-x/],
   ['sed-inplace', /\bsed\b[^\n]*\s-i\b/],
   ['ps-write', /\b(Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Move-Item|Copy-Item|Rename-Item|Set-ItemProperty|Clear-Content|Expand-Archive)\b/i],
   ['dotnet-io-write', /\[(?:System\.)?IO\.File\]::(?:Write\w*|Append\w*|Delete|Move|Copy|Create)\b/i],
-  // 2026-11-30(修):跳过-C/-c/--git-dir这类全局选项;tag -l与stash list是只读,不算写;2026-12-12补git.exe与/i
-  ['git-write', /\bgit(?:\.exe)?\b(?:\s+(?:-[Cc]\s+\S+|--git-dir=\S+|--work-tree=\S+|--no-pager|--paginate|--bare))*\s+(?:add|commit|rm|mv|restore|reset|clean|apply|merge|rebase|cherry-pick|revert|push|pull|fetch|clone|init|switch|checkout|gc|prune|stash(?!\s+(?:list|show)\b)|tag(?!\s+(?:-l|--list)\b))\b/i],
+  // 跳过 -C/-c/--git-dir(含空格形式)等全局选项; tag -l 与 stash list 为只读不算写
+  ['git-write', /\bgit(?:\.exe)?\b(?:\s+(?:-[Cc]\s+\S+|--git-dir(?:=|\s+)\S+|--work-tree=\S+|--no-pager|--paginate|--bare))*\s+(?:add|commit|rm|mv|restore|reset|clean|apply|merge|rebase|cherry-pick|revert|push|pull|fetch|clone|init|switch|checkout|gc|prune|stash(?!\s+(?:list|show)\b)|tag(?!\s+(?:-l|--list)\b))\b/i],
   ['dd-write', /\bdd\s+if=/],
 ];
 const CODE = [
@@ -36,7 +31,7 @@ const CODE = [
   ['python-write', /\b(open\s*\([^)]*['"][wax]|write_text|write_bytes|json\.dump|pickle\.dump|shutil\.(copy|move|rmtree)|os\.(remove|unlink|rename|mkdir|makedirs|rmdir))\b/],
   ['db-write', /\b(INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|CREATE\s+TABLE|DROP\s+TABLE|ALTER\s+TABLE)\b/i],
   ['sqlite-api', /\b\w+\.(run|exec)\s*\(\s*['"]\s*(INSERT|UPDATE|DELETE|CREATE|DROP|ALTER)/i],
-  // 2026-12-02(Gemini 4 Neon):补ops_write_file/ops_edit_file/ops_remove/apply_patch
+  // 覆盖 ops_write_file/ops_edit_file/ops_remove/apply_patch
   ['tools-write', /\btools\.(write|edit|ops_write_file|ops_edit_file|ops_replace|ops_remove|ops_batch|apply_patch)\s*\(/],
   ['tools-terminal', /\btools\.(terminal_send|terminal_open)\s*\(/],
   ['tools-write-bracket', /\btools\[['"](write|edit|ops_write_file|ops_edit_file|ops_replace|ops_remove|ops_batch|apply_patch)['"]\]\s*\(/],
@@ -44,7 +39,7 @@ const CODE = [
 const CMD_FIELD = /\bcommand\s*:\s*([\s\S]{0,4000}?)(?=,\s*\w+\s*:|\}\s*\)|$)/g;
 const EXEC_CALL = /\b(execSync|exec|spawnSync|spawn|execFile|execFileSync)\s*\(\s*(['"`])([\s\S]{0,2000}?)\2/g;
 const EXEC_ARRAY_CALL = /\b(?:spawnSync|spawn|execFile|execFileSync)\s*\(\s*(['"`])([^'"`\r\n]{1,200})\1\s*,\s*\[([\s\S]{0,2000}?)\]/g;
-// 2026-12-02(Gemini 4 Neon):忽略2>$null/2>Nul重定向误报(大小写不敏感且限词尾边界)
+// 忽略 2>$null/2>Nul 等空设备重定向误报(大小写不敏感且限词尾边界)
 const NULLISH = /(^|[\s;&|])([\d*]?)>>?\s*('?)(\/dev\/null|nul|\$null)\3(?=$|[\s;&|)])/gi;
 const ENCODED_CMD = /\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*?\s-(?:e|ec|enc|encodedcommand)\b/i;
 const WRAPPER_SPECS = [
@@ -57,6 +52,7 @@ const WRAPPER_SPECS = [
 const SHELL_TOOLS = new Set(['ops_run_background', 'ops_bash', 'pwsh', 'pwsh_local', 'bash', 'terminal_send', 'cmd', 'run_command', 'shell', 'exec']);
 const FILE_WRITE_TOOLS = new Set(['write', 'edit', 'write_file', 'edit_file', 'create_file', 'delete_file', 'remove_file', 'patch_file', 'ops_write_file', 'ops_edit_file', 'ops_replace', 'ops_remove', 'ops_batch', 'apply_patch']);
 
+// === Shell命令解析 ===
 function stripQuotes(s) {
   return String(s).replace(/'(?:[^'\\]|\\.)*'/g, "''").replace(/"(?:[^"\\]|\\.)*"/g, '""');
 }
@@ -66,7 +62,7 @@ function wrapperParts(text, depth = 0) {
   const s = String(text ?? '');
   if (depth > 3) return [];
   const out = [];
-  // 2026-12-02(Gemini 4 Neon):补powershell/pwsh/py与-X utf8等前置选项解析
+  // 覆盖 powershell/pwsh/py 与 -X utf8 等前置选项解析
   for (const spec of WRAPPER_SPECS) {
     for (const m of s.matchAll(spec.re)) {
       const inner = String(m[1] || '').slice(1, -1);
@@ -81,8 +77,8 @@ function wrapperParts(text, depth = 0) {
 function shellHits(cmd) {
   const raw = String(cmd ?? '');
   const out = [];
-  // 2026-11-30(修):引号先剥再判命令位;带子解释器时把-c/-e后面那段也扫一遍
-  //   shell类按命令行扫,node/python类按代码扫(引号里的 'w' 是代码语法,剥了就看不出写盘)
+  // 引号先剥再判命令位; 带子解释器时把 -c/-e 后的内容一并扫描
+  //   shell 类按命令行扫, node/python 类按代码扫(引号里的 'w' 是代码语法, 剥了就看不出写盘)
   const parts = [{ text: raw, code: false }];
   for (const p of wrapperParts(raw)) parts.push(p);
   for (const part of parts) {
@@ -101,6 +97,7 @@ function opaqueScript(text) {
 }
 
 /** 剥离JS注释与字符串/正则字面量:bare去掉注释和静态字面量内容(查标识符类规则),noComments只去注释(查依赖引号内文本的规则与exec参数字符串);模板字面量只剥静态段,插值表达式保留进bare */
+// === 代码噪声剥离 ===
 function stripJsCodeNoise(code) {
   const src = String(code ?? '');
   const n = src.length;
@@ -153,7 +150,7 @@ function stripJsCodeNoise(code) {
         continue;
       }
       if (ch === BT) {
-        // 2026-12-14: 模板字面量扫描出未转义插值起点,用递归花括号深度吸收可执行表达式(支持嵌套{}、引号与嵌套模板),只剥纯静态段
+        // 模板字面量扫描出未转义插值起点, 用递归花括号深度吸收可执行表达式(支持嵌套 {}、引号与嵌套模板), 只剥纯静态段
         let j = i + 1;
         let raw = BT;
         let bareTpl = BT + BT;
@@ -227,6 +224,7 @@ function codeHits(code) {
   return [...new Set(out)];
 }
 
+// === 写入分类主入口 ===
 export function classifyWrite(tool, rawArgs = {}) {
   const args = (rawArgs && typeof rawArgs === 'object') ? rawArgs : {};
   const tn = String(tool ?? '');
@@ -238,9 +236,9 @@ export function classifyWrite(tool, rawArgs = {}) {
     return { verdict: 'read', hits: [] };
   }
   if (SHELL_TOOLS.has(shortTn)) {
-    // 2026-12-01(Gemini 4 Neon):补读args.text，修复terminal_send写盘绕过F3写盘闸的P0漏洞
+    // 读取 args.text 覆盖 terminal_send 写盘入口
     const cmd = String(args.command ?? args.cmd ?? args.script ?? args.text ?? '');
-    // 2026-11-24:script_path也是执行入口(ops_bash支持)——原来只读command/script ⇒ 跑脚本文件时判成read
+    // script_path 也是执行入口(ops_bash 支持)，无法静态判断写盘则按 suspect 处理
     const byFile = String(args.script_path ?? '').trim();
     if (byFile) return { verdict: 'suspect', hits: ['script_path'] };
     const hits = shellHits(cmd);
@@ -256,8 +254,7 @@ export function classifyWrite(tool, rawArgs = {}) {
     if (opaqueScript(code)) return { verdict: 'suspect', hits: ['opaque-script'] };
     return { verdict: 'read', hits: [] };
   }
-  // 2026-11-26(D-1):write/edit也是写盘面——原来落到:read，F3整段看不见；只收进识别面，
-  //   拦不拦由call-gate的file-tool分支决定(当前只报不拦,升block需大人点头)
+  // write/edit 等文件工具纳入识别面，拦截策略由 call-gate 的 file-tool 分支决定
   if (FILE_WRITE_TOOLS.has(shortTn)) return { verdict: 'write', hits: ['file-tool'] };
   return { verdict: 'read', hits: [] };
 }

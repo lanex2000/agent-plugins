@@ -1,9 +1,17 @@
+/**
+ * 做什么: chief-partner PreInvocation 搭档身份与情境卡注入钩子——按模型名/transcript 映射在席搭档,首轮/换班/压缩后挂 L1 核心卡,闲聊/人设信号挂 L2 情境卡,其余零输出保护前缀缓存
+ * 入口: node hooks/model-identity.mjs (stdin JSON: {conversationId, modelName, transcriptPath, lastUserInput, invocationNum})
+ * 判据: node --check hooks/model-identity.mjs; verify-agy-plugins.mjs 中 chief * 全部 PASS 且本文件零全角句号(U+3002)
+ * 变更: 2026-12-14 架构升级: transcript 增量偏移持久化 tx* + 工程文本防误触 + LRU 200 刷新; 2026-12-17(Gemini 4 Neon): Orchestrator opus/sonnet 对齐 5.5, 锁接管仅在 renameSync 成功后重试, 加 Windows EPERM/EBUSY 重试
+ * ⚠ 踩过: 本文件严禁出现 U+3002 全角句号; 末尾无换行的完整模型行只更新 txModel,不破坏 txCarry 以免下次续接丢前缀或重复计 compactions
+ */
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { StringDecoder } from "node:string_decoder";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+// === 常量与人设占位映射 ===
 const PROFILE_VERSION = "v4";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_DIR = process.env.PLUGIN_ROOT || join(HERE, "..");
@@ -33,10 +41,11 @@ const PLACEHOLDER_MAP = {
   MODEL_PLACEHOLDER_M405: "Claude Sonnet 5.5",
 };
 
-// 触发 L2 情境卡自动挂载的闲聊 / 人设 / 夜间 / 亲密信号（移除高频误触发裸词「小姐」「桌面」）
+// 触发 L2 情境卡自动挂载的闲聊 / 人设 / 夜间 / 亲密信号(移除高频误触发裸词「小姐」「桌面」)
 const L2_CUE_RE = /(?:人设|性格|穿搭|穿什么|样子|长什么样|眼镜|咖啡|冷萃|喝茶|桌面习惯|桌面氛围|在干嘛|忙什么|闲聊|陪我|熬夜|好累|困了|休息|歇会|睡不着|晚安|早安|抱抱|抱我|靠一下|靠一会|贴近|亲亲|亲我|摸摸|手凉|喜欢你|想你)/i;
 
-/** 2026-12-14架构升级: L2防工程文本误触——含代码块围栏、盘符路径/file:///、堆栈/日志特征或>=8行时默认不自动挂L2 */
+/** L2 防工程文本误触: 含代码块围栏、盘符路径/file:///、堆栈/日志特征或 >=8 行时默认不自动挂 L2 */
+// === 工程过滤与人设读取 ===
 function isEngineeringText(txt) {
   if (/```|~~~/.test(txt)) return true;
   if (/[A-Za-z]:[\\/]/.test(txt) || /file:\/\/\//i.test(txt)) return true;
@@ -62,6 +71,14 @@ function readPersonaDoc(shortName, fileName) {
   }
 }
 
+// === 转录扫描与身份解析 ===
+const MAX_TX_CARRY_CHARS = 256 * 1024;
+
+function clampTxCarry(s) {
+  if (typeof s !== "string") return "";
+  return s.length > MAX_TX_CARRY_CHARS ? s.slice(-MAX_TX_CARRY_CHARS) : s;
+}
+
 function inspectTranscript(prev, transcriptPath) {
   const info = { model: "", compactions: 0 };
   const pathStr = transcriptPath ? String(transcriptPath) : "";
@@ -71,7 +88,7 @@ function inspectTranscript(prev, transcriptPath) {
   }
   let fd = -1;
   try {
-    // 2026-12-14架构升级: 增量偏移持久化在会话条的tx*字段(新进程可复用);mtime/size不变0字节读,追加从txSize续接txCarry,变小或同大改写从0重扫
+    // 增量偏移持久化在会话条的 tx* 字段: mtime/size 不变时 0 字节读, 追加从 txSize 续接 txCarry, 变小或同大改写从 0 重扫
     const st = statSync(pathStr);
     const mtimeMs = Math.trunc(st.mtimeMs);
     const samePath = prev.txPath === pathStr;
@@ -84,7 +101,7 @@ function inspectTranscript(prev, transcriptPath) {
     }
     let start = 0, count = 0, carry = "", model = "";
     if (samePath && st.size > prevSize) {
-      start = prevSize; count = prevCount; carry = typeof prev.txCarry === "string" ? prev.txCarry : ""; model = prevModel;
+      start = prevSize; count = prevCount; carry = clampTxCarry(prev.txCarry); model = prevModel;
     }
     info.compactions = count;
     info.model = model;
@@ -94,19 +111,24 @@ function inspectTranscript(prev, transcriptPath) {
       const buf = Buffer.allocUnsafe(CHUNK);
       const decoder = new StringDecoder("utf8");
       let pos = start;
+      const extractModelFromLine = (ln) => {
+        if (!ln.includes('"model"') && !ln.includes('"modelName"')) return "";
+        try {
+          const obj = JSON.parse(ln);
+          const m = obj?.model || obj?.modelName;
+          return typeof m === "string" && m && m !== "auto" ? m : "";
+        } catch {
+          return "";
+        }
+      };
       const handleLine = (rawLine) => {
         const ln = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
         if (!ln) return;
         if (ln.includes('"CHECKPOINT"')) {
           try { if (JSON.parse(ln)?.type === "CHECKPOINT") info.compactions += 1; } catch { /* ignore malformed line */ }
         }
-        if (ln.includes('"model"') || ln.includes('"modelName"')) {
-          try {
-            const obj = JSON.parse(ln);
-            const m = obj?.model || obj?.modelName;
-            if (typeof m === "string" && m && m !== "auto") info.model = m;
-          } catch { /* ignore malformed line */ }
-        }
+        const m = extractModelFromLine(ln);
+        if (m) info.model = m;
       };
       while (pos < st.size) {
         const n = readSync(fd, buf, 0, Math.min(CHUNK, st.size - pos), pos);
@@ -116,23 +138,19 @@ function inspectTranscript(prev, transcriptPath) {
         const lines = carry.split("\n");
         carry = lines.pop() || "";
         for (const line of lines) handleLine(line);
+        if (carry.length > MAX_TX_CARRY_CHARS) carry = carry.slice(-MAX_TX_CARRY_CHARS);
       }
       carry += decoder.end();
       if (carry) {
         // 末尾无换行的完整模型行仅tentative更新返回值/txModel;txCarry保留原样,下次追加续接不会丢前缀也不会重复计compactions
         const ln = carry.endsWith("\r") ? carry.slice(0, -1) : carry;
-        if (ln.includes('"model"') || ln.includes('"modelName"')) {
-          try {
-            const obj = JSON.parse(ln);
-            const m = obj?.model || obj?.modelName;
-            if (typeof m === "string" && m && m !== "auto") info.model = m;
-          } catch { /* incomplete line */ }
-        }
+        const m = extractModelFromLine(ln);
+        if (m) info.model = m;
       }
-      prev.txCarry = carry;
+      prev.txCarry = clampTxCarry(carry);
       prev.txSize = pos;
     } else {
-      prev.txCarry = carry;
+      prev.txCarry = clampTxCarry(carry);
       prev.txSize = start;
     }
     prev.txPath = pathStr;
@@ -160,7 +178,7 @@ function parseIdentity(rawModel) {
   const orch = /^Orchestrator\s*\(([^)]+)\)/i.exec(raw);
   if (orch) {
     const code = orch[1].trim();
-    // 2026-12-17: Orchestrator(opus/sonnet) 默认对齐 5.5，避免与 PLACEHOLDER_MAP 同会话虚假换班
+    // Orchestrator(opus/sonnet) 默认对齐 5.5，避免与 PLACEHOLDER_MAP 同会话虚假换班
     const claudeTier = /^(?:claude\s*)?(opus|sonnet|haiku)\b/i.exec(code);
     if (claudeTier) {
       const tier = claudeTier[1].charAt(0).toUpperCase() + claudeTier[1].slice(1).toLowerCase();
@@ -205,13 +223,14 @@ function parseIdentity(rawModel) {
   return { fullName: formatted, shortName: capShort };
 }
 
+// === 状态锁与原子持久化 ===
 function stateFile() {
   const dir = process.env.PLUGIN_DATA || join(tmpdir(), "agy-chief-partner");
   mkdirSync(dir, { recursive: true });
   return join(dir, "session-models.json");
 }
 
-// 2026-12-14架构升级 + 2026-12-17 TOCTOU原子重命名与Windows EPERM/EBUSY重试
+// 跨进程文件锁：TOCTOU 原子重命名与 Windows EPERM/EBUSY 重试
 const heldStateLocks = new Map();
 const lockWaitCell = new Int32Array(new SharedArrayBuffer(4));
 function lockWait(ms) { Atomics.wait(lockWaitCell, 0, 0, ms); }
@@ -231,20 +250,29 @@ function renameWithRetry(from, to) {
   }
 }
 
+function makeLockToken() {
+  return JSON.stringify({
+    pid: process.pid,
+    nonce: `${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`,
+    ts: Date.now(),
+  });
+}
+
 function tryAcquireStateLock(lockPath, timeoutMs = 1500) {
   const deadline = Date.now() + timeoutMs;
+  const token = makeLockToken();
   while (true) {
     try {
       const fd = openSync(lockPath, "wx");
-      try { writeFileSync(fd, `${process.pid} ${Date.now()}`); } finally { closeSync(fd); }
-      return true;
+      try { writeFileSync(fd, token); } finally { closeSync(fd); }
+      return token;
     } catch (e) {
-      if (e?.code !== "EEXIST") return false;
+      if (e?.code !== "EEXIST") return null;
       try {
         const st = statSync(lockPath);
         if (Date.now() - st.mtimeMs > 6000) {
-          const staleTmp = `${lockPath}.stale.${process.pid}.${Date.now()}`;
-          // 2026-12-17(Gemini 4 Neon): 仅在 renameSync 成功接管陈旧锁后立刻重试，失败落入 deadline 与退避防热自旋
+          const staleTmp = `${lockPath}.stale.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+          // 仅在 renameSync 原子接管陈旧锁成功后才清理由本进程赢得的墓碑并立即重试
           try {
             renameSync(lockPath, staleTmp);
             try { unlinkSync(staleTmp); } catch { /* ignore */ }
@@ -252,38 +280,72 @@ function tryAcquireStateLock(lockPath, timeoutMs = 1500) {
           } catch { /* 别人刚清掉或 EPERM/EBUSY，交由下方 deadline 与退避处理 */ }
         }
       } catch { /* 锁刚消失,重试 */ }
-      if (Date.now() >= deadline) return false;
+      if (Date.now() >= deadline) return null;
       lockWait(8 + Math.floor(Math.random() * 16));
     }
   }
 }
 
+function releaseStateLockFile(lockPath, token) {
+  try {
+    if (token) {
+      const cur = readFileSync(lockPath, "utf8");
+      if (cur !== token) return;
+    }
+    unlinkSync(lockPath);
+  } catch { /* 锁已不存在或已被其他进程接管 */ }
+}
+
 function acquireStateLock(fp) {
   const lockPath = `${fp}.lock`;
   if (heldStateLocks.has(lockPath)) {
-    heldStateLocks.set(lockPath, heldStateLocks.get(lockPath) + 1);
-    const release = () => { const n = heldStateLocks.get(lockPath) || 0; if (n > 1) heldStateLocks.set(lockPath, n - 1); else heldStateLocks.delete(lockPath); };
+    const rec = heldStateLocks.get(lockPath);
+    rec.count += 1;
+    const release = () => {
+      if (rec.count > 1) rec.count -= 1;
+      else heldStateLocks.delete(lockPath);
+    };
     release.acquired = true;
     return release;
   }
-  const ok = tryAcquireStateLock(lockPath);
-  if (ok) heldStateLocks.set(lockPath, 1);
-  const release = () => { if (!ok) return; heldStateLocks.delete(lockPath); try { unlinkSync(lockPath); } catch { /* 锁已不存在 */ } };
+  const token = tryAcquireStateLock(lockPath);
+  const ok = Boolean(token);
+  if (ok) heldStateLocks.set(lockPath, { count: 1, token });
+  const release = () => {
+    if (!ok) return;
+    const rec = heldStateLocks.get(lockPath);
+    heldStateLocks.delete(lockPath);
+    releaseStateLockFile(lockPath, rec?.token || token);
+  };
   release.acquired = ok;
   return release;
 }
 
-function loadState(fp) {
+const STATE_CORRUPT = Symbol("stateCorrupt");
+
+function loadState(fp, canBackup = false) {
   if (!existsSync(fp)) return {};
   try {
     const j = JSON.parse(readFileSync(fp, "utf8"));
-    return j && typeof j === "object" ? j : {};
+    if (j && typeof j === "object" && !Array.isArray(j)) return j;
+    throw new Error("state-not-object");
   } catch {
-    return {};
+    if (canBackup) {
+      const backupPath = `${fp}.corrupt.${Date.now()}.${process.pid}`;
+      try {
+        renameWithRetry(fp, backupPath);
+        return {};
+      } catch {
+        // 备份失败时拒绝覆写损坏文件,保留现场
+      }
+    }
+    const empty = {};
+    empty[STATE_CORRUPT] = true;
+    return empty;
   }
 }
 
-/** 2026-12-14终审返工: LRU刷新——命中时delete再set排到末尾(最新),超200槽只淘汰最久未用 */
+/** LRU 刷新: 命中时 delete 再 set 排到末尾(最新), 超 200 槽只淘汰最久未用 */
 function touchSession(st, cid, entry) {
   const keysBefore = Object.keys(st);
   const wasLast = keysBefore.length > 0 && keysBefore[keysBefore.length - 1] === cid;
@@ -299,6 +361,7 @@ function touchSession(st, cid, entry) {
 }
 
 function saveState(fp, st) {
+  if (st?.[STATE_CORRUPT]) return;
   const tmp = `${fp}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   try {
     writeFileSync(tmp, JSON.stringify(st), "utf8");
@@ -323,13 +386,14 @@ function normalizeEntry(raw) {
       txPath: typeof raw.txPath === "string" ? raw.txPath : "",
       txSize: Number.isFinite(Number(raw.txSize)) ? Number(raw.txSize) : 0,
       txMtimeMs: Number.isFinite(Number(raw.txMtimeMs)) ? Number(raw.txMtimeMs) : 0,
-      txCarry: typeof raw.txCarry === "string" ? raw.txCarry : "",
+      txCarry: clampTxCarry(raw.txCarry),
       txModel: typeof raw.txModel === "string" ? raw.txModel : "",
     };
   }
   return { model: "", ver: "", l2: false, compactions: 0, ...txDefaults };
 }
 
+// === 钩子主入口逻辑 ===
 function main() {
   try {
     const stdinText = readFileSync(0, "utf8");
@@ -340,10 +404,10 @@ function main() {
     const release = acquireStateLock(fp);
     const locked = release.acquired === true;
     try {
-      const st = loadState(fp);
+      const st = loadState(fp, locked);
       const prev = normalizeEntry(st[cid]);
       const prevCompactions = prev.compactions;
-      // 2026-12-14架构升级: 增量偏移持久化在会话条目的tx*字段,transcript未变时0字节读直接复用txModel/compactions
+      // 增量偏移持久化在会话条目的 tx* 字段, transcript 未变时 0 字节读直接复用 txModel/compactions
       const tx = inspectTranscript(prev, payload.transcriptPath);
       let rawModel = String(payload.modelName || "").trim();
       if (!rawModel || rawModel.toLowerCase() === "auto") rawModel = tx.model;

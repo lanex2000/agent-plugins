@@ -23,7 +23,7 @@ description: Use when a decision from the user is needed — use ask_user_questi
 4. 开团场景须等 `maid_team*` 提问票获准后再调 `maid_mode(confirm=true)`（`confirm=true` 不可绕过，且首次进团强制 `standby=true` 待命只读锁）；中途可用 `status` 查未答项，全结后调 `close` 收口
 
 ## 分工一句话
-- **短平快确认** → `ask_user_question`
+- **短平快确认(1–2 个轻量二选一/参数拍板,无需落盘留痕)** → `ask_user_question`
 - **多题 / 断点续答 / 需留痕审批 / 开团 `maid_team*` 票** → `maid_ask`（`open` 后贴题面、`answer` 回填）
 
 ## 判据

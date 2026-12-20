@@ -1,12 +1,10 @@
 # -*- coding: utf-8 -*-
-# memory_store.py —— 记忆文件读写、侧车管理、过期判定与溯源（Layer 1）
+# memory_store.py —— 记忆文件读写、侧车管理、过期判定与溯源(Layer 1)
 # 做什么:管理 memory.md 与 5 侧车读写、单一写事务 commit_facts、原子落盘、/mem 命令、复活去重与双版本戳
 # 入口:_ensure _load _entries _load_sections _render _route _put commit_facts _save _append_if_absent
 #   _load_counts _bump_count _flush_counts _stale_load _stale_flush _stale_touch _stamp_body _entry_stale
 #   _usage _today_written _worth_recording _write_off_skip file_stamp superseded_ids health_report mem_cmd_text write_lock
 # 判据:python3 -m compileall -q astr-memory
-# 变更:2026-12-12[Neon小姐]: 收口单一写事务 commit_facts、_put 改为纯内存变换去 defer_assertions；抽 _JsonSidecar；
-#   usage.jsonl 增加体积/行数截断；/mem compact 同步压缩 assertions.jsonl；补齐 health_report/superseded_ids 异常兜底
 # 踩过:复活仅写 assertions.jsonl 不改 memory.md，file_stamp 必须返回 (mem_mtime, assertions_mtime) 双戳
 # 依赖:标准库 + .abshared + .pluginlog + .memory_const
 
@@ -26,9 +24,10 @@ from .pluginlog import exc, info, warn
 from .memory_const import (
     CAP_ADULT, CAP_SELF, DAILY_CAP, JINKUANG_TTL, MAX_ENTRIES, MIN_BLOB, PUB_MARK, SECTIONS, STALE_DAYS, WRITE_OFF,
     _COUNTS_MAX_KEYS, _COUNTS_WRITE_MIN_GAP, _DATE_STAMP_RE, _DURABLE_RE, _PUT_STOP_BIGRAM, _SCENE_RE,
-    count_key, days_since, extract_terms, has_neg, mid, pub_stripped, similar, squeeze_punct, topic_key,
+    count_key, days_since, extract_terms, has_neg, mid, pub_stripped, similar, squeeze_punct, strip_date_stamp, topic_key,
 )
 
+# === 路径与并发锁 ===
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
 MEM = os.path.join(DATA, "memory.md")
@@ -48,11 +47,12 @@ _TODAY_LOCK = threading.RLock()
 _ASSERT_LOCK = threading.RLock()
 _W_LOCK = threading.RLock()
 
-# 兼容别名（供 check-usage-keys.py 同源正则校验及旧名引用）
+# 兼容别名(供 check-usage-keys.py 同源正则校验及旧名引用)
 _squeeze_punct = squeeze_punct
 _mid = mid
 
 
+# === 边车存储与健康检查 ===
 class _JsonSidecar:
     """进程内缓存 + 限频原子落盘的 JSON dict 侧车。"""
 
@@ -93,13 +93,17 @@ class _JsonSidecar:
             now = time.time()
             if not force and now - self._last_write < self.min_gap:
                 return False
+            target = dict(self._data)
             if callable(pre_write):
-                pre_write(self._data)
+                res = pre_write(target)
+                if isinstance(res, dict):
+                    target = res
             try:
-                _atomic_write(self._path_fn(), json.dumps(self._data, ensure_ascii=False))
+                _atomic_write(self._path_fn(), json.dumps(target, ensure_ascii=False))
             except Exception as e:  # noqa: BLE001
                 exc(self.tag + ".flush", e)
                 return False
+            self._data = target
             self._dirty = False
             self._last_write = now
             return True
@@ -160,25 +164,41 @@ _WARNED_BAD_USAGE: set[str] = set()
 
 
 def _trim_usage_if_needed() -> None:
-    """usage.jsonl 超过体积阈值时截断保留尾部 _USAGE_KEEP_LINES 行，并剔除历史损坏 JSON 行。"""
+    """usage.jsonl 超过体积阈值时截断，优先保留当日 extract 记录与尾部 _USAGE_KEEP_LINES 行。"""
     try:
         if os.path.getsize(USAGE) <= _USAGE_MAX_BYTES:
             return
         with io.open(USAGE, encoding="utf-8") as f:
             lines = f.readlines()
+        today = now_bj().strftime("%Y-%m-%d")
         valid = []
-        for ln in lines[-_USAGE_KEEP_LINES:]:
+        for ln in lines:
             s = ln.strip()
             if not s:
                 continue
             try:
-                if isinstance(json.loads(s), dict):
-                    valid.append(s + "\n")
+                rec = json.loads(s)
+                if isinstance(rec, dict):
+                    is_today_extract = (
+                        rec.get("event") == "extract" and str(rec.get("ts", ""))[:10] == today
+                    )
+                    valid.append((s + "\n", is_today_extract))
             except (ValueError, TypeError):
                 continue
-        kept = valid
-        while len(kept) > 1 and sum(len(x.encode("utf-8", "replace")) for x in kept) > _USAGE_MAX_BYTES:
-            kept = kept[max(1, len(kept) // 4):]
+        today_lines = [x for x, pri in valid if pri]
+        other_lines = [x for x, pri in valid if not pri]
+        keep_other_max = max(0, _USAGE_KEEP_LINES - len(today_lines))
+        other_tail = other_lines[-keep_other_max:] if keep_other_max > 0 else []
+        # 优先保留当日 extract；仅当非当日记录存在时先裁非当日记录
+        while (
+            other_tail
+            and sum(len(x.encode("utf-8", "replace")) for x in today_lines)
+            + sum(len(x.encode("utf-8", "replace")) for x in other_tail)
+            > _USAGE_MAX_BYTES
+        ):
+            drop = max(1, len(other_tail) // 4)
+            other_tail = other_tail[drop:]
+        kept = other_tail + today_lines
         _atomic_write(USAGE, "".join(kept))
     except (OSError, UnicodeError, TypeError) as e:
         exc("_trim_usage", e)
@@ -209,6 +229,7 @@ def _usage(event, **detail):
         exc("_usage", e)
 
 
+# === 初始化与记录加载 ===
 SEED = """# 长期记忆
 
 > 每行一条，以减号加空格开头。# 开头的是分组。可直接用记事本改。
@@ -401,6 +422,7 @@ def _worth_recording(blob: str, min_chars: int = MIN_BLOB) -> tuple[bool, str]:
     return True, ""
 
 
+# === 计数与陈旧度管理 ===
 def _load_counts() -> dict:
     """计数表（进程内缓存；首次调用读盘一次）。"""
     return _counts_sc.load()
@@ -518,6 +540,7 @@ def _bump_count(body: str) -> None:
         exc("_bump_count", e)
 
 
+# === 分区路由与断言 ===
 def _route(fact: str) -> str:
     """按内容路由分组：事务 > 偏好 > 近况 > 世界书 > 她自己 > 日常 > 大人。"""
     s = str(fact or "")
@@ -639,7 +662,7 @@ def _compact_assertions(live_ids: set) -> tuple[int, int]:
 
 
 def _active_count(secs: dict, self_cap=None, dead=None) -> int:
-    """2026-12-02(Gemini 4 Neon): 统计有效记忆条数（剔除 superseded_ids 已作废旧条）。"""
+    """统计有效记忆条数（剔除 superseded_ids 已作废旧条）。"""
     _dead = superseded_ids() if dead is None else dead
     total = 0
     for k, items in (secs or {}).items():
@@ -673,23 +696,25 @@ def _put(secs: dict, group: str, body: str, ev: dict = None, dead: set = None):
     """纯内存变换：去重/同组极性覆写/同组同主题取代/新增，返回待写断言 dict（跳过则返回 None）；不触盘。"""
     ev = dict(ev or {})
     body = _stamp_body(group, body)
+    body_cmp = strip_date_stamp(body)
     _sup = dead if dead is not None else set()
     key = topic_key(body)
 
-    # 先全库去重（跳过已作废旧条，允许改口后复活）
+    # 先全库去重(跳过已作废旧条，允许改口后复活)
     for items in secs.values():
         for old in items:
-            if mid(old) not in _sup and similar(body, old):
+            if mid(old) not in _sup and similar(body_cmp, strip_date_stamp(old)):
                 return None
     # 同组极性覆写：整词英文 + shared>=3 且覆盖较短句特征 >=50%
     same_group = list(secs.get(group) or ())
-    new_neg = has_neg(body)
-    new_feats = _put_features(body)
+    new_neg = has_neg(body_cmp)
+    new_feats = _put_features(body_cmp)
     for old in same_group:
         if mid(old) in _sup:
             continue
-        if new_neg != has_neg(old):
-            old_feats = _put_features(old)
+        old_cmp = strip_date_stamp(old)
+        if new_neg != has_neg(old_cmp):
+            old_feats = _put_features(old_cmp)
             shared = new_feats & old_feats
             min_len = min(len(new_feats), len(old_feats))
             if len(shared) >= 3 and min_len > 0 and len(shared) * 2 >= min_len:
@@ -705,6 +730,7 @@ def _put(secs: dict, group: str, body: str, ev: dict = None, dead: set = None):
     return dict(ev, ev="add", id=mid(body), group=group, body=body[:80])
 
 
+# === 写入提交与指令文本 ===
 def commit_facts(
     items,
     ev: dict = None,
@@ -767,6 +793,8 @@ def commit_facts(
                 except Exception as rb_err:  # noqa: BLE001
                     exc("commit_facts.rollback", rb_err)
             raise
+        if check_daily_cap:
+            _usage("extract", added=len(added))
         _stale_touch(added)
         return added
 
@@ -844,13 +872,24 @@ def mem_cmd_text(arg: str) -> str:
             if archived:
                 stamp = now_bj().strftime("%Y-%m-%d %H:%M")
                 arc_path = os.path.join(DATA, "memory_archive.md")
+                arc_existed = os.path.exists(arc_path)
                 prev_arc = ""
-                if os.path.exists(arc_path):
+                if arc_existed:
                     with open(arc_path, "r", encoding="utf-8") as _af:
                         prev_arc = _af.read()
                 chunk = "## 归档 %s（%d 条）\n%s\n\n" % (stamp, len(archived), "\n".join("- " + x for x in archived))
                 _atomic_write(arc_path, prev_arc + chunk)
-                _save(kept_secs)
+                try:
+                    _save(kept_secs)
+                except Exception:
+                    try:
+                        if arc_existed:
+                            _atomic_write(arc_path, prev_arc)
+                        elif os.path.exists(arc_path):
+                            os.remove(arc_path)
+                    except Exception as rb_err:  # noqa: BLE001
+                        exc("mem_compact.rollback_arc", rb_err)
+                    raise
             old_a, new_a = _compact_assertions(live_ids)
             if not archived and old_a == new_a:
                 return "没有需要归档的已作废旧条"

@@ -2,7 +2,7 @@
 # 做什么:自然语言提醒时间纯函数解析(parse_reminder_time)与 pulse_reminders 四态流转(RemindMixin)
 # 入口:class RemindMixin、parse_reminder_time、_parse_cn_num、_REMINDER_OPS
 # 判据:python3 -m compileall -q astr-pulse && 离线冒烟测试提醒解析与取消防重发
-# 变更:2026-12-12[Neon小姐]: 从 pulse_store.py 拆出提醒解析与 RemindMixin，保持单向无环依赖
+# 变更:2026-12-12(Gemini 4 Neon): 从 pulse_store.py 拆出提醒解析与 RemindMixin，保持单向无环依赖
 # 踩过:claim_token 缺失时不许改状态；取消发送时必须先标 uncertain 防 600s stale 重发
 # 依赖:abshared(swallow)、pluginlog、pulse_text(_now/_parse)、标准库 datetime/re/uuid
 # 被谁用:main(AstrPulse Mixin)、pulse_store(兼容 re-export parse_reminder_time/_REMINDER_OPS)
@@ -14,6 +14,7 @@ from .abshared import swallow
 from .pluginlog import exc, info, warn
 from .pulse_text import _now, _parse
 
+# === 提醒正则与常量 ===
 _REMIND_INTENT_RE = re.compile(
     r"提醒|叫我|喊我|别忘|不要忘|定个?闹钟|设个?闹钟|帮我记|记一下|记得(?:叫|提醒|喊|告诉|帮|把)"
 )
@@ -60,6 +61,7 @@ _REMINDER_OPS = {
 }
 
 
+# === 时间解析辅助函数 ===
 def _is_group_umo(umo_s: str) -> bool:
     parts = str(umo_s or "").split(":")
     kind = parts[1] if len(parts) >= 3 else ""
@@ -216,6 +218,7 @@ def parse_reminder_time(text: str, now: datetime):
 
 
 class RemindMixin:
+    # === 提醒入库与到期查询 ===
     def _add_reminder(self, due, text, umo=""):
         try:
             with self._conn() as c:
@@ -234,7 +237,7 @@ class RemindMixin:
 
     def _due_reminders(self):
         try:
-            with self._conn() as c:
+            with self._conn(immediate=True) as c:
                 now = _now()
                 now_iso = now.isoformat(timespec="seconds")
                 stale = (now - timedelta(seconds=600)).isoformat(timespec="seconds")
@@ -278,6 +281,7 @@ class RemindMixin:
             return []
 
     @staticmethod
+    # === 提醒状态流转 ===
     def _claim_ok(token) -> bool:
         return isinstance(token, str) and bool(token.strip())
 
@@ -355,6 +359,7 @@ class RemindMixin:
             exc("_resolve_reminder", e)
             return False
 
+    # === 到期提醒扫描 ===
     async def _scan_reminder(self, text, umo=""):
         """从入站私聊解析提醒，调用纯函数 parse_reminder_time 并经单线程 DB 落库。"""
         try:

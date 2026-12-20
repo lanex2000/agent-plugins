@@ -1,8 +1,7 @@
 # core_toolguard.py —— 工具调用前轻护栏:防误删 data_v4 与常见递归强删(fail-closed)
 # 做什么:工具调用前轻护栏，命中危险模式就把可执行字段改写成无害命令，拿不准一律拒
 # 入口:class ToolGuard、_scan/_command_blob/_rewrite_value
-# 判据:python3 -m compileall -q astr-core 通过；危险命令样本（含嵌套 dict/list）命中并就地改写
-# 变更:2026-12-02(Gemini 4 Neon):vNext 重构；2026-12-12:_command_blob 与 _rewrite_value 改有界递归支持嵌套 dict/list；列表非空标量统一空格拼接、CMD_FIELDS 小写匹配
+# 判据:python3 -m compileall -q astr-core 通过；危险命令样本(含嵌套 dict/list)命中并就地改写
 # 踩过:只改写既有字段、不新增键(防撞签名校验)；list/tuple/嵌套 dict 命令参数须同步改写防 Fail-Open
 # 依赖:core_const(RULES/RULE_GUARDS/CMD_FIELDS/CMD_TOOL_HINT/SAFE_CMD/_SCAN_MAX)、pluginlog、标准库 json
 # 被谁用:main
@@ -23,6 +22,7 @@ from .core_const import (
 )
 from .pluginlog import info
 
+# === 配置与字段识别 ===
 _MAX_DEPTH = 8
 _CMD_FIELDS_LOWER = frozenset(f.lower() for f in CMD_FIELDS)
 
@@ -31,6 +31,7 @@ def _is_cmd_field(key) -> bool:
     return isinstance(key, str) and key.lower() in _CMD_FIELDS_LOWER
 
 
+# === 命令提取与扫描 ===
 def _extract_leaf_strings(val, out: list[str], depth: int = 0) -> None:
     """有界递归提取字段内的非空字符串/标量文本；列表中的非空标量统一空格拼接。"""
     if depth > _MAX_DEPTH:
@@ -110,6 +111,7 @@ def _scan(tool, args) -> list[str]:
     return hits
 
 
+# === 参数改写工具 ===
 def _rewrite_seq(seq: list, blocked: str, rewritten: list[str], depth: int, prefix: str) -> None:
     """有界递归改写 list；若含嵌套容器则逐项改写，否则整表替换为 [blocked]。"""
     if depth >= _MAX_DEPTH or not any(isinstance(x, (dict, list, tuple)) for x in seq):
@@ -197,6 +199,7 @@ def _rewrite_value(
         container[key] = tuple(tmp)
 
 
+# === 工具守卫入口 ===
 class ToolGuard:
     def __init__(self, context: star.Context) -> None:
         self.context = context

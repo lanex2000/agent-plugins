@@ -2,7 +2,7 @@
 # 做什么:统一 _call_llm、单源精简提示词、最多 1 次重审闭环、断网安静跳拍、夜话独白与状态感受
 # 入口:class ComposeMixin、SYSTEM_PROMPT、DECIDE_PROMPT、SOLILOQUY_PROMPT、BOOT_NOTICE_PROMPT、proactive_recall_note
 # 判据:python3 -m compileall -q astr-pulse && 离线冒烟测试文案生成与夜话异步落盘
-# 变更:2026-12-12[Neon小姐]: 拆出外发职责至 pulse_send.py；_compose/_night_soliloquy 经 _run_db 串行读/写库；保留常用符号 re-export；2026-12-14:主动消息提示词称呼口径对齐私聊人设(默认您、熟络可称你、亲昵称主人)
+# 变更:2026-12-14(Gemini 4 Neon): 拆出外发职责至 pulse_send.py；_compose/_night_soliloquy 经 _run_db 串行读/写库；主动消息提示词称呼口径对齐私聊人设
 # 踩过:断网/超时/重写仍脏一律返回空串安静跳拍，不拼模板兜底
 import asyncio
 import io
@@ -47,6 +47,7 @@ from .pulse_text import (
 )
 
 # ── 单源精简内联提示词(vNext) ──────────────────────────────────────────────
+# === 提示词与异常规则 ===
 SYSTEM_PROMPT = (
     "你是烟青，跟她住在一个屋子里的贴身女仆，现在由你主动发一条私聊消息；语气必须和日常对话一致：平实、克制、带点家常分寸，不演黏人小女仆\n"
     "一到两句，自然口语，像同屋随口搭话，不是发通知；完全可以不带任何物件和家务，"
@@ -84,6 +85,7 @@ _EXCEPTION_RE = re.compile(
 )
 
 
+# === 回忆标签与备注 ===
 def _coarse_age_tag(ts_dt, now_dt):
     """粗粒度相对时间标签（〔刚〕/〔20分钟前〕/〔5小时前〕），供接茬提示标注时效。"""
     if not ts_dt or not now_dt:
@@ -129,6 +131,7 @@ def proactive_recall_note(st, hours=PROACTIVE_BATCH_HOURS):
 
 
 class ComposeMixin:
+    # === 情绪标签与模型调用 ===
     def _save_if_changed(self, st=None, **fields):
         cur = st if isinstance(st, dict) else (self._load() or {})
         if all(cur.get(k) == v for k, v in fields.items()):
@@ -230,6 +233,7 @@ class ComposeMixin:
             warn("http", where="provider", etype=type(e).__name__, msg=str(e)[:80])
             return None, type(e).__name__
 
+    # === 发言判断与近期上下文 ===
     async def _worth_saying(self, reason, drives, quiet_hours, st):
         """第二关：问模型此刻是否真想发；断网/超时/空回/无 Provider/报错一律安静跳拍且不累 veto_streak。"""
         self._last_worth_net_skip = False
@@ -323,6 +327,7 @@ class ComposeMixin:
             return 0.0
         return exp
 
+    # === 提示词构建与草稿校验 ===
     def _build_user_prompt(self, reason, drives, quiet_hours, st, recent, recent_chat, fix_note="", over=None):
         """拼装 6~8 段动态 user_prompt"""
         dp = _daypart()
@@ -430,7 +435,7 @@ class ComposeMixin:
 
     async def _compose(self, reason, drives, quiet_hours, over=None):
         """单源 LLM 直生 + 最多 1 次重审闭环；断网/失败/重写仍脏一律返回空串安静跳拍。"""
-        # 2026-12-17(Gemini 4 Neon): 关停期 _run_db 返回 None 时安静跳拍
+        # 关停期 _run_db 返回 None 时安静跳拍
         _ctx = await self._run_db(lambda: (self._recent_sent(10), self._load() or {}))
         if _ctx is None:
             return ""
@@ -492,13 +497,14 @@ class ComposeMixin:
             out.append("想说话，可以自己起个由头。")
         return "\n".join(out)
 
+    # === 夜间独白生成 ===
     async def _night_soliloquy(self, st, drives, force=False):
         try:
             def _load_sol():
                 _s = st if isinstance(st, dict) and st else (self._load() or {})
                 return _s, self._recent_sent(2)
 
-            # 2026-12-17(Gemini 4 Neon): 关停期 _run_db 返回 None 时跳过独白
+            # 关停期 _run_db 返回 None 时跳过独白
             _sol = await self._run_db(_load_sol)
             if _sol is None:
                 return

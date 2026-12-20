@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
-# memory_select.py —— 按关键词挑记忆并组注入块（Layer 2）
+# memory_select.py —— 按关键词挑记忆并组注入块(Layer 2)
 # 做什么:按关键词命中挑记忆，去重并按预算拼成不超过 200 字的注入块挂当轮消息末尾；亲密/余韵期停注
 # 入口:sha12 purge_injected_turns MemoCache _keys _memo_sig pick_memo_block _pick_memo_block _memo_block seed_block apply_inject _memo_cache
 # 判据:python3 -m compileall -q astr-memory
-# 变更:2026-12-12[Neon小姐]: _LAST_KEYS 改用 MemoCache(64) 恢复真 LRU；删除冗余 _without_superseded；_keys 复用 extract_terms；sha12/purge_injected_turns 从 abshared 下沉本模块
 # 踩过:_gseen 若在 MAX_CHARS 预算前递增会导致超长被跳条目误占同组 2 条配额
 # 依赖:标准库 + .pluginlog + .abshared + .memory_const + .memory_store
 
@@ -31,6 +30,7 @@ from .memory_store import (
     _stale_load, _stale_touch, _usage, file_stamp, health_report, superseded_ids, write_lock,
 )
 
+# === 常量与缓存结构 ===
 _MECH_WORDS = (
     "记忆", "插件", "人设", "脚本", "提示词", "落位表", "情绪系统", "DSH",
     "住在这台机器", "是不是程序", "人工智能",
@@ -101,6 +101,7 @@ _KEYS_STOP_BASE = {
 _KEYS_STOP = _KEYS_STOP_BASE | _KEYS_STOP_EXTRA
 
 
+# === 文本剥离与轮次净化 ===
 def sha12(s):
     """前 12 位 sha1（None 与 "" 同值，0/False 各得独立键）。"""
     return hashlib.sha1(str(s if s is not None else "").encode("utf-8", "replace")).hexdigest()[:12]
@@ -158,6 +159,7 @@ def _memo_sig(keys) -> str:
     return _sha12("\x00".join(sorted(keys)))
 
 
+# === 记忆挑选与渲染 ===
 def pick_memo_block(keys, private, allow_meta=False, is_task=False, *, umo: str = ""):
     """按关键词选记忆并拼块；返回 (块文本, 条数)。空串＝本轮不注入。"""
     with write_lock():
@@ -344,6 +346,7 @@ def _health_once():
         exc("memory_select._health_once", e)
 
 
+# === 注入应用入口 ===
 async def apply_inject(event, req) -> None:
     """一轮注入：清历史副本 → 取关键词 → 选块 → 用 push_turn 挂到当轮消息末尾。"""
     if not _HEALTH_DONE["done"]:

@@ -22,7 +22,7 @@ New-Item -ItemType Directory -Force -Path $OutRoot | Out-Null
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 $name = "ab-$Kind-$stamp.7z"
 $dest = Join-Path $OutRoot $name
-$stage = Join-Path $env:TEMP ("ab-snap-" + $stamp)
+$stage = Join-Path $env:TEMP ("ab-snap-" + $stamp + "-" + $PID)
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
 try {

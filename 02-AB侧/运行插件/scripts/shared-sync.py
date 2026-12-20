@@ -1,9 +1,8 @@
-# shared-sync.py —— 四插件共享件的唯一同步入口(以 astr-core 为真源)
-# 做什么：abshared.py/pluginlog.py/abnet.py 四件各存一份，本脚本只做一件事——比 sha256，或把 astr-core 的版本覆盖另三份
+# shared-sync.py —— 五插件共享件的唯一同步入口(以 astr-core 为真源)
+# 做什么：abshared.py/pluginlog.py/abnet.py 五件各存一份，本脚本只做一件事——比 sha256，或把 astr-core 的版本覆盖另四份
 # 入口：py -3 -X utf8 scripts/shared-sync.py [--check|--write|--selftest]；默认 --check
-# 判据：--check 四份 sha 全等 exit 0，不等打印差异表 exit 1；--write 后 --check 必须 exit 0；--selftest 造一对不等必须报红
-# 变更：2026-12-02(Gemini 4 Neon) 四份全缺时判分叉报错(exit 1)而非误报同源；补充全缺 selftest
-# 踩过：四份各改一份是静默分叉——线上只加载一件，另三份的错要等切件才现形；故只许本脚本写，不许手改副本
+# 判据：--check 五份 sha 全等 exit 0，不等打印差异表 exit 1；--write 后 --check 必须 exit 0；--selftest 造一对不等必须报红
+# 踩过：五份各改一份是静默分叉——线上只加载一件，另四份的错要等切件才现形；故只许本脚本写，不许手改副本
 import argparse
 import hashlib
 import os
@@ -11,6 +10,7 @@ import shutil
 import sys
 import tempfile
 
+# === 路径与摘要计算 ===
 PLUGINS = ('astr-core', 'astr-memory', 'astr-pulse', 'astr-tools', 'astr-tts')
 SHARED = ('abshared.py', 'pluginlog.py', 'abnet.py')
 SOURCE = 'astr-core'
@@ -31,12 +31,13 @@ def collect(root):
         for d in PLUGINS:
             p = os.path.join(root, d, name)
             vals[d] = sha256_of(p) if os.path.exists(p) else '(缺)'
-        # 2026-12-02(Gemini 4 Neon): 四份全缺(均 '(缺)')不得误判同源
+        # 五份全缺(均 '(缺)')不得误判同源
         same = len(set(vals.values())) == 1 and '(缺)' not in vals.values()
         rows.append((name, vals, same))
     return rows
 
 
+# === 校验与同步写入 ===
 def do_check(root):
     rows = collect(root)
     bad = 0
@@ -64,11 +65,13 @@ def do_write(root):
             if vals[d] == want:
                 print('  %-12s %-16s SKIP 已相同' % (d, name))
                 continue
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copyfile(src, dst)
             print('  %-12s %-16s COPIED -> %s' % (d, name, sha256_of(dst)[:16]))
     return do_check(root) if bad == 0 else 1
 
 
+# === 自检用例 ===
 def do_selftest():
     tmp = tempfile.mkdtemp()
     src = os.path.join(tmp, SOURCE)
@@ -94,6 +97,7 @@ def do_selftest():
     return 0 if ok else 1
 
 
+# === 命令行入口 ===
 def main(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument('--root', default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

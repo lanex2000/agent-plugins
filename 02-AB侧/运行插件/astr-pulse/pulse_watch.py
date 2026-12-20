@@ -2,10 +2,9 @@
 # 做什么:读 NapCat 日志尾认出掉线时刻、写本目录 data/offline.json、30 分钟内给一行注入提示
 # 入口:scan_offline tail_lines note_offline offline_hint refresh_and_hint(自检:py -3 pulse_watch.py --self-test)
 # 判据:py -3 pulse_watch.py --self-test → 造 3 行日志能认出离线时刻、状态往返一致、提示文本含「掉线」
-# 变更:2026-10-29~12-02 掉线看护、日志行头解析、原子写盘、扫描缓存
-# 变更:2026-12-12[Neon小姐]: 按 mtime_ns 缓存 offline.json、扫描缓存同步存 want_at、新增 refresh_and_hint 消灭单轮双读
+# 变更:2026-12-12(Gemini 4 Neon): 按文件 stat 缓存 offline.json、扫描缓存同步存 want_at、新增 refresh_and_hint 消除单轮双读
 # 踩过:本件要能单文件跑自检，包上下文缺失时 from .pulse_alert import note 会失败——已 try/except 退化为空函数
-# 依赖:仅标准库 json/os/time/datetime；被谁用:pulse_hooks.py 的 inject_mood(refresh_and_hint)
+# 依赖:仅标准库 json/os/re/tempfile/time/uuid/datetime；被谁用:pulse_hooks.py 的 inject_mood(refresh_and_hint)
 # 不许做:不重启任何进程、不写 pulse.db(状态落本目录 data/offline.json)、不删件、不联网
 """掉线看护（只读日志、只写本目录状态文件）。"""
 
@@ -17,14 +16,15 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
-try:  # 单文件自检（py -3 pulse_watch.py --self-test）时没有包上下文
+try:  # 单文件自检(py -3 pulse_watch.py --self-test)时没有包上下文
     from .pulse_alert import note
 except ImportError:  # pragma: no cover
     def note(*_a, **_k):
         return False
 
+# === 配置常量与缓存 ===
 TZ = timezone(timedelta(hours=8))
-TAIL_N = 200              # count：每次只看日志尾这么多行（够覆盖一次重启）
+TAIL_N = 200              # count：每次只看日志尾这么多行(够覆盖一次重启)
 HINT_WINDOW_MIN = 30      # minutes：掉线后这么多分钟内继续提示
 STATE_NAME = "offline.json"
 
@@ -37,6 +37,7 @@ OFF_MARKS = ("账号状态变更为离线", "账号状态变为离线", "状态�
 _NOW_OVERRIDE = None
 
 
+# === 路径与候选日志 ===
 def _now():
     """当前时间：默认 datetime.now(TZ)；_NOW_OVERRIDE 非空时取它（本件不 import pulse_text，保单文件自检）。"""
     if _NOW_OVERRIDE is not None:
@@ -70,6 +71,7 @@ def log_candidates():
     return out
 
 
+# === 日志扫描与时间解析 ===
 def tail_lines(path: str, n: int = TAIL_N):
     """读文件尾 n 行（容错编码）；截断读时丢弃残缺首行。文件不在就回空表。"""
     try:
@@ -123,6 +125,7 @@ def parse_offline_time(line, now=None):
     return dt
 
 
+# === 状态读取与刷新 ===
 def _stat_key(sp: str):
     st = os.stat(sp)
     return (sp, st.st_mtime_ns, st.st_size, st.st_ino)
@@ -209,6 +212,7 @@ def _refresh_state() -> dict:
     return rec
 
 
+# === 离线提示与自检 ===
 def _hint_from_rec(rec: dict, window_min: int = HINT_WINDOW_MIN) -> str:
     raw = str((rec or {}).get("last_offline_at") or "")
     if not raw:

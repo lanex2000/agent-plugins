@@ -12,7 +12,7 @@
     "README.md"
   ],
   "scripts": {
-    "check": "node check.mjs && node test/guards.cases.mjs && node test/irreversible-repeat.cases.mjs && node test/output-guard.cases.mjs && node test/approval-gate.cases.mjs && node test/everything.cases.mjs && node test/ctx-compact.cases.mjs && node test/gate-guard.cases.mjs && node test/period-guard.cases.mjs && node test/read-cache.cases.mjs && node test/maid-lore.cases.mjs && node test/inbox.cases.mjs"
+    "check": "node check.mjs && node test/guards.cases.mjs && node test/irreversible-repeat.cases.mjs && node test/output-guard.cases.mjs && node test/approval-gate.cases.mjs && node test/everything.cases.mjs && node test/ctx-compact.cases.mjs && node test/gate-guard.cases.mjs && node test/period-guard.cases.mjs && node test/read-cache.cases.mjs && node test/maid-lore.cases.mjs && node test/inbox.cases.mjs && node test/guard-matrix.cases.mjs --strict"
   },
   "exports": {
     "./obs": "./lib/obs/index.js",

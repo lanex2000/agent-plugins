@@ -1,9 +1,17 @@
 #!/usr/bin/env node
+/**
+ * 做什么: context-guard 离线审计脚本——扫描 brain 会话 transcript,汇总峰值上下文占比、大工具输出块、CHECKPOINT 与重复整读(DupFullRead)次数
+ * 入口: node scripts/audit.mjs [--window N] [--top N] [--id prefix] [--big N] [--brain dir]
+ * 判据: node --check scripts/audit.mjs; verify-agy-plugins.mjs 中 audit path-normalize + DupFullRead 探针 PASS
+ * 变更: 2026-12-14 终审返工: 统一 Windows 路径规范化与 DupFullRead 判据(仅整读->整读计重复)
+ * ⚠ 踩过: 先局部切片再整读不算 DupFullRead; CHECKPOINT 后重置 readCounts
+ */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 const args = process.argv.slice(2);
+// === 命令行参数与常量 ===
 function getArg(flag, fallback) {
   const i = args.indexOf(flag);
   return i >= 0 && i + 1 < args.length ? args[i + 1] : fallback;
@@ -15,7 +23,8 @@ const TARGET_ID = getArg("--id", "");
 const BIG_BLOCK = Number(getArg("--big", "12000")) || 12000;
 const BRAIN_DIR = getArg("--brain", join(homedir(), ".gemini", "antigravity", "brain"));
 
-/** 2026-12-14终审返工: 统一Windows路径分隔符(\→/)、压缩重复斜杠、盘符路径整体小写,防同文件两种写法被当不同路径 */
+/** 统一 Windows 路径分隔符(\->/)、压缩重复斜杠、盘符路径整体小写,防同文件两种写法被当不同路径 */
+// === 会话日志审计分析 ===
 function normalizeAuditPath(p) {
   let s = String(p || "").trim().replace(/\\/g, "/");
   if (s.startsWith("//")) s = "//" + s.slice(2).replace(/\/{2,}/g, "/");
@@ -113,6 +122,7 @@ function fmtK(n) {
   return `${Math.round(n / 1000)}K`;
 }
 
+// === 审计报告主入口 ===
 function main() {
   if (!existsSync(BRAIN_DIR)) {
     console.error(`Brain dir not found: ${BRAIN_DIR}`);

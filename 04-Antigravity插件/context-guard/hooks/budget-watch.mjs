@@ -1,3 +1,10 @@
+/**
+ * 做什么: context-guard PreInvocation 上下文水位监控——读取 transcript 末尾估算 token 占比,在 65%/80%/90% 阈值一次性注入省流或收口提示
+ * 入口: node hooks/budget-watch.mjs (stdin JSON: {conversationId, transcriptPath})
+ * 判据: node --check hooks/budget-watch.mjs; verify-agy-plugins.mjs 中 budget-watch 探针 PASS
+ * 变更: 2026-12-14 架构升级: 复用 state.tx* 增量偏移; 末窗 128KB->512KB->2MB 逐级回退 + CHECKPOINT 屏障 + <50% 低水位自愈
+ * ⚠ 踩过: 倒扫遇到 CHECKPOINT 必须立即返回 null,严禁越过压缩点读旧 PLANNER_RESPONSE 毒化新一轮 alerted; 锁超时必须跳过告警防刷屏
+ */
 import {
   acquireStateLock,
   syncCompactions,
@@ -7,6 +14,7 @@ import {
   saveState,
 } from "./lib.mjs";
 
+// === 阈值常量与输出辅助 ===
 const WINDOW_TOKENS = Number(process.env.CONTEXT_GUARD_WINDOW) || 512000;
 const THRESHOLDS = [
   { pct: 65, level: "warn" },
@@ -18,10 +26,10 @@ function out(obj) {
   process.stdout.write(`${JSON.stringify(obj)}\n`);
 }
 
-// 2026-12-14终审返工: 先读末128KB;若被超大工具输出挤出PLANNER_RESPONSE,逐级放大到512KB→2MB回退扫描
-// 2026-12-14压缩后误报修复: 倒扫遇到CHECKPOINT立即止步返回null,严禁越过压缩点读旧PLANNER_RESPONSE毒化新一轮alerted
+// 先读末 128KB;若被大工具输出挤出 PLANNER_RESPONSE,按 512KB -> 2MB 回退;遇到 CHECKPOINT 立即止步返回 null
 const TAIL_SCAN_WINDOWS = [131072, 524288, 2097152];
 const SELF_HEAL_PCT = 50;
+// === 尾部扫描与用量读取 ===
 function getLatestTokenUsage(transcriptPath) {
   for (const win of TAIL_SCAN_WINDOWS) {
     const tail = readTailText(transcriptPath, win);
@@ -66,6 +74,7 @@ function stateTxKey(state) {
   return JSON.stringify([state.compactions, state.txPath, state.txSize, state.txMtimeMs, state.txCarry]);
 }
 
+// === 预算监测主入口 ===
 function main() {
   const payload = readStdinJson();
   const transcriptPath = payload?.transcriptPath;
@@ -80,7 +89,7 @@ function main() {
     const state = loadState(convId);
     const prevCompactions = state.compactions;
     const txBefore = stateTxKey(state);
-    // 2026-12-14架构升级: 复用会话state里的持久化偏移,只扫新增字节并回写tx字段
+    // 复用会话 state 中的持久化偏移,只扫新增字节并回写 tx 字段
     const compactions = syncCompactions(state, transcriptPath);
     let stateDirty = txBefore !== stateTxKey(state);
     if (prevCompactions !== compactions) {

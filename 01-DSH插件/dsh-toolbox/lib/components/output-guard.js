@@ -1,10 +1,8 @@
 /**
  * 做什么:components/output-guard.js —— 超长工具输出写时落盘截断护栏(保Prefix Cache不二次改写历史)
- * 入口:NAME、MARKER、isExemptTool、isCommandTool、truncateText、guardResult、cleanupSpills、startCleanupTimer
- * 判据:node --check;node test/output-guard.cases.mjs末行CASES PASS;红=超长未截/破代理对/改写豁免工具/清理误删
- * 变更:2026-12-02(Gemini 4 Neon)vNext第4剪新建:写时单次截断<=6800字(低于tool-result-pruner 8192)+落盘+TTL/LRU双上限清理
- * 2026-12-02(Gemini 4 Neon): 兼容MCP风格res.content数组、多槽总长预算分摊HARD_CAP、结构化横幅正则与首行FULL_OUTPUT_OK、rmdirSync防并发误删、补cmd/exec与data.stderr(DSH-P1-1/P1-2b)
- * 变更:2026-12-14: 过期引导清理——落盘横幅与fixHint改指宿主read(正则兼容旧ops_read_file横幅)
+ * 入口:NAME、MARKER、LIMITS、isExemptTool、isCommandTool、truncateText、guardResult、cleanupSpills、startCleanupTimer
+ * 判据:node --check;node test/output-guard.cases.mjs末行CASES PASS;红=超长未截/短输出误截/破代理对/改写豁免工具/清理误删
+ * 变更:2026-12-20(Gemini 4 Neon) 收敛:写时单次截断<=6800字(低于tool-result-pruner 8192)+落盘+TTL/LRU双上限清理;行数截断增加2KB字节下限(MIN_LINE_TRUNC_BYTES=2048);兼容MCP content数组、多槽总长预算分摊HARD_CAP(非命令JSON<=64KB免截对齐预算)、结构化横幅(改指宿主read并兼容旧ops_read_file)与首行FULL_OUTPUT_OK;中段关键错误行最多摘录8行;导出LIMITS供post-execute复用
  * ⚠ 踩过:只可在tools/execute返回瞬间写时截断,绝不在llm/stream改写历史;嵌套PTC须靠结构化横幅防二次截断
  */
 import { createHash } from "node:crypto";
@@ -14,6 +12,7 @@ import { DSH_SCRATCH } from "../../../_shared/core/dsh-paths.mjs";
 import { bjTimestamp } from "../../../_shared/core/obs-writer.mjs";
 import { toolName } from "./shared.js";
 
+// === 常量与阈值表 ===
 export const NAME = "output-guard";
 export const MARKER = "[output-guard 已截断";
 const SHORT_MARKER = "[输出已截断]";
@@ -25,13 +24,15 @@ const DEFAULT_MAX_BYTES = 10240;
 const CMD_MAX_BYTES = 8192;
 const MAX_CHARS = 7168;
 const MAX_LINES = 180;
+const MIN_LINE_TRUNC_BYTES = 2048;
 const HEAD_LINES = 60;
 const HEAD_MAX_CHARS = 3800;
 const TAIL_LINES = 35;
 const TAIL_MAX_CHARS = 2000;
 const HARD_CAP = 6800;
+const JSON_EXEMPT_MAX_CHARS = 65536;
 
-// 2026-12-06(Neon P0): 供 tools/post-execute 复用同一套截断口径, 避免两处阈值漂移
+// 供 tools/post-execute 复用同一套截断口径,避免两处阈值漂移
 export const LIMITS = { max: MAX_CHARS, head: HEAD_MAX_CHARS, tail: TAIL_MAX_CHARS, hardCap: HARD_CAP };
 
 const DEFAULT_MAX_SPILL_BYTES = 200 * 1024 * 1024;
@@ -43,7 +44,7 @@ const TEXT_SLOTS = ["stdout", "stderr", "output", "text", "content", "result", "
 const ERROR_SLOTS = new Set(["error", "stack"]);
 const ERROR_SLOT_MIN_BUDGET = 480;
 const ERROR_SLOT_MIN_BODY = 120;
-// 2026-12-07(Gemini 4 Neon): 补入ops_read_files与ops_inspect_local_file豁免截断
+// 含 ops_read_files 与 ops_inspect_local_file 豁免截断
 const EXEMPT_EXACT = new Set([
   "read", "read_file", "view_file", "ops_read_file", "ops_read_files", "ops_inspect_local_file",
   "write", "edit", "ops_write_file", "ops_edit_file", "ops_replace", "ops_batch", "apply_patch",
@@ -57,6 +58,7 @@ const DATE_DIR_RE = /^\d{8}$/;
 let writeCount = 0;
 let lastCleanupAt = Date.now();
 
+// === 工具判定与文本辅助 ===
 export function isExemptTool(name) {
   const n = String(name || "").toLowerCase();
   if (!n) return false;
@@ -111,6 +113,7 @@ function bjDateTimeParts() {
   };
 }
 
+// === 落盘与清理 ===
 function defaultSpillRoot(opts) {
   return (opts && opts.spillRoot) || join(DSH_SCRATCH, "tool-outputs");
 }
@@ -200,16 +203,18 @@ export function startCleanupTimer(opts = {}) {
   return () => clearTimeout(timer);
 }
 
+// === 截断与预算分配 ===
 function exceedsThreshold(text, isCmd) {
   const maxBytes = isCmd ? CMD_MAX_BYTES : DEFAULT_MAX_BYTES;
   const bytes = Buffer.byteLength(text, "utf8");
   const chars = text.length;
   const lines = text.split("\n");
-  const over = bytes > maxBytes || chars > MAX_CHARS || lines.length > MAX_LINES;
+  // MAX_LINES 增加 2KB 字节下限,防短输出(如 181 行 613B)被误截断
+  const over = bytes > maxBytes || chars > MAX_CHARS || (lines.length > MAX_LINES && bytes > MIN_LINE_TRUNC_BYTES);
   return { over, bytes, chars, lines };
 }
 
-/** 纯文本截断与落盘:保证返回总长<=cap(默认6800字),代理对安全且带结构化幂等哨兵(Gemini 4 Neon) */
+/** 纯文本截断与落盘:保证返回总长<=cap(默认6800字),代理对安全且带结构化幂等哨兵 */
 export function truncateText(text, meta = {}) {
   const tool = meta.tool || "tool";
   const isCmd = meta.isCmd != null ? Boolean(meta.isCmd) : isCommandTool(tool);
@@ -220,8 +225,8 @@ export function truncateText(text, meta = {}) {
   const check = exceedsThreshold(text, isCmd);
   if (!check.over && !(forceTrunc && text.length > cap)) return { changed: false, text };
   const validJson = isValidJsonString(text);
-  // 非命令工具中小 JSON 原样放行(<=64KB),超大 JSON(>64KB)照常落盘截断防撑爆上下文
-  if (!isCmd && validJson && text.length <= 65536) return { changed: false, text };
+  // 非命令工具中小 JSON 原样放行(<=64KB),超大 JSON(>64KB)或多块超出总预算时照常落盘截断防撑爆上下文
+  if (!isCmd && validJson && text.length <= JSON_EXEMPT_MAX_CHARS && !meta.exceededBudget) return { changed: false, text };
 
   const ext = validJson ? "json" : "txt";
   const spillPath = meta.skipSpill ? null : writeSpillFile(text, tool, ext, meta);
@@ -269,7 +274,7 @@ export function truncateText(text, meta = {}) {
     head = safeSliceHead(head, hMax);
     tail = safeSliceTail(tail, tMax);
   }
-  // 2026-12-02(Gemini 4 Neon):删除死分支maxBody,极窄预算(avail===0)保留完整极简标记保障幂等;error/stack绝不塌缩为SHORT_MARKER
+  // 极窄预算(avail===0)保留完整极简标记保障幂等;error/stack绝不塌缩为SHORT_MARKER
   const out = (avail > 0 || preserveHeadTail) ? (head + usedBanner + usedErr + tail) : SHORT_MARKER;
   const fixHint = spillPath
     ? '用 read(file_path:"' + spillPath + '",offset:1,limit:120) 分片读落盘全文,或传 no_truncate:true 重跑'
@@ -288,22 +293,24 @@ export function truncateText(text, meta = {}) {
   };
 }
 
-/** 按水填法把HARD_CAP公平分摊到多槽/多块,防止合并总长突破8192(Gemini 4 Neon) */
+/** 按水填法把HARD_CAP公平分摊到多槽/多块,防止合并总长突破8192 */
 function allocateBudgets(entries, isCmd) {
   const totalChars = entries.reduce((s, e) => s + e.text.length, 0);
   const overTotal = totalChars > HARD_CAP;
   const budgets = new Array(entries.length).fill(HARD_CAP);
-  if (!overTotal || entries.length <= 1) return { overTotal, budgets };
-  // 2026-12-02(Gemini 4 Neon):非命令工具JSON豁免槽按item.len预扣remaining,可截断槽扣min(item.len,share)防预算浪费
+  const exceededBudget = new Array(entries.length).fill(false);
+  if (!overTotal || entries.length <= 1) return { overTotal, budgets, exceededBudget };
+  // 非命令工具 JSON 豁免槽按 item.len 预扣 remaining,可截断槽扣 min(item.len, effectiveShare) 防预算浪费
   let remaining = HARD_CAP;
   const order = [];
   for (let idx = 0; idx < entries.length; idx += 1) {
     const t = entries[idx].text;
-    // 2026-12-17(Gemini 4 Neon): v10 P1——对齐 L224 补 t.length <= 65536 上限,防超大 JSON 跳过预算分配
-    if (!isCmd && t.length <= 65536 && isValidJsonString(t)) {
+    // 与 truncateText 保持一致:<=JSON_EXEMPT_MAX_CHARS 且装得下总预算 remaining 的 JSON 块才豁免
+    if (!isCmd && t.length <= JSON_EXEMPT_MAX_CHARS && t.length <= remaining && isValidJsonString(t)) {
       budgets[idx] = t.length;
-      remaining = Math.max(0, remaining - t.length);
+      remaining -= t.length;
     } else {
+      exceededBudget[idx] = true;
       order.push({ idx, len: t.length });
     }
   }
@@ -331,22 +338,16 @@ function allocateBudgets(entries, isCmd) {
   let left = order.length;
   for (const item of order) {
     const ent = entries[item.idx];
-    const t = ent.text;
     const minFloor = floorByIdx.get(item.idx) || 0;
     const share = Math.max(1, Math.floor(pool / left));
     const effectiveShare = minFloor + share;
-    if (item.len <= effectiveShare && !exceedsThreshold(t, isCmd).over) {
-      budgets[item.idx] = item.len;
-      const extraUsed = Math.max(0, item.len - minFloor);
-      pool = Math.max(0, pool - extraUsed);
-    } else {
-      budgets[item.idx] = effectiveShare;
-      const extraUsed = Math.max(0, Math.min(item.len, effectiveShare) - minFloor);
-      pool = Math.max(0, pool - extraUsed);
-    }
+    const fitWithoutTrunc = item.len <= effectiveShare && !exceedsThreshold(ent.text, isCmd).over;
+    budgets[item.idx] = fitWithoutTrunc ? item.len : effectiveShare;
+    const extraUsed = Math.max(0, Math.min(item.len, effectiveShare) - minFloor);
+    pool = Math.max(0, pool - extraUsed);
     left -= 1;
   }
-  return { overTotal, budgets };
+  return { overTotal, budgets, exceededBudget };
 }
 
 function isPlainObject(v) {
@@ -355,6 +356,7 @@ function isPlainObject(v) {
   return proto === Object.prototype || proto === null;
 }
 
+// === 对外入口 ===
 /** 拦截tools/execute返回值:支持string/ContentBlock数组/Plain Object(含MCP content数组与data.stderr)/原始值,全程fail-open */
 export function guardResult(exec, res, opts = {}) {
   try {
@@ -396,12 +398,12 @@ export function guardResult(exec, res, opts = {}) {
         }
       }
       if (!entries.length) return res;
-      const { overTotal, budgets } = allocateBudgets(entries, isCmd);
+      const { overTotal, budgets, exceededBudget } = allocateBudgets(entries, isCmd);
       let anyChanged = false;
       const mapped = res.slice();
       for (let k = 0; k < entries.length; k += 1) {
         const { i, text } = entries[k];
-        const r = truncateText(text, { ...meta, hardCap: budgets[k], forceTrunc: overTotal });
+        const r = truncateText(text, { ...meta, hardCap: budgets[k], forceTrunc: overTotal, exceededBudget: exceededBudget[k] });
         if (!r.changed) continue;
         anyChanged = true;
         reportHit(r);
@@ -429,14 +431,14 @@ export function guardResult(exec, res, opts = {}) {
         }
       }
       if (!entries.length) return res;
-      const { overTotal, budgets } = allocateBudgets(entries, isCmd);
+      const { overTotal, budgets, exceededBudget } = allocateBudgets(entries, isCmd);
       let anyChanged = false;
       const nextObj = { ...res };
       let nextContent = null;
       let nextData = null;
       for (let k = 0; k < entries.length; k += 1) {
         const e = entries[k];
-        const r = truncateText(e.text, { ...meta, hardCap: budgets[k], forceTrunc: overTotal, preserveHeadTail: Boolean(e.preserveHeadTail) });
+        const r = truncateText(e.text, { ...meta, hardCap: budgets[k], forceTrunc: overTotal, exceededBudget: exceededBudget[k], preserveHeadTail: Boolean(e.preserveHeadTail) });
         if (!r.changed) continue;
         anyChanged = true;
         reportHit(r);

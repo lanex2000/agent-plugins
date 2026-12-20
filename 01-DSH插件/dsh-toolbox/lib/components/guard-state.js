@@ -2,11 +2,12 @@
  * 做什么:components/guard-state.js —— 护栏运行期有界状态表与非信封提示拼接原语
  * 入口:boundedMap、addBoundedSet、createGuardState、appendHintToRes
  * 判据:node --check;卸载时 clearAll 一次清空全部状态表,杜绝无界增长
- * 变更:2026-12-12[Neon小姐] 自 lib/guards/index.js 拆出
+ * 变更:2026-12-12(Gemini 4 Neon): 自 lib/guards/index.js 拆出
  * ⚠ 踩过:宿主冻结或非标准返回值下拼接提示不得破坏原对象字段
  */
 import { trimMap } from "./shared.js";
 
+// === 限容容器工厂 ===
 /** 统一限容 Map 工厂:每次写入自动淘汰最旧键,杜绝无界增长 */
 export function boundedMap(max = 256) {
   const m = new Map();
@@ -38,6 +39,7 @@ export function addBoundedSet(set, val, max = 128) {
   if (set.size > max) set.delete(set.values().next().value);
 }
 
+// === 护栏状态表 ===
 /** 将所有护栏运行期状态收口至单一有界状态表,卸载时一次清空 */
 export function createGuardState() {
   const maps = {
@@ -88,6 +90,7 @@ export function createGuardState() {
   };
 }
 
+// === 提示文本拼接 ===
 /** 统一非信封结果的提示文本拼接 */
 export function appendHintToRes(res, hint) {
   if (!hint) return res;

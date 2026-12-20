@@ -13,6 +13,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { getDshHome } from '../../_shared/core/dsh-paths.mjs';
 
+// === 参数与Git辅助 ===
 const DATA_ROOT_DEFAULT = process.env.DSH_DATA_ROOT || getDshHome();
 
 const argv = process.argv.slice(2);
@@ -24,7 +25,7 @@ const scopesPath = opt('--scopes') || process.env.MAID_SCOPES
 const CWD = process.cwd();
 const fails = [];
 
-const git = (args) => execFileSync('git', ['-C', CWD].concat(args), { encoding: 'utf8' }).trim();
+const git = (args) => execFileSync('git', ['-c', 'core.quotepath=false', '-C', CWD].concat(args), { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 24000 }).trim();
 
 let touched = [];
 let subject = '';
@@ -50,6 +51,7 @@ if (scopesPath && existsSync(scopesPath)) {
 } else if (scopesPath && /^\s*\{/.test(scopesPath)) {
   try { scopes = JSON.parse(scopesPath); } catch { fails.push('内联 scopes 不是合法 JSON'); }
 }
+// === 范围加载解析 ===
 // 没显式给 scopes 时改读任务流现行记录(scopes 是 maid_flow open 时落的真值)
 if (Object.keys(scopes).length === 0 && !opt('--scopes') && !process.env.MAID_SCOPES) {
   const flowDir = process.env.MAID_FLOW_DIR || join(DATA_ROOT_DEFAULT, 'flow');
@@ -66,6 +68,7 @@ if (Object.keys(scopes).length === 0) {
   fails.push('没有可用的scopes来源(state/task-scopes.json与任务流都没有):越界检查无法判定;'
     + '单人提交可传--scopes参数,文件或内联JSON都行,也可设环境变量MAID_SCOPES');
 }
+// === 路径交叉校验 ===
 const norm = (s) => {
   const p = String(s).replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '').toLowerCase();
   return p === '.' ? '' : p;

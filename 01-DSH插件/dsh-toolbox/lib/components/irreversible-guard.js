@@ -1,10 +1,9 @@
 /**
- * 做什么:components/irreversible-guard.js —— 不可逆操作闸:删库、清表、删.db/.sqlite、格式化、分区等不可逆操作硬拦,须经提问工具一次性审批放行
- * 入口:NAME、defaultMode、decide、check、mount
- * 判据:node --check;node test/guards.cases.mjs与irreversible-repeat.cases.mjs全PASS;红=该拦未拦、裸填暗号放行或该放未放
- * 变更:2026-11-25建(大人令:清私聊会话走DELETE+VACUUM不可恢复)
- * 2026-12-12: 调整先stripComments再stripDocHeredoc并折叠续行符;移除自填IRREVERSIBLE_OK绕过改为一次性提问票;补管道删库与fs.rm/fs.unlink;导出defaultMode='block'
- * ⚠ 踩过:不校工具名会把maid_peer_send讨论SQL的普通消息当命令拦下
+ * 做什么:components/irreversible-guard.js —— 不可逆操作闸:删库、清表、删.db/.sqlite3/.mdb、格式化、分区与dd写块设备硬拦,须经提问工具一次性审批放行
+ * 入口:NAME、defaultMode、TASK_CARD_TEXT_TOOLS、decide、check、mount
+ * 判据:node --check;node test/guards.cases.mjs 与 test/irreversible-repeat.cases.mjs 全PASS(未获批硬拦,一次性提问票放行)
+ * 变更:2026-12-20(Gemini 4 Neon): 收敛现役实现——限SHELL_TOOLS并跳过TASK_CARD_TEXT_TOOLS纯文本;读script_path失败按不安全拦;按stripComments->stripDocHeredoc->foldLineContinuations->stripSafeQuoted净化;跳过纯只读检索/打印命令(拒放$()/<()/>());接入提问工具一次性审批票并导出defaultMode='block'
+ * ⚠ 踩过:不校工具名会把聊天或任务卡中讨论SQL的文本误拦;读script_path不可达时不能静默放行
  */
 import { openSync, readSync, closeSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
@@ -13,6 +12,7 @@ import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 import * as gateGuard from './gate-guard.js';
 import { SHELL_TOOLS, stripComments, stripDocHeredoc, stripSafeQuoted } from './shared.js';
 
+// === 常量与规则表 ===
 export const NAME = 'irreversible-guard';
 export const defaultMode = 'block';
 
@@ -32,19 +32,21 @@ const HARD = [
   [/\bVACUUM\b/i, 'VACUUM 会把已删行彻底抹掉'],
   [/\bDROP\s+(TABLE|DATABASE|INDEX|VIEW)\b/i, 'DROP 直接毁结构'],
   [/\bTRUNCATE\s+(TABLE\s+)?\w+/i, 'TRUNCATE 清表不可恢复'],
-  [/(^|[;&|\n])\s*format\s+[a-z]:/i, 'format 会清盘'],
+  [/(^|[;&|\n])\s*format(?:\.com|\.exe)?\s+[a-z]:/i, 'format 会清盘'],
   [/\bFormat-Volume\b/i, 'Format-Volume 会格式化卷'],
   [/\bClear-Disk\b/i, 'Clear-Disk 会清空整块磁盘'],
   [/\bdiskpart\b/i, 'diskpart 会动分区'],
   [/\bmkfs(\.\w+)?\b/i, 'mkfs 会重建文件系统'],
-  [/\bdd\s+(?:[^\n;&|]*\s)?(?:if|of)=/i, 'dd 直接写块设备'],
-  [/\b(?:rm|del|erase|unlink|ri|Remove-Item|rmSync|unlinkSync|os\.remove|os\.unlink)\b[^\n;&|]*\.(?:db|sqlite3?|mdb)\b/i, '删库文件不可恢复'],
+  [/(?:^|[;&|\n(`]\s*)(?:[A-Za-z_]\w*=\S*\s+|(?:sudo|env|doas|nohup|command)\s+)*(?:[^\s;&|(`"']*[\\/])?dd(?:\.exe)?\s+(?:[^\n;&|]*\s)?(?:if|of)=/i, 'dd 直接写块设备'],
+  [/\b(?:rm|del|erase|unlink|ri|Remove-Item|Clear-Content|clc|rmSync|unlinkSync|os\.remove|os\.unlink)\b[^\n;&|]*\.(?:db|sqlite3?|mdb)(?=[\s"'`;&|),]|$)/i, '删库文件不可恢复'],
+  [/\[(?:System\.)?IO\.File\]::Delete\s*\([^)]*\.(?:db|sqlite3?|mdb)(?=[\s"'`;&|),]|$)/i, '删库文件不可恢复'],
   [/\b(?:fs\.(?:promises\.)?(?:rm|unlink)(?:Sync)?|fsp\.(?:rm|unlink)|rmSync|unlinkSync|os\.remove|os\.unlink)\s*\([^)]*\.(?:db|sqlite3?|mdb)\b/i, '删库文件不可恢复'],
   [/\bPath\s*\([^)\n]*\.(?:db|sqlite3?|mdb)['"`]?\s*\)\s*\.unlink\s*\(/i, '删库文件不可恢复'],
   [/\.(?:db|sqlite3?|mdb)\b[^\n;&]*\|\s*(?:[^\n;&]*\s)?(?:rm|del|erase|unlink|ri|Remove-Item|xargs\s+(?:[^\n;&|]*\s)?(?:rm|unlink))\b/i, '管道删库文件不可恢复'],
   [/\bfind(?:\.exe)?\b[^\n;&|]*\.(?:db|sqlite3?|mdb)\b[^\n;&|]*\s-delete\b/i, 'find删库文件不可恢复'],
 ];
 
+// === 核心判定逻辑 ===
 function foldLineContinuations(s) {
   return String(s || '').replace(/(?:\\|`|\^)[ \t]*\r?\n/g, ' ');
 }
@@ -75,12 +77,15 @@ function findHit(exec) {
   if (!body) return null;
   const cleaned = foldLineContinuations(stripDocHeredoc(stripComments(body)));
   const scan = stripSafeQuoted(cleaned);
+  // 跳过纯只读检索/打印命令(防误杀含 SQL 关键词的日志查询),拒放 $()/<()/>() 命令替换
+  if (/^\s*(?:rg|grep|git(?:\.exe)?\s+(?:log|grep|show|diff)|Write-Output)\b/i.test(scan) && !/[|;&`]|\$\(|[<>]\(/.test(scan)) return null;
   for (const [re, why] of HARD) {
     if (re.test(scan)) return { reason: why, sample: scan.replace(/\s+/g, ' ').slice(0, 90) };
   }
   return null;
 }
 
+// === 对外检查与挂载 ===
 /** 纯判定(无副作用):返null或{reason,sample} */
 export function decide(exec) {
   const hit = findHit(exec);
@@ -92,7 +97,9 @@ export function decide(exec) {
 export function check(exec) {
   const hit = findHit(exec);
   if (!hit) return null;
-  if (gateGuard.consumeAskApproved(resolveSessionId(exec), 'irreversible', Date.now(), resolveRootCallId(exec))) return null;
+  const sid = resolveSessionId(exec);
+  const rid = resolveRootCallId(exec);
+  if (gateGuard.consumeTicketForExec(exec, sid, 'irreversible', rid)) return null;
   return {
     source: NAME,
     detail: 'BLOCK irreversible :: ' + hit.sample,

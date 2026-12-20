@@ -1,6 +1,6 @@
 /**
  * 做什么:模块review —— 任务级裁决与改动卡(v2 · 对应GitHub的PR+Review最小集)
- * 入口:VERDICTS、reviewGate、record、latest、completeAllowed、changeCard
+ * 入口:VERDICTS、reviewGateEnabled、reviewGate、record、latest、completeAllowed、changeCard
  * 判据:node --check；reviewGate纯函数断言(见scripts/review-selftest.mjs)
  * 记录落 <DATA_ROOT>/state/reviews-<task>.jsonl；红＝node --check失败或导出契约不符
  * 变更:2026-10-29 P-019新建;2026-11-28 禁覆写approved;2026-12-01 校验非空taskId;2026-12-12 联动flow防自审与未重提approved、扩充ROW、返回真实相对路径、changeCard规范化路径与空检
@@ -13,6 +13,7 @@ import { stampDay } from '../core/log.js';
 import { withLock } from '../flow/lock.js';
 import { load as loadFlow } from '../flow/store.js';
 
+// === 评审常量与闸门 ===
 export const VERDICTS = ['pending', 'approved', 'changes_requested'];
 
 const ROW = /[^\s:：]+\.(?:js|mjs|cjs|ts|tsx|jsx|go|rs|css|scss|less|html|htm|vue|svelte|md|json|yml|yaml|toml|xml|py|ps1|sh|bat|cmd|c|cc|cpp|h|hpp|cs|java|kt|rb|php|sql|csv|txt):\d+/i;
@@ -43,6 +44,7 @@ function fileOf(dataRoot, taskId) {
 }
 
 /** 落一行裁决；round自动 +1(同task)，返回含真实相对落盘路径 file 的记录 */
+// === 裁决记录与查询 ===
 export function record(dataRoot, { taskId, verdict, notes = [], reviewer = '' } = {}) {
   const tid = String(taskId ?? '').trim();
   if (!tid) throw new Error('裁决不合法：taskId 不能为空');
@@ -137,6 +139,7 @@ export function completeAllowed(dataRoot, taskId) {
 }
 
 /** 规范化相对路径：posix.normalize + 去前导/尾斜杠，越界相对路径(..)标记为 escaped */
+// === 变更卡片生成 ===
 function normScopePath(s) {
   const raw = String(s ?? '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
   if (!raw) return { path: '', escaped: false };
@@ -145,7 +148,7 @@ function normScopePath(s) {
   return { path: p, escaped: false };
 }
 
-/** 改动卡(J3):把git show --stat摘要与scopes命中渲染成一张人读卡。 */
+/** 改动卡(J3):把git diff-tree的touched列表(或statLines兜底)与scopes命中渲染成一张人读卡 */
 export function changeCard({ taskId = '', commit = '', statLines = [], scopes = [], touched = [], criteria = [] } = {}) {
   const rawBody = (Array.isArray(touched) && touched.length > 0)
     ? touched

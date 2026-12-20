@@ -1,9 +1,8 @@
 /**
  * 做什么:components/approval-gate.js —— 审批闸:递归强删与库/数据文件删除两类分类记账,warn只记不拦,block才拒
- * 入口:NAME、defaultMode、decide(纯判定)、check、mount;模式走_shared/gate-modes.json(缺省warn,见defaultMode);env=APPROVAL_GATE_OFF=1、APPROVAL_GATE_LOG_DIR
- * 判据:node --check;node test/approval-gate.cases.mjs末行CASES PASS;红=该分类未分、POSIX路径/-Path:漏拦、该放行被拦、warn下拦了活
- * 变更:2026-12-02建(大人令:先warn跑三天,再切block;与delete-guard并存,不改它的判定)
- * 2026-12-12: 复用delete-guard的targetsOf与trackCdBase,根治!/^[-/]/误滤POSIX路径与-Path:参数;补PS -r/-fo缩写
+ * 入口:NAME、defaultMode、decide(纯判定)、logDir、check、mount;模式走_shared/gate-modes.json(缺省warn);env=APPROVAL_GATE_OFF=1、APPROVAL_GATE_LOG_DIR
+ * 判据:node --check;node test/approval-gate.cases.mjs末行CASES PASS;红=该分类未分、POSIX路径/-Path:/带参数前缀漏拦、该放行被拦、warn下拦了活
+ * 变更:2026-12-20(Gemini 4 Neon) 收敛:复用delete-guard的targetsOf与trackCdBase根治POSIX路径与-Path:误滤;补PS -r/-fo缩写;补齐sudo -u/env -i/command/nohup等带参数前缀剥离识别
  * ⚠ 踩过:与delete-guard分工——它管"直删一律拦",本闸管"分类记账、将来可放行",warn阶段必须原样放行
  */
 import { appendFileSync, mkdirSync } from 'node:fs';
@@ -13,6 +12,7 @@ import { bjTimestamp, dayStamp } from '../../../_shared/core/obs-writer.mjs';
 import { COMMAND_TOOLS, splitKeepingDelims, stripComments, stripSafeQuoted } from './shared.js';
 import { inTemp, targetsOf, trackCdBase } from './delete-guard.js';
 
+// === 常量与匹配正则 ===
 export const NAME = 'approval-gate';
 /** 未在gate-modes.json里出现时的默认档:warn只记账 */
 export const defaultMode = 'warn';
@@ -31,6 +31,7 @@ const SQL_DESTROY = /\bDROP\s+(?:TABLE|DATABASE)\b/i;
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PLUGINS_ROOT = join(HERE, '..', '..', '..');
 
+// === 强删开关判定 ===
 /** Bash rm:-r与-f同现(合并写法-rf/-Rf,或分开两个开关,或长写法) */
 function bashRecurseForce(flags) {
   let rec = false;
@@ -65,13 +66,42 @@ function cmdDelStrong(flags) {
   return rec && hard;
 }
 
+const SUDO_VALUE_FLAG_RE = /^(?:-[ugCpDhRT]|--user|--group|--chdir|--prompt|--close-from|--host|--role|--type)$/i;
+const ENV_VALUE_FLAG_RE = /^(?:-[uCS]|--unset|--chdir|--split-string)$/i;
+
+/** 跳过命令前缀后的选项开关(遇到 -- 结束;valueFlagRe 命中的开关额外跳过一个参数值) */
+function skipLeadingFlags(tokens, startIdx, valueFlagRe = null) {
+  let idx = startIdx;
+  while (idx < tokens.length && /^-/.test(tokens[idx])) {
+    const flag = tokens[idx];
+    idx += 1;
+    if (flag === '--') break;
+    if (valueFlagRe && valueFlagRe.test(flag) && idx < tokens.length) idx += 1;
+  }
+  return idx;
+}
+
+// === 核心分类与判定 ===
 /** 单段分类:返回{cls,matched}或null;复用targetsOf精确提取POSIX/-Path:/多路径目标 */
 function classifySeg(seg, baseDir) {
   const text = String(seg || '').trim();
   if (!text) return null;
   const parts = text.match(/"[^"]*"|'[^']*'|`[^`]*`|\S+/g) || [];
   const clean = parts.map((t) => t.replace(/^["'`$()]+/, '').replace(/["'`)]+$/g, ''));
-  const vi = clean.findIndex((x) => VERB.test(x));
+  // 跳过环境变量赋值与 sudo/env/command/nohup 等包装前缀(含带参数开关)
+  let cmdIdx = 0;
+  while (cmdIdx < clean.length) {
+    const tok = clean[cmdIdx];
+    if (/^[A-Za-z_]\w*=/.test(tok) || /^nohup$/i.test(tok)) {
+      cmdIdx += 1;
+      continue;
+    }
+    if (/^sudo$/i.test(tok)) { cmdIdx = skipLeadingFlags(clean, cmdIdx + 1, SUDO_VALUE_FLAG_RE); continue; }
+    if (/^env$/i.test(tok)) { cmdIdx = skipLeadingFlags(clean, cmdIdx + 1, ENV_VALUE_FLAG_RE); continue; }
+    if (/^command$/i.test(tok)) { cmdIdx = skipLeadingFlags(clean, cmdIdx + 1); continue; }
+    break;
+  }
+  const vi = cmdIdx < clean.length && VERB.test(clean[cmdIdx]) ? cmdIdx : -1;
   if (vi < 0) {
     if (/\bsqlite3(?:\.exe)?\b/i.test(text) && SQL_DESTROY.test(text)) {
       return { cls: 'db', matched: text.replace(/\s+/g, ' ').slice(0, 120) };
@@ -122,6 +152,7 @@ export function decide(exec) {
   return hit ? { cls: hit.cls, tool: tn, matched: hit.matched } : null;
 }
 
+// === 日志留痕 ===
 /** 日志根:env优先,否则<插件根>/_logs/maid-agent-team-dsh/approval-gate;导出给探针只算路径不落盘 */
 export function logDir() {
   return process.env.APPROVAL_GATE_LOG_DIR || join(PLUGINS_ROOT, '_logs', 'maid-agent-team-dsh', 'approval-gate');
@@ -139,15 +170,17 @@ function record(hit, decision) {
   }
 }
 
+// === 对外检查与挂载 ===
 export function check(exec, mode = defaultMode) {
   const hit = decide(exec);
   if (!hit) return null;
-  record(hit, mode === 'block' ? 'block' : 'warn');
+  const isBlock = mode === 'block';
+  record(hit, isBlock ? 'block' : 'warn');
   const why = hit.cls === 'rm' ? '递归加强制删除' : '库或数据文件删除';
   return {
     source: NAME,
-    detail: 'BLOCK approval ' + hit.cls + ' :: ' + hit.matched,
-    message: '[审批闸]拦下' + why + ':' + hit.matched + ';这类操作要先报候准,或临时APPROVAL_GATE_OFF=1放行',
+    detail: (isBlock ? 'BLOCK' : 'WARN') + ' approval ' + hit.cls + ' :: ' + hit.matched,
+    message: '[审批闸]' + (isBlock ? '拦下' : '记录') + why + ':' + hit.matched + ';这类操作要先报候准',
   };
 }
 

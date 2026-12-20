@@ -1,3 +1,10 @@
+/**
+ * 做什么: context-guard PreToolUse 读文件护栏——对超大未切片/过宽切片自动收口,对单行超长文本拒读并引导 ByteOffset,并拦截同压缩周期内的重复大段读取
+ * 入口: node hooks/read-guard.mjs (stdin JSON: {conversationId, transcriptPath, toolCall:{args:{Path,StartLine,EndLine,ByteOffset}}})
+ * 判据: node --check hooks/read-guard.mjs; verify-agy-plugins.mjs 中 read-guard * 全部 PASS
+ * 变更: 2026-12-14 架构升级: tx* 增量偏移持久化 + 稀疏大文件收口与重复读拦截 + StartLine>800 护栏 + 倒挂区间归一与 >4KB 平均行长压限
+ * ⚠ 踩过: 压缩周期变化必须同步清 state.alerted,否则 budget-watch 见 compactions 相等跳过重置导致警报哑火; 锁超时 fail-open 且不落盘
+ */
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { extname } from "node:path";
 import {
@@ -10,6 +17,7 @@ import {
 } from "./lib.mjs";
 
 // Tunable thresholds (env-overridable)
+// === 读文件阈值与二进制表 ===
 const MAX_FULL_READ_LINES = Number(process.env.CONTEXT_GUARD_MAX_LINES) || 400;
 const MAX_FULL_READ_BYTES = Number(process.env.CONTEXT_GUARD_MAX_BYTES) || 24 * 1024;
 const AUTO_SLICE_END = Number(process.env.CONTEXT_GUARD_SLICE_END) || 200;
@@ -31,6 +39,7 @@ function out(obj) {
   process.stdout.write(`${JSON.stringify(obj)}\n`);
 }
 
+// === 二进制检测与行数统计 ===
 function isLikelyBinary(filePath) {
   const ext = extname(filePath).toLowerCase();
   if (BINARY_EXTS.has(ext)) return true;
@@ -60,14 +69,55 @@ function isLikelyBinary(filePath) {
   }
 }
 
+const LARGE_SAMPLE_BYTES = 64 * 1024;
+
 function countLinesFast(filePath, maxSize = 2 * 1024 * 1024) {
   const st = statSync(filePath);
   if (st.size > maxSize) {
-    // Huge file: definitely exceeds MAX_FULL_READ_LINES; estimate conservatively
-    return { size: st.size, lines: Math.ceil(st.size / 40), mtimeMs: Math.trunc(st.mtimeMs), exact: false };
+    let fd = -1;
+    try {
+      const sampleLen = Math.min(LARGE_SAMPLE_BYTES, st.size);
+      const buf = Buffer.allocUnsafe(sampleLen);
+      fd = openSync(filePath, "r");
+      const n = readSync(fd, buf, 0, sampleLen, 0);
+      let newlines = 0;
+      for (let i = 0; i < n; i += 1) {
+        if (buf[i] === 10) newlines += 1;
+      }
+      if (newlines === 0) {
+        return {
+          size: st.size,
+          lines: 1,
+          mtimeMs: Math.trunc(st.mtimeMs),
+          exact: false,
+          singleLongLine: true,
+          avgLineBytes: st.size,
+        };
+      }
+      const avgLineBytes = n / newlines;
+      const lines = Math.max(newlines, Math.ceil(st.size / avgLineBytes));
+      return {
+        size: st.size,
+        lines,
+        mtimeMs: Math.trunc(st.mtimeMs),
+        exact: false,
+        singleLongLine: false,
+        avgLineBytes,
+      };
+    } catch {
+      return { size: st.size, lines: Math.ceil(st.size / 40), mtimeMs: Math.trunc(st.mtimeMs), exact: false };
+    } finally {
+      if (fd >= 0) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+    }
   }
   const buf = readFileSync(filePath);
-  // 2026-12-14终审返工: 尾随\n不再多算1行;逻辑行数=换行数+(末字节非换行?1:0)
+  // 尾随 \n 不再多算 1 行;逻辑行数 = 换行数 + (末字节非换行 ? 1 : 0)
   let newlines = 0;
   for (let i = 0; i < buf.length; i += 1) {
     if (buf[i] === 10) newlines += 1;
@@ -86,6 +136,13 @@ function toPosInt(v) {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
 }
 
+function isValidByteOffset(v) {
+  if (typeof v === "number") return Number.isFinite(v) && v >= 0;
+  if (typeof v === "string") return /^\d+$/.test(v);
+  return false;
+}
+
+// === 读文件守卫主入口 ===
 function main() {
   const payload = readStdinJson();
   const args = payload?.toolCall?.args || {};
@@ -96,7 +153,7 @@ function main() {
   }
 
   // Do not interfere with byte-offset chunk reads(含从ByteOffset:0起读) or non-text media/binaries
-  if (args.ByteOffset != null && Number.isFinite(Number(args.ByteOffset))) {
+  if (isValidByteOffset(args.ByteOffset)) {
     return out({ decision: "allow" });
   }
   if (isLikelyBinary(filePath)) {
@@ -118,7 +175,7 @@ function main() {
 
   const normPath = normalizeFilePath(filePath);
   let effStart = reqStart ?? 1;
-  // 2026-12-14终审返工: 省略EndLine时从effStart起最多给800行,不再固定夹到800导致StartLine>800时effEnd<effStart绕过Guard1
+  // 省略 EndLine 时从 effStart 起最多给 800 行, 防止 StartLine>800 时 effEnd<effStart 绕过 Guard 1
   let effEnd = reqEnd ?? Math.min(info.lines || 1, effStart + 800 - 1);
   let overwrite = null;
   if (reqStart !== null && reqEnd !== null && reqEnd < reqStart) {
@@ -131,7 +188,7 @@ function main() {
 
   const isOversizedFile = info.lines > MAX_FULL_READ_LINES || info.size > MAX_FULL_READ_BYTES;
   // 单行超长文本(如压缩JSON)按行切片无意义:拒绝行号整读并引导ByteOffset分块或命令行提取
-  if (isOversizedFile && info.lines <= 1) {
+  if (isOversizedFile && (info.singleLongLine || info.lines <= 1)) {
     return out({
       decision: "deny",
       reason: `[Context Guard] 该文件为单行超长文本（约 ${Math.round(info.size / 1024)}KB，无法按行号切成有意义的小段），请改用 ByteOffset 从 0 起分块读取，或先用命令行/检索提取所需片段`,
@@ -139,7 +196,9 @@ function main() {
   }
 
   // 平均行长 >4KB 的 2+ 行超大文件按字节预算压缩最大行数
-  const avgLineBytes = info.lines > 0 ? info.size / info.lines : 0;
+  const avgLineBytes = Number.isFinite(info.avgLineBytes) && info.avgLineBytes > 0
+    ? info.avgLineBytes
+    : (info.lines > 0 ? info.size / info.lines : 0);
   const byteCappedSpan = isOversizedFile && info.lines >= 2 && avgLineBytes > LONG_LINE_AVG_BYTES
     ? Math.max(1, Math.floor(MAX_FULL_READ_BYTES / avgLineBytes))
     : null;
@@ -147,7 +206,7 @@ function main() {
   // Guard 1: Auto-slice oversized un-sliced reads OR overly wide slices (0 extra turns)
   if (isOversizedFile && isFullRead) {
     effStart = 1;
-    // 2026-12-14架构升级: 稀疏大文件(总行数<200但字节>24KB)按真实行数收口,不输出1-200假区间
+    // 稀疏大文件(总行数<200但字节>24KB)按真实行数收口, 不输出 1-200 假区间
     const cap = byteCappedSpan !== null ? Math.min(AUTO_SLICE_END, byteCappedSpan) : AUTO_SLICE_END;
     effEnd = Math.min(info.lines || 1, cap);
     overwrite = { StartLine: effStart, EndLine: effEnd };
@@ -166,7 +225,7 @@ function main() {
     const state = loadState(convId);
     const prevCompactions = state.compactions;
     const txBefore = stateTxKey(state);
-    // 2026-12-14架构升级: 增量偏移持久化在state.tx*, 新进程也能0字节读复用或只扫新增字节
+    // 增量偏移持久化在 state.tx*, 新进程可 0 字节读复用或只扫新增字节
     const compactions = syncCompactions(state, payload?.transcriptPath);
     const stateDirty = txBefore !== stateTxKey(state);
     if (prevCompactions !== compactions) {
@@ -176,8 +235,10 @@ function main() {
     }
 
     // Guard 2: Block redundant full/large re-reads of unmodified files within same compaction epoch
+    // 只追踪会进入重复读判据的读取(>=DUP_GUARD_MIN_LINES 或稀疏大文件整读), 避免小切片挤掉大文件记录
     const sparseFullRead = isOversizedFile && effStart === 1 && effEnd >= (info.lines || 1);
-    if (spanLines >= DUP_GUARD_MIN_LINES || sparseFullRead) {
+    const shouldTrackRead = spanLines >= DUP_GUARD_MIN_LINES || sparseFullRead;
+    if (shouldTrackRead) {
       const dup = state.reads.find(
         (r) =>
           r.p === normPath &&
@@ -195,17 +256,12 @@ function main() {
             `请直接复用上下文已有信息；若确需复核某段细节，请将范围收窄至 ≤80 行局部片段`,
         });
       }
-    }
-
-    // 只记录会进入重复读拦截判据的读取(≥DUP_GUARD_MIN_LINES 或稀疏大文件整读),避免小切片挤掉大文件记录
-    const recordRead = spanLines >= DUP_GUARD_MIN_LINES || sparseFullRead;
-    if (recordRead) {
       state.reads.push({ p: normPath, m: info.mtimeMs, s: effStart, e: effEnd });
       if (state.reads.length > MAX_TRACKED_READS) {
         state.reads = state.reads.slice(-MAX_TRACKED_READS);
       }
     }
-    if (stateDirty || recordRead) saveState(convId, state);
+    if (stateDirty || shouldTrackRead) saveState(convId, state);
 
     if (overwrite) {
       return out({

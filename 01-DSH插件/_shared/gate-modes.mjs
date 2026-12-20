@@ -1,10 +1,8 @@
 /**
- * 做什么:gate-modes —— 全机闸门开关的单一读取器(带 mtime 缓存)
+ * 做什么:gate-modes —— 全机闸门开关的单一读取器(带 file + mtimeMs + size 缓存)
  * 入口:readGateModes()、gateSection(name)
- * 判据:node --check 过;两个消费方(guards / call-gate)读同一份,改 JSON 不必重载插件
- * 变更:2026-12-06(Neon P1-2): 原先两处各写一份 statSync 缓存, 每次工具调用做两次 stat, 收成这一份
- * 2026-12-07(Gemini 4 Neon): 缓存命中补 file === lastFile 校验, 防切换文件同 mtime 误命中旧缓存
- * 2026-12-12: catch 块重置 lastStatAt 并同步 lastFile, 排除 JSON 数组
+ * 判据:node --check 过;各消费方(guards / call-gate)读同一份,改 JSON 不必重载插件
+ * 变更:2026-12-20(Gemini 4 Neon): 收口两处重复 statSync 缓存;校验 file === lastFile 与 mtimeMs+size,排除 JSON 数组;去掉 1500ms 节流改为每次调用实时 stat 校验
  * ⚠ 踩过:两份实现口径一样却各自漂移过;此后只许改本文件
  */
 import { readFileSync, statSync } from "node:fs";
@@ -23,10 +21,9 @@ function isPlainObject(v) {
 }
 
 export function readGateModes() {
-  // 环境变量现取不缓存, 显式传环境变量或路径变更时跳过节流实时 stat
+  // 环境变量现取不缓存, 每次调用实时 stat 校验 file + mtimeMs + size
   const envFile = process.env.DSH_GATE_MODES || "";
   const file = envFile || join(HERE, "gate-modes.json");
-  // 2026-12-20: P2-0.1 去掉 1500ms 节流热重载, 每次调用都 stat 校验 mtime+size
   let s = -1, sz = -1;
   try { const st = statSync(file); s = st.mtimeMs; sz = st.size; } catch { s = -1; }
   if (snap && file === lastFile && s >= 0 && s === stamp && sz === lastSize) return snap;

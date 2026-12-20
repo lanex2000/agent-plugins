@@ -1,6 +1,5 @@
 # scripts/sync-persona-db.py —— 将 人格/*.md 安全回灌 data_v4.db 的 personas 表
 # 做什么:支持 --personas 或自动扫 *.md 更新 system_prompt 与 updated_at；支持 --dry-run；人格目录按 显式参数 > 环境变量 > 私有正本 > 公开镜像兜底 解析，全缺时优雅退出 0
-# 变更:2026-12-04 去掉 .bak 副本；2026-12-12 支持 --personas/自动扫 *.md 与缺目录优雅退出 0；2026-12-14 默认人格目录优先取私有正本，支持 PERSONA_DIR/AB_PERSONA_DIR 覆写
 # 判据:--dry-run 只打印 old_len->new_len 末行 DRY_RUN_OK 不落盘；缺 人格/ 打印提示返 0；缺库/缺指定 md 返 2
 # 踩过:显式 --persona-dir 传空串视为未指定，回落到默认查找链；环境变量一旦设置即覆写默认链，不静默改读别的目录
 # 依赖:仅标准库
@@ -10,6 +9,7 @@ import os
 import sqlite3
 import sys
 
+# === 常量与路径解析 ===
 BJ_TZ = timezone(timedelta(hours=8))
 DEFAULT_DB = os.path.expanduser("~/.astrbot/data/data_v4.db")
 PUBLIC_PDIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "人格"))
@@ -42,6 +42,7 @@ def _resolve_db():
     return DEFAULT_DB
 
 
+# === 人格库同步入口 ===
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default="")
@@ -86,30 +87,35 @@ def main():
         return 2
 
     now_s = datetime.now(BJ_TZ).strftime("%Y-%m-%d %H:%M:%S")
-    con = sqlite3.connect(db_path, timeout=5.0)
     try:
-        missing = []
-        for pid, prompt in targets.items():
-            row = con.execute("select length(system_prompt) from personas where persona_id=?", (pid,)).fetchone()
-            old_len = row[0] if row else None
-            print(f"{pid}: old_len={old_len} -> new_len={len(prompt)}")
-            if row is None:
-                missing.append(pid)
-                continue
+        con = sqlite3.connect(db_path, timeout=5.0)
+        try:
+            missing = []
+            for pid, prompt in targets.items():
+                row = con.execute("select length(system_prompt) from personas where persona_id=?", (pid,)).fetchone()
+                old_len = row[0] if row else None
+                print(f"{pid}: old_len={old_len} -> new_len={len(prompt)}")
+                if row is None:
+                    missing.append(pid)
+                    continue
+                if not a.dry_run:
+                    con.execute("update personas set system_prompt=?, updated_at=? where persona_id=?", (prompt, now_s, pid))
+            if missing:
+                print("PERSONA_NOT_FOUND:", ",".join(missing))
+                return 2
             if not a.dry_run:
-                con.execute("update personas set system_prompt=?, updated_at=? where persona_id=?", (prompt, now_s, pid))
-        if missing:
-            print("PERSONA_NOT_FOUND:", ",".join(missing))
-            return 2
-        if not a.dry_run:
-            con.commit()
-            print("SYNC_OK")
-        else:
-            print("DRY_RUN_OK")
-    finally:
-        con.close()
+                con.commit()
+                print("SYNC_OK")
+            else:
+                print("DRY_RUN_OK")
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        print("SQLITE_ERROR:", e)
+        return 2
     return 0
 
 
+# === 脚本执行 ===
 if __name__ == "__main__":
     sys.exit(main())

@@ -1,19 +1,15 @@
 /**
- * 做什么:everything/content.js —— dsh_find的内容检索(受限本地扫描,failure透明)
- * 入口:searchContent(args)
- * 判据:node --check；test/everything.cases.mjs的纯函数与临时目录样本
- * 变更:2026-12-03 新建(搜索闸白名单化配套):es内容索引不可靠,给唯一检索口一个受限回退
- * 2026-12-03(Gemini 4 Neon): 新增paths多目录数组入参(不拆分号),支持一次并查多目录并去重
- * 2026-12-07(Gemini 4 Neon): 扫描循环外预编译正则(非法正则立即返回invalid-regex)并加时间预算超时早停
- * 2026-12-12: 统一结构化files[]输出(补齐mtime/line/preview),直喂ops_read_files
- * 2026-12-12: literal:false 增加单行长度上限(8192)防 ReDoS 回溯,并为 files[].matches 增加总字符上限(16_000)联动 truncated
- * ⚠ 踩过:回退必须有上限——文件数、单文件字节、总耗时、正则行长与匹配总字符都要卡,否则"唯一入口"变全盘读或ReDoS卡死
- * 变更:2026-12-14(Antigravity侧同步): 自DSH正本同步(预编译正则/invalid-regex/时间预算/8192行长/匹配字符上限/结构化files)
+ * 做什么: everything-search 内容检索核心(自 DSH dsh-toolbox/lib/everything/content.js 同源同步，受限本地扫描)
+ * 入口: searchContent(args)
+ * 判据: node --check server/content.mjs; sync-check-dsh.mjs --check; verify-agy-plugins.mjs 中 content 探针 PASS
+ * 变更: 2026-12-03 新建与 paths 多目录数组(Gemini 4 Neon); 2026-12-07(Gemini 4 Neon): 预编译正则/invalid-regex/时间预算; 2026-12-12: 结构化 files[]、8192 行长上限与 16000 匹配字符上限; 2026-12-14: Antigravity 侧与 DSH 正本同源同步
+ * ⚠ 踩过: 回退必须有上限(文件数/单文件字节/总耗时/正则行长/匹配总字符); 严禁修改本文件头以下正文，以免破坏 sync-check-dsh.mjs 逐字节同源校验
  */
 
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs';
 import { join, extname, resolve } from 'node:path';
 
+// === 常量与目录黑名单 ===
 const DEFAULT_MAX_FILES = 2000;
 const MAX_FILES_CAP = 20000;
 const DEFAULT_MAX_BYTES = 1 << 20;
@@ -33,6 +29,7 @@ const MAX_MATCHES_TOTAL_CHARS_CAP = 64_000;
 
 const SKIP_DIRS = new Set(['node_modules', '.git', '.svn', '__pycache__', '.venv', 'venv', 'dist', 'build', '.next', 'target', 'runtime']);
 
+// === 参数与路径归一化 ===
 function toNum(v, d, cap) {
   const n = Number(v);
   if (!Number.isFinite(n)) return d;
@@ -68,7 +65,7 @@ export function normalizeSearchDir(raw) {
   return p;
 }
 
-/** 2026-12-03(Gemini 4 Neon):收集单路径或paths多目录数组(严禁按分号拆分,保留含分号路径与UNC原样,盘符大小写归一) */
+/** 收集单路径或 paths 多目录数组(严禁按分号拆分,保留含分号路径与 UNC 原样,盘符大小写归一) */
 function collectDirs(args) {
   const out = [];
   const seen = new Set();
@@ -85,6 +82,7 @@ function collectDirs(args) {
   return out;
 }
 
+// === 文本解码与编码探测 ===
 /** Buffer解码:先认UTF-16 BOM避免\0误判跳过,再二进制检测,UTF-8含替换符时优雅尝试gb18030兜底 */
 export function decodeTextBuffer(buf) {
   if (!buf || buf.length === 0) return '';
@@ -102,16 +100,19 @@ export function decodeTextBuffer(buf) {
   const body = (buf.length >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF)
     ? buf.subarray(3)
     : buf;
-  const utf8 = body.toString('utf8');
-  if (!utf8.includes('\uFFFD')) return utf8;
   try {
-    return new TextDecoder('gb18030').decode(body);
+    return new TextDecoder('utf-8', { fatal: true }).decode(body);
   } catch {
-    /* 可吞:当前运行环境不支持gb18030时安全回退UTF-8 */
-    return utf8;
+    try {
+      return new TextDecoder('gb18030').decode(body);
+    } catch {
+      /* 可吞:当前运行环境不支持gb18030时安全回退UTF-8 */
+      return body.toString('utf8');
+    }
   }
 }
 
+// === 正则安全检测与匹配 ===
 /** 编译前检测高风险嵌套量词 ReDoS (如 (a+)+, ([a-z]+)*, (a|aa)+, (\w+){2,}) */
 function isQuantifierAt(src, idx) {
   if (idx >= src.length) return false;
@@ -119,30 +120,51 @@ function isQuantifierAt(src, idx) {
   if (ch === '+' || ch === '*') return true;
   if (ch === '{') {
     const q = /^\{\d+(?:,\d*)?\}/.exec(src.slice(idx));
-    return Boolean(q) && q[0] !== '{1}';
+    return Boolean(q) && q[0] !== '{1}' && q[0] !== '{0}' && q[0] !== '{0,1}';
   }
   return false;
 }
 
 export function isUnsafeRegex(pattern) {
   const s = String(pattern || '');
-  // 拦截反向引用(如 (a+)\1+)及相邻无界重叠量词(如 .*.* / .+.+ / \w+\w+ / a+a+a+)，不误杀 \d+-\d+-\d+ 等线性正则
+  if (s.length > 512) return true;
+  // 拦截反向引用(如 (a+)\1+)、相邻无界重叠量词及 3+ 段无界通配(如 .*.*.*)，不误杀 \d+-\d+-\d+ 等线性正则
   if (/\\[1-9]/.test(s)) return true;
   if (/(?:\.\*|\.\+)(?:\.\*|\.\+)/.test(s)) return true;
+  if (((s.match(/\.\*|\.\+/g) || []).length) >= 3) return true;
   if (/(\\[wdsS])[+*]\1[+*]/.test(s)) return true;
-  if (/([A-Za-z0-9_])\+\1\+\1\+/.test(s)) return true;
+  if (/([A-Za-z0-9_])[+*]\1[+*]/.test(s)) return true;
   const stack = [];
   let inClass = false;
+  let lastClass = '';
+  let lastClassStart = -1;
+  let prevClassQuant = '';
   for (let i = 0; i < s.length; i += 1) {
     const ch = s[i];
     if (ch === '\\') { i += 1; continue; }
-    if (inClass) { if (ch === ']') inClass = false; continue; }
-    if (ch === '[') { inClass = true; continue; }
+    if (inClass) {
+      if (ch === ']') {
+        inClass = false;
+        const curClass = s.slice(lastClassStart, i + 1);
+        const q = isQuantifierAt(s, i + 1);
+        if (q && curClass === prevClassQuant) return true;
+        prevClassQuant = q ? curClass : '';
+        lastClass = curClass;
+      }
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+      lastClassStart = i;
+      continue;
+    }
     if (ch === '(') {
+      prevClassQuant = '';
       stack.push({ hasQuant: false, hasAlt: false });
       continue;
     }
     if (ch === ')') {
+      prevClassQuant = '';
       const grp = stack.pop();
       if (!grp) continue;
       const outerQuant = isQuantifierAt(s, i + 1);
@@ -151,11 +173,14 @@ export function isUnsafeRegex(pattern) {
       continue;
     }
     if (ch === '|' && stack.length) {
+      prevClassQuant = '';
       stack[stack.length - 1].hasAlt = true;
       continue;
     }
     if ((ch === '+' || ch === '*' || (ch === '{' && isQuantifierAt(s, i))) && stack.length) {
       stack[stack.length - 1].hasQuant = true;
+    } else if (lastClass && ch !== '+' && ch !== '*' && ch !== '?') {
+      prevClassQuant = '';
     }
   }
   return false;
@@ -175,18 +200,19 @@ export function lineMatches(line, needle, literal, caseSensitive) {
   }
 }
 
+// === 内容检索主入口 ===
 /** 内容检索:path或paths必填;返回结构化结果 */
 export function searchContent(args = {}) {
   const dirs = collectDirs(args);
   const needle = String(args.content || '').trim();
-  // 2026-12-02(Gemini 4 Neon):早退错误返回补全count/lines对齐dsh_find输出Schema
+  // 早退错误返回补全 count/lines 对齐 dsh_find 输出 Schema
   if (dirs.length === 0) return { ok: false, count: 0, lines: '', files: [], reason: 'path-required', note: '内容检索必须给path或paths（防止全盘读）' };
   if (!needle) return { ok: false, count: 0, lines: '', files: [], reason: 'content-required', note: '内容检索词为空' };
   const existingDirs = dirs.filter((d) => existsSync(d));
   if (existingDirs.length === 0) return { ok: false, count: 0, lines: '', files: [], reason: 'path-missing', note: '路径不存在:' + dirs.join(', ') };
   const literal = args.literal !== false;
   const caseSensitive = args.caseSensitive === true;
-  // 2026-12-07(Gemini 4 Neon): 正则在扫描循环外预编译一次,非法正则立即返回invalid-regex
+  // 正则在扫描循环外预编译一次,非法正则立即返回 invalid-regex
   let compiledRe = null;
   if (!literal) {
     if (isUnsafeRegex(needle)) {
@@ -207,7 +233,7 @@ export function searchContent(args = {}) {
   const maxMatchesPerFile = Math.min(limit, toNum(args.maxMatchesPerFile, DEFAULT_MAX_MATCHES_PER_FILE, MAX_MATCHES_PER_FILE_CAP));
   const maxMatchesChars = toNum(args.maxMatchesChars, MAX_MATCHES_TOTAL_CHARS, MAX_MATCHES_TOTAL_CHARS_CAP);
   const offset = Math.max(0, Math.trunc(Number(args.offset) || 0));
-  // 2026-12-07(Gemini 4 Neon): 加时间预算(默认6000ms),超时早停并标记truncated:true
+  // 时间预算(默认 6000ms),超时早停并标记 truncated:true
   const timeBudgetMs = toNum(args.timeBudgetMs, DEFAULT_TIME_BUDGET_MS, MAX_TIME_BUDGET_MS);
   const deadline = Date.now() + timeBudgetMs;
 

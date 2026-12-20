@@ -18,13 +18,13 @@ description: 女仆团清点纪律——摸清盘上有什么、读到里面、�
 3. 读到里面：内容与问题落`文件:行号`
 4. 给处置：保留/整理/合并/优化/拆分/归档，六选一＋理由
 5. 动手：按授权分级，最小侵入；归档目录只读
-6. 验四关：语法/加载/端到端/旧名搜＝0，落点含`node 01-DSH插件/maid-agent-team-dsh/scripts/check-surface.mjs`与`python 02-AB侧/运行插件/scripts/shared-sync.py --check`，能红才算验
+6. 验四关：语法/加载/端到端/旧名搜＝0，本地仅做静态读盘核对，固定门禁(`check-surface.mjs`/`shared-sync.py --check`)统一交由 GitHub Actions CI 执行
 7. 留痕：commit带判据，台账一行
 
 ## 判据
 - 数字带口径；同类项不合并
 - 问题落`路径:行号`
-- 固定集(`check-surface.mjs`/`shared-sync.py --check`)绿；旧名搜命中 0；不留 .bak
+- 旧名搜命中 0；不留 .bak；固定集(`check-surface.mjs`/`shared-sync.py --check`)以 CI 读数为准(未获准触发标「待 CI」)
 
 ## 常见坑
 - 只清点不打口径，下一轮数字对不上
@@ -33,4 +33,4 @@ description: 女仆团清点纪律——摸清盘上有什么、读到里面、�
 
 ## 产出
 摘要/口径/清单表/诊断/处置/校验读数/未验
-- 豁免:T0/直通车改用局部检查,严禁跑`CI 检查`
+- 豁免:T0/直通车本地零检查，严禁擅自触发`CI 检查`

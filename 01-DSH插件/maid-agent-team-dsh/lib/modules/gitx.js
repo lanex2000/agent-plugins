@@ -9,6 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
+// === 路径分类规则 ===
 export const NAME = 'gitx';
 
 export const CLASSES = {
@@ -42,9 +43,16 @@ export function classifyPath(p) {
   return { class: '?', label: '未分类', git: '待判', rule: '先归类再动：放进 A–F 之一，别留野件。', why: '' };
 }
 
+// === 仓库探测与状态 ===
 function git(dir, args) {
   try {
-    return execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 24000 }).trim();
+    return execFileSync('git', ['-c', 'core.quotepath=false', ...args], {
+      cwd: dir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 24000,
+      maxBuffer: 16 * 1024 * 1024,
+    }).trim();
   } catch {
     return null;
   }
@@ -101,14 +109,22 @@ export function repoOf(path) {
 export function statusOf(path) {
   const repo = repoOf(path);
   if (!repo) return { repo: null, branch: null, head: null, dirty: 0, untracked: 0, clean: true };
-  const branch = git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']) || '(detached)';
+  let branch = git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  if (!branch || branch === 'HEAD') {
+    branch = git(repo, ['symbolic-ref', '--short', 'HEAD']) || '(detached)';
+  }
   const head = git(repo, ['rev-parse', '--short', 'HEAD']) || '';
-  const lines = (git(repo, ['status', '--porcelain']) || '').split('\n').filter(Boolean);
+  const statusRaw = git(repo, ['status', '--porcelain']);
+  if (statusRaw === null) {
+    return { repo, branch, head, dirty: 0, untracked: 0, clean: false, error: 'git status 失败' };
+  }
+  const lines = statusRaw.split('\n').filter(Boolean);
   const untracked = lines.filter((l) => l.startsWith('??')).length;
   const dirty = lines.length - untracked;
   return { repo, branch, head, dirty, untracked, clean: lines.length === 0 };
 }
 
+// === 受控提交与锚点 ===
 function safeRealpath(p) {
   const abs = resolve(String(p || '.'));
   try { return realpathSync(abs); } catch { /* 目标可能已删，沿最近存在祖先解析 */ }
@@ -133,6 +149,7 @@ function safeRealpath(p) {
 export function commitAll(path, message, opts = {}) {
   const st = statusOf(path);
   if (!st.repo) return { ok: false, error: '不在git仓库里：' + path };
+  if (st.error) return { ok: false, error: st.error };
   const br = String(st.branch || '').trim();
   const brLow = br.toLowerCase();
   const isProtected = !brLow || brLow === 'main' || brLow === 'master' || brLow === 'head' || brLow === '(detached)';
@@ -149,7 +166,9 @@ export function commitAll(path, message, opts = {}) {
   }
   const pathSpec = rel && rel !== '.' ? ['--', rel] : [];
   if (git(st.repo, ['add', '-A', ...pathSpec]) === null) return { ok: false, error: 'git add 失败' };
-  const pending = (git(st.repo, ['diff', '--cached', '--name-only', ...pathSpec]) || '').trim();
+  const pendingRaw = git(st.repo, ['diff', '--cached', '--name-only', ...pathSpec]);
+  if (pendingRaw === null) return { ok: false, error: 'git diff --cached 失败' };
+  const pending = pendingRaw.trim();
   if (!pending) return { ok: false, sha: st.head, branch: st.branch, noChanges: true, error: '没有改动可提交（HEAD 仍是 ' + st.head + '）' };
   if (git(st.repo, ['commit', '-m', msg, ...pathSpec]) === null) return { ok: false, error: 'git commit 失败（看仓内 commit-msg 钩子的报错）' };
   return { ok: true, sha: git(st.repo, ['rev-parse', '--short', 'HEAD']) || '', branch: st.branch };

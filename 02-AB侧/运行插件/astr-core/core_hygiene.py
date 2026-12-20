@@ -2,7 +2,6 @@
 # 做什么:入站洗历史(四要素剥除/前缀/时间戳/思考块/旧拒答/旧工具输出/注入副本)，另带后台 CAS 扫库、人设锚与预算观测
 # 入口:class Hygiene、_strip_block/_strip_think/_sweep_db/_block_len/_budget_check/_strip_inject_tails
 # 判据:python3 -m compileall -q astr-core 通过；_block_len 不重复计数且四要素剥除不误伤用户原话
-# 变更:2026-12-02(Gemini 4 Neon):vNext 重构；2026-12-12:合并多遍 contexts 扫描为单遍分派，_sweep_db 复用遍历原语，_reason_trim 防半截 UTF-8 并清理失败 .tmp，_budget_check 同步覆盖 prompt 尾易变块
 # 踩过:按行首标记截正文会误伤用户手打的「【此刻】…」；四要素全对才剥尾部块；think-only 整条不动防 tool 消息成孤儿
 # 依赖:core_const(常量与无状态判定)、abshared(cut_injected_suffix/purge_marks)、pluginlog、标准库
 # 被谁用:main
@@ -47,6 +46,7 @@ from .core_const import (
 from .pluginlog import exc, info, warn
 
 
+# === 文本剥离与库清理 ===
 def _strip_block(text: str, live_head: str) -> tuple[str, int]:
     """剥掉旧前缀块，返回 (新文本, 省下字符数)；剥空补单空格防空块被拒。"""
     if not text or len(text) > _MAX_LEN:
@@ -196,6 +196,7 @@ def _sweep_db(live_head: str = "") -> tuple[int, int]:
     return stripped, freed
 
 
+# === 预算检查与消息清洗 ===
 _INJ_MARKS = ("【此刻】", "【场景】", "【你还记得】", "〔你刚主动跟她说过〕", "〔你早些时候主动跟她说过〕", "【此刻状态】", "【本轮节奏避让】")
 _BLOCK_STOP_MARKS = _INJ_MARKS + (_SYS_MARK_RULES, _SYS_MARK_SCENE, _SYS_MARK_COND, _SYS_MARK_INTIMATE, "【衔接】")
 _KEEP_LIVE = 4
@@ -397,6 +398,21 @@ def _clean_tool_msg(msg: dict) -> tuple[int, int]:
     return saved, touched
 
 
+_REASON_LOCKS_GUARD = threading.Lock()
+_REASON_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_reason_lock(path: str) -> threading.Lock:
+    norm = os.path.abspath(path)
+    with _REASON_LOCKS_GUARD:
+        lk = _REASON_LOCKS.get(norm)
+        if lk is None:
+            lk = threading.Lock()
+            _REASON_LOCKS[norm] = lk
+        return lk
+
+
+# === 卫生组件与巡检 ===
 class Hygiene:
     def __init__(self, context: star.Context) -> None:
         self.context = context
@@ -407,9 +423,9 @@ class Hygiene:
         self._pinned: set[str] = set()
         self._warned = False
         self._budget_warn_ts = 0.0
-        self._reason_lock = threading.Lock()
         base = os.path.dirname(os.path.abspath(__file__))
         self._reason_path = os.path.join(base, "data", "reasoning.jsonl")
+        self._reason_lock = _get_reason_lock(self._reason_path)
 
     async def hygiene(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
         try:
@@ -464,6 +480,7 @@ class Hygiene:
     async def close(self) -> None:
         await self._stop_sweeper()
 
+    # === 历史裁剪与人设钉住 ===
     def _live_head(self) -> str:
         """当轮 prompt_prefix 里 {{prompt}} 之前那段。"""
         try:
@@ -568,6 +585,7 @@ class Hygiene:
         self._pinned.add(cid_key)
         info("purge", detail=f"钉人设锚：会话 {cid} → persona_id={persona_id!r}")
 
+    # === 思考记录管理 ===
     async def capture_reasoning(self, event, response) -> None:
         """将本轮 reasoning_content 异步落盘至 reasoning.jsonl。"""
         try:
@@ -585,8 +603,8 @@ class Hygiene:
             exc("Hygiene.capture_reasoning", e)
 
     def _reason_append(self, rec) -> None:
-        """加锁串行化裁尾与追加，防并发写冲突。"""
-        with self._reason_lock:
+        """加锁串行化裁尾与追加，防热重载双实例并发写冲突。"""
+        with _get_reason_lock(self._reason_path):
             os.makedirs(os.path.dirname(self._reason_path), exist_ok=True)
             self._reason_trim()
             with open(self._reason_path, "a", encoding="utf-8") as f:

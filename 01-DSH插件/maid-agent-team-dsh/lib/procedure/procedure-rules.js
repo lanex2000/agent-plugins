@@ -1,12 +1,11 @@
 /**
- * 做什么:procedure的形态识别与命令判读(RE_*规则集、clipCommand、evaluateCommand、profileFromText、compareProfiles)
- * 为什么单独成件:这三组是纯正则/纯函数，改规则不该翻三百行；也让「规则」与「报告闸」的判据分开读
- * 判据:node --check；procedure.js导出17名不变；红＝node --check失败或导出契约不符
- * 入口:clipCommand/evaluateCommand/profileFromText/compareProfiles
- * 变更:2026-12-02 DSH-P1-5修mi/ri与跨句相对路径;2026-12-12 顶层语句切分忽略引号与花括号、补Directory/管道/xcopy/find-delete、收紧RE_COLLECT/RE_REPARSE_GUARD/robocopy、stripSafeQuoted补rg/Select-String/注释、支持POSIX绝对路径
- * ⚠ 踩过:命令留痕曾只写截断片段(findings[].sample)，真拦/误拦事后不可复核 ⇒ 一律clipCommand存原文摘要
+ * 做什么:procedure 的形态识别与命令判读(RE_* 规则集、clipCommand、evaluateCommand、profileFromText、compareProfiles)
+ * 入口:clipCommand、evaluateCommand、profileFromText、compareProfiles
+ * 判据:node --check；procedure.js 导出 5 名不变；红＝node --check 失败或导出契约不符
+ * 变更:2026-12-02 修 mi/ri 与跨句相对路径；2026-12-12 顶层语句切分忽略引号与花括号、补 Directory/管道/xcopy/find-delete、收紧 RE_COLLECT/RE_REPARSE_GUARD/robocopy、支持 POSIX 绝对路径
+ * ⚠ 踩过:命令留痕曾只写截断片段(findings[].sample)，真拦/误拦事后不可复核 ⇒ 一律 clipCommand 存原文摘要
  */
-// ── 形态识别(纯正则，可测) ─────────────────────────────────────────────
+// === 形态识别正则 ===
 /** 递归枚举 */
 const RE_ENUM = /\bEnumerate(?:Files|Directories|FileSystemEntries)\b|\b(?:Get-ChildItem|gci|ls)\b[^\n|]*\s-(?:Recurse|r)\b|\bGet-ChildItem[^\n|]*\/s\b|\brobocopy\b[^\n|]*\s\/(?:[Ss]|[Ee]|[Mm][Ii][Rr])(?=\s|$|[|});&])|\bxcopy\b[^\n|]*\/[se]\b|\bdir\b[^\n|]*\s\/s\b|\bfind\b(?=[^\n|]*\s-delete\b)/i;
 /** 改盘(移动/删除/复制) */
@@ -23,6 +22,7 @@ const RE_COLLECT = /Generic\.List\[|System\.Collections\.ArrayList|=\s*@\(|\$[A-
 const CMD_SWITCH = /^\/(?:[a-z]|mir|xj|nfl|ndl|np|njh|njs|mt|r:\d+|w:\d+)$/i;
 
 /** 命令原文摘要(**留痕专用**·纯函数):换行/连续空白压一格；过长取「头 140 ＋ … ＋ 尾 50」 */
+// === 文本与路径规范 ===
 export function clipCommand(text, head = 140, tail = 50) {
   const s = String(text ?? '').replace(/\s+/g, ' ').trim();
   if (s.length <= head + tail + 5) return s;
@@ -64,16 +64,29 @@ function pathsIn(s) {
   const text = String(s ?? '');
   const out = new Set();
   const add = (raw) => { const p = normPath(raw); if (p) out.add(p); };
+  // 0. 先匹配成对引号内允许含空格的路径，并替换为等宽空格避免后续未加引号规则截断重扫
+  const unquoted = text.replace(/(["'])([^"'\r\n]+)\1/g, (whole, _q, inner) => {
+    const t = inner.trim();
+    const isQuotedPath = /^[A-Za-z]:[\\/]/.test(t)
+      || (t.startsWith('/') && (t.includes('/', 1) || !CMD_SWITCH.test(t)))
+      || /^\.\.?[\\/]/.test(t)
+      || /^[A-Za-z0-9_.\u4e00-\u9fa5][^:]*[\\/]/.test(t);
+    if (isQuotedPath) {
+      add(t);
+      return ' '.repeat(whole.length);
+    }
+    return whole;
+  });
   // 1a. Windows 盘符绝对路径
-  for (const m of text.matchAll(/[A-Za-z]:[\\/][^\s'";|&,)]*/g)) add(m[0]);
-  // 1b. POSIX 绝对路径（排除常见 cmd /s /e /mir /xj 开关）
-  for (const m of text.matchAll(/(?:^|[\s"'=,(])(\/[^\s'";|&,)]+)/g)) {
+  for (const m of unquoted.matchAll(/[A-Za-z]:[\\/][^\s'";|&,)]*/g)) add(m[0]);
+  // 1b. POSIX 绝对路径(排除常见 cmd /s /e /mir /xj 开关)
+  for (const m of unquoted.matchAll(/(?:^|[\s"'=,(])(\/[^\s'";|&,)]+)/g)) {
     if (m[1].includes('/', 1) || !CMD_SWITCH.test(m[1])) add(m[1]);
   }
   // 2. 显式相对路径(./、../、单独.或..)
-  for (const m of text.matchAll(/(?:^|[\s"'=,(])(\.\.?[\\/][^\s'";|&,)]*|\.\.?(?=[\s"'|&,)]|$))/g)) add(m[1]);
+  for (const m of unquoted.matchAll(/(?:^|[\s"'=,(])(\.\.?[\\/][^\s'";|&,)]*|\.\.?(?=[\s"'|&,)]|$))/g)) add(m[1]);
   // 3. 含斜杠的相对路径(排除开关/s与URL)
-  for (const m of text.matchAll(/(?:^|[\s"'=,(])([A-Za-z0-9_.\u4e00-\u9fa5][^\s'";|&,):]*[\\/][^\s'";|&,)]*)/g)) add(m[1]);
+  for (const m of unquoted.matchAll(/(?:^|[\s"'=,(])([A-Za-z0-9_.\u4e00-\u9fa5][^\s'";|&,):]*[\\/][^\s'";|&,)]*)/g)) add(m[1]);
   // 4. 枚举/改盘命令或-Path/-LiteralPath后的单段相对目录名
   const reBare = /(?:^|[|{(\s])(?:(?:Get-ChildItem|gci|ls|dir|Move-Item|Remove-Item|Copy-Item|mi|ri|rm|del|mv|cp|rd|rmdir|robocopy|xcopy|find)\s+(?:(?:-[A-Za-z]+|\/[A-Za-z]+)\s+)*|(?:-Path|-LiteralPath)\s+)(["']?)([A-Za-z0-9_\u4e00-\u9fa5][A-Za-z0-9_.\-\u4e00-\u9fa5]*)\1(?=\s|$|[|});&,])/gi;
   for (const m of text.matchAll(reBare)) add(m[2]);
@@ -97,6 +110,7 @@ function relatedPath(a, b) {
 }
 
 /** 按顶层语句切段:仅在引号与 { ... } 块外按 ; / && / || / 换行切分，管道不算分段 */
+// === 语句切分解析 ===
 function statements(s) {
   const src = String(s ?? '');
   const out = [];
@@ -140,6 +154,7 @@ function statements(s) {
   return out;
 }
 
+// === 命令评估与画像 ===
 export function evaluateCommand(text) {
   const s = stripSafeQuoted(String(text ?? ''));
   const findings = [];

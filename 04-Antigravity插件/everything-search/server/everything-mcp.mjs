@@ -1,17 +1,16 @@
 #!/usr/bin/env node
 /**
- * 做什么:everything-search —— Antigravity 侧 MCP 服务端,把 DSH 的 dsh_find 检索能力同源移植过来(只读)
- * 入口:node everything-mcp.mjs(stdio MCP),实现 core.mjs/content.mjs 为 DSH 原文副本
- * 判据:tools/call query 能回 ok:true;content 检索带 path 能回命中;es 缺失回 reason=es-missing
- * 变更:2026-12-04 由女仆长 棠·竹青按 DSH 版同步:补 content/paths/ext/offset/maxFiles/maxBytesPerFile/caseSensitive/literal
- * 变更:2026-12-14 终审返工: 同步DSH正本core/content(ext/结构化files/预编译正则等);补depth声明;描述删过时闸口径;多目录逐目录分页修offset>=128断页;path的desc在单/多目录统一忽略;OUT_MAX截断同步置truncated
- * 变更:2026-12-17 P0-9: deadline透传runEsWithRevive + 5处漂移修复(findBatch内容去重键path#line、允许ext-only、多目录先合并再break、单目录正常返回不误标budgetHit、UNC pathKey小写)
+ * 做什么: everything-search —— Antigravity 侧 MCP 服务端，将 DSH dsh_find 检索能力移植过来(只读)
+ * 入口: node everything-mcp.mjs (stdio MCP); content.mjs 与 DSH 同源，core.mjs 基于 DSH 裁剪并扩展熔断/自拉互斥/deadline
+ * 判据: node --check server/everything-mcp.mjs; tools/call query 或 ext 回 ok:true; content 检索带 path 或 paths 回命中; es 缺失回 reason=es-missing
+ * 变更: 2026-12-04 初始同步补全参数; 2026-12-14 终审返工: 同步 core/content、补 depth、多目录逐目录分页、path 忽略 desc、OUT_MAX 置 truncated; 2026-12-17 P0-9(Gemini 4 Neon): deadline 透传、批量去重键 path#line、允许 ext-only、补时间预算/匹配上限 schema 与 es-circuit-open 映射
  */
 import { existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { buildArgs, renderRows, formatRows, formatFileLine, runEsWithRevive, decode, esPath, cacheGet, cacheSet, normalizeQueries, BATCH_TIME_BUDGET_MS, FATAL_BATCH_REASONS } from './core.mjs';
 import { searchContent } from './content.mjs';
 
+// === 常量与MCP工具定义 ===
 const NUM_MAX = 128;
 const OUT_MAX = 8192;
 // 多目录逐目录翻页时单目录最多预取的条数(足够覆盖常见offset窗口;防极端offset无限拉取)
@@ -42,7 +41,7 @@ const TOOL_DEF = {
       caseSensitive: { type: 'boolean', description: '内容检索区分大小写，默认否' },
       literal: { type: 'boolean', description: '内容检索按定串匹配，默认是；false 走正则' },
       depth: { type: 'integer', description: '内容检索目录递归深度，默认 8，上限 32' },
-      // 2026-12-17(Gemini 4 Neon): 补齐时间预算与内容匹配上限入参，避免 additionalProperties:false 拒收
+      // 显式声明时间预算与内容匹配上限入参，避免 additionalProperties:false 拒收
       timeBudgetMs: { type: 'integer', description: '单次检索时间预算（毫秒），默认 6000，上限 30000' },
       maxMatchesPerFile: { type: 'integer', description: '内容检索单文件最多返回命中行数，默认 50，上限 200' },
       maxMatchesChars: { type: 'integer', description: '内容检索所有命中预览总字符上限，默认 16000，上限 64000' },
@@ -50,6 +49,7 @@ const TOOL_DEF = {
   },
 };
 
+// === 检索排序与批量聚合 ===
 function resolveEs() {
   const agy = String(process.env.AGY_EVERYTHING_ES || '').trim();
   if (agy) return existsSync(agy) ? agy : '';
@@ -156,6 +156,7 @@ async function findBatch(safe) {
   return { ok: true, count: displayed.length, total: allDeduped.length, lines, files: displayed, batch, truncated, nextOffset: 0, note };
 }
 
+// === 单条与内容检索分发 ===
 async function find(args) {
   const safe = (args && typeof args === 'object') ? args : {};
   if (Array.isArray(safe.queries)) return findBatch(safe);
@@ -188,7 +189,7 @@ async function find(args) {
       const seenFile = new Set();
       const want = Math.min(INTERNAL_MULTI_FETCH_MAX, offset + limit);
       for (const dir of paths) {
-        // 2026-12-14终审返工: 逐目录按128条分页预取到offset+limit,不再被NUM_MAX=128截断导致offset>=128断页
+        // 逐目录按 128 条分页预取到 offset+limit, 避免被 NUM_MAX=128 截断导致 offset>=128 断页
         const dirRows = [];
         let subOffset = 0;
         while (dirRows.length < want) {
@@ -247,7 +248,7 @@ async function find(args) {
           files,
           note: (count >= limit ? 'es=' + es + '｜已到上限 ' + limit + ' 条，可能还有更多' : 'es=' + es) + (budgetHit ? `｜已达查询时间预算(${budgetMs}ms)提前停止` : ''),
           total: typeof multiTotal === 'number' ? multiTotal : count,
-          // 2026-12-14终审返工: OUT_MAX截断正文时truncated必须置true
+          // OUT_MAX 截断正文时 truncated 必须置 true
           truncated: Boolean(textTruncated || budgetHit || (typeof multiTotal === 'number' ? (offset + count < multiTotal || multiSubCapped) : (count >= limit))),
           nextOffset: count >= limit ? offset + limit : offset + count,
         }
@@ -256,7 +257,7 @@ async function find(args) {
     return done;
   } catch (err) {
     const msg = String(err?.message || err);
-    // 2026-12-17(Gemini 4 Neon): 熔断冷却中映射为 es-circuit-open，命中 FATAL_BATCH_REASONS 立即中止批量查询
+    // 熔断冷却中映射为 es-circuit-open，命中 FATAL_BATCH_REASONS 立即中止批量查询
     const reason = /熔断冷却中/.test(msg)
       ? 'es-circuit-open'
       : (/IPC not found|Error 8/i.test(msg) ? 'es-ipc' : 'es-error');
@@ -264,6 +265,7 @@ async function find(args) {
   }
 }
 
+// === JSON-RPC协议处理 ===
 function send(msg) { process.stdout.write(JSON.stringify(msg) + '\n'); }
 
 async function handle(req) {

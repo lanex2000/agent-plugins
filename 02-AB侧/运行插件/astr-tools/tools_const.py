@@ -2,9 +2,7 @@
 # 做什么:工具层纯数据——搜索/撤回/闸阈值、私域词表、环境只读路径
 # 入口:BASE_URL/SEARCH_URL/FETCH_URL/HTTP_TIMEOUT/NUM_*/CHARS_*/OUT_MAX/ERROR_HINTS/GATE_DEFAULTS/ARTWORKS_ROOT/AB_*
 # 判据:python3 -m compileall -q astr-tools 通过且独立导入零副作用
-# 变更:2026-10-27 搬出常量；2026-11-28(Gemini 4 Neon) 去硬编码 QQ 号
-# 变更:2026-12-02(Gemini 4 Neon): 删STATE_NUM_PATTERN与PEP562垫片，合入tools_paths只读路径，ARTWORKS_ROOT支持环境变量
-# ⚠ 踩过:2026-10-27 群里发私域话与误撤正经回复 ⇒ 闸一律放在调 NapCat 之前，不靠提示词自律
+# ⚠ 踩过:群里发私域话与误撤正经回复 ⇒ 闸一律放在调 NapCat 之前，不靠提示词自律
 # 依赖:os(仅读环境变量与拼路径)
 # 被谁用:main.py/tools_gates.py/tools_napcat.py/tools_recall.py/tools_search.py/tools_probe.py
 # 不许做:不写业务函数、不碰 IO、不写文件
@@ -12,6 +10,7 @@
 
 import os
 
+# === 搜索与抓取常量 ===
 BASE_URL = "https://api.deepseek.com"
 SEARCH_URL = BASE_URL + "/v1/tools/search"
 FETCH_URL = BASE_URL + "/v1/tools/fetch"
@@ -34,6 +33,7 @@ ERROR_HINTS = {
     504: "下游请求超时",
 }
 
+# === 撤回与调用阈值 ===
 WINDOW_SEC = 118           # seconds：撤回窗口 = 120 − 2(网络余量)
 HIST_COUNT = 120           # count：一次拉多少条历史
 BATCH = 6                  # count：并发批大小
@@ -61,9 +61,7 @@ RECALL_CAND_MAX = 12       # count：交给模型判读的候选上限(越近越
 RECALL_BOOT_MARKS = ("刚上线", "上线了", "重启完成", "开机了")
 RECALL_CONCL_MARKS = ("结论", "综上", "总结", "以下三点", "如下：")
 
-# ======================================================================
-# 输出侧硬闸 S8–S12 词表与默认值
-# ======================================================================
+# === 硬闸词表与默认项 ===
 ARTWORKS_ROOT = os.environ.get("AB_ARTWORKS_ROOT", r"E:\Dev\AI\作品")
 
 GATE_DEFAULTS = {
@@ -91,9 +89,7 @@ STATE_DIM = ("依恋", "欲望", "亲近", "亲密", "余韵", "委屈", "压力
 
 ENV_PREFIX = "AB_GATE_"
 
-# ======================================================================
-# 环境只读路径（原 tools_paths.py 合并入此）
-# ======================================================================
+# === 环境只读路径 ===
 AB_DATA_ROOT = os.environ.get("AB_DATA_DIR") or os.path.join(os.path.expanduser("~"), ".astrbot", "data")
 AB_DB_PATH = os.path.join(AB_DATA_ROOT, "data_v4.db")
 AB_LOG_ROOT = os.path.join(AB_DATA_ROOT, "logs")

@@ -1,8 +1,8 @@
 /**
- * 做什么:G1 flow↔board迁移开关与状态映射(窗口期只许一侧写)。
- * 入口:FLOW_BOARD_MAP/MARKER/getMode/setMode/assertFlowWritable/state
- * 判据:mode=board-only时flow写入口抛错；check-flow-window对mtime与映射做红绿判定。
- * 变更:2026-11-02 T76补头；2026-11-06 删未用映射；2026-12-12 MARKER 改为动态解析 MAID_FLOW_DIR 并改用 atomicWriteJson
+ * 做什么:G1 flow↔board迁移开关与状态映射(窗口期只许一侧写)
+ * 入口:MODES、MARKER、FLOW_BOARD_MAP、getMode、setMode、state、assertFlowWritable
+ * 判据:mode=board-only时flow写入口抛错；check-flow-window对mtime与映射做红绿判定
+ * 变更:2026-11-02 补头；2026-11-06 删未用映射；2026-12-12 MARKER 改为动态解析 MAID_FLOW_DIR 并改用 atomicWriteJson
  * ⚠ 踩过:getMode先读env FLOW_MIGRATION再读migration.json，落盘改了mode仍被env盖住 ⇒ 排查先看env
  */
 import { existsSync, readFileSync } from 'node:fs';

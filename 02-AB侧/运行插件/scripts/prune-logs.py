@@ -1,8 +1,7 @@
-# prune-logs.py —— AB 日志留存执行件(G-117：口径在参数总表，一直没有实现)
+# prune-logs.py —— AB 日志留存执行件(G-117)
 # 做什么：按「活区 7 天、归档再留 14 天」列(默认只列不删)过期日志；--apply 才真删
 # 入口：py -X utf8 scripts/prune-logs.py [--root 日志根] [--keep-days 7] [--archive-days 14] [--apply] [--selftest]
 # 判据：默认 dry-run 一个都不删(前后文件数相同)；--selftest 含归档嵌套子目录用例，末行 PRUNE_LOGS: OK 退出 0
-# 变更：2026-11-01 建(复裁 G-117)；2026-12-12 改为检查相对路径所有目录段命中归档名，补嵌套子目录自测
 # 踩过：删除一律先列清单再删；--apply 交给大人点，脚本自己不做默认删除
 import argparse
 import os
@@ -11,6 +10,7 @@ import sys
 import tempfile
 import time
 
+# === 常量与筛选逻辑 ===
 DAYS = 86400.0
 _ARCH_NAMES = frozenset({"archive", "arch", "归档"})
 
@@ -36,6 +36,7 @@ def pick(root, keep_days, archive_days, now=None):
     return dead, alive
 
 
+# === 自检用例 ===
 def selftest():
     root = tempfile.mkdtemp(prefix="prunelogs-")
     try:
@@ -75,6 +76,7 @@ def selftest():
         shutil.rmtree(root, ignore_errors=True)
 
 
+# === 清理主入口 ===
 def _default_log_root():
     base = (os.environ.get("AB_DATA_DIR") or os.environ.get("ASTRBOT_DATA_DIR") or "").strip()
     if base:

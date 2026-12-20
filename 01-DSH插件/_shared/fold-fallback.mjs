@@ -1,15 +1,12 @@
 /**
- * 做什么:fold-fallback.mjs —— 折叠兜底公共helper(单层wrapper、幂等登记、对称释放)
+ * 做什么:fold-fallback.mjs —— 折叠兜底公共 helper(单层 wrapper、幂等登记、对称释放)
  * 入口:FOLD_FALLBACK_MARK、ensureSectionsOnAssemble、releaseFoldFallback、__peekFoldFallback
- * 判据:node --check 本文件;热重载释放后wrapper完全还原不叠层
- * 变更:2026-10-28 样式梳理(task-28):补五段头与「可吞:」注释;行为未改
- * 2026-11-28(Gemini 4 Neon): 返回对称dispose清理句柄并在全撤时即时还原systemPrompt.assemble,避免热重载叠层(判据:node --check)
- * 2026-11-29(deepseek): 闭包改读 registry.specs(原读局部 specs,撤登记后再装会错位);释放改原地 splice 保持数组引用
- * 2026-12-12: 仅在实际还原 assemble 时删 FOLD_FALLBACK_MARK;同 marker 不重复挂 ctx.effect 且按 entry 引用移除;清理无用 HINT_PUSHED/registry.hints
- * 2026-12-17(Gemini 4 Neon): v10 Cordis 钩子改 { prepend: true };注入时浅拷贝 sections 并按 order 排序,无改动原样返回
- * ⚠ 踩过:自定义兜底apply漏存会导致回调不执行;旧版releaseFoldFallback只清specs未还原assemble,热重载会叠层
+ * 判据:node --check 本文件;热重载释放后 wrapper 完全还原不叠层
+ * 变更:2026-12-17(Gemini 4 Neon): 优先走 ctx.on('system-prompt/assemble', ..., { prepend: true }),不可用时降级单层 monkey-patch;注入时浅拷贝 sections 并按 order 排序,无改动原样返回;闭包读 registry.specs,同 marker 复用 ctx.effect 并按 entry 引用精确释放,全部撤空且外层未覆写时还原 assemble 并删 FOLD_FALLBACK_MARK
+ * ⚠ 踩过:自定义兜底 apply 漏存会导致回调不执行;旧版 releaseFoldFallback 只清 specs 未还原 assemble,热重载会叠层
  */
 
+// === 常量与弱引用表 ===
 /** 统一幂等标记(宿主对象上的属性名) */
 export const FOLD_FALLBACK_MARK = '__dshFoldFallback';
 
@@ -19,6 +16,7 @@ const CTX_EFFECTS = new WeakMap();
 const CTX_EVENT_REGISTRIES = new WeakMap();
 let FIRST_EVENT_HIT_LOGGED = false;
 
+// === 宿主对象与恢复 ===
 function sectionsOf(assembly) {
   return assembly !== null && typeof assembly === 'object' && Array.isArray(assembly.sections)
     ? assembly.sections
@@ -45,6 +43,7 @@ function restoreIfEmpty(systemPrompt) {
   }
 }
 
+// === 兜底安装与注入 ===
 /**
  * 为若干静态段装折叠兜底,返回对称清理句柄dispose
  */
@@ -133,7 +132,7 @@ export function ensureSectionsOnAssemble(ctx, spec = {}) {
     return { installed: true, reason: 'ok', hook, dispose };
   };
 
-  // 2026-12-17(Gemini 4 Neon): 优先注册 ctx.on('system-prompt/assemble', ..., { prepend: true }),仅在 ctx.on 不可用时降级 monkey-patch
+  // 优先注册 ctx.on('system-prompt/assemble', ..., { prepend: true }),仅在 ctx.on 不可用时降级 monkey-patch
   if (typeof ctx?.on === 'function') {
     let registry = CTX_EVENT_REGISTRIES.get(ctx);
     if (!registry) {
@@ -173,6 +172,7 @@ export function ensureSectionsOnAssemble(ctx, spec = {}) {
   return registerMarkerAndEffect(registry, 'patch');
 }
 
+// === 兜底释放与探针 ===
 /** 撤掉某marker的登记(传入 targetEntry 时按引用精确匹配);全部撤空且外层未覆写时还原 systemPrompt.assemble 或注销事件 */
 export function releaseFoldFallback(ctx, marker, targetEntry) {
   const evReg = ctx && typeof ctx === 'object' ? CTX_EVENT_REGISTRIES.get(ctx) : null;

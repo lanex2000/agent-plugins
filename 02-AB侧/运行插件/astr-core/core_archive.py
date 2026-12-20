@@ -2,7 +2,6 @@
 # 做什么:入站与出站各另存一份到 SQLite(永不裁剪)，图片按内容哈希落动态 media/ 并异步回填 media.local，供回溯与排障
 # 入口:class ChatArchive(archive_in / archive_out / close)、_arch_connect/_arch_write/_arch_media_save/_arch_out_msg_id/_arch_out_receipt/note_receipt
 # 判据:python3 -m compileall -q astr-core 通过；11 列 DDL 与 9 列老库降级均正常落库
-# 变更:2026-12-02(Gemini 4 Neon):vNext 重构；2026-12-12:新增 close() 统一回收 _media_tasks，合并重复抽图逻辑为 _extract_images，_spawn_media_save 完成后回填 media.local
 # 踩过:首次 URL 过 SSRF 不代表跳转安全，必须逐跳复校；按库绝对路径分槽记录 schema 防切库污染
 # 依赖:core_const(ARCHIVE_DIR/_ARCH_DDL)、abshared(_archive_state/archive_db_path)、pluginlog、标准库
 # 被谁用:main / core_guard
@@ -18,6 +17,7 @@ import socket
 import sqlite3
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -31,11 +31,12 @@ from .pluginlog import exc, warn
 
 _ARCH_READY_PATHS: set[str] = set()
 _ARCH_CONNS: dict[str, sqlite3.Connection] = {}
-# 2026-12-17(Gemini 4 Neon): 代际计数器替代布尔 _ARCH_CLOSING，防热重载交叠时旧 close 踩坏新代际状态
+# 代际计数器替代布尔 _ARCH_CLOSING，防热重载交叠时旧 close 踩坏新代际状态
 _ARCH_GEN: int = 0
 _ARCH_CLOSED_GEN: int = 0
 
 
+# === 数据库与迁移 ===
 def _is_arch_closed(gen: int | None = None) -> bool:
     """判断当前归档代际（或指定任务代际）是否已关闭或已过时"""
     if gen is not None and gen != _ARCH_GEN:
@@ -44,6 +45,8 @@ def _is_arch_closed(gen: int | None = None) -> bool:
 _MEDIA_DL_SEM = threading.BoundedSemaphore(2)
 _IMG_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 _IMG_MAX_BYTES = 10 * 1024 * 1024
+_IMG_DL_DEADLINE_S = 15.0
+_CLOSE_GATHER_TIMEOUT_S = 5.0
 _ARCH_SCHEMA: dict[str, bool] = {}
 _ARCH_WARNED = {"degrade": False}
 _ARCH_COLUMNS = (("receipt_id", "text"),)
@@ -139,6 +142,7 @@ def _arch_release(con, *, force_close: bool = False) -> None:
             con.close()
 
 
+# === 媒体下载与回填 ===
 def _arch_media_dir() -> str:
     """按当前归档库路径动态推导同级 media 目录，避免切库后写回旧目录。"""
     db_path = archive_db_path()
@@ -195,9 +199,13 @@ def _arch_media_save(url: str, fname: str) -> str:
         opener = urllib.request.build_opener(_SafeRedirectHandler())
         chunks = []
         total = 0
+        deadline = time.monotonic() + _IMG_DL_DEADLINE_S
         with _MEDIA_DL_SEM:
             with opener.open(req, timeout=10) as f:
                 while True:
+                    if time.monotonic() > deadline:
+                        warn("archive", where="media_save", reason="dl_timeout", limit=_IMG_DL_DEADLINE_S)
+                        return ""
                     buf = f.read(65536)
                     if not buf:
                         break
@@ -292,6 +300,7 @@ def _arch_media_save_and_backfill(
     return local
 
 
+# === 出站回执与写入 ===
 def _arch_out_msg_id(event, text: str) -> str:
     """给出站消息生成稳定合成 msg_id（a:入站id:正文指纹）。"""
     base = str(getattr(getattr(event, "message_obj", None), "message_id", "") or "").strip()
@@ -376,6 +385,7 @@ def _arch_write(umo: str, role: str, text: str, msg_id: str = "", sender: str = 
     return row_id
 
 
+# === 归档组件入口 ===
 class ChatArchive:
     def __init__(self, context, config=None) -> None:
         global _ARCH_GEN
@@ -425,7 +435,13 @@ class ChatArchive:
             if not t.done():
                 t.cancel()
         if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True),
+                    timeout=_CLOSE_GATHER_TIMEOUT_S,
+                )
+            except asyncio.TimeoutError:
+                warn("archive", where="close", reason="media_tasks_timeout", count=len(tasks))
         if self._gen == _ARCH_GEN:
             _arch_close_all()
 

@@ -1,19 +1,15 @@
 /**
  * 做什么:components/shared.js —— 拦截链共用的工具名口径、路径提取、OK标志判定、命令提取、安全引号剥离与Map限容
  * 入口:COMMAND_TOOLS、SHELL_TOOLS、JOB_TOOLS、READ_TOOLS、WRITE_INVALIDATE_TOOLS、REMOVE_TOOLS、shortName、toolName、cmdText、splitKeepingDelims、commandSegments、resolveAnyPath、normPath、extractReadPaths、extractWritePaths、hasOkFlag、stripComments、stripSafeQuoted、trimMap、stripDocHeredoc、stripCodeLiterals、extractRunCodeShellPayloads
- * 判据:node --check本文件；各闸探针用例读数不变(名单逐值同旧实现)
- * 变更:2026-11-23 建:命令工具集与作业结果集原来在四件里各写一份，抽成单一真源
- * 2026-11-30(Gemini 4 Neon): 统一抽出toolName/cmdText/stripSafeQuoted/trimMap供各闸复用,消除工具名漏读、引号误拦与Map泄漏
- * 2026-12-02(Gemini 4 Neon): 修复Windows路径尾\"吞段绕过(DSH-P0-3),禁止echo剥离跨&&/||/|/;吞并后续命令,并抽出stripComments供等待闸复用
- * 2026-12-12(Gemini 4 Neon): 收口READ_TOOLS/WRITE_INVALIDATE_TOOLS/SHELL_TOOLS、extractReadPaths/extractWritePaths与hasOkFlag单一真源
- * 2026-12-12: 重写stripDocHeredoc防注释/引号误触发吞行,未闭合定界符fail-closed回退原文
- * 变更:2026-12-14: REMOVE_TOOLS上提为单一真源(补宿主remove/delete_file/ops_delete_file),repo-guard/delete-guard/ptc-monitor共用
- * 2026-12-17(Gemini 4 Neon): v10 P0-4——新增 extractRunCodeShellPayloads 与 stripCodeLiterals,提取 run_code/code 真正进入 exec* / spawn* / tools.bash/tools.ops_bash 的命令载荷并跳过 tools.write/tools.edit 等文档字面量
+ * 判据:node --check 本文件;各闸探针用例读数不变(名单逐值同旧实现)
+ * 变更:2026-12-17(Gemini 4 Neon): 收口 COMMAND_TOOLS/SHELL_TOOLS/JOB_TOOLS/READ_TOOLS/WRITE_INVALIDATE_TOOLS/REMOVE_TOOLS 与 toolName/cmdText/stripSafeQuoted/trimMap/extractReadPaths/extractWritePaths/hasOkFlag 单一真源;修复 Windows 路径尾 \" 吞段与 echo 跨段吞并;重写 stripDocHeredoc(未闭合 fail-closed);新增 extractRunCodeShellPayloads 与 stripCodeLiterals 提取真实 shell 载荷并跳过文档字面量
  * ⚠ 踩过:名单只许加不许改语义——删错一个名字就是某类工具整片漏拦
  */
 
+import { tmpdir } from 'node:os';
 import { isAbsolute, resolve, win32 } from 'node:path';
 
+// === 工具名集合真源 ===
 /** 承载命令的工具(各闸公共底子；子集自行再加ops_run_background/run_code) */
 export const COMMAND_TOOLS = ['bash', 'pwsh', 'pwsh_local', 'ops_bash', 'terminal_send', 'run_command', 'shell', 'cmd', 'exec'];
 
@@ -51,25 +47,26 @@ export const WRITE_INVALIDATE_TOOLS = new Set([
 /** 删文件工具全集(宿主remove/delete_file/ops_delete_file与旧ops_remove;repo-guard/delete-guard/ptc-monitor共用) */
 export const REMOVE_TOOLS = new Set(['remove', 'delete_file', 'ops_delete_file', 'ops_remove']);
 
+// === 名称与命令切分 ===
 /** 工具名取末段并小写(宿主可能带前缀) */
 export function shortName(name) {
   const n = String(name || '').toLowerCase();
   return n.includes('/') ? n.split('/').pop() : n;
 }
 
-/** 统一取工具末段名:同时兼容exec.name与exec.tool.name(Gemini 4 Neon) */
+/** 统一取工具末段名:同时兼容 exec.name 与 exec.tool.name */
 export function toolName(exec) {
   return shortName(exec?.name ?? exec?.tool?.name ?? '');
 }
 
-/** 统一提取命令/脚本文本(Gemini 4 Neon) */
+/** 统一提取命令/脚本文本 */
 export function cmdText(args) {
   const a = args && typeof args === 'object' ? args : {};
   return String(a.command ?? a.cmd ?? a.code ?? a.script ?? a.text ?? '');
 }
 
-/** 判断双引号内的\"是否属于Windows路径尾反斜杠闭合(而非POSIX转义引号)(Gemini 4 Neon) */
-function isWinPathClosingBackslash(s, i, _curQuoted) {
+/** 判断双引号内的 \" 是否属于 Windows 路径尾反斜杠闭合(而非 POSIX 转义引号) */
+export function isWinPathClosingBackslash(s, i, _curQuoted) {
   if (s[i] !== '\\' || s[i + 1] !== '"') return false;
   let bs = 0;
   for (let k = i; k >= 0 && s[k] === '\\'; k -= 1) bs += 1;
@@ -77,7 +74,7 @@ function isWinPathClosingBackslash(s, i, _curQuoted) {
   return i + 2 >= s.length || /^(?:\s|&&|\|\||[|;\n])/.test(s.slice(i + 2));
 }
 
-/** 按引号边界切分命令段并保留分隔符,供stripSafeQuoted与各闸按段精准切分(Gemini 4 Neon) */
+/** 按引号边界切分命令段并保留分隔符,供stripSafeQuoted与各闸按段精准切分 */
 export function splitKeepingDelims(s) {
   const tokens = [];
   let cur = '';
@@ -122,7 +119,7 @@ export function splitKeepingDelims(s) {
   return tokens;
 }
 
-/** 引号感知按命令段切分并返回去空段数组,供各护栏复用(Gemini 4 Neon) */
+/** 引号感知按命令段切分并返回去空段数组,供各护栏复用 */
 export function commandSegments(s) {
   return splitKeepingDelims(String(s || ''))
     .filter((t) => t.type === 'seg')
@@ -130,13 +127,24 @@ export function commandSegments(s) {
     .filter(Boolean);
 }
 
-/** 跨平台路径消解:兼容Windows盘符路径与POSIX路径,消除..绕过(Gemini 4 Neon) */
+// === 路径提取与规范化 ===
+/** 展开 Windows/PowerShell 临时目录环境变量 (%TEMP%/%TMP%/$env:TEMP/$env:TMP) */
+function expandTempEnv(s) {
+  if (!/%(?:TEMP|TMP)%|\$env:(?:TEMP|TMP)\b/i.test(s)) return s;
+  const tmpVal = process.env.TEMP || process.env.TMP || tmpdir();
+  if (!tmpVal) return s;
+  const expanded = s.replace(/%(?:TEMP|TMP)%|\$env:(?:TEMP|TMP)\b/gi, tmpVal);
+  return /^[A-Za-z]:[\\/]/.test(tmpVal) ? expanded : expanded.replace(/\\/g, '/');
+}
+
+/** 跨平台路径消解:兼容Windows盘符路径与POSIX路径,消除..绕过 */
 export function resolveAnyPath(p, base = '') {
-  const s = String(p || '');
+  const s = expandTempEnv(String(p || ''));
   if (!s) return '';
+  const b = expandTempEnv(String(base || ''));
   if (/^[A-Za-z]:[\\/]/.test(s)) return win32.resolve(s);
-  if (base && /^[A-Za-z]:[\\/]/.test(base) && !isAbsolute(s)) return win32.resolve(base, s);
-  return isAbsolute(s) ? resolve(s) : (base ? resolve(base, s) : resolve(s));
+  if (b && /^[A-Za-z]:[\\/]/.test(b) && !isAbsolute(s)) return win32.resolve(b, s);
+  return isAbsolute(s) ? resolve(s) : (b ? resolve(b, s) : resolve(s));
 }
 
 /** 路径消解并统一斜杠小写,供缓存与写失效键对齐 */
@@ -206,6 +214,7 @@ export function extractWritePaths(exec, { normalize = true, tools = WRITE_INVALI
   return out;
 }
 
+// === 标志与注释净化 ===
 /** 统一豁免标志判定:先stripComments防注释绕过,同时兼容env、参数true/1/'1'与命令内显式赋值 */
 export function hasOkFlag(flag, execOrArgs, { text, requireReason = false } = {}) {
   if (!flag) return false;
@@ -235,7 +244,7 @@ export function hasOkFlag(flag, execOrArgs, { text, requireReason = false } = {}
   return re.test(clean);
 }
 
-/** 引号感知剥注释:仅剥引号外的C块注释、PowerShell <#...#>、//(可选)与#注释(Gemini 4 Neon) */
+/** 引号感知剥注释:仅剥引号外的C块注释、PowerShell <#...#>、//(可选)与#注释 */
 export function stripComments(s, { slash = true } = {}) {
   const src = String(s || '');
   let out = '';
@@ -303,7 +312,7 @@ export function stripComments(s, { slash = true } = {}) {
 
 const GIT_MSG_CMD = /^\s*(?:[^\s;&|]*[\\/])?git(?:\.exe)?\s+(?:(?:(?:-C|-c|--git-dir|--work-tree)(?:=|\s+)(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s]+)|--no-pager|--paginate|-p|--bare|--literal-pathspecs)\s+)*(?:commit|tag|merge|revert|notes)\b/i;
 
-/** 仅在单个echo段内按Windows路径感知规则剥安全引号,禁止跨&&/||/|/;吞并后续命令(Gemini 4 Neon) */
+/** 仅在单个echo段内按Windows路径感知规则剥安全引号,禁止跨&&/||/|/;吞并后续命令 */
 function stripEchoQuotesInSeg(seg, keepQuoted) {
   let out = '';
   let i = 0;
@@ -343,7 +352,7 @@ function stripEchoQuotesInSeg(seg, keepQuoted) {
   return out;
 }
 
-/** 仅按段剥离git commit/tag/merge/revert/notes的-m/--message与非管道给壳的echo安全引号(Gemini 4 Neon) */
+/** 仅按段剥离git commit/tag/merge/revert/notes的-m/--message与非管道给壳的echo安全引号 */
 export function stripSafeQuoted(cmd) {
   const s = String(cmd ?? '');
   if (!s) return '';
@@ -368,7 +377,7 @@ export function stripSafeQuoted(cmd) {
   return tokens.map((t) => t.text).join('');
 }
 
-/** 限制Map容量防内存泄漏:超出max时淘汰最早插入的键(Gemini 4 Neon) */
+/** 限制Map容量防内存泄漏:超出max时淘汰最早插入的键 */
 export function trimMap(map, max = 256) {
   if (!(map instanceof Map) || max < 1 || map.size <= max) return;
   const drop = map.size - max;
@@ -380,6 +389,7 @@ export function trimMap(map, max = 256) {
   }
 }
 
+// === heredoc 与代码字面量 ===
 /** 扫描单行引号外区域,识别真实写入.md/.txt的heredoc定界符(忽略注释与引号内字面量) */
 function parseDocHeredocDelim(line) {
   const clean = stripComments(line, { slash: false });
@@ -455,7 +465,7 @@ export function stripDocHeredoc(src) {
 const REGEX_PREV_CHAR_RE = /[(\[{,;:=!&|?+\-*%~^<>\n]$/;
 const REGEX_PREV_KW_RE = /(?:^|[^\w$])(?:return|case|throw|typeof|in|of|void|delete|new|yield|await|else|do)$/;
 
-/** 2026-12-17(Gemini 4 Neon): 剥离代码中的字符串/模板/正则字面量(未闭合三引号 fail-closed,跳过表达式位置 JS 正则防引号吞码) */
+/** 剥离代码中的字符串/模板/正则字面量(未闭合三引号 fail-closed,跳过表达式位置 JS 正则防引号吞码) */
 export function stripCodeLiterals(code) {
   const src = String(code ?? '');
   let out = '';
@@ -525,6 +535,7 @@ export function stripCodeLiterals(code) {
   return out;
 }
 
+// === run_code 载荷提取 ===
 function resolveTemplateText(raw, bindings) {
   return String(raw ?? '').replace(/\$\{\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\}/g, (m, name) => (
     bindings.has(name) ? bindings.get(name) : m
@@ -560,7 +571,7 @@ function readStringTerm(src, pos, bindings) {
   return null;
 }
 
-/** 2026-12-17(Gemini 4 Neon): 收集简单字符串常量绑定,支持 + 拼接链与已绑定变量折叠 */
+/** 收集简单字符串常量绑定,支持 + 拼接链与已绑定变量折叠 */
 function collectSimpleStringBindings(src) {
   const bindings = new Map();
   const re = /\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*/g;
@@ -656,7 +667,7 @@ function isSingleStaticExpr(expr) {
   return false;
 }
 
-/** 2026-12-17(Gemini 4 Neon): 折叠表达式中的字符串字面量与已绑定变量,多段时同时产出空串拼接与空格拼接载荷 */
+/** 折叠表达式中的字符串字面量与已绑定变量,多段时同时产出空串拼接与空格拼接载荷 */
 function pushFoldedShellExpr(expr, bindings, out) {
   const rawPieces = extractRawArgPieces(expr, bindings);
   if (!rawPieces.length) return;
@@ -705,7 +716,7 @@ const RUN_CODE_SHELL_CALL_RE = /(?:\btools\s*(?:\.\s*(bash|ops_bash|pwsh|pwsh_lo
 const TOOLS_SHELL_OBJ_PROP_RE = /\b(?:command|cmd|script|text)\s*:\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|`([^`\\]*(?:\\.[^`\\]*)*)`|([A-Za-z_$][A-Za-z0-9_$]*))/g;
 
 /**
- * 2026-12-17(Gemini 4 Neon): 提取 run_code/code 中真正进入 exec* / spawn* / tools.bash / tools.ops_bash / subprocess / os.system 的命令载荷,
+ * 提取 run_code/code 中真正进入 exec* / spawn* / tools.bash / tools.ops_bash / subprocess / os.system 的命令载荷,
  * 跳过 tools.write / tools.edit 文本参数与纯数据/注释字面量,支持反引号模板串、+ 拼接折叠与简单常量绑定
  */
 export function extractRunCodeShellPayloads(code) {

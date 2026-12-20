@@ -1,26 +1,11 @@
 /**
- * 做什么:人设面——桌面单套人设、名号色层与BMPT段(2026-11-23由sister-mode-dsh并入本包)
- * 入口:resolveSister、resolvePost、assignName、formatLabel、resolveRole、PERSONA_RULES、name、inject、apply
- * (`PERSONA_RULES`是 2026-10-29 补进本行的:代码里一直有`export { PERSONA_RULES }`,头部漏写)
- * 判据:node --check本文件；红＝node --check失败或注册导出缺项
- * 变更:2026-10-28 样式梳理(task-28):补五段头与「可吞:」注释；行为未改
- * 变更:2026-11-23并入maid-agent-team-dsh;人设真源迁到本包`docs/persona/sisters-persona.md`,生成件persona.js/bmpt-rules.js
- * 2026-11-28(Gemini 4 Neon): 消除systemPrompt.assemble双跑与卸载泄漏,push后按order排序(判据:check-surface.mjs)
- * 2026-12-01(Gemini 4 Neon): bmpt-rules order调为PERSONA_ORDER+3，避开solo(1)与maid-division(2)双撞号
- * 2026-12-07(Gemini 4 Neon): currentModel按sessionId隔离限容Map,syncSisterSections命中即透传保KV缓存,清全角句号
- * 2026-12-12: __sisterModePatched 改为记录包装实例状态(卸载必清自身标记、失活可重包);仅在明确观测到 deepseek 模型时追加 DEEPSEEK_THINKING_LINE
- * 2026-12-14: 修桌面端子格语态卡漂移——按context.agent经subagents.namesOf动态识别slug,子格取各自voiceCardFor与本窗名册标签;主格solo/team及识别不出一律回落原head/headSolo逻辑(判据:scripts/persona-role-stub.cases.mjs)
- * 2026-12-17(Gemini 4 Neon): v10 兼容 context.scope 对象形态;移除顶层 detectRole() 全进程冻结并按会话/parentSessionId 统一固化 nameSetIndex 传给主/子格;Cordis 钩子改 { prepend: true } 并加事件防重入标记
- * ⚠ 踩过:见文内带 ⚠ 的段落(逐条都在注释里)
- */
-/**
- * sister-mode-dsh — 姐妹人设插件(服务端)
- *
- * 人设单一来源:本包`docs/persona/sisters-persona.md`；运行时副本是生成件`lib/persona/persona.js`与`bmpt-rules.js`
- * 改人设先改文档，再跑`scripts/gen-persona.mjs --write`，随后`--check`与`scripts/verify-sister-persona.mjs`
- * 手动锁定(优先级:环境变量 > 文件 > auto):
- * - 环境变量DSH_TUI_SISTER=auto|s(`e`已停用：代码按`s`处理并记一条弃用日志，见resolveSister)
- * - 文件 ~/.dsh/sister-mode.json：{ "mode": "auto" | "s" }(写`e`同样按s处理)
+ * 做什么:人设面——桌面单套人设、名号色层与 BMPT 段(真源 docs/persona/sisters-persona.md，生成件 persona.js/bmpt-rules.js；手动锁定 DSH_TUI_SISTER=auto|s 或 ~/.dsh/sister-mode.json，e 按 s 处理)
+ * 入口:resolveSister、resolvePost、assignName、formatLabel、resolveRole、ROLE_VOICE_CARDS、voiceCardFor、PERSONA_RULES、name、inject、apply
+ * 判据:node --check；gen-persona.mjs --check；verify-sister-persona.mjs；check-surface.mjs
+ * 变更:2026-11-23 并入 maid-agent-team-dsh；2026-11-28~12-07(Gemini 4 Neon): 消除 assemble 双跑与卸载泄漏、sessionModels 按会话限容隔离、syncSisterSections 命中透传保 KV 缓存
+ * 2026-12-12~14(Gemini 4 Neon): __sisterModePatched 改记录包装实例状态、仅明确观测到 deepseek 模型时追加 DEEPSEEK_THINKING_LINE；子格按 context.agent/scope 动态识别 slug 取专属语态卡
+ * 2026-12-17~20(Gemini 4 Neon): v10 兼容 context.scope 对象形态、按会话/parentSessionId 固化 nameSetIndex、事件钩子 { prepend: true } + AsyncLocalStorage 防重入；P2-0.3 静态 bmpt-rules 排到 order -0.5、persona 紧随 order 0.25
+ * ⚠ 踩过:并发 system-prompt/assemble 曾共用布尔标记导致主/子格互相吞人设，须用 AsyncLocalStorage 隔离；仅明确观测到 deepseek 模型时才拼补丁行防前缀翻转
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { readFileSync, writeFileSync, mkdirSync, appendFileSync } from 'node:fs'
@@ -34,6 +19,7 @@ import { DATA_ROOT } from '../core/paths.js'
 import * as division from '../modules/division.js'
 import { resolvePost, assignName, formatLabel, resolveRole, ROLE_VOICE_CARDS, voiceCardFor, rosterForWindow } from './naming.js'
 
+// === 路径与状态常量 ===
 const STATE_FILE = join(DSH_HOME, 'sister-mode.json')
 // 诊断日志:默认关闭，设DSH_TUI_SISTER_DEBUG=1才写 ~/.dsh/sister-mode.log
 const LOG_FILE = join(DSH_HOME, 'sister-mode.log')
@@ -47,6 +33,7 @@ const CTX_EVENT_STATE = new WeakMap()
 /** 2026-12-17(Gemini 4 Neon): 按异步上下文隔离 system-prompt/assemble 防重入，避免主/子格并发装配互相吞人设 */
 const IN_EVENT = new AsyncLocalStorage()
 
+// === 人设构建与覆盖 ===
 function logLine(line) {
   if (process.env.DSH_TUI_SISTER_DEBUG !== '1') return
   try {
@@ -113,6 +100,7 @@ export function resolveSister(modelId, override) {
 export { resolvePost, assignName, formatLabel, resolveRole, ROLE_VOICE_CARDS, voiceCardFor }
 let APPLY_COUNT = 0
 
+// === 队友角色识别 ===
 const TEAMMATE_SLUG_RE = /^(?:assistant|support|maid[1-9]\d*)$/
 
 /** 统一提取当前活跃 Agent 对象(兼容 context.agent 与宿主对象形态 context.scope) */
@@ -173,6 +161,7 @@ export const name = 'sister-mode-dsh'
 /** 需要systemPrompt服务来替换persona段 */
 export const inject = ['systemPrompt']
 
+// === 人设插件挂载 ===
 export function apply(ctx, config = {}) {
   APPLY_COUNT += 1
   const applyNo = APPLY_COUNT
@@ -292,10 +281,9 @@ export function apply(ctx, config = {}) {
       : sessionRoleLine)
     const wantPersonaText = sister.persona + (roleLine ? ('\n' + roleLine) : '')
     const wantBmpt = readAgentPreset(context) === BMPT_PRESET_ID
-    // 2026-12-20: P2-0.3 静态 bmpt-rules 排到动态段(maid-agent-team:solo order1 / maid-division order2)之前, 消除每轮前缀抖动; persona 紧随其后
+    // 静态 bmpt-rules 排到动态段(maid-agent-team:solo order1 / maid-division order2)之前, 消除每轮前缀抖动; persona 紧随其后
     const wantBmptOrder = PERSONA_ORDER - 0.5
     const wantPersonaOrder = PERSONA_ORDER + 0.25
-    // 注意: 原来 persona 在 order0 且 bmpt 在 order3
 
     // sister-persona/bmpt-rules 已在目标位置且内容一致时直接原样透传,保 KV Prefix Cache
     let personaCount = 0
@@ -344,7 +332,7 @@ export function apply(ctx, config = {}) {
     return assembly
   }
 
-  // 2026-12-17(Gemini 4 Neon): v10 单一钩子——优先注册 system-prompt/assemble 事件监听({ prepend: true } + 防重入标记),
+  // 单一钩子: 优先注册 system-prompt/assemble 事件监听({ prepend: true } + 防重入标记),
   // 仅在 ctx.on 不可用时才降级 monkey-patch systemPrompt.assemble,避免被宿主包装顺序绕过导致 MAID_PERSONA/VOICE_LAYER 注入失效
   let firstHitLogged = false
   const runSyncWithMarker = (assembly, context, hookKind) => {
@@ -363,8 +351,9 @@ export function apply(ctx, config = {}) {
     if (prevEv && prevEv.active === true) {
       logLine('[Sister-Mode-DSH] event listener already registered')
     } else {
-      // 2026-12-17(Gemini 4 Neon): 使用 AsyncLocalStorage 隔离并发 system-prompt/assemble 防重入
+      // 使用 AsyncLocalStorage 隔离并发 system-prompt/assemble 防重入
       const evState = { active: true, off: null }
+      // === 提示词装配钩子 ===
       const offAssemble = ctx.on('system-prompt/assemble', async (assembly, context, next) => {
         if (!evState.active || IN_EVENT.getStore()) {
           return typeof next === 'function' ? await next() : assembly

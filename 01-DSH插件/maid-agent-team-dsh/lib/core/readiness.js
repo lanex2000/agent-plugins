@@ -7,15 +7,25 @@
  * ⚠ 踩过:清单硬编会漂——共享件或规则段一加,自检仍绿;故依赖一律从源码import与RULE_SECTIONS现算,不抄第二份表
  */
 import { readFileSync, readdirSync, statSync } from 'node:fs';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { PLUGIN_ROOT } from './paths.js';
 
+function isSubpath(root, target) {
+  if (!target) return false;
+  const r = process.platform === 'win32' ? resolve(root).toLowerCase() : resolve(root);
+  const t = process.platform === 'win32' ? resolve(target).toLowerCase() : resolve(target);
+  const rel = relative(r, t);
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+// === 共享引用常量 ===
 export const SHARED_DIR_NAME = '_shared';
 const IMPORT_SPEC = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)['"]([^'"]+)['"]/g;
 const CODE_EXT = /\.(?:js|mjs|cjs)$/i;
 
 /** 去掉注释再扫import:共享件注释里有示例import,照扫会把示例当依赖 */
+// === 依赖扫描解析 ===
 function stripComments(text) {
   return String(text)
     .replace(/\/\*[\s\S]*?\*\//g, '')
@@ -70,9 +80,9 @@ export function collectSharedImports(pluginRoot = PLUGIN_ROOT) {
       const spec = m[1];
       if (!spec.startsWith('.')) continue;
       const abs = resolveLocal(file, spec);
-      if (abs && abs.startsWith(sharedRoot + sep)) {
+      if (abs && isSubpath(sharedRoot, abs)) {
         record(abs, from);
-      } else if (fromLib && abs && abs.startsWith(libRoot + sep) && CODE_EXT.test(abs)) {
+      } else if (fromLib && abs && isSubpath(libRoot, abs) && CODE_EXT.test(abs)) {
         queue.push(abs);
       } else if (abs && spec.includes(SHARED_DIR_NAME + '/')) {
         conflicts.push({ rel: relative(sharedRoot, abs).split(sep).join('/'), abs, from, why: 'import解析到_shared之外' });
@@ -86,6 +96,7 @@ export function collectSharedImports(pluginRoot = PLUGIN_ROOT) {
 }
 
 /** 单件存在且非空;目录不算 */
+// === 就绪度校验 ===
 function fileOk(p) {
   try {
     const st = statSync(p);

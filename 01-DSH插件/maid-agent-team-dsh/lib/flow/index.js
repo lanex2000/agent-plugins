@@ -1,8 +1,8 @@
 /**
  * 做什么:maid-flow-dsh的插件入口与工具面——把open/review/resubmit/card/status五件事注册成maid_flow工具
- * 入口:apply(ctx) 由cordis loader调；导出name/inject/apply
+ * 入口:name、inject、registerFlowTools、apply
  * 判据:node --check lib/flow/index.js；node scripts/check-surface.mjs(核对 maid_flow 注册与导出)；红＝注册名缺失或语法失败
- * 变更:2026-11-01(12-416)新建;2026-11-28 接入resubmit;2026-12-01 inquiry改可选;2026-12-12 tools.register 加 try/catch
+ * 变更:2026-11-01 新建；2026-11-28 接入 resubmit；2026-12-01 inquiry 改可选；2026-12-12 tools.register 加 try/catch
  * ⚠ 踩过:这里**不许**照抄cli.mjs的process.exit——工具里exit会把整条会话带走；失败一律走返回值
  */
 import { load, open, resubmit, review, status } from './store.js';
@@ -11,12 +11,14 @@ import { defineTool } from '../core/define-tool.js';
 export const name = 'maid-flow-dsh';
 export const inject = ['tools'];
 
+// === 参数解包辅助 ===
 function argsOf(a) {
   const acceptance = Array.isArray(a.acceptance) ? a.acceptance : a.acceptance ? [a.acceptance] : [];
   const scopes = Array.isArray(a.scopes) ? a.scopes : a.scopes ? [a.scopes] : [];
   return { acceptance, scopes };
 }
 
+// === 任务流工具注册 ===
 export async function registerFlowTools(ctx, logger = console) {
   if (typeof ctx?.tools?.register !== 'function') {
     logger.info?.('[maid-flow] 工具面不可用（ctx.tools.register 缺失）⇒ maid_flow 未注册');
@@ -42,7 +44,8 @@ export async function registerFlowTools(ctx, logger = console) {
         schema: { type: 'object', additionalProperties: true, properties: { ok: { type: 'boolean', required: true }, error: { type: 'string' } } },
         render: (_args, value) => [{ type: 'text', text: value && value.ok === false ? String(value.error ?? '失败') : JSON.stringify(value).slice(0, 4000) }],
       },
-      async execute(a = {}) {
+      async execute(rawArgs) {
+        const a = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
         const task = String(a.task ?? '').trim();
         if (a.action === 'status' && !task) {
           try {
@@ -92,6 +95,7 @@ export async function registerFlowTools(ctx, logger = console) {
   }
 }
 
+// === 插件挂载入口 ===
 export async function apply(ctx) {
   await registerFlowTools(ctx, ctx.logger ?? console);
 }

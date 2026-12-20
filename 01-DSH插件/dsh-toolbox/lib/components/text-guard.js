@@ -1,13 +1,8 @@
 /**
- * 做什么:components/text-guard.js —— 写盘闸(H1语法自检回滚+H4边界拦截)
- * 入口:classifyPath、verifySyntax、guardTarget、targetOf、targetsOf、isAllowedWritePath、mount
- * 判据:node --check本文件;归档与备份拦截、写后语法回滚、warn-once生效
- * 变更:2026-10-30 新建(规范体系v1的H1/H4):写.js后自动node --check,失败回滚;拒写归档目录与.bak
- * 2026-10-31 task-176:data规则收紧为「总档下的data」,不再误伤.astrbot/data/plugins
- * 2026-11-28(Gemini 4 Neon): 纳入ops_write_file/ops_edit_file/ops_replace,工具名去前缀,Windows锁键归一,实现warn-once并补拦.bak.<时间戳>(判据:node --check)
- * 2026-12-02(Gemini 4 Neon): 补ops_batch/apply_patch与filePath,全路径统一resolve消解..,pathWarn改目录边界并过滤空根,restore加try/catch(DSH-P0-6)
- * 2026-12-07(Gemini 4 Neon): 扩展targetsOf路径提取支持ops_batch(operations[])与apply_patch(patch文件头),避免批量写盘与补丁漏检
- * 变更:2026-12-14: 修P0-5同文件双操作自死锁——allEntries按lockKey去重并合并needSyntax/needCmd,等待与释放纳入同一try/finally且保护getRelease;写日志改用bjTimestamp
+ * 做什么:components/text-guard.js —— 写盘闸(H1语法/.cmd自检回滚+H4归档与备份边界拦截)
+ * 入口:NAME、classifyPath、verifySyntax、verifyCmd、guardTarget、targetOf、targetsOf、isAllowedWritePath、mount
+ * 判据:node --check本文件;归档与备份拦截、写后语法回滚、动态多盘符目录边界与warn-once生效
+ * 变更:2026-12-20(Gemini 4 Neon) 收敛:覆盖write/edit/ops_batch/apply_patch与filePath,全路径统一resolve消解..;BACKUP正则收紧为.bak[.-]\d+[\w.-]*$避免误伤app.js.bak-notes.md;writeRoots()动态适配cwd与多盘符(c:/d:/e:及baseRoots提取盘符)并过滤DSH_WRITE_ROOTS空根;归档写入接入一次性archive审批票逃生口(同rootCallId幂等);allEntries按lockKey去重合并needSyntax/needCmd防同文件双操作自死锁;写日志改用bjTimestamp
  * ⚠ 踩过:批量脚本改注释把源码改坏过,写盘后必须验语法并回滚;两路并发写同文件须按归一路径串行加锁
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -21,6 +16,7 @@ import { bjTimestamp, resolveRootCallId } from '../../../_shared/core/obs-writer
 import * as gateGuard from './gate-guard.js';
 import { WRITE_INVALIDATE_TOOLS, extractWritePaths, resolveAnyPath } from './shared.js';
 
+// === 常量与规则表 ===
 export const NAME = 'text-guard';
 
 const CODE_EXT = /\.(js|mjs|cjs)$/i;
@@ -31,23 +27,21 @@ const ARCHIVE = [
   /[\\/]女仆团-总档[^\\/]*[\\/]data[\\/]/,
   /[\\/]05-历史存档[\\/]/,
 ];
-/** 备份副本一律不许写(含.bak.<时间戳>与带日期bak) */
-const BACKUP = /\.(bak|backup|old|orig|rej|swp)$|\.bak[.-]\d*[\w-]*|(^|[\\/])副本/i;
+/** 备份副本一律不许写(含.bak.<时间戳>与带日期bak;收紧避免误伤 app.js.bak-notes.md) */
+const BACKUP = /\.(bak|backup|old|orig|rej|swp)$|\.bak[.-]\d+[\w.-]*$|(^|[\\/])副本/i;
 
+// === 路径提取与分类 ===
 /** 归一锁键:消除Windows斜杠与大小写差异 */
 function normLockKey(p) {
   return String(resolveAnyPath(p) || '').replace(/\\/g, '/').toLowerCase();
 }
 
-/** 2026-12-07(Gemini 4 Neon): 提取写盘工具涉及的全部目标路径(委托shared.extractWritePaths,保留resolve原大小写) */
+/** 提取写盘工具涉及的全部目标路径(委托shared.extractWritePaths,保留resolve原大小写) */
 export function targetsOf(exec) {
   return extractWritePaths(exec, { normalize: false, tools: WRITE_INVALIDATE_TOOLS });
 }
 
-/** 取写盘工具的目标路径(自动去前缀并统一resolve)
- * 2026-11-30(修):相对路径先按cwd归一再验语法——原来拿进程cwd去验,带cwd写合法JS被误判并回滚
- * 2026-12-02(Gemini 4 Neon): 补filePath字段并统一走resolveTargetPath消解绝对路径中的..
- * 2026-12-07(Gemini 4 Neon): 委托targetsOf兼容ops_batch与apply_patch首个目标路径 */
+/** 取写盘工具的目标路径(自动去前缀并消解相对路径/..;兼容ops_batch与apply_patch首个目标) */
 export function targetOf(exec) {
   return targetsOf(exec)[0] || null;
 }
@@ -56,8 +50,7 @@ export function targetOf(exec) {
 export function classifyPath(p) {
   const s = resolveAnyPath(p);
   if (!s) return null;
-  // 2026-11-30(修):备份判定只看文件名——原来扫全路径,目录名里带「副本」把整棵树都拦了
-  // 2026-11-30(修2):目录段也要看,但只认名字本身是「副本/备份」的目录(副本管理 这类不拦)
+  // 备份判定看文件名与独立名为「副本/备份」的目录段(如「副本管理」不拦)
   const base = s.split(/[\\/]/).pop() || '';
   const dirs = s.split(/[\\/]/).slice(0, -1);
   const dirMark = /(?:^|[^\u4e00-\u9fa5])(?:副本|备份)(?:$|[^\u4e00-\u9fa5])/;
@@ -71,6 +64,7 @@ export function guardTarget(p) {
   return CODE_EXT.test(String(p || ''));
 }
 
+// === 语法与编码自检 ===
 function nodeBin() {
   if (process.env.DSH_NODE) return process.env.DSH_NODE;
   if (process.env.NODE_EXE) return process.env.NODE_EXE;
@@ -99,28 +93,48 @@ export function verifyCmd(file) {
   return { ok: true, detail: '' };
 }
 
-/** 构造允许写入的根目录列表:过滤DSH_WRITE_ROOTS尾分号产生的空串并去尾斜杠(Gemini 4 Neon) */
+// === 写入目录边界 ===
+const DEV_SUBDIRS = [
+  'dev\\cache\\dsh-scratch',
+  'dev\\dsh-plugins',
+  'dev\\projects',
+  'dev\\tools',
+  'dev\\工作',
+  'dev\\文档',
+];
+
+/** 构造允许写入的根目录列表:动态适配当前工作区与多盘符,过滤DSH_WRITE_ROOTS尾分号产生的空串并去尾斜杠 */
 function writeRoots() {
-  return [
-    ...(process.env.DSH_WRITE_ROOTS ? process.env.DSH_WRITE_ROOTS.split(';') : []),
-    homedir() + '\\documents\\创作与档案',
-    homedir() + '\\documents\\女仆团-工作区',
-    getDshScratch(),
-    getDshHome(),
-    'e:\\dev\\cache\\dsh-scratch',
-    'e:\\dev\\dsh-plugins',
-    'e:\\dev\\projects',
-    'e:\\dev\\tools',
-    'e:\\dev\\工作',
-    'e:\\dev\\文档',
-    homedir() + '\\.dsh',
-    homedir() + '\\.astrbot',
-  ]
+  const envRoots = process.env.DSH_WRITE_ROOTS ? process.env.DSH_WRITE_ROOTS.split(';') : [];
+  const cwd = process.cwd();
+  const scratch = getDshScratch();
+  const dshHome = getDshHome();
+  const home = homedir();
+  const baseRoots = [
+    ...envRoots,
+    cwd,
+    home + '\\documents\\创作与档案',
+    home + '\\documents\\女仆团-工作区',
+    scratch,
+    dshHome,
+    home + '\\.dsh',
+    home + '\\.astrbot',
+  ];
+  const drives = new Set(['c:', 'd:', 'e:']);
+  for (const r of baseRoots) {
+    const m = /^([A-Za-z]:)(?:[\\/]|$)/.exec(String(r || '').trim());
+    if (m) drives.add(m[1].toLowerCase());
+  }
+  const multiDriveRoots = [];
+  for (const d of drives) {
+    for (const sub of DEV_SUBDIRS) multiDriveRoots.push(d + '\\' + sub);
+  }
+  return [...baseRoots, ...multiDriveRoots]
     .map((s) => String(s || '').trim().replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase())
     .filter(Boolean);
 }
 
-/** 判定目标路径是否在约定写入根目录下(严格目录边界,消解..后比对)(Gemini 4 Neon) */
+/** 判定目标路径是否在约定写入根目录下(严格目录边界,消解..后比对) */
 export function isAllowedWritePath(target) {
   const resolved = resolveAnyPath(target);
   const low = String(resolved).replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
@@ -137,18 +151,19 @@ function pathWarn(target) {
   } catch { /* 可吞:告警写不进去不影响写入本身 */ }
 }
 
-/** 守卫日志落点:按包位置推导,不再硬编码正本盘符(2026-11-30 修) */
+/** 守卫日志落点:按包位置推导,不硬编码盘符 */
 const guardsLog = () => process.env.DSH_GUARDS_LOG
   || join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '_logs', 'dsh-guards.log');
 
 const LOCKS = new Map();
 
+// === 钩子挂载与回滚锁 ===
 export function mount(ctx, config = {}) {
-  // 2026-11-30(修):配置里显式关掉要真关——原来只认MAID_GATE_SYNTAX,enabled:false照挂
+  // 配置显式 disabled 时直接跳过挂载
   if (config.enabled === false) return { enabled: false, reason: 'disabled' };
   const syntaxOn = process.env.MAID_GATE_SYNTAX !== '0' && config.syntax !== false;
   const scopeOn = process.env.MAID_GATE_SCOPE !== '0' && config.scope !== false;
-  // 2026-11-30(修):mode活读——原来apply时读一次冻在闭包,改gate-modes.json对text-guard不生效
+  // mode 活读,支持热改 gate-modes.json 即时生效
   const modeOf = () => String((typeof config.getMode === 'function' ? config.getMode() : (config.mode || 'block')) || 'block').toLowerCase();
   const warned = new Set();
   const warnLog = (msg) => {
@@ -176,17 +191,17 @@ export function mount(ctx, config = {}) {
   const offExecute = ctx.on('tools/execute', async (exec, next) => {
     const targets = targetsOf(exec);
     if (!targets.length) return next();
-    // 2026-11-30(修):热改gate-modes.json为off要当场停手,不必重载插件
+    // 热改gate-modes.json为off时当场停手,不必重载插件
     if (modeOf() === 'off') return next();
     for (const target of targets) {
       if (scopeOn) {
         const hit = classifyPath(target);
         if (hit) {
-          // 2026-12-17(Gemini 4 Neon): v10 P1——归档目录写入接入一次性审批票逃生口(同rootCallId幂等)
+          // 归档目录写入接入一次性审批票逃生口(同rootCallId幂等)
           if (hit.kind === 'archive' && gateGuard.consumeAskApproved(resolveSessionId(exec), 'archive', Date.now(), resolveRootCallId(exec))) {
             warnLog('ask-approved archive write｜' + target);
           } else if (!shouldWarnOnly(exec, 'scope', target)) {
-            // 2026-12-17(Gemini 4 Neon): 仅在 hit.kind === 'archive' 时附加归档审批提示
+            // 仅在 hit.kind === 'archive' 时附加归档审批提示
             const archiveHint = hit.kind === 'archive' ? '；确需写入归档目录请先经提问工具获批' : '';
             throw new Error('[text-guard]拒绝写入:' + hit.why + '｜' + target + archiveHint);
           } else {
@@ -196,7 +211,7 @@ export function mount(ctx, config = {}) {
       }
       if (config.pathWarn !== false) pathWarn(target);
     }
-    // 2026-12-14: 按lockKey去重并合并needSyntax/needCmd;同一调用内同文件双操作(含大小写变体)不能各排一个锁等待自己造成永久死锁
+    // 按lockKey去重并合并needSyntax/needCmd;同一调用内同文件双操作(含大小写变体)不能各排一个锁造成自死锁
     const mergedEntries = new Map();
     for (const target of targets) {
       const lockKey = normLockKey(target);
@@ -235,8 +250,7 @@ export function mount(ctx, config = {}) {
           else { try { writeFileSync(s.target, s.before); } catch { /* 可吞:Windows锁冲突时回滚失败不掩盖语法报错 */ } }
         }
       };
-      // 2026-11-30(修):验校做成幂等口,内层call-gate在落改件台账前先调一次
-      //   本件在洋葱外层,自己这层验完才回滚,内层台账已经写了改盘成功 ⇒ 假台账
+      // 验校保持幂等,供内层 call-gate 在落改件台账前提前触发,避免回滚后残留假台账
       let verified = false;
       const runPostVerify = () => {
         if (verified) return;
@@ -277,7 +291,7 @@ export function mount(ctx, config = {}) {
       }
     }
   });
-  // 2026-11-29:热重载要把监听解掉，否则旧实例的回滚闸一直挂着
+  // 卸载时解绑监听并清理已告警集合,防热重载残留旧回滚闸
   if (typeof ctx?.effect === 'function') {
     ctx.effect(() => () => { if (typeof offExecute === 'function') offExecute(); warned.clear(); });
   }
