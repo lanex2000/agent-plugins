@@ -234,6 +234,9 @@ function timedHit(t, isShell = true) {
 function findHit(exec) {
   const name = exec._tool;
   if (!SHELL_TOOLS.has(name)) return null;
+  // 2026-12-20: P2-2.3 后台作业(run_in_background:true)本就非阻塞, 豁免长等待闸, 防按规走后台反被硬拦
+  const a = exec && exec.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
+  if (a.run_in_background === true || a.runInBackground === true || a.background === true) return null;
   const text = exec._cmd;
   if (!text) return null;
   const clean = stripSafeQuoted(stripComments(text));

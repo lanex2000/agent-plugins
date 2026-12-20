@@ -476,9 +476,16 @@ export function statusAsk(id) {
 }
 
 export function closeAsk(id, opts = {}) {
+  // 2026-12-20: P2-2.2 路径B 解耦收口与作答——closeAsk 允许同轮作废未答卡(只校验同会话, 不再要求 turnSeq > openedTurnSeq)
   return withLock(panelKey(id), () => {
     const state = read(id);
-    assertTurnAndSession(state, opts, '收口');
+    if (state.sessionId != null) {
+      const reqSid = opts && opts.sessionId != null ? String(opts.sessionId).trim() : '';
+      if (!reqSid || reqSid !== state.sessionId) {
+        noteReject(state.id, 'session-mismatch-收口');
+        throw new Error('跨会话禁止收口面板:' + state.id);
+      }
+    }
     state.closed = true;
     state.rev = Number(state.rev || 0) + 1;
     writeLocked(state);
