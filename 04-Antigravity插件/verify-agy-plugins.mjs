@@ -76,7 +76,7 @@ async function verifyEverything() {
   const core = await import(pathToFileURL(path.join(server, "core.mjs")).href);
   const content = await import(pathToFileURL(path.join(server, "content.mjs")).href);
   check("everything core exports", core.apply === undefined && typeof core.FATAL_BATCH_REASONS?.has === "function" && ["buildArgs", "decode", "renderRows", "formatRows", "formatFileLine", "normalizeQueries", "runEsWithRevive", "cacheGet", "cacheSet"].every((k) => typeof core[k] === "function"), Object.keys(core).sort().join(","));
-  const a1 = core.buildArgs({ query: "foo bar", path: "E:/Dev", ext: "ts, .MD" }).argv;
+  const a1 = core.buildArgs({ query: "foo bar", path: "C:/work", ext: "ts, .MD" }).argv;
   const a2 = core.buildArgs({ query: "a.*b", mode: "regex", ext: "js" }).argv;
   const a3 = core.buildArgs({ query: "src", mode: "path", ext: "py" }).argv;
   let badExt = false; try { core.buildArgs({ query: "x", ext: "ts) OR ext:exe" }); } catch { badExt = true; }
@@ -112,7 +112,7 @@ async function verifyEverything() {
     { jsonrpc: "2.0", id: 0, method: "initialize", params: {} },
     { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
     { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "everything_find", arguments: { queries: ["content:needle", "content:alpha"], path: mcpDir, max: 10 } } },
-    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "everything_find", arguments: { query: "index", path: "E:/Dev/DSH-Plugins/dsh-toolbox/lib/everything", ext: "js", max: 5 } } },
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "everything_find", arguments: { query: "index", path: "C:/work/DSH-Plugins/dsh-toolbox/lib/everything", ext: "js", max: 5 } } },
     { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "everything_find", arguments: { content: "needle", path: mcpDir, depth: 1, max: 10 } } },
     { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "everything_find", arguments: { content: "needle", path: mcpDir, depth: 5, max: 10 } } },
     { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "everything_find", arguments: { queries: ["a.txt", "b.log"], path: mcpDir, max: 10 } } },
@@ -312,7 +312,7 @@ async function verifyContextGuard() {
       ["deny", B("git bra", "nch -", "D old")],
       ["deny", B("r", "m", " -rf ", ".git")],
       ["deny", B("r", "m", " -rf ", "\"", ".g", "it\"")],
-      ["deny", B("Remo", "ve-Item", " -Recurse -Force ", "\"E:\\Dev\\DSH-Plugins\\.g", "it\"")],
+      ["deny", B("Remo", "ve-Item", " -Recurse -Force ", "\"C:\\work\\DSH-Plugins\\.g", "it\"")],
       ["deny", B("g", "it re", "set ", "\"--ha", "rd\"")],
       ["deny", B("pwsh -Com", "mand ", "\"g", "it push ", "--fo", "rce\"")],
       ["ask", B("git", " push origin main")],
@@ -324,14 +324,14 @@ async function verifyContextGuard() {
       ["allow", "ls -la"]
     ];
     const pathCases = [
-      ["write_file", "E:/Dev/DSH-Plugins/bmpt-preset/cordis.patch.yml", "deny"],
-      ["write_file", "E:/Dev/DSH-Plugins/dsh-ops/lib/x.js", "deny"],
-      ["write_file", "E:/Dev/DSH-Plugins/docs/归档/a.md", "deny"],
-      ["write_file", "C:/Users/LANE/.astrbot/data/astrbot.db", "deny"],
-      ["edit_file", "C:/Users/LANE/.astrbot/data/plugins/x/a.sqlite3-wal", "deny"],
-      ["write_file", "E:/Dev/DSH-Plugins/foo/../docs/归档/x.md", "deny"],
-      ["write_file", "C:/Users/LANE/.astrbot/data/plugins/astr-core/core_guard.py", "allow"],
-      ["edit_file", "E:/Dev/work/a.txt", "allow"]
+      ["write_file", "C:/work/DSH-Plugins/bmpt-preset/cordis.patch.yml", "deny"],
+      ["write_file", "C:/work/DSH-Plugins/dsh-ops/lib/x.js", "deny"],
+      ["write_file", "C:/work/DSH-Plugins/docs/归档/a.md", "deny"],
+      ["write_file", "C:/Users/demo/.astrbot/data/astrbot.db", "deny"],
+      ["edit_file", "C:/Users/demo/.astrbot/data/plugins/x/a.sqlite3-wal", "deny"],
+      ["write_file", "C:/work/DSH-Plugins/foo/../docs/归档/x.md", "deny"],
+      ["write_file", "C:/Users/demo/.astrbot/data/plugins/astr-core/core_guard.py", "allow"],
+      ["edit_file", "C:/work/a.txt", "allow"]
     ];
     const cmdRes = await Promise.all(sgCases.map(([, cmd]) => runNode([path.join(hooks, "safety-guard.mjs")], { input: JSON.stringify({ toolCall: { name: "run_command", args: { CommandLine: cmd } } }) })));
     const pathRes = await Promise.all(pathCases.map(([name, p]) => runNode([path.join(hooks, "safety-guard.mjs")], { input: JSON.stringify({ toolCall: { name, args: { Path: p } } }) })));
@@ -342,12 +342,12 @@ async function verifyContextGuard() {
   const auditFlow = async () => {
     const brain = path.join(TMP, "cg-brain"); const logs = path.join(brain, "sess-test", ".system_generated", "logs"); mkdirp(logs);
     const auditCalls = [
-      { name: "read_file", args: { Path: "E:\\Dev\\Data\\Foo.TXT", StartLine: 1, EndLine: 10 } },
-      { name: "read_file", args: { Path: "E:/Dev/Data/Foo.TXT" } },
-      { name: "read_file", args: { Path: "E:\\dev\\data\\foo.txt" } },
-      { name: "read_file", args: { Path: "E:\\Dev\\Data\\Bar.txt", StartLine: 1, EndLine: 50 } },
-      { name: "read_file", args: { Path: "E:/Dev/Data/Bar.txt" } },
-      { name: "read_file", args: { Path: "E:\\Dev\\Data\\Bar.txt" } }
+      { name: "read_file", args: { Path: "C:\\work\\Data\\Foo.TXT", StartLine: 1, EndLine: 10 } },
+      { name: "read_file", args: { Path: "C:/work/Data/Foo.TXT" } },
+      { name: "read_file", args: { Path: "C:\\work\\data\\foo.txt" } },
+      { name: "read_file", args: { Path: "C:\\work\\Data\\Bar.txt", StartLine: 1, EndLine: 50 } },
+      { name: "read_file", args: { Path: "C:/work/Data/Bar.txt" } },
+      { name: "read_file", args: { Path: "C:\\work\\Data\\Bar.txt" } }
     ];
     fs.writeFileSync(path.join(logs, "transcript.jsonl"), JSON.stringify({ type: "PLANNER_RESPONSE", model: "m", input_tokens: 1000, cache_read_tokens: 0, tool_calls: auditCalls }) + "\n", "utf8");
     const ar = await runNode([path.join(root, "scripts", "audit.mjs"), "--brain", brain, "--id", "sess-test"]);
@@ -453,8 +453,8 @@ async function verifyChiefPartner() {
       ["g-step1", "晚安", 1],
       ["g-step0", "晚安", 0],
       ["g-fence", "```js\nconsole.log(1)\n```\n晚安", 0],
-      ["g-path", "看 E:\\Dev\\foo.js 里这个晚安", 0],
-      ["g-file", "file:///E:/Dev/a.js 晚安", 0],
+      ["g-path", "看 C:\\work\\foo.js 里这个晚安", 0],
+      ["g-file", "file:///C:/work/a.js 晚安", 0],
       ["g-stack", "TypeError: x is not a function\n    at foo (a.js:1:2)\n晚安", 0],
       ["g-manyline", ["一", "二", "三", "四", "五", "六", "七", "晚安"].join("\n"), 0],
       ["g-ok", "晚安", 0]
