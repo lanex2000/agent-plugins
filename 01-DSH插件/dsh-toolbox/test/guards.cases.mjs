@@ -68,7 +68,7 @@ expect('REP maid_ask豁免', rep.decide(maid), false);
 expect('BLK 睡110秒拦', blk.decide(cmd('sleep 110')), true);
 expect('BLK setTimeout200秒拦', blk.decide(code('await new Promise(r=>setTimeout(r,200000))')), true);
 expect('BLK setInterval5分钟拦', blk.decide(code('setInterval(()=>{},300000)')), true);
-expect('BLK 睡29秒放行', blk.decide(cmd('sleep 29')), false);
+expect('BLK 睡29秒前台拦(>=3s硬拦)', blk.decide(cmd('sleep 29')), true);
 expect('BLK 800毫秒放行', blk.decide(cmd('Start-Sleep -Milliseconds 800')), false);
 expect('BLK 90000毫秒拦', blk.decide(cmd('Start-Sleep -Milliseconds 90000')), true);
 expect('BLK setTimeout5秒放行', blk.decide(code('setTimeout(r,5000)')), false);
@@ -77,14 +77,14 @@ expect('BLK commit文案含sleep 60放行', blk.decide(cmd('git commit -m "fix s
 expect('BLK echo含sleep 120放行', blk.decide(cmd('echo "sleep 120"')), false);
 expect('BLK while true拦', blk.decide(cmd('while true; do echo hi; done')), true);
 expect('BLK timeout /t 120拦', blk.decide(cmd('timeout /t 120')), true);
-expect('BLK timeout /t 5放行', blk.decide(cmd('timeout /t 5')), false);
+expect('BLK timeout /t 5前台拦(>=3s硬拦)', blk.decide(cmd('timeout /t 5')), true);
 expect('BLK Get-Content -Wait拦', blk.decide(cmd('Get-Content app.log -Wait')), true);
 expect('BLK tail --follow拦', blk.decide(cmd('tail --follow app.log')), true);
 expect('BLK tail -f拦', blk.decide(cmd('tail -f app.log')), true);
 expect('BLK tail -F拦', blk.decide(cmd('tail -F app.log')), true);
 expect('BLK 裸wait拦', blk.decide(cmd('wait')), true);
 expect('BLK sleep 2 && curl放行', blk.decide(cmd('sleep 2 && curl http://127.0.0.1:8080/health')), false);
-expect('BLK sleep 15放行', blk.decide(cmd('sleep 15')), false);
+expect('BLK sleep 15前台拦(>=3s硬拦)', blk.decide(cmd('sleep 15')), true);
 expect('BLK sleep 60拦', blk.decide(cmd('sleep 60')), true);
 expect('BLK 注释BLOCKING_OK=1不绕过', blk.decide(cmd('# BLOCKING_OK=1\nsleep 120')), true);
 
