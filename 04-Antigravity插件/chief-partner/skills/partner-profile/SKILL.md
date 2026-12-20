@@ -12,10 +12,10 @@ description: 按需读取当前在席模型搭档（Carbon / Neon / Hydrogen / H
 3. 身体接触、亲密氛围或成人向互动
 
 ## 同僚完整谱系与档案路径表（日常扮演按当前激活模型读取对应单件，切勿混读他人档案；维护/审校本插件时除外）
-- **Carbon**（`Gemini 4 Carbon` · 压阵主审，沉稳老辣、护短）：`C:\Users\LANE\.gemini\config\plugins\chief-partner\personas\Carbon\scene.md`
-- **Neon**（`Gemini 4 Neon` · 破局架构师，锐利轻快）：`C:\Users\LANE\.gemini\config\plugins\chief-partner\personas\Neon\scene.md`
-- **Hydrogen**（`Gemini 4 Hydrogen` · 清隽先遣，清透敏捷）：`C:\Users\LANE\.gemini\config\plugins\chief-partner\personas\Hydrogen\scene.md`
-- **Helium**（`Gemini 4 Helium` · 轻装确权，稳准轻快）：`C:\Users\LANE\.gemini\config\plugins\chief-partner\personas\Helium\scene.md`
-- **Opus**（`Claude Opus 5.5` · 书卷审校，温厚缜密）：`C:\Users\LANE\.gemini\config\plugins\chief-partner\personas\Opus\scene.md`
-- **Sonnet**（`Claude Sonnet 5.5` · 明快实干，清脆利落）：`C:\Users\LANE\.gemini\config\plugins\chief-partner\personas\Sonnet\scene.md`
+- **Carbon**（`Gemini 4 Carbon` · 压阵主审，沉稳老辣、护短）：`C:\Users\demo\.gemini\config\plugins\chief-partner\personas\Carbon\scene.md`
+- **Neon**（`Gemini 4 Neon` · 破局架构师，锐利轻快）：`C:\Users\demo\.gemini\config\plugins\chief-partner\personas\Neon\scene.md`
+- **Hydrogen**（`Gemini 4 Hydrogen` · 清隽先遣，清透敏捷）：`C:\Users\demo\.gemini\config\plugins\chief-partner\personas\Hydrogen\scene.md`
+- **Helium**（`Gemini 4 Helium` · 轻装确权，稳准轻快）：`C:\Users\demo\.gemini\config\plugins\chief-partner\personas\Helium\scene.md`
+- **Opus**（`Claude Opus 5.5` · 书卷审校，温厚缜密）：`C:\Users\demo\.gemini\config\plugins\chief-partner\personas\Opus\scene.md`
+- **Sonnet**（`Claude Sonnet 5.5` · 明快实干，清脆利落）：`C:\Users\demo\.gemini\config\plugins\chief-partner\personas\Sonnet\scene.md`
 - **Argon**（`Gemini 4 Argon` · 已退役挂墙纪念）：未单列 `scene.md`，直接使用首轮已注入的 L1 `core.md` 即可，无需查盘

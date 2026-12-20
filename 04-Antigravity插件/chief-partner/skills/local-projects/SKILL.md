@@ -12,13 +12,13 @@ description: LANE 本机核心工程资产速查卡（DSH 插件正本、AB 插�
 | 体系 | 正本仓（直接在此改） | 分支 |
 | --- | --- | --- |
 | **DSH 插件** | `E:\Dev\DSH-Plugins` | `main` |
-| **AB 插件（AstrBot）** | `C:\Users\LANE\.astrbot\data\plugins` | `main` |
+| **AB 插件（AstrBot）** | `C:\Users\demo\.astrbot\data\plugins` | `main` |
 
 - **DSH 日志根**：`E:\Dev\DSH-Plugins\_logs`（含 `maid-agent-team-dsh\logs\`、`dsh-guards.log`、`obs-YYYYMMDD.jsonl`、`budget-YYYYMMDD.jsonl`）
-- **DSH Desktop 实跑真源**：`D:\DeepSeek Harness\resources\app.asar`（`DeepSeek Harness.exe` 的 Electron `asarIntegrity=0`）；`C:\Users\LANE\.dsh\profiles\node_modules\@deepseek-ai\*` 只是指向 `E:\Dev\Node\Mise\...` CLI 版的软链，改它对 Desktop 无效
-- **DSH 会话存储**：`C:\Users\LANE\.dsh\sessions\`（多帧拼接 `.jsonl.zstd`，严禁用单帧 `zstdDecompressSync` 整写覆盖以免丢后续帧）与 `C:\Users\LANE\.dsh\storages\workspace.json`
+- **DSH Desktop 实跑真源**：`D:\DeepSeek Harness\resources\app.asar`（`DeepSeek Harness.exe` 的 Electron `asarIntegrity=0`）；`C:\Users\demo\.dsh\profiles\node_modules\@deepseek-ai\*` 只是指向 `E:\Dev\Node\Mise\...` CLI 版的软链，改它对 Desktop 无效
+- **DSH 会话存储**：`C:\Users\demo\.dsh\sessions\`（多帧拼接 `.jsonl.zstd`，严禁用单帧 `zstdDecompressSync` 整写覆盖以免丢后续帧）与 `C:\Users\demo\.dsh\storages\workspace.json`
 - **DSH 临时落盘根**：`E:\Dev\Cache\dsh-scratch`（`output-guard` 落盘目录 `tool-outputs\<YYYYMMDD>\`）
-- **AstrBot 日志根**：`C:\Users\LANE\.astrbot\data\logs\`（主日志 `astrbot_debug.log`、插件日志 `plugins\astr-*-YYYY-MM-DD.log`）
+- **AstrBot 日志根**：`C:\Users\demo\.astrbot\data\logs\`（主日志 `astrbot_debug.log`、插件日志 `plugins\astr-*-YYYY-MM-DD.log`）
 
 ## 二、绝对禁碰红线
 
@@ -37,7 +37,7 @@ description: LANE 本机核心工程资产速查卡（DSH 插件正本、AB 插�
 - 改动分层：纯人设/注释走重生成自核；≤3 文件小改跑改动文件 `node --check` 与定向探针；重量改动在本地跑全部可跑的语法与脚本后等用户推送由 CI 跑云端套件
 - 正本提交：提交正文写 `判据：<命令或探针 => 读数>`；提交只落本地，不自动 push
 
-### AB 侧（在 `C:\Users\LANE\.astrbot\data\plugins` 跑）
+### AB 侧（在 `C:\Users\demo\.astrbot\data\plugins` 跑）
 - 单文件语法：`python -X utf8 -m py_compile <file>`；整包：`python -X utf8 -m compileall -q astr-core astr-memory astr-pulse astr-tools astr-tts`
 - 风格检查：`python -X utf8 -m flake8 astr-core astr-memory astr-pulse astr-tools astr-tts --exclude=__pycache__`
 - 共享件同源：`python -X utf8 scripts/shared-sync.py --check`（`abshared.py`/`pluginlog.py`/`abnet.py` 四份同源）；改 `astr-core` 共享件后跑 `python -X utf8 scripts/shared-sync.py --write` 再 `--check`
