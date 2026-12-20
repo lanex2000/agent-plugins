@@ -1,12 +1,6 @@
 name: checks
 
 on:
-  push:
-    branches: [main]
-    paths-ignore:
-      - '**.md'
-  pull_request:
-    branches: [main]
   workflow_dispatch:
     inputs:
       scope:

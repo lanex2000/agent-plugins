@@ -239,11 +239,13 @@ function findHit(exec) {
   if (a.run_in_background === true || a.runInBackground === true || a.background === true) return null;
   const text = exec._cmd;
   if (!text) return null;
-  // 2026-12-20: 禁止前台 Start-Sleep/timeout /t (>=5s) 轮询 CI(gh run list/git push), 改走 run_in_background
-  if (/\b(?:Start-Sleep|timeout(?:\.exe)?\s+\/[a-z]+\s*\/t|timeout(?:\s+\/[a-z]+)*\s+\d+|sleep\s+\d+)\b/i.test(text) && /\bgh\s+run\s+list|\bgit\s+push\b|\bgit\s+fetch\b/i.test(text) && (name !== 'run_code' || /Start-Sleep|timeout/i.test(text))) {
-    const waitMs = sleepSegmentMs(text);
-    if (waitMs >= 5000 || /Start-Sleep/i.test(text) && /\b5\b|\b\d{2,}\b/.test(text)) {
-      if (name !== 'run_code') return { reason: '前台 Start-Sleep 轮询 CI/push', pollWait: true, sample: text.replace(/\s+/g, ' ').slice(0, 90) };
+  // 2026-12-20: gemini7 无条件禁前台干睡: 不限 gh/git, 只要前台(非后台)出现 >=3s 或单独成句睡眠即硬拦
+  if (name !== 'run_code') {
+    const sleepHit = /\b(?:Start-Sleep|timeout(?:\.exe)?\s+\/[a-z]+\s*\/t|timeout(?:\s+\/[a-z]+)*\s+\d+|sleep\s+\d+|\[Threading\.Thread\]::Sleep\(\s*\d+\s*\))\b/i.test(text);
+    if (sleepHit) {
+      const waitMs = sleepSegmentMs(text);
+      const alone = !/[;&|]\s*\S/.test(text.trim());
+      if (waitMs >= 3000 || alone) return { reason: '前台等待禁止(>=3s或单独成句), 请用 run_in_background:true 跑 gh run watch', pollWait: true, sample: text.replace(/\s+/g, ' ').slice(0, 90) };
     }
   }
   const clean = stripSafeQuoted(stripComments(text));

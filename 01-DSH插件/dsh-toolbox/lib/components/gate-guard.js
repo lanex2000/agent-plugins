@@ -253,6 +253,21 @@ function isReadonlyTestView(seg) {
   return READONLY_VIEW_RE.test(s) && !TEST_EXEC_CMD_RE.test(s);
 }
 
+/** 2026-12-20: gemini7 本地零检查总闸 + CI 审批闸 */
+const LOCAL_CHECK_RE = [
+  /\bnode(?:\.exe)?\s+(?:--check|-c)\b/i,
+  /\bpython(?:3)?(?:\.exe)?\s+-m\s+(?:py_compile|compileall|ast)\b/i,
+  /\b(?:eslint|tsc|ruff|flake8|pylint|mypy|pyright)\b/i,
+  /\bprettier\s+--check\b/i,
+  /\bbiome\s+check\b/i,
+];
+function isLocalCheckSeg(seg) {
+  if (LOCAL_CHECK_RE.some((re) => re.test(seg))) return true;
+  if (/\b(?:node|python(?:3)?|py)(?:\.exe)?\s+(?:-[ep]|--eval|--print)\b/i.test(seg) && /import|require|compile/.test(seg)) return true;
+  if (/\bgh(?:\.exe)?\s+workflow\s+run\b|\/dispatches\b/i.test(seg)) return true;
+  return false;
+}
+
 /** 纯判定(无副作用):返回null或{tool,matched,kind,noBypass,subagent,okToken,envOk,requireTicket,sid} */
 export function decide(exec) {
   const tn = exec._tool;
@@ -274,6 +289,11 @@ export function decide(exec) {
     if (isWhitelisted(seg)) continue;
     const isSafeGit = !/\$\(|`/.test(seg) && SAFE_GIT_SUBCMD_RE.test(stripLeadingEnv(seg));
     if (!isSafeGit) {
+      if (isLocalCheckSeg(seg)) {
+        kind = 'local-check';
+        matched = seg.replace(/\s+/g, ' ').slice(0, 140);
+        break;
+      }
       const isReadonly = isReadonlyTestView(seg);
       const isRepoScript = !isReadonly && REPO_TEST_SCRIPT_RE.some((re) => re.test(seg));
       const isGenericTest = !isReadonly && GENERIC_TEST_RUNNER_RE.some((re) => re.test(seg));
@@ -315,12 +335,12 @@ export function decide(exec) {
   const sub = isSubagent(exec);
   const sid = resolveSessionId(exec);
 
-  if (kind === 'three-repo-test' || kind === 'no-backup-copy' || kind === 'no-dumb-diff') {
+  if (kind === 'three-repo-test' || kind === 'no-backup-copy' || kind === 'no-dumb-diff' || kind === 'local-check') {
     return { tool: tn, matched, kind, noBypass: true, subagent: sub, okToken: false, envOk: false, requireTicket: true, sid };
   }
   if (kind === 'ci-dispatch') {
-    const okToken = !sub && hasRecentAsk(sid, 'gate');
-    return { tool: tn, matched, kind, noBypass: false, subagent: sub, okToken, envOk: false, requireTicket: true, sid };
+    // 2026-12-20: gemini7 CI 审批闸, 禁止擅自触发 CI
+    return { tool: tn, matched, kind, noBypass: true, subagent: sub, okToken: false, envOk: false, requireTicket: true, sid };
   }
 
   // 2026-12-20: P2-0.1 去掉环境变量逃生口, 只认审批票
@@ -350,7 +370,7 @@ export function check(exec, mode = defaultMode) {
   const hit = decide(exec);
   if (!hit) return null;
 
-  if (hit.kind === 'three-repo-test' || hit.kind === 'no-backup-copy' || hit.kind === 'no-dumb-diff') {
+  if (hit.kind === 'three-repo-test' || hit.kind === 'no-backup-copy' || hit.kind === 'no-dumb-diff' || hit.kind === 'local-check' || hit.kind === 'ci-dispatch') {
     let count;
     if (hit.subagent) {
       count = (subagentCounts.get(hit.sid) || 0) + 1;
@@ -367,7 +387,11 @@ export function check(exec, mode = defaultMode) {
       ...(count !== undefined ? { count } : {}),
       decision: hit.subagent ? 'subagent-block' : 'hard-block',
     });
-    const msg = hit.kind === 'no-backup-copy'
+    const msg = hit.kind === 'ci-dispatch'
+      ? '[CI审批闸] 禁止擅自触发 CI，推完代码立即停手汇报 commit hash，等大人明确批准后再手动触发'
+      : hit.kind === 'local-check'
+      ? '[重门禁闸] 本地严禁任何形式的语法、Lint、类型、干跑或单测检查(' + hit.matched + '),改完直接 git commit + push 并停手汇报。'
+      : hit.kind === 'no-backup-copy'
       ? '[重门禁闸]Git 仓库内禁止物理备份、before/ 目录或工作克隆(' + hit.matched + ');原始版本已在 git HEAD,对比请用 git diff,暂存用 git stash,回退用 git restore(无任何逃生口)'
       : hit.kind === 'no-dumb-diff'
         ? '[重门禁闸]禁止跨目录/无索引全量对比或逐文件对比(' + hit.matched + ');Git 仓内请用标准 git diff,补丁包读完说明后直接覆盖(无任何逃生口)'
