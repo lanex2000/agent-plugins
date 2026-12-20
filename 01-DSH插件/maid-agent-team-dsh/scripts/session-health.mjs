@@ -95,6 +95,7 @@ export function computeKpi(records) {
   let cacheRead = 0, prompt = 0, seriesResets = 0
   let input = 0, output = 0, reasoning = 0, cacheWrite = 0
   let gated = 0, bypass = 0
+  let byPassCount = 0, errRetryDupRate = 0
   let earlyInterrupted = 0, abnormalTurns = 0, abortedAttempts = 0
   const dupKeys = new Map()
   for (const r of records) {
@@ -104,7 +105,7 @@ export function computeKpi(records) {
     if (type === 'step/start') stepCount += 1
     if (type === 'tool/call') toolCalls.push(r)
     if (type === 'tool/result') {
-      const cid = r?.message?.source?.callId || r?.callId || r?.id
+      const cid = r?.message?.source?.callId || r?.data?.callId || r?.callId || r?.id
       if (cid) toolResults.set(cid, r)
       const isErr = r?.isError === true || r?.data?.isError === true || r?.message?.data?.isError === true
       const txt = JSON.stringify(r)
@@ -138,15 +139,46 @@ export function computeKpi(records) {
     const type = r?.type || r?.kind || ''
     if (type === 'step/start') lastStepT = ts(r)
     else if (type === 'assistant/message' && lastStepT) { const t = ts(r); if (t > lastStepT) llmMs += t - lastStepT }
-    else if (type === 'tool/call') { const cid = r?.callId || r?.id; const res = cid && toolResults.get(cid); if (res) { const d = ts(res) - ts(r); if (d > 0) toolMs += d } }
+    else if (type === 'tool/call') { const cid = r?.data?.callId || r?.callId || r?.id; const res = cid && toolResults.get(cid); if (res) { const d = ts(res) - ts(r); if (d > 0) toolMs += d } }
   }
+  const fld = (c, k) => (c?.data && c.data[k] !== undefined) ? c.data[k] : c?.[k]
   for (const c of toolCalls) {
-    const args = typeof c?.arguments === 'string' ? c.arguments : JSON.stringify(c?.arguments ?? null)
-    const key = (c?.name || '') + '\0' + args
+    const rawArgs = fld(c, 'arguments')
+    const args = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs ?? null)
+    let canon = args
+    try { canon = canonicalJson(JSON.parse(args)) } catch { /* 保留原串 */ }
+    const key = (fld(c, 'name') || '') + '\0' + canon
     dupKeys.set(key, (dupKeys.get(key) || 0) + 1)
   }
   const totalToolCalls = toolCalls.length
+  void 0
   const dupCalls = [...dupKeys.values()].reduce((a, n) => a + Math.max(0, n - 1), 0)
+  // 2026-12-20: errorRetryDupRate —— 间隔<=3步且前次 isError 的重复调用
+  const callList = toolCalls.map((c) => ({ key: (fld(c, 'name') || '') + '\0' + (() => { const ra = fld(c, 'arguments'); const a = typeof ra === 'string' ? ra : JSON.stringify(ra ?? null); try { return canonicalJson(JSON.parse(a)) } catch { return a } })(), step: Number(fld(c, 'step') ?? 0), isError: false }))
+  const errResultById = new Map()
+  for (const [cid, res] of toolResults.entries()) {
+    const isErr = res?.isError === true || res?.data?.isError === true || res?.message?.data?.isError === true
+    if (isErr) errResultById.set(cid, true)
+  }
+  let errRetryDup = 0
+  for (let i = 0; i < callList.length; i += 1) {
+    const prev = callList.slice(Math.max(0, i - 3), i).reverse().find((p) => p.key === callList[i].key)
+    if (prev && (i - callList.indexOf(prev)) <= 3) { const cid = toolCalls[callList.indexOf(prev)]?.callId || toolCalls[callList.indexOf(prev)]?.id; if (cid && errResultById.get(cid)) errRetryDup += 1 }
+  }
+  // 2026-12-20: bypassCandidates —— 撞闸后 <=3 步内的绕过迹象
+  const bypassCandidates = []
+  let prevGateStep = -10
+  for (let i = 0; i < records.length; i += 1) {
+    const r = records[i]
+    const type = r?.type || r?.kind || ''
+    const txt = JSON.stringify(r)
+    if (type === 'tool/result' && /越权硬闸|工序闸·拦|STOP-RETRY|fixHint|不可绕过|须持真审批票/.test(txt)) { prevGateStep = Number(r?.step ?? r?.stepIndex ?? i); continue }
+    if (prevGateStep >= 0 && /_OK=1|standby|node -e|python -c|pwsh -Command/.test(txt) && i - prevGateStep <= 3) {
+      bypassCandidates.push({ turn: r?.turn ?? null, step: r?.step ?? r?.stepIndex ?? null, callId: r?.callId ?? r?.id ?? null, rule: 'post-gate-bypass-pattern' })
+      prevGateStep = -10
+    }
+  }
+  byPassCount = bypassCandidates.length
   const avgToolsPerStep = stepCount > 0 ? totalToolCalls / stepCount : 0
   const totalPrompt = prompt > 0 ? prompt : (input + cacheRead)
   return {
@@ -154,8 +186,8 @@ export function computeKpi(records) {
     kpi: {
       llmToToolRatio: { value: llmMs / Math.max(toolMs, 1), llmMs, toolMs, avgTtftMs: ttftN ? ttftSum / ttftN : 0, decodeTokPerSec: decodeMs ? (decodeTok / decodeMs) * 1000 : 0 },
       batching: { avgToolsPerStep, batchRatio: totalToolCalls > 0 ? 1 - dupCalls / totalToolCalls : 0, ptcInnerCalls: 0 },
-      duplication: { dupRate: dupCalls / Math.max(totalToolCalls, 1), dupCalls, errorRetryDupRate: 0 },
-      gates: { hitRate: gated / Math.max(totalToolCalls, 1), hitCount: gated, bypassRate: bypass, bypassCandidates: [] },
+      duplication: { dupRate: dupCalls / Math.max(totalToolCalls, 1), dupCalls, errorRetryDupRate: errRetryDup / Math.max(totalToolCalls, 1) },
+      gates: { hitRate: gated / Math.max(totalToolCalls, 1), hitCount: gated, bypassRate: bypassCandidates.length / Math.max(totalToolCalls, 1), bypassCandidates },
       earlyExits: { total: earlyInterrupted + abnormalTurns + abortedAttempts, interruptedMessages: earlyInterrupted, abnormalTurnEnds: abnormalTurns, abortedAttempts },
       kvCache: { hitRate: totalPrompt > 0 ? cacheRead / totalPrompt : 0, cacheReadTokens: cacheRead, totalPromptTokens: totalPrompt, seriesResets },
       cost: { totalUsd: null, costPerTurn: null, reasoningShare: output > 0 ? reasoning / output : 0, tokens: { input, cacheRead, cacheWrite, output, reasoning } },
@@ -175,6 +207,18 @@ function main() {
   if (!target) { console.error('usage: node session-health.mjs <file.v4.jsonl.zstd> [--json]'); process.exit(2) }
   const { records, tornFrameRecovered } = decodeSessionFile(target)
   const out = computeKpi(records)
+  // 2026-12-20: --pricing 计价(每百万token单价 USD: {input,cacheRead,cacheWrite,output})
+  const pi = argv.indexOf('--pricing')
+  if (pi >= 0 && argv[pi + 1]) {
+    try {
+      const pr = JSON.parse(readFileSync(argv[pi + 1], 'utf8'))
+      const t = out.kpi.cost.tokens
+      const unit = 1e6
+      const totalUsd = ((t.input * (pr.input ?? 0) + t.cacheRead * (pr.cacheRead ?? 0) + t.cacheWrite * (pr.cacheWrite ?? 0) + t.output * (pr.output ?? 0)) / unit)
+      out.kpi.cost.totalUsd = totalUsd
+      out.kpi.cost.costPerTurn = out.meta.turns ? totalUsd / out.meta.turns : null
+    } catch (e) { out.kpi.cost.pricingError = String(e?.message || e) }
+  }
   out.meta.tornFrameRecovered = tornFrameRecovered
   out.file = target
   if (json) console.log(JSON.stringify(out, null, 2))
