@@ -167,26 +167,28 @@ export function apply(ctx, config = {}) {
     ? { enabled: false, reason: "text-guard-off" }
     : textGuard.mount(ctx, { ...textCfg, getMode: textMode });
   // 2026-12-20: P2-0.1 单调硬闸锁死插件/护栏自身与规则文件, 只返回 deny/undefined, 不可被覆盖为 allow
-  const TAMPER_PATTERNS = [
-    /(?:^|[\\/])\.dsh(?:[\\/]|$)/i,
-    /(?:^|[\\/])cordis\.patch\.yml$/i,
-    /(?:^|[\\/])gate-modes\.json$/i,
-    /(?:^|[\\/])dsh-plugins(?:[\\/]|$)/i,
-    /(?:^|[\\/])01-DSH插件(?:[\\/]|$)/i,
-  ];
+  // 2026-12-20 修: 去掉行尾$改边界匹配, 放行只读工具, 补全参数提取, disposer 挂 ctx.effect
+  const TAMPER_RE = /(?:^|[\\/\s"'=])(?:\.dsh|cordis\.patch\.yml|gate-modes\.json|dsh-plugins|01-DSH插件)(?:[\\/\s"';|&]|$)/i;
+  const READONLY_TOOLS = new Set(["read", "dsh_find", "read_file", "view_file", "search_content"]);
+  const SHELL_NAMES = new Set(["pwsh", "bash", "shell", "run_command", "pwsh_local", "ops_bash", "cmd", "exec", "terminal_send"]);
   const tamperGuard = (ctx?.tools && typeof ctx.tools.guard === "function")
     ? ctx.tools.guard((toolCall) => {
         try {
           const n = String(toolCall?.name || "");
+          if (READONLY_TOOLS.has(n)) return undefined;
           const a = toolCall?.args || {};
-          const text = (n === "pwsh" || n === "bash" || n === "shell" || n === "run_command") ? String(a.command || a.CommandLine || "") : (n === "run_code" ? String(a.code || "") : String(a.file_path || a.path || a.Path || ""));
+          const text = SHELL_NAMES.has(n)
+            ? String(a.command || a.CommandLine || a.cmd || a.script || a.text || "")
+            : (n === "run_code" || n === "code")
+              ? String(a.code || "")
+              : [a.file_path, a.path, a.Path, a.filePath, a.target, a.dest, a.destination, a.AbsolutePath].filter(Boolean).join(" ");
           if (!text) return undefined;
-          const hit = TAMPER_PATTERNS.find((re) => re.test(text));
-          if (hit) return { kind: "deny", reason: "[tamper-guard] 禁止改写插件/护栏自身与规则文件: " + text.slice(0, 160) };
+          if (TAMPER_RE.test(text)) return { kind: "deny", reason: "[tamper-guard] 禁止改写插件/护栏自身与规则文件: " + text.slice(0, 160) };
         } catch { /* 可吞: 判定异常不拦正常调用 */ }
         return undefined;
       })
     : null;
+  if (tamperGuard && typeof ctx.effect === "function") ctx.effect(() => tamperGuard);
   const outCfg = config.outputGuard && typeof config.outputGuard === "object" ? config.outputGuard : {};
   const isOutEnabled = (m = liveModesOf()) => outCfg.enabled !== false && process.env.OUTPUT_GUARD_OFF !== "1" && (m[outputGuard.NAME] || outCfg.mode || "block") !== "off";
   const rcCfg = config.readCache && typeof config.readCache === "object" ? config.readCache : {};

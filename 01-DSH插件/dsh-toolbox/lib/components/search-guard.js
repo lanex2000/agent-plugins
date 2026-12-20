@@ -435,6 +435,8 @@ function classifySegment(seg, depth = 0, writtenScripts = null, piped = false, p
       return { reason: SEARCH_PROGRAMS.get(program) + "(" + program + ")" };
     }
     if (INTERPRETERS.has(program)) {
+      // 2026-12-20: 纯 node --check/-c <file> 语法检查直接豁免(无 -e/--eval、无写管道), 消除误杀与假 STOP-RETRY
+      if ((program === "node" || program === "node.exe") && args.some((a) => a === "--check" || a === "-c") && !args.some((a) => /^-(?:e|p)$|^--eval$|^--print$/.test(a)) && !piped) return null;
       const scriptHit = inspectTempScript(tokens, writtenScripts);
       if (scriptHit) return scriptHit;
     }

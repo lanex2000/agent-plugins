@@ -19,6 +19,9 @@ const RESIDENT_LAUNCH_PATTERNS = [
 ];
 
 export function check(exec) {
+  // 2026-12-20: write/edit 的 .md/.txt 文档正文不过 shell 模式闸, 防误杀正文里的进程字样
+  const fp = String(exec?.arguments?.file_path ?? exec?.arguments?.path ?? exec?.arguments?.Path ?? '');
+  if ((exec._tool === 'write' || exec._tool === 'edit' || exec._tool === 'apply_patch') && /\.(?:md|txt)$/i.test(fp)) return null;
   if (!SHELL_TOOLS.has(exec._tool)) return null;
   const cmd0 = exec._cmd;
   if (!cmd0) return null;

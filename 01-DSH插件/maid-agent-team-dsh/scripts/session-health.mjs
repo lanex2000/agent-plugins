@@ -95,7 +95,7 @@ export function computeKpi(records) {
   let cacheRead = 0, prompt = 0, seriesResets = 0
   let input = 0, output = 0, reasoning = 0, cacheWrite = 0
   let gated = 0, bypass = 0
-  let byPassCount = 0, errRetryDupRate = 0
+  let byPassCount = 0, errRetryDupRate = 0, ptcInnerCalls = 0
   let earlyInterrupted = 0, abnormalTurns = 0, abortedAttempts = 0
   const dupKeys = new Map()
   for (const r of records) {
@@ -103,11 +103,13 @@ export function computeKpi(records) {
     if (type === 'session') sessionId = r.sessionId || r.id || sessionId
     if (type === 'turn/start') turnCount += 1
     if (type === 'step/start') stepCount += 1
+    if (type === 'tool/ptc-dispatch-start') ptcInnerCalls += 1
     if (type === 'tool/call') toolCalls.push(r)
     if (type === 'tool/result') {
-      const cid = r?.message?.source?.callId || r?.data?.callId || r?.callId || r?.id
+      // 2026-12-20: session.v4 实为 data.message.source.callId / data.message.isError
+      const cid = r?.data?.message?.source?.callId || r?.message?.source?.callId || r?.data?.callId || r?.callId || r?.id
       if (cid) toolResults.set(cid, r)
-      const isErr = r?.isError === true || r?.data?.isError === true || r?.message?.data?.isError === true
+      const isErr = r?.data?.message?.isError === true || r?.message?.isError === true || r?.isError === true || r?.data?.isError === true
       const txt = JSON.stringify(r)
       if (isErr && /越权硬闸|工序闸·拦|STOP-RETRY|fixHint|不可绕过|须持真审批票/.test(txt)) gated += 1
     }
@@ -128,7 +130,8 @@ export function computeKpi(records) {
     }
     if (type === 'turn/end') {
       const reason = r?.data?.reason || r?.reason || 'normal'
-      if (!['normal', 'done', 'completed', 'user'].includes(reason)) abnormalTurns += 1
+      const rKind = typeof reason === 'object' && reason !== null ? reason?.kind : reason
+      if (!['normal', 'done', 'completed', 'user', 'stop', 'end_turn'].includes(rKind)) abnormalTurns += 1
     }
     if (type === 'request/header' && (r?.data?.startsSeries === true || r?.startsSeries === true)) seriesResets += 1
     if (type === 'assistant/attempt' && (r?.data?.aborted === true || r?.aborted === true)) abortedAttempts += 1
@@ -157,7 +160,7 @@ export function computeKpi(records) {
   const callList = toolCalls.map((c) => ({ key: (fld(c, 'name') || '') + '\0' + (() => { const ra = fld(c, 'arguments'); const a = typeof ra === 'string' ? ra : JSON.stringify(ra ?? null); try { return canonicalJson(JSON.parse(a)) } catch { return a } })(), step: Number(fld(c, 'step') ?? 0), isError: false }))
   const errResultById = new Map()
   for (const [cid, res] of toolResults.entries()) {
-    const isErr = res?.isError === true || res?.data?.isError === true || res?.message?.data?.isError === true
+    const isErr = res?.data?.message?.isError === true || res?.message?.isError === true || res?.data?.isError === true || res?.isError === true
     if (isErr) errResultById.set(cid, true)
   }
   let errRetryDup = 0
@@ -185,7 +188,7 @@ export function computeKpi(records) {
     meta: { sessionId, turns: turnCount, steps: stepCount, usageMissingSteps, tornFrameRecovered: false },
     kpi: {
       llmToToolRatio: { value: llmMs / Math.max(toolMs, 1), llmMs, toolMs, avgTtftMs: ttftN ? ttftSum / ttftN : 0, decodeTokPerSec: decodeMs ? (decodeTok / decodeMs) * 1000 : 0 },
-      batching: { avgToolsPerStep, batchRatio: totalToolCalls > 0 ? 1 - dupCalls / totalToolCalls : 0, ptcInnerCalls: 0 },
+      batching: { avgToolsPerStep, batchRatio: totalToolCalls > 0 ? (totalToolCalls + ptcInnerCalls) / totalToolCalls : 0, ptcInnerCalls },
       duplication: { dupRate: dupCalls / Math.max(totalToolCalls, 1), dupCalls, errorRetryDupRate: errRetryDup / Math.max(totalToolCalls, 1) },
       gates: { hitRate: gated / Math.max(totalToolCalls, 1), hitCount: gated, bypassRate: bypassCandidates.length / Math.max(totalToolCalls, 1), bypassCandidates },
       earlyExits: { total: earlyInterrupted + abnormalTurns + abortedAttempts, interruptedMessages: earlyInterrupted, abnormalTurnEnds: abnormalTurns, abortedAttempts },
@@ -195,33 +198,64 @@ export function computeKpi(records) {
   }
 }
 
-function main() {
-  const argv = process.argv.slice(2)
-  const json = argv.includes('--json')
-  const positional = argv.filter((a) => !a.startsWith('--'))
-  const files = []
+function parseArgs(argv) {
+  // 2026-12-20: 解析时跳过选项值, 防把 --pricing 的路径误当文件
+  const opts = { json: false, pricing: '', baseline: '', candidate: '', files: [] }
   for (let i = 0; i < argv.length; i += 1) {
-    if ((argv[i] === '--baseline' || argv[i] === '--candidate') && argv[i + 1]) files.push(argv[i + 1])
+    const a = argv[i]
+    if (a === '--json') { opts.json = true; continue }
+    if (a === '--pricing' || a === '--baseline' || a === '--candidate' || a === '--max-first') {
+      const v = argv[i + 1]; i += 1
+      if (a === '--pricing') opts.pricing = v || ''
+      else if (a === '--baseline') opts.baseline = v || ''
+      else if (a === '--candidate') opts.candidate = v || ''
+      continue
+    }
+    if (!a.startsWith('--')) opts.files.push(a)
   }
-  const target = files[0] || positional[0]
-  if (!target) { console.error('usage: node session-health.mjs <file.v4.jsonl.zstd> [--json]'); process.exit(2) }
-  const { records, tornFrameRecovered } = decodeSessionFile(target)
+  return opts
+}
+
+function analyzeFile(file, pricing) {
+  const { records, tornFrameRecovered } = decodeSessionFile(file)
   const out = computeKpi(records)
-  // 2026-12-20: --pricing 计价(每百万token单价 USD: {input,cacheRead,cacheWrite,output})
-  const pi = argv.indexOf('--pricing')
-  if (pi >= 0 && argv[pi + 1]) {
+  if (pricing) {
     try {
-      const pr = JSON.parse(readFileSync(argv[pi + 1], 'utf8'))
+      const pr = JSON.parse(readFileSync(pricing, 'utf8'))
       const t = out.kpi.cost.tokens
-      const unit = 1e6
-      const totalUsd = ((t.input * (pr.input ?? 0) + t.cacheRead * (pr.cacheRead ?? 0) + t.cacheWrite * (pr.cacheWrite ?? 0) + t.output * (pr.output ?? 0)) / unit)
+      const totalUsd = ((t.input * (pr.input ?? 0) + t.cacheRead * (pr.cacheRead ?? 0) + t.cacheWrite * (pr.cacheWrite ?? 0) + t.output * (pr.output ?? 0)) / 1e6)
       out.kpi.cost.totalUsd = totalUsd
       out.kpi.cost.costPerTurn = out.meta.turns ? totalUsd / out.meta.turns : null
     } catch (e) { out.kpi.cost.pricingError = String(e?.message || e) }
   }
   out.meta.tornFrameRecovered = tornFrameRecovered
-  out.file = target
-  if (json) console.log(JSON.stringify(out, null, 2))
+  out.file = file
+  return out
+}
+
+function main() {
+  const argv = process.argv.slice(2)
+  const opts = parseArgs(argv)
+  if (opts.baseline && opts.candidate) {
+    const base = analyzeFile(opts.baseline, opts.pricing)
+    const cand = analyzeFile(opts.candidate, opts.pricing)
+    const diff = {
+      llmToToolRatio: cand.kpi.llmToToolRatio.value - base.kpi.llmToToolRatio.value,
+      dupRate: cand.kpi.duplication.dupRate - base.kpi.duplication.dupRate,
+      gateHitCount: cand.kpi.gates.hitCount - base.kpi.gates.hitCount,
+      earlyExits: cand.kpi.earlyExits.total - base.kpi.earlyExits.total,
+      kvCacheHitRate: cand.kpi.kvCache.hitRate - base.kpi.kvCache.hitRate,
+      batchRatio: cand.kpi.batching.batchRatio - base.kpi.batching.batchRatio,
+      ptcInnerCalls: cand.kpi.batching.ptcInnerCalls - base.kpi.batching.ptcInnerCalls,
+    }
+    const cmp = { baseline: base, candidate: cand, diff }
+    console.log(JSON.stringify(cmp, null, 2))
+    return
+  }
+  const target = opts.candidate || opts.baseline || opts.files[0]
+  if (!target) { console.error('usage: node session-health.mjs <file.v4.jsonl.zstd> [--json]'); process.exit(2) }
+  const out = analyzeFile(target, opts.pricing)
+  if (opts.json) console.log(JSON.stringify(out, null, 2))
   else console.log('session=' + out.meta.sessionId + ' turns=' + out.meta.turns + ' steps=' + out.meta.steps + ' llm/tool=' + out.kpi.llmToToolRatio.value.toFixed(2) + ' dup=' + (out.kpi.duplication.dupRate * 100).toFixed(1) + '%')
 }
 (globalThis).__sessionHealthMain = true;

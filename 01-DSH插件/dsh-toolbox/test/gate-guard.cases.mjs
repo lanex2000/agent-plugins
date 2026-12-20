@@ -272,5 +272,12 @@ expect('GG 三仓cwd内dsh-scratch内部互拷仍放行', gate.check(nx({ name: 
 expect('GG ab-smoke.py本地执行硬拦', Boolean(gate.check(nx({ name: 'bash', sessionId: 'lead-hr', arguments: { command: 'python3 02-AB侧/运行插件/scripts/ab-smoke.py' } }))), true);
 expect('GG ab-cli.py selftest本地执行硬拦', Boolean(gate.check(nx({ name: 'bash', sessionId: 'lead-hr', arguments: { command: 'python3 02-AB侧/运行插件/scripts/ab-cli.py selftest' } }))), true);
 
+// 2026-12-20: READONLY_VIEW_RE 单反斜杠修复后 git grep/show/Get-Content 只读查看放行, 真执行拦截
+expect('GG 只读 git grep test/cases 放行', gate.decide(nx({ name: 'bash', sessionId: 'lead-ro', arguments: { command: 'git grep -n foo -- test/guards.cases.mjs' } })), null);
+expect('GG 只读 git show test/cases 放行', gate.decide(nx({ name: 'bash', sessionId: 'lead-ro', arguments: { command: 'git show HEAD:test/guards.cases.mjs' } })), null);
+expect('GG 只读 Get-Content test/cases 放行', gate.decide(nx({ name: 'pwsh', sessionId: 'lead-ro', arguments: { command: 'Get-Content test/guards.cases.mjs' } })), null);
+expect('GG 真执行 node test/cases 拦截', Boolean(gate.check(nx({ name: 'bash', sessionId: 'lead-ro', arguments: { command: 'node test/guards.cases.mjs' } }))), true);
+expect('GG bash -c 包 node test/cases 拦截', Boolean(gate.check(nx({ name: 'bash', sessionId: 'lead-ro', arguments: { command: 'bash -c "node ' + 'test/guards.cases.mjs' + '"' } }))), true);
+
 console.log(bad ? 'CASES FAIL bad=' + bad + '/' + total : 'CASES PASS total=' + total);
 process.exit(bad ? 1 : 0);

@@ -147,6 +147,7 @@ function freshState() {
     edit: null,
     jobs: new Map(),
     boards: new Map(),
+    netFails: new Map(),
     undos: new Map(),
     undoByExec: new WeakMap(),
     bucketSeq: { find: 0, cmd: 0, read: 0, edit: 0 },
@@ -497,6 +498,23 @@ function checkTrackB(st, exec, name, turnId, now) {
   return null;
 }
 
+const NET_FUSE_WINDOW_MS = 3 * 60 * 1000;
+const NET_CMD_RE = /\b(?:git(?:\s+(?:push|pull|fetch|clone)|\s+.*\s+(?:push|pull|fetch|clone))|gh)\b/i;
+function netFuseKey(exec) {
+  const cmd = String(exec?._cmd || exec?.arguments?.command || exec?.arguments?.code || '');
+  const m = cmd.match(NET_CMD_RE);
+  return m ? m[0].replace(/\s+/g, ' ').trim() : '';
+}
+function netFuseCheck(st, exec, now) {
+  const key = netFuseKey(exec);
+  if (!key) return null;
+  const rec = st.netFails.get(key);
+  if (rec && (now - rec.lastTs) <= NET_FUSE_WINDOW_MS && rec.count >= 2) {
+    return { track: 'B', action: 'block', kind: 'net-fuse', name: exec._tool, count: rec.count + 1, detail: 'BLOCK net-fuse ' + key + ' x' + (rec.count + 1), message: '[网络熔断] ' + key + ' 已连续 ' + rec.count + ' 次连接失败,禁止原地 Start-Sleep 重试,请立即停止并向大人汇报网络/代理故障', fixHint: '停止原地重试,向大人汇报网络/代理故障' };
+  }
+  return null;
+}
+
 export function decide(exec) {
   const name = exec._tool;
   if (EXEMPT.has(name)) return null;
@@ -512,6 +530,9 @@ export function decide(exec) {
   trimMap(STATES, 256);
 
   if (hasOkFlag('REPEAT_OK', exec)) return null;
+  const nowFuse = tsOf(exec);
+  const netHit = netFuseCheck(st, exec, nowFuse);
+  if (netHit) return netHit;
 
   const turnId = turnOf(exec);
   const now = tsOf(exec);
@@ -594,6 +615,18 @@ export function noteOutcome(exec, res) {
   const sid = sessionOf(exec);
   const st = STATES.get(sid);
   if (!st) return;
+  // 2026-12-20: 记录网络命令连接失败(连接超时/Connection reset/Could not connect)
+  const netKey = netFuseKey(exec);
+  if (netKey) {
+    const txt = typeof res === 'string' ? res : JSON.stringify(res ?? '');
+    const nowN = tsOf(exec);
+    if (/Could not connect|Connection reset|Failed to connect|Connection was reset|timed out|after \d+ ms/i.test(txt) && isFailedResult(res)) {
+      const prev = st.netFails.get(netKey);
+      const count = prev && (nowN - prev.lastTs) <= NET_FUSE_WINDOW_MS ? prev.count + 1 : 1;
+      st.netFails.set(netKey, { count, lastTs: nowN });
+      trimMap(st.netFails, 16);
+    }
+  }
 
   const boardKind = boardPollKind(name, exec?.arguments);
   if (boardKind) {

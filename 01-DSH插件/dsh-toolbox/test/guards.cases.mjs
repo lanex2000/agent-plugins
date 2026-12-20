@@ -868,6 +868,8 @@ expect('SG run_code直接spawnSync es.exe拦', Boolean(sg.check(code('spawnSync(
   const { createGuardState } = await import('../lib/components/guard-state.js');
   const { finishRunCodePostExecute, runPostExecute } = await import('../lib/components/ptc-monitor.js');
   const st = createGuardState();
+  // 2026-12-20: 单子调用 [ptc-hint] 默认关闭, 测试显式开启以覆盖旧行为
+  process.env.PTC_HINT_SINGLE = '1';
   const sid = 'ptc-v9-test';
   const noopEmit = () => {};
   const baseDeps = { state: st, outCfg: { enabled: false }, rcCfg: { enabled: false }, getModes: () => ({}), emit: noopEmit };
@@ -963,6 +965,7 @@ expect('SG run_code直接spawnSync es.exe拦', Boolean(sg.check(code('spawnSync(
   expect('PTC v10 全局扫第2个setTimeout含逗号回调与数字分隔符+maid_session触发wait-hint', Boolean(hwMulti && hwMulti.includes('[wait-hint]')), true);
 
   // 连续 0-inner >= 4 次纯脚本碎步触发轻量 [ptc-hint]
+  process.env.PTC_HINT_SINGLE = '1';
   const sidZero = 'ptc-v10-zero';
   let zeroHit = null;
   for (let zi = 1; zi <= 4; zi += 1) {

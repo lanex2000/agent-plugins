@@ -291,14 +291,15 @@ export function finishRunCodePostExecute(exec, rootKey, postSid, state, emit) {
     state.shellStreaks.set(postSid, n);
     if (n >= 2) {
       state.shellStreaks.set(postSid, 0);
-      if (usedHints < MAX_PTC_HINTS_PER_WINDOW) ptcHints.push("连续2次run_code仅1个子调用,只读探测/解压比对/多步检查请用Promise.all或单脚本合并");
+      // 2026-12-20: 默认关闭单子调用 [ptc-hint] 噪音(132次0效果), 只保留同文件>=3次重读提示; PTC_HINT_SINGLE=1 可恢复
+      if (process.env.PTC_HINT_SINGLE === '1' && usedHints < MAX_PTC_HINTS_PER_WINDOW) ptcHints.push("连续2次run_code仅1个子调用,只读探测/解压比对/多步检查请用Promise.all或单脚本合并");
     }
   } else if (subCalls === 0) {
     const z = (state.ptcHintCounts.get(postSid + "|zeroInner") || 0) + 1;
     state.ptcHintCounts.set(postSid + "|zeroInner", z);
     if (z >= 4) {
       state.ptcHintCounts.set(postSid + "|zeroInner", 0);
-      if (usedHints < MAX_PTC_HINTS_PER_WINDOW) ptcHints.push("连续4次run_code纯脚本碎步(0子调用),建议合并为单次脚本一次算完");
+      if (process.env.PTC_HINT_SINGLE === '1' && usedHints < MAX_PTC_HINTS_PER_WINDOW) ptcHints.push("连续4次run_code纯脚本碎步(0子调用),建议合并为单次脚本一次算完");
     }
   }
   const softLines = [];

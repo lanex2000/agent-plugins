@@ -5,10 +5,12 @@
  * 变更:2026-12-20 新建(总包 P2-2.1 契约: ctx.on('agent/turn-stopping', async ({agent, turn, signal}) => ...))
  * ⚠ 踩过:钩子注册在 ctx.on 上, 每 (sessionId, turn) 计数限 2 次防死循环; 无 in_progress 项直接放行
  */
-export const NAME = 'anti-early-exit';
-export const MAX_STEER = 2;
+import { randomUUID } from 'node:crypto';
 
-function emitDeny() { return undefined }
+// 2026-12-20 补: randomUUID 与独立 source kind; 先校验 steer 再自增; 兼容 teamTasks.list(); 删 emitDeny
+const NAME = 'anti-early-exit';
+export { NAME }
+export const MAX_STEER = 2;
 
 /** 由 ctx 解析任务板服务(宿主 teamTasks / agentTeams 任一可用) */
 function readTasks(ctx, agent) {
@@ -16,6 +18,9 @@ function readTasks(ctx, agent) {
   const tt = svc('teamTasks');
   if (tt && typeof tt.listTasks === 'function') {
     try { return tt.listTasks(agent) || []; } catch { /* 可吞: 无团队板时按空处理 */ }
+  }
+  if (tt && typeof tt.list === 'function') {
+    try { return tt.list() || []; } catch { /* 可吞: 无团队板时按空处理 */ }
   }
   const at = svc('agentTeams');
   if (at && typeof at.listTasks === 'function') {
@@ -27,10 +32,10 @@ function readTasks(ctx, agent) {
 /** 构造一条可被 agent.steer 接收的 UserMessage(role=user, source.kind=user) */
 function makeSteerMessage(text) {
   return {
-    id: 'aee-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8),
+    id: randomUUID(),
     role: 'user',
     content: [{ type: 'text', text }],
-    source: { kind: 'user' },
+    source: { kind: 'plugin-anti-early-exit' },
   };
 }
 
@@ -62,8 +67,10 @@ export function registerAntiEarlyExit(ctx, options = {}) {
       const tasks = readTasks(ctx, agent);
       const verdict = shouldSteer(tasks, { signal, steerCount: used, maxSteer });
       if (!verdict.shouldSteer) { counts.delete(k); return undefined; }
-      counts.set(k, used + 1);
-      if (typeof agent?.steer === 'function') agent.steer(makeSteerMessage(verdict.msg));
+      if (typeof agent?.steer === 'function') {
+        agent.steer(makeSteerMessage(verdict.msg));
+        counts.set(k, used + 1);
+      }
     } catch { /* 可吞: 钩子异常绝不打断主循环 */ }
     return undefined;
   });

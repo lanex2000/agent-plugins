@@ -88,6 +88,8 @@ function isScratchOnlyRecursiveCopy(s) {
 function isNoBackupCopy(seg, inThreeRepo) {
   const s = stripLeadingEnv(seg);
   if (!s) return false;
+  // 2026-12-20: dsh-scratch 非 Git 临时目录本就不备份, 不触发 no-backup-copy; 仅对真实三仓 cwd 仍拦
+  if (SCRATCH_DIR_RE.test(s) && !inThreeRepo) return false;
   if (GIT_CLONE_RE.test(s) && !REMOTE_CLONE_URL_RE.test(s)) return true;
   // 2026-12-17(Gemini 4 Neon): GIT_SHOW_BACKUP_RE 先于 dsh-scratch 豁免,防止 git show 导出备份绕过
   if (GIT_SHOW_BACKUP_RE.test(s)) return true;
@@ -243,8 +245,9 @@ function extractChildProcSegments(code) {
 }
 
 /** 2026-12-20: 放行对 test/*.cases.mjs 等测试脚本的只读查看(read/Get-Content/git grep/Select-String), 只拦真正执行测试的命令 */
-const READONLY_VIEW_RE = /^\s*(?:[^\s;&|]*[\\/])?(?:read|Get-Content|gc|cat|type|more|head|tail|Get-ChildItem|gci|dir|ls|Select-String|sls|rg|grep|git(?:\\.exe)?\\s+(?:grep|show|ls-files|diff|log))\b/i;
-const TEST_EXEC_CMD_RE = /(?:^|[\s;&|])(?:node(?:\.exe)?|npm(?:\.cmd)?|pnpm(?:\.cmd)?|yarn(?:\.cmd)?|bun(?:\.exe)?|vitest(?:\.cmd)?|jest(?:\.cmd)?|pytest(?:\.exe)?|python(?:3)?(?:\.exe)?|py(?:\.exe)?)\b/i;
+// 2026-12-20: 修双反斜杠 bug(git(?:\\.exe)?\\s+ 匹配不到 git grep)
+const READONLY_VIEW_RE = /^\s*(?:[^\s;&|]*[\\/])?(?:read|Get-Content|gc|cat|type|more|head|tail|Get-ChildItem|gci|dir|ls|Select-String|sls|rg|grep|git(?:\.exe)?\s+(?:grep|show|ls-files|diff|log))\b/i;
+const TEST_EXEC_CMD_RE = /(?:^|[\s;&|])(?:node(?:\.exe)?|npm(?:\.cmd)?|pnpm(?:\.cmd)?|yarn(?:\.cmd)?|bun(?:\.exe)?|vitest(?:\.cmd)?|jest(?:\.cmd)?|pytest(?:\.exe)?|python(?:3)?(?:\.exe)?|py(?:\.exe)?|bash(?:\.exe)?|sh|pwsh(?:\.exe)?|powershell(?:\.exe)?|npx(?:\.cmd)?|deno)\b/i;
 function isReadonlyTestView(seg) {
   const s = stripLeadingEnv(seg);
   return READONLY_VIEW_RE.test(s) && !TEST_EXEC_CMD_RE.test(s);
