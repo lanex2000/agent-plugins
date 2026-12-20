@@ -44,7 +44,7 @@ export function summarize(rows) {
   }
   return {
     calls: rows.length,
-    prompt: { p50: rank(sorted, 0.5), p90: rank(sorted, 0.9), max: sorted.at(-1) ?? 0 },
+    prompt: { first: prompts.length ? prompts[0] : 0, p50: rank(sorted, 0.5), p90: rank(sorted, 0.9), max: sorted.at(-1) ?? 0 },
     cache: { sum: sumC, ratio: sumP > 0 ? Number((sumC / sumP).toFixed(4)) : 0 },
     completion: { mean: comps.length ? Number((comps.reduce((a, b) => a + b, 0) / comps.length).toFixed(2)) : 0 },
     delta: {
@@ -66,12 +66,17 @@ function main(argv) {
     try { rows.push(JSON.parse(s)); } catch { /* 可吞：进程被杀留下的半行跳过，不为一行废掉整日报表 */ }
   }
   const s = summarize(rows);
-  if (argv.includes("--json")) { console.log(JSON.stringify(s, null, 2)); return 0; }
+  // 2026-12-20: --assert 预算断言(首轮 prompt.first 超阈值或 cache 比值异常返回非 0)
+  const assertOn = argv.includes("--assert");
+  const maxFirst = (() => { const i = argv.indexOf("--max-first"); return i >= 0 ? Number(argv[i + 1]) : 0 })();
+  const assertFail = assertOn && ((maxFirst > 0 && s.prompt.first > maxFirst) || s.cache.ratio < 0.8)
+  if (argv.includes("--json")) { console.log(JSON.stringify(assertOn ? { ...s, assert: { ok: !assertFail, maxFirst } } : s, null, 2)); return assertFail ? 1 : 0; }
   console.log("文件：" + file);
   console.log(`① 调用次数：${s.calls}`);
-  console.log(`② prompt：p50=${s.prompt.p50}  p90=${s.prompt.p90}  max=${s.prompt.max}`);
+  console.log(`② prompt：first=${s.prompt.first}  p50=${s.prompt.p50}  p90=${s.prompt.p90}  max=${s.prompt.max}`);
   console.log(`③ cacheRead/prompt：${s.cache.ratio}（cache 合计 ${s.cache.sum}）`);
   console.log(`④ completion 均值：${s.completion.mean}｜delta：涨 ${s.delta.up}/${s.delta.n}  均值 ${s.delta.mean}  最大 ${s.delta.max}  末次 ${s.delta.last}`);
+  if (assertOn && assertFail) { console.log('ASSERT FAIL: prompt.first=' + s.prompt.first + ' 或 cache.ratio=' + s.cache.ratio); return 1; }
   return 0;
 }
 

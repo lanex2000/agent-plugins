@@ -6,4 +6,9 @@
     - id: maid-agent-team
       name: 'maid-agent-team-dsh'
       config:
-        writeGate: warn
+        writeGate: block
+        # 2026-12-20: P2-2.4 原生 dsh-tool-skill 接管, 自建 skill 工具与 skill-router:map 关闭
+        kernel:
+          nativeSkillTool: true
+          router:
+            enabled: false

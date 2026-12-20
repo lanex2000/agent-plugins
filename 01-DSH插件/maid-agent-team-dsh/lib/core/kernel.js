@@ -338,7 +338,14 @@ export async function registerSkillTools(ctx, logger = console) {
 
 export async function apply(ctx, config = {}) {
   registerSkillsFrom(ctx, SKILLS_DIR, NAME);
-  await registerSkillTools(ctx, ctx.logger ?? console);
+  // 2026-12-20: P2-2.4 原生 dsh-tool-skill 接管 skill 工具与路由表时, 自建同名工具与 skill-router:map 关闭, 防同名冲突
+  if (config.nativeSkillTool !== true) {
+    await registerSkillTools(ctx, ctx.logger ?? console);
+  }
   await applyRulesOnly(ctx, config.rules ?? {});
-  await applyRouter(ctx, config.router ?? {});
+  if (config.router && config.router.enabled === false) {
+    // 路由表注入关闭(由原生 skill 工具的 description 承担)
+  } else {
+    await applyRouter(ctx, config.router ?? {});
+  }
 }

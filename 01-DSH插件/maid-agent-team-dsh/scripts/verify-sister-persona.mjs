@@ -108,6 +108,12 @@ const hasColor = docBlock('namecolor') !== null
 if (!hasColor) bad++
 console.log('  ' + (hasColor ? 'PASS' : 'FAIL') + '  名号色层存在   文档块=' + (hasColor ? '有' : '无'))
 
+// 2026-12-20: L0 预算上限断言(常驻人设总字符 <= 1800)
+const totalChars = Object.values(res).length ? WANT.reduce((n, [, c]) => n + String(runtime[c] ?? '').length, 0) + String(bmptRuntime.BMPT_RULES ?? '').length : 0
+const budgetOk = totalChars > 0 && totalChars <= 1800
+if (!budgetOk) bad++
+console.log('  ' + (budgetOk ? 'PASS' : 'FAIL') + '  L0预算上限  ' + totalChars + '/1800 字符')
+
 console.log('')
 if (bad === 0) {
   console.log('汇总：九块逐字相同（含BMPT段） · 条数一致 · 名号色层在 ⇒ PASS')

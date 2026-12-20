@@ -81,6 +81,10 @@
           - id: tool-cordis
             name: '@deepseek-ai/dsh-tool-cordis'
 
+          # ── 技能(原生 dsh-tool-skill; 2026-12-20 P2-2.4 迁移, 自建 skill 工具由 nativeSkillTool 开关关闭)──
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+
           # ── 提问 ──
           - id: tool-ask-user
             name: '@deepseek-ai/dsh-tool-ask-user'
