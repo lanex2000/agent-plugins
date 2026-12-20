@@ -133,6 +133,18 @@ export function check(exec) {
     return { source: "repo-guard", detail: "BLOCK risky " + tn + " :: " + String(body).slice(0, 200),
       message: "[repo-guard]危险git：" + risky.why + "，" + risky.fix };
   }
+  // 2026-12-20: [禁重克隆闸] 拦截 git clone / gh repo clone: 禁止往 scratch/tmp 克隆或不带 --depth 1 全量克隆
+  const CLONE_RE = /\b(?:git(?:\s+-\S+(?:\s+\S+)?)*\s+clone|gh(?:\s+repo)?\s+clone)\b/i;
+  if (CLONE_RE.test(scanBody)) {
+    const hasDepth1 = /\b--depth\s+1\b/.test(scanBody);
+    const inScratch = /dsh-scratch|%TEMP%|%temp%|\/tmp\b/i.test(scanBody);
+    if (inScratch) {
+      return { source: "repo-guard", detail: "BLOCK clone-scratch " + String(scanBody).slice(0, 150), message: "[禁重克隆闸] 禁止往 dsh-scratch/%TEMP%/tmp 克隆, 云端改 1-3 个文件请走 gh api repos/<owner>/<repo>/contents/<path> -X PUT" };
+    }
+    if (!hasDepth1) {
+      return { source: "repo-guard", detail: "BLOCK clone-full " + String(scanBody).slice(0, 150), message: "[禁重克隆闸] 全量克隆不允许: 请加 --depth 1, 或改走 gh api repos/<owner>/<repo>/contents/<path> -X PUT 单文件改" };
+    }
+  }
   return null;
 }
 
