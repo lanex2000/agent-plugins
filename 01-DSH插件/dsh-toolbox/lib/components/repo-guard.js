@@ -19,7 +19,7 @@ import { SHELL_TOOLS, REMOVE_TOOLS, commandSegments, extractRunCodeShellPayloads
 const WHOLE_TREE_TARGET = `(?:--\\s+)?["']?(?:\\.|\\.[\\\\/]|:\\/)["']?(?=\\s|$|;|&&|\\|\\|)`;
 
 const RISKY = [
-  { re: /\bgit\s+push\b[^\n]*(?:--force\b|--force-with-lease\b|\s-[a-z]*f[a-z]*\b)/i,
+  { re: /\bgit\s+push\b[^\n]*(?:--force\b|--force-with-lease\b|--force-if-includes\b|\s-[a-z]*f[a-z]*\b)/i,
     why: "force push会覆盖远端历史",
     fix: "改用普通push；确需覆盖先开分支并写理由" },
   { re: /\bgit\s+push\b[^\n]*\s\+[\w./-]+/i,

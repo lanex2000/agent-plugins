@@ -210,6 +210,8 @@ export function decide(exec) {
     if (/^\s*git(?:\.exe)?\s+rm\b/i.test(seg) && /--cached\b/i.test(seg)) continue;
     // 2026-12-17(Gemini 4 Neon): 排除 Python 切片/字典项删除语句 del obj[...]
     if (/^\s*del\s+[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*\[[^\n\\]*\]\s*(?:,.*)?$/.test(seg)) continue;
+    // 2026-12-20: 排除 JS/Python 变量赋值(如 let rd = ... / rd = rd.replace(...)), 只拦命令行 rd 删除
+    if (/^\s*(?:let|const|var)\s+rd\s*=|^\s*rd\s*=(?!=)/.test(seg)) continue;
     const hasDelVerb = DELETE_VERB.test(seg);
     const hasFindDel = FIND_DELETE_RE.test(seg);
     const hasXargsDel = XARGS_DELETE_RE.test(seg);

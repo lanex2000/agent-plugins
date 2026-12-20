@@ -242,6 +242,14 @@ function extractChildProcSegments(code) {
   return extractRunCodeShellPayloads(code);
 }
 
+/** 2026-12-20: 放行对 test/*.cases.mjs 等测试脚本的只读查看(read/Get-Content/git grep/Select-String), 只拦真正执行测试的命令 */
+const READONLY_VIEW_RE = /^\s*(?:[^\s;&|]*[\\/])?(?:read|Get-Content|gc|cat|type|more|head|tail|Get-ChildItem|gci|dir|ls|Select-String|sls|rg|grep|git(?:\\.exe)?\\s+(?:grep|show|ls-files|diff|log))\b/i;
+const TEST_EXEC_CMD_RE = /(?:^|[\s;&|])(?:node(?:\.exe)?|npm(?:\.cmd)?|pnpm(?:\.cmd)?|yarn(?:\.cmd)?|bun(?:\.exe)?|vitest(?:\.cmd)?|jest(?:\.cmd)?|pytest(?:\.exe)?|python(?:3)?(?:\.exe)?|py(?:\.exe)?)\b/i;
+function isReadonlyTestView(seg) {
+  const s = stripLeadingEnv(seg);
+  return READONLY_VIEW_RE.test(s) && !TEST_EXEC_CMD_RE.test(s);
+}
+
 /** 纯判定(无副作用):返回null或{tool,matched,kind,noBypass,subagent,okToken,envOk,requireTicket,sid} */
 export function decide(exec) {
   const tn = exec._tool;
@@ -263,9 +271,10 @@ export function decide(exec) {
     if (isWhitelisted(seg)) continue;
     const isSafeGit = !/\$\(|`/.test(seg) && SAFE_GIT_SUBCMD_RE.test(stripLeadingEnv(seg));
     if (!isSafeGit) {
-      const isRepoScript = REPO_TEST_SCRIPT_RE.some((re) => re.test(seg));
-      const isGenericTest = GENERIC_TEST_RUNNER_RE.some((re) => re.test(seg));
-      const isHeavy = HEAVY_GATE_RE.some((re) => re.test(seg));
+      const isReadonly = isReadonlyTestView(seg);
+      const isRepoScript = !isReadonly && REPO_TEST_SCRIPT_RE.some((re) => re.test(seg));
+      const isGenericTest = !isReadonly && GENERIC_TEST_RUNNER_RE.some((re) => re.test(seg));
+      const isHeavy = !isReadonly && HEAVY_GATE_RE.some((re) => re.test(seg));
       if (isRepoScript || (inThreeRepo && (isGenericTest || isHeavy))) {
         kind = 'three-repo-test';
         matched = seg.replace(/\s+/g, ' ').slice(0, 140);
