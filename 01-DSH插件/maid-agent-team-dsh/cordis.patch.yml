@@ -7,6 +7,8 @@
       name: 'maid-agent-team-dsh'
       config:
         writeGate: block
+        # 2026-12-20: P2-2.1 防早退钩子, 默认关闭; 改 true 启用 agent/turn-stopping
+        antiEarlyExit: false
         # 2026-12-20: P2-2.4 原生 dsh-tool-skill 接管, 自建 skill 工具与 skill-router:map 关闭
         kernel:
           nativeSkillTool: true

@@ -1,0 +1,74 @@
+/**
+ * 做什么:anti-early-exit.js —— agent/turn-stopping 防早退钩子(默认关闭; 单 turn 最多 agent.steer 退回 MAX_STEER 次)
+ * 入口:NAME、MAX_STEER、registerAntiEarlyExit(ctx, options) → dispose
+ * 判据:node --check本文件; 默认 enabled=false 不挂 ctx.on; 开启后任务板仍有 in_progress 且未超上限才 steer
+ * 变更:2026-12-20 新建(总包 P2-2.1 契约: ctx.on('agent/turn-stopping', async ({agent, turn, signal}) => ...))
+ * ⚠ 踩过:钩子注册在 ctx.on 上, 每 (sessionId, turn) 计数限 2 次防死循环; 无 in_progress 项直接放行
+ */
+export const NAME = 'anti-early-exit';
+export const MAX_STEER = 2;
+
+function emitDeny() { return undefined }
+
+/** 由 ctx 解析任务板服务(宿主 teamTasks / agentTeams 任一可用) */
+function readTasks(ctx, agent) {
+  const svc = (k) => { try { return typeof ctx.get === 'function' ? ctx.get(k) : ctx[k]; } catch { return null; } };
+  const tt = svc('teamTasks');
+  if (tt && typeof tt.listTasks === 'function') {
+    try { return tt.listTasks(agent) || []; } catch { /* 可吞: 无团队板时按空处理 */ }
+  }
+  const at = svc('agentTeams');
+  if (at && typeof at.listTasks === 'function') {
+    try { return at.listTasks(agent) || []; } catch { /* 可吞: 无团队板时按空处理 */ }
+  }
+  return [];
+}
+
+/** 构造一条可被 agent.steer 接收的 UserMessage(role=user, source.kind=user) */
+function makeSteerMessage(text) {
+  return {
+    id: 'aee-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: 'user' },
+  };
+}
+
+/** 纯判定: 返回 {shouldSteer, msg} */
+export function shouldSteer(tasks, { signal, steerCount = 0, maxSteer = MAX_STEER } = {}) {
+  if (signal && signal.aborted) return { shouldSteer: false, msg: '' };
+  if (!Array.isArray(tasks)) return { shouldSteer: false, msg: '' };
+  const inProg = tasks.filter((t) => t && t.status === 'in_progress');
+  if (!inProg.length) return { shouldSteer: false, msg: '' };
+  if (steerCount >= maxSteer) return { shouldSteer: false, msg: '' };
+  const ids = inProg.slice(0, 5).map((t) => t.id).join('、');
+  return {
+    shouldSteer: true,
+    msg: '[anti-early-exit] 任务板仍有 ' + inProg.length + ' 项 in_progress(' + ids + '),请继续推进并在完成后收口,不要停在半途问要不要继续',
+  };
+}
+
+/** 注册 turn-stopping 钩子; 默认关闭 */
+export function registerAntiEarlyExit(ctx, options = {}) {
+  if (options?.enabled !== true) return null;
+  if (typeof ctx?.on !== 'function') return null;
+  const maxSteer = Number.isFinite(Number(options.maxSteer)) ? Math.max(0, Math.trunc(Number(options.maxSteer))) : MAX_STEER;
+  const counts = new Map();
+  const keyOf = (agent, turn) => String(agent?.session?.id || agent?.id || 'global') + ':' + String(turn);
+  const off = ctx.on('agent/turn-stopping', async ({ agent, turn, signal } = {}) => {
+    try {
+      const k = keyOf(agent, turn);
+      const used = counts.get(k) || 0;
+      const tasks = readTasks(ctx, agent);
+      const verdict = shouldSteer(tasks, { signal, steerCount: used, maxSteer });
+      if (!verdict.shouldSteer) { counts.delete(k); return undefined; }
+      counts.set(k, used + 1);
+      if (typeof agent?.steer === 'function') agent.steer(makeSteerMessage(verdict.msg));
+    } catch { /* 可吞: 钩子异常绝不打断主循环 */ }
+    return undefined;
+  });
+  return () => {
+    try { if (typeof off === 'function') off(); } catch { /* 可吞: 卸载失败不下抛 */ }
+    counts.clear();
+  };
+}

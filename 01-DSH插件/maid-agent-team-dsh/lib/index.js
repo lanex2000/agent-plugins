@@ -541,6 +541,13 @@ export async function apply(ctx, config = {}) {
   } catch (e) {
     LOGGER.warn('流程工具挂载失败：' + String((e && e.message) || e));
   }
+  try {
+    // 2026-12-20: P2-2.1 防早退钩子, 默认关闭(antiEarlyExit:false); 开启后才挂 ctx.on('agent/turn-stopping')
+    const aee = await import('./core/anti-early-exit.js');
+    const offAee = aee.registerAntiEarlyExit(ctx, config?.antiEarlyExit === true ? { enabled: true, maxSteer: config?.maxSteer } : { enabled: false });
+    if (typeof ctx.effect === 'function' && typeof offAee === 'function') ctx.effect(() => offAee);
+    if (config?.antiEarlyExit === true) LOGGER.info('防早退钩子已挂载：agent/turn-stopping（最多退回 ' + String(aee.MAX_STEER) + ' 次）');
+  } catch (e) { LOGGER.warn('防早退钩子挂载失败：' + String((e && e.message) || e)); }
 
   LOGGER.info('载入完成：组件 ' + COMPONENT_NAMES.length + ' 件｜辅助 ' + AUXILIARY_MODULES.length + ' 件｜模式 ' + divisionMode + '｜技能 ' + soloSkills + ' 件｜审计=' + RECORDER.file);
   RECORDER.note('载入完成 mode=' + divisionMode + ' 组件=' + COMPONENT_NAMES.join('/'));
