@@ -293,11 +293,11 @@ function checkTrackB(st, exec, name, turnId, now) {
       attempt,
       (isBlock ? 'BLOCK' : 'WARN') + ' job-empty-poll ' + jid + ' x' + attempt,
       isBlock
-        ? '[重复闸]作业' + jid + '已达第' + attempt + '次空轮询且仍在运行;请停止轮询,改为等待执行结束后回报结果;确需强查请加REPEAT_OK=1'
+        ? '[重复闸]作业' + jid + '已达第' + attempt + '次空轮询且仍在运行;请停止轮询,改为等待执行结束后回报结果;确需强查请先等后台结束'
         : '[重复闸]作业' + jid + '第' + attempt + '次空轮询(无新增输出且仍在运行);建议先等执行结束后再回报结果,第3次将拦截',
       {
         fixHint: isBlock
-          ? '停止轮询作业 ' + jid + ',等后台结束后再回报结果,确需强查传 repeat_ok:true'
+          ? '停止轮询作业 ' + jid + ',等后台结束后再回报结果'
           : '暂缓轮询作业 ' + jid + ',等待产生新输出或结束后再查',
       },
     );

@@ -47,7 +47,8 @@ export const BATCH_QUERIES_MAX = 10;
 export const BATCH_TIME_BUDGET_MS = 10_000;
 const BATCH_TIME_BUDGET_CAP_MS = 30_000;
 const TIMEOUT_MS = 8000;
-const OUT_MAX = 8192;
+// 2026-12-20: P2-1.2 下调至6000, 拼外壳后仍低于原生 tool-result-pruner 8192 阈值, 防无落盘腰斩
+const OUT_MAX = 6000;
 const CACHE_TTL = 3000;
 const CACHE = new Map();
 const FATAL_BATCH_REASONS = new Set(['es-missing', 'es-ipc', 'path-required', 'path-missing']);

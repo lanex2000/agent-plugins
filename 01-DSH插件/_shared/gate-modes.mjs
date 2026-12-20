@@ -12,12 +12,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const STAT_TTL_MS = 1500;
 
 let snap = null;
 let stamp = -1;
-let lastStatAt = 0;
 let lastFile = "";
+let lastSize = -1;
 
 function isPlainObject(v) {
   return v !== null && typeof v === "object" && !Array.isArray(v);
@@ -27,24 +26,21 @@ export function readGateModes() {
   // 环境变量现取不缓存, 显式传环境变量或路径变更时跳过节流实时 stat
   const envFile = process.env.DSH_GATE_MODES || "";
   const file = envFile || join(HERE, "gate-modes.json");
-  const now = Date.now();
-  let s = -2;
-  const throttled = !envFile && file === lastFile;
-  if (!throttled || now - lastStatAt >= STAT_TTL_MS) {
-    lastStatAt = now;
-    try { s = statSync(file).mtimeMs; } catch { s = -1; }
-  }
-  if (snap && file === lastFile && (s === -2 || (s >= 0 && s === stamp))) return snap;
+  // 2026-12-20: P2-0.1 去掉 1500ms 节流热重载, 每次调用都 stat 校验 mtime+size
+  let s = -1, sz = -1;
+  try { const st = statSync(file); s = st.mtimeMs; sz = st.size; } catch { s = -1; }
+  if (snap && file === lastFile && s >= 0 && s === stamp && sz === lastSize) return snap;
   try {
     const j = JSON.parse(readFileSync(file, "utf8"));
     snap = isPlainObject(j) ? j : {};
     stamp = s;
+    lastSize = sz;
     lastFile = file;
   } catch {
     // 可吞:配置缺失或损坏时退回空表, 由各消费方落自己的默认值
     snap = {};
     stamp = -1;
-    lastStatAt = 0;
+    lastSize = -1;
     lastFile = file;
   }
   return snap;

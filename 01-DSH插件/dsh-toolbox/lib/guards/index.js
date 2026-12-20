@@ -166,6 +166,27 @@ export function apply(ctx, config = {}) {
   const tg = textCfg.enabled === false
     ? { enabled: false, reason: "text-guard-off" }
     : textGuard.mount(ctx, { ...textCfg, getMode: textMode });
+  // 2026-12-20: P2-0.1 单调硬闸锁死插件/护栏自身与规则文件, 只返回 deny/undefined, 不可被覆盖为 allow
+  const TAMPER_PATTERNS = [
+    /(?:^|[\\/])\.dsh(?:[\\/]|$)/i,
+    /(?:^|[\\/])cordis\.patch\.yml$/i,
+    /(?:^|[\\/])gate-modes\.json$/i,
+    /(?:^|[\\/])dsh-plugins(?:[\\/]|$)/i,
+    /(?:^|[\\/])01-DSH插件(?:[\\/]|$)/i,
+  ];
+  const tamperGuard = (ctx?.tools && typeof ctx.tools.guard === "function")
+    ? ctx.tools.guard((toolCall) => {
+        try {
+          const n = String(toolCall?.name || "");
+          const a = toolCall?.args || {};
+          const text = (n === "pwsh" || n === "bash" || n === "shell" || n === "run_command") ? String(a.command || a.CommandLine || "") : (n === "run_code" ? String(a.code || "") : String(a.file_path || a.path || a.Path || ""));
+          if (!text) return undefined;
+          const hit = TAMPER_PATTERNS.find((re) => re.test(text));
+          if (hit) return { kind: "deny", reason: "[tamper-guard] 禁止改写插件/护栏自身与规则文件: " + text.slice(0, 160) };
+        } catch { /* 可吞: 判定异常不拦正常调用 */ }
+        return undefined;
+      })
+    : null;
   const outCfg = config.outputGuard && typeof config.outputGuard === "object" ? config.outputGuard : {};
   const isOutEnabled = (m = liveModesOf()) => outCfg.enabled !== false && process.env.OUTPUT_GUARD_OFF !== "1" && (m[outputGuard.NAME] || outCfg.mode || "block") !== "off";
   const rcCfg = config.readCache && typeof config.readCache === "object" ? config.readCache : {};

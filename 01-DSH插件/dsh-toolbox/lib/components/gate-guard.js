@@ -311,7 +311,8 @@ export function decide(exec) {
     return { tool: tn, matched, kind, noBypass: false, subagent: sub, okToken, envOk: false, requireTicket: true, sid };
   }
 
-  const envOk = process.env.GATE_RUN_OK === '1';
+  // 2026-12-20: P2-0.1 去掉环境变量逃生口, 只认审批票
+  const envOk = false;
   const inlineOk = /(?:^|[\s;&|(])(?:\$env:)?GATE_RUN_OK\s*=\s*["']?1["']?(?=$|[\s;&|)])/.test(uncommented);
   const requireTicket = exec?._requireAskTicket !== false;
   const okToken = envOk || (inlineOk && (!requireTicket || hasRecentAsk(sid, 'gate')));

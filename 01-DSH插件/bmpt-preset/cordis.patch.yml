@@ -95,6 +95,14 @@
             config:
               provider: spawn
               toolName: spawn_teammate
+          # 2026-12-20: P2-1.1 双静态派单工具; reasoningEffort 只许 off/low/high/max, 严禁 medium
+          - id: tool-subagent-off
+            name: '@deepseek-ai/dsh-tool-subagent'
+            config:
+              provider: spawn
+              toolName: spawn_worker_off
+              agentOptions:
+                reasoningEffort: 'off'
 
           # ── 压缩(L3兜底+L1单条裁剪)：与dedupe.js(L2阶梯折旧)分层协作，保留0.7阈值保护99%+ KV缓存 ──
           - id: compaction

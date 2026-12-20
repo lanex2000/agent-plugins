@@ -83,7 +83,6 @@ function findHit(exec) {
 
 /** 纯判定(无副作用):返null或{reason,sample} */
 export function decide(exec) {
-  if (process.env.IRREVERSIBLE_OK === '1') return null;
   const hit = findHit(exec);
   if (!hit) return null;
   if (gateGuard.hasRecentAsk(resolveSessionId(exec), 'irreversible')) return null;
@@ -91,7 +90,6 @@ export function decide(exec) {
 }
 
 export function check(exec) {
-  if (process.env.IRREVERSIBLE_OK === '1') return null;
   const hit = findHit(exec);
   if (!hit) return null;
   if (gateGuard.consumeAskApproved(resolveSessionId(exec), 'irreversible', Date.now(), resolveRootCallId(exec))) return null;

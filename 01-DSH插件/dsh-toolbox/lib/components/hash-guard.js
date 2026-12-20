@@ -28,7 +28,6 @@ const HASH_CMD_RE = [
 ];
 
 export function check(normExec) {
-  if (process.env.HASH_OK === '1') return null;
   const tool = normExec?._tool || '';
   if (!SHELL_TOOLS.has(tool)) return null;
   const raw = String(normExec?._cmd || normExec?.arguments?.code || '');

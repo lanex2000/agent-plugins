@@ -19,7 +19,6 @@ const RESIDENT_LAUNCH_PATTERNS = [
 ];
 
 export function check(exec) {
-  if (process.env.RESIDENT_PROC_OK === "1") return null;
   if (!SHELL_TOOLS.has(exec._tool)) return null;
   const cmd0 = exec._cmd;
   if (!cmd0) return null;

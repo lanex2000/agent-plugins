@@ -804,6 +804,8 @@ export function mountDedupe(ctx, config = {}) {
   /** 只改options.messages，随后原样放行(不改流)。 */
   const wrap = (options, next) => {
     try {
+      // 2026-12-20: P2-0.2 compaction 摘要请求直接透传, 不推进状态也不剥跨轮 thinking, 保住摘要前缀的 KV-Cache
+      if (options?.purpose === 'compaction') return next(options)
       const msgs = options?.messages
       if (Array.isArray(msgs)) {
         stats.calls += 1

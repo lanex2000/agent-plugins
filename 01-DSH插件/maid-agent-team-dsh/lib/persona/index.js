@@ -292,7 +292,10 @@ export function apply(ctx, config = {}) {
       : sessionRoleLine)
     const wantPersonaText = sister.persona + (roleLine ? ('\n' + roleLine) : '')
     const wantBmpt = readAgentPreset(context) === BMPT_PRESET_ID
-    const wantBmptOrder = PERSONA_ORDER + 3
+    // 2026-12-20: P2-0.3 静态 bmpt-rules 排到动态段(maid-agent-team:solo order1 / maid-division order2)之前, 消除每轮前缀抖动; persona 紧随其后
+    const wantBmptOrder = PERSONA_ORDER - 0.5
+    const wantPersonaOrder = PERSONA_ORDER + 0.25
+    // 注意: 原来 persona 在 order0 且 bmpt 在 order3
 
     // sister-persona/bmpt-rules 已在目标位置且内容一致时直接原样透传,保 KV Prefix Cache
     let personaCount = 0
@@ -314,7 +317,7 @@ export function apply(ctx, config = {}) {
     }
     const personaReady = personaCount === 1
       && assembly.sections[personaIdx]?.text === wantPersonaText
-      && (assembly.sections[personaIdx]?.order ?? 0) === PERSONA_ORDER
+      && (assembly.sections[personaIdx]?.order ?? 0) === wantPersonaOrder
       && inOrderAt(assembly.sections, personaIdx)
     const bmptReady = wantBmpt
       ? (bmptCount === 1
@@ -332,7 +335,7 @@ export function apply(ctx, config = {}) {
         assembly.sections.splice(i, 1)
       }
     }
-    assembly.sections.push({ name: 'sister-persona', text: wantPersonaText, order: PERSONA_ORDER })
+    assembly.sections.push({ name: 'sister-persona', text: wantPersonaText, order: wantPersonaOrder })
     if (wantBmpt) {
       assembly.sections.push({ name: BMPT_SECTION_NAME, text: BMPT_RULES, order: wantBmptOrder })
     }

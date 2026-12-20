@@ -307,6 +307,9 @@ function evaluateCache({ sessionId, tool, exec, result, blocks, config = {}, all
     ? Math.min(MAX_HOT_WINDOW, Math.trunc(rawWin))
     : DEFAULT_HOT_WINDOW;
   const escapeOk = hasOkFlag('REPEAT_OK', exec?.arguments);
+  // 2026-12-20: P2-1.2 逃生阀默认连中2次才放行(可配 escapeHits)
+  const rawEscape = Number(config?.escapeHits);
+  const escapeHits = Number.isFinite(rawEscape) && rawEscape >= 1 ? Math.trunc(rawEscape) : 1;
 
   const resolvedSpecs = [];
   for (let i = 0; i < specs.length; i += 1) {
@@ -319,7 +322,7 @@ function evaluateCache({ sessionId, tool, exec, result, blocks, config = {}, all
   const itemMatches = resolvedSpecs.map((sp) => {
     if (escapeOk || !sp.revision) return null;
     const prevHits = bucket.hitCounts.get(sp.key) || 0;
-    if (prevHits >= 1) return null;
+    if (prevHits >= escapeHits) return null;
     return findMatchingEntry(bucket, st.turn, sp, hotWindow);
   });
 
