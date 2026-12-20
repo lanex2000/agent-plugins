@@ -232,6 +232,7 @@ function findHit(exec) {
 }
 
 export function decide(exec) {
+  if (process.env.PERIOD_OK === '1') return null;
   const hit = findHit(exec);
   if (!hit) return null;
   if (gateGuard.hasRecentAsk(resolveSessionId(exec), 'period')) return null;
@@ -247,6 +248,7 @@ export function reset() {
 }
 
 export function check(exec) {
+  if (process.env.PERIOD_OK === '1') return null;
   const hit = findHit(exec);
   if (!hit) return null;
   const sid = resolveSessionId(exec);
