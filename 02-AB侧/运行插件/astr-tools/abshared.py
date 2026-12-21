@@ -348,21 +348,38 @@ def napcat_base() -> str:
     return env_b or _DEFAULT_NAPCAT_BASE
 
 
+_DEFAULT_NAPCAT_CFG_DIRS = (
+    r"C:\ProgramData\NapCatQQ Desktop\components\NapCatQQ\config",
+    r"C:\ProgramData\NapCatQQ Desktop\components\SnowLuma\config",
+)
+_ONEBOT_CFG_PREFIXES = ("onebot11_", "onebot_")
+
+
 def napcat_cfg_path() -> str:
-    """统一读取 NapCat onebot11 配置路径：AB_NAPCAT_CFG → 按 bot_id 推导 → 目录首匹配。"""
+    """统一读取 NapCat/SnowLuma OneBot 配置路径：AB_NAPCAT_CFG → 按 bot_id 推导 → 目录首匹配。"""
     if _NAPCAT_CFG:
         return _NAPCAT_CFG
     env_p = (os.environ.get("AB_NAPCAT_CFG") or "").strip()
     if env_p:
         return env_p
-    cfg_dir = (os.environ.get("AB_NAPCAT_CFG_DIR") or r"C:\ProgramData\NapCatQQ Desktop\components\NapCatQQ\config").strip()
+    env_dir = (os.environ.get("AB_NAPCAT_CFG_DIR") or "").strip()
+    cfg_dirs = (env_dir,) if env_dir else _DEFAULT_NAPCAT_CFG_DIRS
     bid = bot_id()
     if bid:
-        return os.path.join(cfg_dir, "onebot11_%s.json" % bid)
-    if os.path.isdir(cfg_dir):
-        for fn in sorted(os.listdir(cfg_dir)):
-            if fn.startswith("onebot11_") and fn.endswith(".json"):
-                return os.path.join(cfg_dir, fn)
+        for cfg_dir in cfg_dirs:
+            for prefix in _ONEBOT_CFG_PREFIXES:
+                cand = os.path.join(cfg_dir, "%s%s.json" % (prefix, bid))
+                if os.path.isfile(cand):
+                    return cand
+        return os.path.join(cfg_dirs[0], "onebot11_%s.json" % bid)
+    for cfg_dir in cfg_dirs:
+        if not os.path.isdir(cfg_dir):
+            continue
+        names = sorted(os.listdir(cfg_dir))
+        for prefix in _ONEBOT_CFG_PREFIXES:
+            for fn in names:
+                if fn.startswith(prefix) and fn.endswith(".json"):
+                    return os.path.join(cfg_dir, fn)
     return ""
 
 
@@ -385,7 +402,26 @@ def _napcat_token():
             pass
     with open(cfg_path, encoding="utf-8") as f:
         cfg = json.load(f)
-    return str(((cfg.get("network") or {}).get("httpServers") or [{}])[0].get("token") or "")
+    net = cfg.get("network") if isinstance(cfg, dict) else None
+    if not isinstance(net, dict) and isinstance(cfg, dict):
+        net = cfg.get("networks")
+    servers = net.get("httpServers") if isinstance(net, dict) else None
+    first = {}
+    if isinstance(servers, list):
+        for srv in servers:
+            if isinstance(srv, dict) and (srv.get("enabled") is True or srv.get("enable") is True):
+                first = srv
+                break
+        if not first and servers and isinstance(servers[0], dict):
+            first = servers[0]
+    tok = (
+        first.get("token")
+        or first.get("accessToken")
+        or (cfg.get("token") if isinstance(cfg, dict) else None)
+        or (cfg.get("accessToken") if isinstance(cfg, dict) else None)
+        or ""
+    )
+    return str(tok)
 
 
 def _napcat_post(endpoint: str, payload=None, timeout=8, *,

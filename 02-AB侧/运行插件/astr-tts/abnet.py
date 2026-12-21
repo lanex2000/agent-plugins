@@ -126,12 +126,25 @@ def read_token_cached(path: str | Path) -> str:
             raise
         if isinstance(cfg, dict):
             net = cfg.get("network")
+            if not isinstance(net, dict):
+                net = cfg.get("networks")
             servers = net.get("httpServers") if isinstance(net, dict) else None
-            first = servers[0] if isinstance(servers, list) and servers and isinstance(servers[0], dict) else {}
-            tok = first.get("token")
-            if tok is None:
-                tok = cfg.get("token")
-            val = str(tok or "")
+            first = {}
+            if isinstance(servers, list):
+                for srv in servers:
+                    if isinstance(srv, dict) and (srv.get("enabled") is True or srv.get("enable") is True):
+                        first = srv
+                        break
+                if not first and servers and isinstance(servers[0], dict):
+                    first = servers[0]
+            tok = (
+                first.get("token")
+                or first.get("accessToken")
+                or cfg.get("token")
+                or cfg.get("accessToken")
+                or ""
+            )
+            val = str(tok)
         else:
             val = ""
     else:

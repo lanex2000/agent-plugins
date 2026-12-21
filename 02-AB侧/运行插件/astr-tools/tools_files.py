@@ -117,16 +117,16 @@ def _fmt_size(n) -> str:
 
 
 # === 路径安全过滤 ===
-_DENY_PARTS = frozenset({".ssh", ".gnupg", ".aws", "appdata", ".astrbot", ".dsh", "napcatqq", ".git"})
+_DENY_PARTS = frozenset({".ssh", ".gnupg", ".aws", "appdata", ".astrbot", ".dsh", "napcatqq", "snowluma", ".git"})
 
 
 def _hits_deny(fp: str) -> bool:
-    """结果级黑名单:路径任一段(含末级目录)命中敏感段，或文件名是.env/onebot11_开头。"""
+    """结果级黑名单:路径任一段(含末级目录)命中敏感段，或文件名是.env/onebot11_/onebot_开头。"""
     parts = [seg.lower() for seg in os.path.normpath(fp).split(os.sep) if seg]
     if any(seg in _DENY_PARTS for seg in parts):
         return True
     name = parts[-1] if parts else ""
-    return name == ".env" or name.startswith("onebot11_")
+    return name == ".env" or name.startswith(("onebot11_", "onebot_"))
 
 
 def _under(real_fp: str, real_root: str) -> bool:

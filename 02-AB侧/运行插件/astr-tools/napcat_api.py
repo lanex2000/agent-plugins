@@ -19,7 +19,11 @@ from .tools_gates import session_of
 
 # === 配置与Bot缓存 ===
 _CFG_DIR_DEFAULT = r"C:\ProgramData\NapCatQQ Desktop\components\NapCatQQ\config"
-_CFG_NAME_RE = re.compile(r"^onebot11_(\d+)\.json$", re.IGNORECASE)
+_CFG_DIRS_DEFAULT = (
+    _CFG_DIR_DEFAULT,
+    r"C:\ProgramData\NapCatQQ Desktop\components\SnowLuma\config",
+)
+_CFG_NAME_RE = re.compile(r"^onebot(?:11)?_(\d+)\.json$", re.IGNORECASE)
 _BOT_LOCK = threading.Lock()
 _BOT_CACHE = {"id": 0, "miss_at": 0.0}
 _BOT_MISS_TTL = 60.0   # seconds:查不到本人号时 60 秒内不再打 NapCat，防每轮狂刷
@@ -38,26 +42,37 @@ def _cfg_dir() -> str:
 
 
 def _scan_cfgs() -> list:
-    """扫配置目录下的 onebot11_号.json，返回 [(号, 路径)]；目录不在就回空表。"""
+    """扫配置目录下的 onebot11_号.json / onebot_号.json，返回 [(号, 路径)]；目录不在就回空表。"""
     found = []
-    try:
-        with os.scandir(_cfg_dir()) as it:
-            for ent in it:
-                if not ent.is_file():
-                    continue
-                m = _CFG_NAME_RE.match(ent.name)
-                if m:
-                    found.append((int(m.group(1)), ent.path))
-    except OSError as e:
-        # 可吞:NapCat 没装在默认位置时目录不存在，由调用方按缺配置报错
-        exc("napcat_api._scan_cfgs", e)
-        return []
+    seen = set()
+    env_d = (os.environ.get("AB_NAPCAT_CFG_DIR") or "").strip()
+    if env_d:
+        dirs = (env_d,)
+    else:
+        cfg_p = napcat_cfg_path()
+        dirs = (os.path.dirname(cfg_p),) + _CFG_DIRS_DEFAULT if cfg_p else _CFG_DIRS_DEFAULT
+    for d in dirs:
+        if not d or d in seen:
+            continue
+        seen.add(d)
+        try:
+            with os.scandir(d) as it:
+                for ent in it:
+                    if not ent.is_file():
+                        continue
+                    m = _CFG_NAME_RE.match(ent.name)
+                    if m:
+                        found.append((int(m.group(1)), ent.path))
+        except OSError as e:
+            # 可吞:NapCat/SnowLuma 没装在默认位置时目录不存在，继续扫候选目录
+            exc("napcat_api._scan_cfgs", e)
+            continue
     found.sort(key=lambda x: x[0])
     return found
 
 
 def _cfg_path() -> str:
-    """定位 onebot11_*.json：优先复用 abshared.napcat_cfg_path()，扫不到明确抛错。"""
+    """定位 onebot11_*.json / onebot_*.json：优先复用 abshared.napcat_cfg_path()，扫不到明确抛错。"""
     cfg_p = napcat_cfg_path()
     if cfg_p and os.path.isfile(cfg_p):
         return cfg_p
@@ -65,7 +80,7 @@ def _cfg_path() -> str:
     if found:
         return found[0][1]
     raise FileNotFoundError(
-        "NapCat 配置未找到：cfg=%r，目录=%r 下无 onebot11_*.json" % (cfg_p, _cfg_dir()))
+        "NapCat/SnowLuma 配置未找到：cfg=%r，目录=%r 下无 onebot11_*.json / onebot_*.json" % (cfg_p, _cfg_dir()))
 
 
 def _token() -> str:
