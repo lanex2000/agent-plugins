@@ -466,6 +466,51 @@ def mark(event) -> bool:
         return False
 
 
+def apply_classified(key: str, new_phase: str, new_role: str = "default") -> str:
+    """由语义分类器直接写入三态(intimate/afterglow/off)与角色锁，返回切换前旧态。"""
+    now = time.time()
+    target = new_phase if new_phase in ("intimate", "afterglow", "off") else "off"
+    role_val = "dom" if new_role == "dom" else "default"
+    with _STATE_LOCK:
+        _load()
+        rec = _sessions.get(key)
+        if rec and rec.get("state", 0) > now:
+            old_phase = "intimate"
+        elif rec and rec.get("afterglow", 0) > now:
+            old_phase = "afterglow"
+        else:
+            old_phase = "off"
+        if target == "intimate":
+            if rec is None:
+                rec = {}
+                _sessions[key] = rec
+            if "start" not in rec or old_phase != "intimate":
+                rec["start"] = now
+            rec["state"] = now + _WIN
+            rec["quiet_turns"] = 0
+            rec["role"] = role_val
+            _clear_fields(rec, (*_GLOW_FIELDS, "abandoned"))
+            _warm.pop(key, None)
+            _save()
+        elif target == "afterglow":
+            if rec is None:
+                rec = {}
+                _sessions[key] = rec
+            _clear_fields(rec, (*_ACTIVE_FIELDS, "abandoned"))
+            rec["afterglow"] = now + _AFTERGLOW_WIN
+            rec["glow_turns"] = 0
+            _warm.pop(key, None)
+            _save()
+        else:
+            _warm.pop(key, None)
+            if rec is not None:
+                _clear_fields(rec, _ALL_FIELDS)
+                if not rec:
+                    _sessions.pop(key, None)
+                _save()
+        return old_phase
+
+
 def phase(key: str) -> str:
     """三态:intimate / afterglow / off。静音超时不再补转余韵，直接退 off 并写 abandoned。"""
     now = time.time()

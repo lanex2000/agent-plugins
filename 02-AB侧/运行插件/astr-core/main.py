@@ -25,9 +25,9 @@ from .core_inject import Inject
 from .core_intimate import (
     consume_abandoned as intimate_consume_abandoned,
     flush_sync as intimate_flush_sync,
-    mark as mark_intimate,
     phase as intimate_phase,
 )
+from .core_intent import classify_and_apply as classify_intent
 from .core_merge import MsgMerge
 from .core_reply_guard import reply_guard
 from .core_toolguard import ToolGuard
@@ -94,9 +94,9 @@ class AstrCorePlugin(Hygiene, Inject, OutputGuard, ToolGuard, MsgMerge, ChatArch
         if getattr(event, "_is_stopped", False) or getattr(event, "stopped", False):
             return
         try:
-            mark_intimate(event)
+            await classify_intent(event, self.context)
         except Exception as e:  # noqa: BLE001
-            exc("AstrCorePlugin.on_msg.mark_intimate", e)
+            exc("AstrCorePlugin.on_msg.classify_intent", e)
 
     @filter.event_message_type(EventMessageType.ALL)
     async def archive_in(self, event: AstrMessageEvent) -> None:

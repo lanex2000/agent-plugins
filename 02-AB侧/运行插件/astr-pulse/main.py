@@ -31,14 +31,11 @@ from .pulse_rules import (
     DATA_DIR,
     MIN_QUIET_HOURS,
     TICK_SECONDS,
-    _AWAY_PAST_RE,
-    _AWAY_RE,
     _COAX_RE,
     _COLD_FILLER_RE,
     _COLD_REJECT_RE,
     _JOKE_MARK_RE,
     _PRAISE_RE,
-    _RETURN_RE,
     _SHORT_ACK_RE,
     _USER_DISTRESS_RE,
 )
@@ -340,8 +337,9 @@ Args:
                     exc("_on_msg.replied", _e)
             _now_m = _now()
             _na = _parse(st.get("next_allowed") or "")
-            _is_return = bool(_RETURN_RE.search(_t_strip))
-            _is_away = bool(_AWAY_RE.search(_t_strip)) and not _is_return and not bool(_AWAY_PAST_RE.search(_t_strip))
+            _move = str(getattr(event, "_ab_intent_move", "") or "").lower()
+            _is_return = _move == "return"
+            _is_away = _move == "away"
             if _is_away:
                 _away_until = _now_m + timedelta(hours=AWAY_SILENT_HOURS)
                 if not _na or _na < _away_until:
