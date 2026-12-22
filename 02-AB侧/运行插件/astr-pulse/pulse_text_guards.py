@@ -1,6 +1,6 @@
 # pulse_text_guards.py —— pulse 文本层的判据闸门件:前情出处、亲近识别与括号收尾
-# 做什么:前情核验(prior_markers_in/prior_corpus_set/prior_unsourced)、_is_warm、括号闭合与动作剥离
-# 入口:prior_markers_in/prior_corpus_set/prior_unsourced/_is_warm/_scene_only_guard/_strip_lead_action
+# 做什么:前情核验(prior_markers_in/prior_corpus_set/prior_unsourced)、括号闭合与动作剥离
+# 入口:prior_markers_in/prior_corpus_set/prior_unsourced/_scene_only_guard/_strip_lead_action
 # 判据:python3 -m compileall -q astr-pulse 通过；前情核验与括号闭合守卫一致
 # 变更:2026-12-02(Gemini 4 Neon): 彻底移除旧语料池/跨档混排词表依赖，切换导入至 pulse_rules，保留前情核验与括号闭合守卫
 import re
@@ -10,7 +10,6 @@ from .pulse_rules import (
     PRIOR_EVIDENCE_BIGRAMS,
     PRIOR_MARKERS,
     PRIOR_STOP_BIGRAMS,
-    _WARM_RE,
 )
 
 # === 动作与标点常量 ===
@@ -57,12 +56,7 @@ def prior_unsourced(text, corpus_grams, need=None):
     return out
 
 
-# === 暖意与括号整理 ===
-def _is_warm(text: str) -> bool:
-    """这条消息算不算「靠得近」——只认亲近字面。"""
-    return bool(_WARM_RE.search(str(text or "")))
-
-
+# === 括号整理 ===
 def _tidy_bracket_period(text):
     """紧贴任一右括号的「。」直接删去。"""
     return _BRACKET_PERIOD_RE.sub("", str(text or ""))

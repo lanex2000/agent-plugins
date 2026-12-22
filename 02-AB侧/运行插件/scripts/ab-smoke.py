@@ -526,13 +526,27 @@ def test_intimate_paren_and_pulse_hooks() -> None:
     out_g, _ = cg.normalize("(library手在围裙那把结上搭着)")
     assert out_g == "(手在围裙那把结上搭着)", out_g
 
-    # 亲密口语负例防误触
-    for neg in ("碰到了桌子腿", "戳一下屏幕下面", "帮我按按腰", "胸口有点闷，怎么样了", "把贴膜脱掉", "我看看这个", "脱"):
-        assert ci.mark(_ev("neg_u", neg)) is False and ci.phase("neg_u") == "off", f"false positive: {neg}"
-    # 亲密正例
-    assert ci.mark(_ev("pos_u1", "要不用身体给你暖暖")) is False and ci.phase("pos_u1") == "off"
-    assert ci.mark(_ev("pos_u1", "脱啊")) is True and ci.phase("pos_u1") == "intimate"
-    assert ci.mark(_ev("pos_u2", "摸着你的胸时呢")) is True and ci.phase("pos_u2") == "intimate"
+    # 语义分类解析与三态写入（core_intent + core_intimate.apply_classified）
+    cint = importlib.import_module("_sm_int_core.core_intent")
+    v1 = cint._parse_verdict('{"phase":"intimate","move":"none","role":"dom","tone":["warm","coax"]}')
+    assert v1 == ("intimate", "none", "dom", ("warm", "coax")), v1
+    v2 = cint._parse_verdict('{"phase":"off","move":"none","role":"default","tone":["joke","cold_reject"]}')
+    assert v2 == ("off", "none", "default", ("joke", "cold_reject")), v2
+    v3 = cint._parse_verdict('{"phase":"afterglow","move":"return","role":"default"}')
+    assert v3 == ("afterglow", "return", "default", ("neutral",)), v3
+    assert ci.apply_classified("pos_u1", "intimate", "dom") == "off" and ci.phase("pos_u1") == "intimate"
+    assert ci.role("pos_u1") == "dom"
+    assert ci.apply_classified("pos_u1", "afterglow", "default") == "intimate" and ci.phase("pos_u1") == "afterglow"
+    assert ci.apply_classified("pos_u1", "off", "default") == "afterglow" and ci.phase("pos_u1") == "off"
+
+    # 单条多处中文短动作括号确定性清洗（保第一处、剥第 2 处及以上，护说明括号与英文/代码）
+    out_b1, h_b1 = cg.normalize("(隔着门应一声，声音不硬)知道了，那我熄灯睡我的 (顿了顿)你要是翻来覆去")
+    assert out_b1 == "(隔着门应一声，声音不硬)知道了，那我熄灯睡我的你要是翻来覆去", (out_b1, h_b1)
+    assert "多余动作括号" in h_b1, h_b1
+    out_b2, _ = cg.normalize("(顿了顿)嗯，这个参数(例如：超时秒数)改好了")
+    assert "(顿了顿)" in out_b2 and "(例如：超时秒数)" in out_b2, out_b2
+    out_b3, _ = cg.normalize("路径 SnowLuma onebot_12345")
+    assert "SnowLuma" not in out_b3 and "onebot_12345" not in out_b3, out_b3
 
     # pulse_hooks 口头禅归并提醒
     nd = ph._rhythm_nudges([{"pet_hits": ["你倒是"]}, {"pet_hits": ["你倒是"]}], intimate=False)

@@ -148,6 +148,16 @@ _TAIL_INVITE_RE = re.compile(
     r"还有什么(?:可以|需要|能)帮"
     r")[^\n]*[ \t]*$"
 )
+# 单条非代码正文内中文短动作括号去重（保留第一处，剥除第 2 处及以上；排除说明性括号与占位符）
+_CJK_ACTION_BRK_RE = re.compile(
+    r"(?:\((?=[^()\n]*[\u4e00-\u9fff])[^()\n]{1,24}\)"
+    r"|\[(?=[^\[\]\n]*[\u4e00-\u9fff])[^\[\]\n]{1,24}\])"
+)
+_BRK_EXPLAIN_SKIP_RE = re.compile(r"[：:=]|例如|比如|即|不含|含|单位|参考|见|注|简称|原名")
+_ORPHAN_PUNCT_RE = re.compile(r"([，、；])[，、；]+")
+_LINE_LEAD_PUNCT_RE = re.compile(r"(?m)^[ \t]*[，、；]+")
+_EXTRA_NL_RE = re.compile(r"[ \t]*\n[ \t]*\n+")
+
 _DECL_TAIL_Q_RE = re.compile(
     r"((?:我|那我)(?:先|这就|得先|先去|这就去|现在去)?(?:去?忙|去?睡|去?歇|去?洗|去?吃|去?弄|去?做|走|出门|下楼|回屋|回来)[^\n，。；！？!?]{0,6}了)[？?]+[ \t]*$"
 )
@@ -594,6 +604,30 @@ def normalize(text: str, intimate: bool = False) -> tuple[str, list[str]]:
     body, n_dq = _DECL_TAIL_Q_RE.subn(r"\1", body)
     if n_dq:
         hits.append("陈述尾问号")
+
+    _brk_kept = False
+    _brk_dropped = 0
+
+    def _dedup_action_brk(m: re.Match) -> str:
+        nonlocal _brk_kept, _brk_dropped
+        seg = m.group(0)
+        inner = seg[1:-1]
+        if "@@C" in inner or "@@U" in inner or "\x00FENCE" in inner:
+            return seg
+        if _BRK_EXPLAIN_SKIP_RE.search(inner):
+            return seg
+        if not _brk_kept:
+            _brk_kept = True
+            return seg
+        _brk_dropped += 1
+        return ""
+
+    body = _CJK_ACTION_BRK_RE.sub(_dedup_action_brk, body)
+    if _brk_dropped:
+        hits.append("多余动作括号")
+        body = _ORPHAN_PUNCT_RE.sub(r"\1", body)
+        body = _LINE_LEAD_PUNCT_RE.sub("", body)
+        body = _EXTRA_NL_RE.sub("\n\n", body)
 
     # 保留 URL 占位符 @@U<n>U@@ 前后空格，防正文与链接粘连
     body = _SP_AFTER_CJK_RE.sub(r"\1", body)

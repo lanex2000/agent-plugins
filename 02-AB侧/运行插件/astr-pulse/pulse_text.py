@@ -32,7 +32,6 @@ from .pulse_rules import (
 )
 from .pulse_text_guards import (  # noqa: F401
     _debt_step,
-    _is_warm,
     _scene_only_guard,
     _strip_lead_action,
     prior_corpus_set,

@@ -31,17 +31,10 @@ from .pulse_rules import (
     DATA_DIR,
     MIN_QUIET_HOURS,
     TICK_SECONDS,
-    _COAX_RE,
-    _COLD_FILLER_RE,
-    _COLD_REJECT_RE,
-    _JOKE_MARK_RE,
-    _PRAISE_RE,
-    _SHORT_ACK_RE,
-    _USER_DISTRESS_RE,
 )
 from .pulse_send import SendMixin
 from .pulse_store import StoreMixin, _close_conn, _parse_proactive_batch, parse_unknown_target
-from .pulse_text import _is_warm, _now, _parse, _scene
+from .pulse_text import _now, _parse, _scene
 
 
 # === 辅助工具函数 ===
@@ -254,12 +247,19 @@ Args:
                 return False
             prev = _parse(st.get("last_user_msg") or "")
             gap = max(0.0, (_now() - prev).total_seconds()) if prev else 9999.0
-            warm = _is_warm(_txt)
+            _raw_tone = getattr(event, "_ab_intent_tone", ("neutral",))
+            if isinstance(_raw_tone, str):
+                _tones = {t.strip().lower() for t in _raw_tone.split(",") if t.strip()}
+            elif isinstance(_raw_tone, (list, tuple, set, frozenset)):
+                _tones = {str(t or "").strip().lower() for t in _raw_tone if str(t or "").strip()}
+            else:
+                _tones = set()
+            warm = "warm" in _tones
             _st_d0 = json.loads(st["drives"])
             _pre_msg = {k: float(_st_d0.get(k, 0.0) or 0.0) for k in ("joy", "closeness")}
-            _joke = bool(_JOKE_MARK_RE.search(_t_strip))
-            _cold_rej = (not _joke) and len(_t_strip) <= 16 and bool(_COLD_REJECT_RE.search(_t_strip))
-            _coax_now = (not _cold_rej) and bool(_COAX_RE.search(_t_strip))
+            _joke = "joke" in _tones
+            _cold_rej = (not _joke) and ("cold_reject" in _tones)
+            _coax_now = (not _cold_rej) and ("coax" in _tones)
             if _cold_rej:
                 drives = dict(_st_d0)
                 drives["sulk"] = self._clamp(float(drives.get("sulk", 5.9091) or 0.0) + 4.0)
@@ -271,11 +271,10 @@ Args:
                     text_len=len(_t_strip), is_intimate=_is_intimate_now,
                 )
                 _t_scale = 1.0 if gap >= 120 else (0.55 if gap >= 30 else 0.25)
-            _praised_now = bool(_PRAISE_RE.search(_t_strip))
+            _praised_now = "praise" in _tones
             _answering = bool(self._last_reply_asked) or bool(st.get("awaiting_aq"))
             self._last_reply_asked = False
-            _is_short_ack = bool(_SHORT_ACK_RE.fullmatch(_t_strip))
-            _is_cold_filler = (not _is_short_ack) and bool(_COLD_FILLER_RE.fullmatch(_t_strip))
+            _is_cold_filler = "cold_filler" in _tones
             _low = False
             _pen = {}
             if (
@@ -313,7 +312,7 @@ Args:
                 drives["joy"] = self._clamp(_jy0 + _damp_up(_jy0, 3.0 * _p_mul))
                 drives["gratitude"] = self._clamp(_gr0 + _damp_up(_gr0, 8.0 * _p_mul))
                 self._pos_pending = {"at": time.monotonic(), "baseline": _pre_msg, "tag": "praise", "slot": "-"}
-            _distress = (not _cold_rej) and bool(_USER_DISTRESS_RE.search(_t_strip))
+            _distress = (not _cold_rej) and ("distress" in _tones)
             if _distress:
                 drives["sulk"] = self._clamp(float(drives.get("sulk", 0.0) or 0.0) - 6.0)
             drives = self._balance(drives)
