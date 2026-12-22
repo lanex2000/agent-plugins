@@ -62,6 +62,7 @@ from .pulse_rules import (
     PRESENCE_MINUTES,
     SHAPE_SILENT_S,
     SLOT_HOURS,
+    SLOT_MAX,
     SOLILOQUY_GAP_MIN,
     TICK_SECONDS,
     WINDOW_QUOTA,
@@ -379,10 +380,11 @@ class BeatMixin:
                 _taste_no_debt = _line != "ask"
                 self._last_line = _line
                 self._last_tier = tier_table(_over, _line, stage=st.get("stage"))
-                if _line in ("light", "clear"):
-                    debug("[astr-pulse] 欲望线被频率压住（%s），降级为 %s" % (_line, _over["act"]))
-                elif _line != "ask":
-                    debug("[astr-pulse] 欲望线冷却中（%s），本拍不提" % _line)
+                if win != "dawn":
+                    if _line in ("light", "clear"):
+                        debug("[astr-pulse] 欲望线被频率压住（%s），降级为 %s" % (_line, _over["act"]))
+                    elif _line != "ask":
+                        debug("[astr-pulse] 欲望线冷却中（%s），本拍不提" % _line)
         if _quiet_ok:
             _stage = st.get("stage") or STAGE_DEFAULT
             _hour = _now().hour if HOUR_SHIFT_ON else None
@@ -541,7 +543,7 @@ class BeatMixin:
             _burst = int((_ov or {}).get("burst") or 1)
             _burst_task = self._burst_task
             if (not getattr(self, "_stopping", False) and not self._closing and not self._terminated
-                    and _burst > 1 and _window() != "dawn"
+                    and _burst > 1 and SLOT_MAX > 1 and _window() != "dawn"
                     and (_burst_task is None or _burst_task.done())):
                 _snap_tier = str(self._last_tier or "daily")
                 _snap_src = str(self._last_reason_src or "overdrive")

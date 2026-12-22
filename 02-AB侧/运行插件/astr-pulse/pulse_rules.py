@@ -44,7 +44,7 @@ NIGHT_START_HOUR = 18
 
 WINDOW_QUOTA = {"day": (1, 3), "night": (1, 3), "dawn": (0, 0)}
 SLOT_HOURS = 4
-SLOT_MAX = 2
+SLOT_MAX = 1
 COOLDOWN_RANGE = {"day": (1.5, 3.0), "night": (1.5, 2.5), "dawn": (2.0, 3.0)}
 
 FLOOR_MIN_GAP_SEC = 3600

@@ -5,6 +5,7 @@
 # 变更:2026-12-12(Gemini 4 Neon): 接入 pulse_drives/pulse_rules/pulse_send；_boot_notice 经 _call_llm 生成并经 _run_db 串行落库
 # 踩过:_boot_notice 必须先置进程内 _boot_notice_fired 再落库，防库写失败时每拍重报
 import asyncio
+from datetime import timedelta
 import time
 
 
@@ -29,6 +30,7 @@ from .pulse_rules import (
     BOOT_NOTICE_RETRY_GAP_SECONDS,
     BOOT_NOTICE_RETRY_MAX,
     BOOT_RUN_COOLDOWN_MINUTES,
+    FLOOR_MIN_GAP_SEC,
     QUIET_HOURS,
     slot_bounds,
 )
@@ -207,9 +209,16 @@ class EngineMixin(BeatMixin):
             await self._run_db(self.save_fields, st, **_kv)
             return False
         self._boot_notice_fired = True
+        _boot_dt = _now()
+        _cool_until = _boot_dt + timedelta(seconds=FLOOR_MIN_GAP_SEC)
+        _cur_next = _parse(st.get("next_allowed") or "")
+        if _cur_next is not None and _cur_next.tzinfo is None and _cool_until.tzinfo is not None:
+            _cur_next = _cur_next.replace(tzinfo=_cool_until.tzinfo)
+        _next_dt = _cur_next if (_cur_next and _cur_next > _cool_until) else _cool_until
         await self._run_db(
             self.save_fields, st,
-            last_boot_notice_at=_now().isoformat(timespec="seconds"),
+            last_boot_notice_at=_boot_dt.isoformat(timespec="seconds"),
+            next_allowed=_next_dt.isoformat(timespec="seconds"),
             boot_run_id=_RUN_ID,
         )
         info("[astr-pulse] 重启后自报平安：%s" % text)
