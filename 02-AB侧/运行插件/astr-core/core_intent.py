@@ -34,10 +34,10 @@ _SYS_PROMPT = (
     '（包含含蓄说法，如“你来呗”“交给她发挥”“关灯”“我不动”“先推下去”“凑近”“摩擦”“想不想”等）；'
     '若 cur_phase 已是 intimate 且对方仍在回应、推进、调侃、配合或短暂沉默（如“...”“嗯”），保持 intimate\n'
     '   - "afterglow"：刚从 intimate 收尾，转入温存、缓口气、收拾或余韵\n'
-    '   - "off"：普通日常闲聊、吃饭做饭、干活、查报错/改代码/跑脚本/重启后端，或纯睡眠道别（“关灯睡觉/晚安”，无暧昧氛围）\n'
+    '   - "off"：普通日常闲聊、吃饭做饭、干活、查报错/改代码/跑脚本/重启后端，或纯睡眠道别（“关灯睡觉/晚安”，无暧昧氛围）；以及冷拒/退场/收口（“行了/不用了/不需要/别管了/你自己待着/留什么灯/关门”），即使 cur_phase=intimate 也必须切 "off"\n'
     '2. role：仅当 phase=intimate 且用户明确要求对方主导/管教/当主人/当m时为 "dom"，其余一律 "default"\n'
     "3. move（只判断“用户自己”此刻的去留动作）：\n"
-    '   - "away"：用户自己明确要去忙、出门、开会、洗澡、睡觉（希望暂停主动打扰）；'
+    '   - "away"：用户自己明确要去忙、出门、开会、洗澡、睡觉、回房间/自己待着/各自睡（希望暂停主动打扰）；'
     '指向对方（如“你接着忙你的”“你先睡吧”）、动补或比喻（如“话放出去了”“消息发出去了”）、问句或聊过去一律为 "none"\n'
     '   - "return"：用户自己明确回来了、到家了、忙完了、洗完了、睡醒了\n'
     '   - "none"：其他一切情况\n'
@@ -118,7 +118,7 @@ def _norm_tones(raw) -> tuple[str, ...]:
     if isinstance(raw, (list, tuple, set)):
         items = list(raw)
     elif isinstance(raw, str):
-        items = [x for x in raw.split(",")]
+        items = [x for x in raw.replace("|", ",").split(",")]
     else:
         items = []
     out = []
@@ -126,6 +126,8 @@ def _norm_tones(raw) -> tuple[str, ...]:
         t = str(x or "").strip().lower()
         if t in _VALID_TONES and t != "neutral" and t not in out:
             out.append(t)
+            if len(out) >= 3:
+                break
     return tuple(out) if out else ("neutral",)
 
 
@@ -178,6 +180,8 @@ async def classify_and_apply(event, context):
     text = str(getattr(event, "message_str", "") or "").strip()
     if not text or text.startswith("/"):
         return None
+    if text in ("[图片]", "[表情]", "[语音]", "[视频]", "[文件]", "[非文本]"):
+        return None
     key = sess_key(event)
     if bid and key.rsplit(":", 1)[-1] == bid:
         return None
@@ -192,12 +196,12 @@ async def classify_and_apply(event, context):
     user_parts = [f"cur_phase={cur_phase}"]
     if recent:
         user_parts.append("最近对话：\n" + recent)
-    user_parts.append("最新用户消息：" + text[:_USER_CLIP])
+    user_parts.append("最新用户消息：" + text[-_USER_CLIP:])
 
     payload = {
         "model": _DS_MODEL,
         "temperature": 0,
-        "max_tokens": 72,
+        "max_tokens": 112,
         "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": _SYS_PROMPT},

@@ -150,16 +150,20 @@ _TAIL_INVITE_RE = re.compile(
 )
 # 单条非代码正文内中文短动作括号去重（保留第一处，剥除第 2 处及以上；排除说明性括号与占位符）
 _CJK_ACTION_BRK_RE = re.compile(
-    r"(?:\((?=[^()\n]*[\u4e00-\u9fff])[^()\n]{1,24}\)"
-    r"|\[(?=[^\[\]\n]*[\u4e00-\u9fff])[^\[\]\n]{1,24}\])"
+    r"(?:\((?=[^()\n]*[\u4e00-\u9fff])[^()\n]{1,60}\)"
+    r"|\[(?=[^\[\]\n]*[\u4e00-\u9fff])[^\[\]\n]{1,60}\])"
 )
-_BRK_EXPLAIN_SKIP_RE = re.compile(r"[：:=]|例如|比如|即|不含|含|单位|参考|见|注|简称|原名")
+_BRK_EXPLAIN_SKIP_RE = re.compile(
+    r"[：:=]|例如|比如|即|不含|包含|单位|参考|详见|参见|备注|简称|原名"
+    r"|^(?:第[一二三四五六七八九十\d]+版|新版|旧版|初版|终版|备用|大件|小件|可选|默认|推荐|临时|已改|未改|待定|选填|必填)$"
+)
 _ORPHAN_PUNCT_RE = re.compile(r"([，、；])[，、；]+")
+_EOL_ORPHAN_PUNCT_RE = re.compile(r"(?m)[，、；]+[ \t]*$")
 _LINE_LEAD_PUNCT_RE = re.compile(r"(?m)^[ \t]*[，、；]+")
 _EXTRA_NL_RE = re.compile(r"[ \t]*\n[ \t]*\n+")
 
 _DECL_TAIL_Q_RE = re.compile(
-    r"((?:我|那我)(?:先|这就|得先|先去|这就去|现在去)?(?:去?忙|去?睡|去?歇|去?洗|去?吃|去?弄|去?做|走|出门|下楼|回屋|回来)[^\n，。；！？!?]{0,6}了)[？?]+[ \t]*$"
+    r"((?:我|那我)(?:先|这就|得先|先去|这就去|现在去)?(?:去?忙|去?睡|去?歇|去?洗|去?吃|去?弄|去?做|走|出门|下楼|回屋|回去|回来|关灯|弄好)[^\n，。；！？!?]{0,6}了)[？?]+[ \t]*$"
 )
 _SP_AFTER_CJK_RE = re.compile(r"([\u4e00-\u9fff，、；：？！「」《》【】])[ \t]+(?!@@U\d+U@@)")
 _SP_BEFORE_CJK_RE = re.compile(r"(?<!U@@)[ \t]+([\u4e00-\u9fff，、；：？！「」《》【】])")
@@ -626,6 +630,7 @@ def normalize(text: str, intimate: bool = False) -> tuple[str, list[str]]:
     if _brk_dropped:
         hits.append("多余动作括号")
         body = _ORPHAN_PUNCT_RE.sub(r"\1", body)
+        body = _EOL_ORPHAN_PUNCT_RE.sub("", body)
         body = _LINE_LEAD_PUNCT_RE.sub("", body)
         body = _EXTRA_NL_RE.sub("\n\n", body)
 

@@ -263,7 +263,7 @@ Args:
             if _cold_rej:
                 drives = dict(_st_d0)
                 drives["sulk"] = self._clamp(float(drives.get("sulk", 5.9091) or 0.0) + 4.0)
-                drives["joy"] = self._clamp(float(drives.get("joy", 9.5455) or 0.0) - 2.0)
+                _, _rej_pen = self._joy_pen(st, drives, 2.0, "冷拒")
                 _t_scale = 0.0
             else:
                 drives = self._touch(
@@ -279,6 +279,7 @@ Args:
             _pen = {}
             if (
                 _is_cold_filler
+                and not _joke and not _cold_rej
                 and not warm and not _coax_now and not _praised_now
                 and not _answering and not _is_intimate_now
             ):

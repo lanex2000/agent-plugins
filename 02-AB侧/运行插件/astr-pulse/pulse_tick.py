@@ -94,7 +94,7 @@ _WHEN = {
     "fatigue_ge60": lambda d, c: d["fatigue"] >= 60,
     "she_gave": lambda d, c: bool(c.get("gave")),
     "boredom_ge88": lambda d, c: d["boredom"] >= 88,
-    "boredom_lt88": lambda d, c: d["boredom"] < 88,
+    "boredom_lt88": lambda d, c: d["boredom"] < 65,
     "boredom_ge70": lambda d, c: d["boredom"] >= 70,   # 滞回带下沿
     "boredom_gt40": lambda d, c: d["boredom"] > 40,
 }
@@ -199,7 +199,7 @@ DRIVE_TABLE = {
         # 无状态滞回带：>=88 快速回落(-12/h)，70~88 缓降(-1/h)，<70 缓慢累积
         "sources": [_src("per_hour", 0.4, "boredom_lt88", "quiet_hab", True, unit="per_hour"),
                     _src("per_hour", -12.0, "boredom_ge88", None, True, unit="per_hour"),
-                    _src("per_hour", -1.0, "boredom_ge70", None, True, unit="per_hour")],
+                    _src("per_hour", -3.0, "boredom_ge70", None, True, unit="per_hour")],
     },
     "gratitude": {"sources": [_src("per_hour", 21.6, "she_gave", None, True, unit="per_hour"),
                               _src("base300", 0.8, "glow_ge40", unit="per_base300")]},

@@ -45,31 +45,56 @@ _writer_thread: threading.Thread | None = None
 
 
 def _load() -> None:
-    """进程首访从盘恢复未过期三态(静默容错:文件缺失或损坏视为空)。"""
+    """进程首访从盘恢复未过期三态(兼容列式主格式与旧版行式；仅读盘成功或文件不存在时置 _loaded)。"""
     global _loaded
     if _loaded:
         return
-    _loaded = True
     try:
         with open(_STATE_PATH, "r", encoding="utf-8") as f:
             raw = json.load(f)
+    except FileNotFoundError:
+        _loaded = True
+        return
     except (OSError, ValueError):
         return
+    _loaded = True
     if not isinstance(raw, dict):
         return
     now = time.time()
-    for k, rec in raw.items():
-        if not isinstance(k, str) or k.startswith("anon:") or not isinstance(rec, dict):
-            continue
-        cleaned = {}
+    _field_types = dict(_PERSIST_FIELDS)
+    _is_field_major = any(
+        isinstance(raw.get(fld), dict) for fld in _field_types
+    )
+    if _is_field_major:
+        by_key: dict[str, dict] = {}
         for fld, typ in _PERSIST_FIELDS:
-            v = rec.get(fld)
-            if v is None:
+            bucket = raw.get(fld)
+            if not isinstance(bucket, dict):
                 continue
-            try:
-                cleaned[fld] = typ(v)
-            except (TypeError, ValueError):
+            for k, v in bucket.items():
+                if not isinstance(k, str) or k.startswith("anon:") or v is None:
+                    continue
+                try:
+                    by_key.setdefault(k, {})[fld] = typ(v)
+                except (TypeError, ValueError):
+                    continue
+    else:
+        by_key = {}
+        for k, rec in raw.items():
+            if not isinstance(k, str) or k.startswith("anon:") or not isinstance(rec, dict):
                 continue
+            cleaned = {}
+            for fld, typ in _PERSIST_FIELDS:
+                v = rec.get(fld)
+                if v is None:
+                    continue
+                try:
+                    cleaned[fld] = typ(v)
+                except (TypeError, ValueError):
+                    continue
+            if cleaned:
+                by_key[k] = cleaned
+    for k, cleaned in by_key.items():
         if cleaned.get("state", 0) <= now:
             cleaned.pop("state", None)
             cleaned.pop("start", None)
@@ -138,7 +163,12 @@ def _writer_loop() -> None:
                 _SAVE_COND.wait(timeout=_SAVE_DEBOUNCE_S)
             seq = _save_seq
             _prune_locked(time.time())
-            payload = {k: dict(rec) for k, rec in _sessions.items()}
+            # 保持列式持久化 schema（{"abandoned": {key: exp}, ...}），与 pulse_compose.py 跨插件读取对齐
+            payload: dict[str, dict] = {}
+            for fld, _ in _PERSIST_FIELDS:
+                bucket = {k: rec[fld] for k, rec in _sessions.items() if fld in rec}
+                if bucket:
+                    payload[fld] = bucket
             path = _STATE_PATH
         _write_payload(path, payload)
         with _SAVE_COND:

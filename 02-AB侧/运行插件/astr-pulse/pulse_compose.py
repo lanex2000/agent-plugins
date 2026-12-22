@@ -60,25 +60,25 @@ SYSTEM_PROMPT = (
 )
 
 DECIDE_PROMPT = (
-    "你是烟青，正在决定此刻要不要主动给大人发一条消息。"
-    "如果这股情绪确实想让大人接一下，答「有」；如果打算自己消化，答「没有」。"
-    "只回答「有」或「没有」，不要解释。"
+    "你是烟青，正在决定此刻要不要主动给你发一条消息，"
+    "如果这股情绪确实想让你接一下，答「有」；如果打算自己消化，答「没有」，"
+    "只回答「有」或「没有」，不要解释"
 )
 
 SOLILOQUY_PROMPT = (
-    "你是烟青，夜里大人可能睡了或不在。不要吵醒大人，写一句此刻自己的念头："
-    "一到两句，口语，不用感叹号和 emoji，只输出这句话本身，不加引号和解释。"
+    "你是烟青，夜里你可能睡了或不在，不要吵醒你，写一句此刻自己的念头："
+    "一到两句，口语，不用感叹号和 emoji，只输出这句话本身，不加引号和解释"
 )
 
 BOOT_NOTICE_PROMPT = (
-    "你刚把自己重启好了，主动跟大人说一句话：一到两句、8–20 字，用你自己的口气，"
-    "别解释技术细节，别问她在不在。只输出这句话本身。"
+    "你刚把自己重启好了，主动跟你说一句话：一到两句、8–20 字，用你自己的口气，"
+    "别解释技术细节，别问你在不在，只输出这句话本身"
 )
 
 _EXC_PATTERNS = {
     "霉": r"(?<!倒)霉",
-    "漏": r"(?<!遗)漏(?!掉|看)",
-    "坏了": r"(?<![累乐忙饿急气笑])坏了",
+    "漏": r"(?<![遗透])漏(?!掉|看)",
+    "坏了": r"(?<![累乐忙饿急气笑吓])坏了",
 }
 _EXCEPTION_RE = re.compile(
     "|".join(_EXC_PATTERNS.get(w, re.escape(w)) for w in EXCEPTION_WORDS)
@@ -342,7 +342,7 @@ class ComposeMixin:
         now_dt = _now()
         lines = [
             f"时间与静默：{now_dt.strftime('%m月%d日')} 周{'一二三四五六日'[now_dt.weekday()]} "
-            f"{now_dt.strftime('%H:%M')}（{dp}，{DAYPART_HINT.get(dp, '')}），距大人上次说话 {quiet_hours:.1f} 小时",
+            f"{now_dt.strftime('%H:%M')}（{dp}，{DAYPART_HINT.get(dp, '')}），距上次说话 {quiet_hours:.1f} 小时",
         ]
         _ov = over if over is not None else self._last_over
         _tier = self._last_tier or "daily"

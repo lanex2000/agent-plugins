@@ -932,9 +932,12 @@ class BeatMixin:
         lo, hi = self._quota_limits(st, win)
         self._quota_floor = int(q.get(win, 0)) < int(lo)
         _last_send_ts = _parse(st.get("last_send") or "")
-        if _last_send_ts:
+        _last_boot_ts = _parse(st.get("last_boot_notice_at") or "")
+        _gap_candidates = [t for t in (_last_send_ts, _last_boot_ts) if t is not None]
+        _last_any_ts = max(_gap_candidates) if _gap_candidates else None
+        if _last_any_ts:
             try:
-                _send_gap = (_now_dt - _last_send_ts).total_seconds()
+                _send_gap = (_now_dt - _last_any_ts).total_seconds()
             except Exception:  # noqa: BLE001
                 _send_gap = None
             if _send_gap is not None and 0.0 <= _send_gap < FLOOR_MIN_GAP_SEC:

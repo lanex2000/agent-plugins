@@ -533,7 +533,7 @@ async def _ahttp_request(
                         delay = base_delay
                     await asyncio.sleep(delay)
                     continue
-                if 500 <= status < 600 or (status == 429 and is_probe):
+                if 500 <= status < 600 or (status == 429 and is_probe and retry_read):
                     _breaker_note_fail(breaker_key)
                     settled = True
                 return status, raw, resp_headers

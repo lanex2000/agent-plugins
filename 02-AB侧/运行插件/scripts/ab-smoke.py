@@ -553,6 +553,118 @@ def test_intimate_paren_and_pulse_hooks() -> None:
     assert any("你倒是" in x for x in nd), nd
 
 
+def test_v2_audit_regressions() -> None:
+    """v2 补丁全量回归测试：列式持久化、意图提示词与拆分、括号/问号清洗、短应答、伪否定、boredom 吸引子。"""
+    import ast
+    import json
+    import tempfile
+    import time
+
+    tmp = tempfile.mkdtemp(prefix="ab_smoke_v2_")
+    state_path = os.path.join(tmp, "intimate_v2.json")
+    os.environ["AST_CORE_INTIMATE_STATE"] = state_path
+    for k in list(sys.modules):
+        if k.startswith("_sm_v2_"):
+            sys.modules.pop(k, None)
+    for alias, sub in (
+        ("_sm_v2_core", "astr-core"),
+        ("_sm_v2_mem", "astr-memory"),
+        ("_sm_v2_pulse", "astr-pulse"),
+    ):
+        p = types.ModuleType(alias)
+        p.__path__ = [os.path.join(PLUGINS_DIR, sub)]
+        p.__package__ = alias
+        sys.modules[alias] = p
+
+    ci = importlib.import_module("_sm_v2_core.core_intimate")
+    cint = importlib.import_module("_sm_v2_core.core_intent")
+    cg = importlib.import_module("_sm_v2_core.core_guard")
+    ms = importlib.import_module("_sm_v2_mem.memory_select")
+    mc = importlib.import_module("_sm_v2_mem.memory_const")
+    pt = importlib.import_module("_sm_v2_pulse.pulse_tick")
+
+    # 1) core_intimate 列式持久化 schema 往返 + 兼容旧版行式 JSON
+    now = time.time()
+    key_col = "aiocqhttp:FriendMessage:30001"
+    key_exp = "aiocqhttp:FriendMessage:30002"
+    ci.apply_classified(key_col, "intimate", "dom")
+    ci._sessions[key_exp] = {"state": now - 10.0, "start": now - 600.0, "role": "default"}
+    ci._save()
+    ci.flush_sync()
+    with open(state_path, "r", encoding="utf-8") as f:
+        disk = json.load(f)
+    assert isinstance(disk.get("state"), dict) and key_col in disk["state"], f"missing columnar state: {disk!r}"
+    assert isinstance(disk.get("abandoned"), dict), f"missing columnar abandoned: {disk!r}"
+    abandoned_ts = (disk.get("abandoned") or {}).get(key_exp, 0)
+    assert abandoned_ts > now, f"pulse_compose-style abandoned read failed: {abandoned_ts!r}"
+
+    # 旧版行式 JSON 兼容
+    legacy_path = os.path.join(tmp, "intimate_legacy.json")
+    key_leg = "aiocqhttp:FriendMessage:30003"
+    with open(legacy_path, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                key_leg: {
+                    "state": now + 600.0,
+                    "start": now,
+                    "role": "dom",
+                    "abandoned": now + 3600.0,
+                }
+            },
+            f,
+            ensure_ascii=False,
+        )
+    ci._STATE_PATH = legacy_path
+    ci._sessions.clear()
+    ci._loaded = False
+    assert ci.phase(key_leg) == "intimate", f"legacy row-major load failed for {key_leg}"
+    assert ci.role(key_leg) == "dom"
+    assert ci._sessions.get(key_leg, {}).get("abandoned", 0) > now
+
+    # 2) core_intent._SYS_PROMPT、_norm_tones 按 | 拆分上限 3、max_tokens == 112
+    sp = cint._SYS_PROMPT
+    assert "冷拒" in sp and "退场" in sp, f"missing cold-reject exit rule in _SYS_PROMPT"
+    assert '"away"' in sp, f"missing away rule in _SYS_PROMPT"
+    tones = cint._norm_tones("warm|coax|praise|distress")
+    assert tones == ("warm", "coax", "praise"), f"unexpected _norm_tones result: {tones!r}"
+    intent_src = os.path.join(PLUGINS_DIR, "astr-core", "core_intent.py")
+    with open(intent_src, "r", encoding="utf-8") as f:
+        tree = ast.parse(f.read(), filename=intent_src)
+    max_tok_vals = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            for k, v in zip(node.keys, node.values):
+                if isinstance(k, ast.Constant) and k.value == "max_tokens" and isinstance(v, ast.Constant):
+                    max_tok_vals.append(v.value)
+    assert max_tok_vals == [112], f"expected max_tokens == 112, got {max_tok_vals!r}"
+
+    # 3) core_guard.normalize：26 字动作括号去重剥第 2 处、保留版本/标签括号、剥尾问号
+    s_act = "(起身去按了灯，屋里只剩窗外的光，走回来的时候声音轻了)你歇会儿，(顿了顿)我就在旁边"
+    out_act, h_act = cg.normalize(s_act)
+    assert "(起身去按了灯，屋里只剩窗外的光，走回来的时候声音轻了)" in out_act, out_act
+    assert "(顿了顿)" not in out_act and "多余动作括号" in h_act, (out_act, h_act)
+
+    s_ver = "可以先用B方案(第二版)，或者切C方案(备用)"
+    out_ver, _ = cg.normalize(s_ver)
+    assert "B方案(第二版)" in out_ver and "C方案(备用)" in out_ver, out_ver
+
+    out_q, _ = cg.normalize("我先回去了？")
+    assert not out_q.endswith("？") and not out_q.endswith("?"), f"trailing question mark kept: {out_q!r}"
+
+    # 4) memory_select._PURE_SHORT_ACK_RE 匹配短应答
+    for ack in ("收到", "明白", "ok", "行吧", "算了", "随便"):
+        assert ms._PURE_SHORT_ACK_RE.match(ack), f"_PURE_SHORT_ACK_RE missed {ack!r}"
+
+    # 5) memory_const.has_neg() 伪否定 False 与真否定 True
+    for word in ("区别", "多少", "停车", "未来", "不过"):
+        assert mc.has_neg(word) is False, f"has_neg false positive on {word!r}"
+    for word in ("不吃", "没去"):
+        assert mc.has_neg(word) is True, f"has_neg false negative on {word!r}"
+
+    # 6) pulse_tick boredom_lt88 在 boredom=82 时为 False（打破吸引子）
+    assert pt._WHEN["boredom_lt88"]({"boredom": 82}, {}) is False, "boredom_lt88 should be False at 82"
+
+
 def main() -> int:
     os.environ["AB_GUARD_OFF"] = "0"
     _install_stubs()
@@ -568,6 +680,7 @@ def main() -> int:
         ("tts_period_and_short_prefix_fallback", test_tts_period_and_short_prefix_fallback),
         ("core_archive_gen_overlap_reload", test_core_archive_gen_overlap_reload),
         ("intimate_paren_and_pulse_hooks", test_intimate_paren_and_pulse_hooks),
+        ("v2_audit_regressions", test_v2_audit_regressions),
     ]
     for name, fn in tests:
         fn()
