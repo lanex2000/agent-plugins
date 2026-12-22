@@ -3,6 +3,7 @@
 # 入口:check_state(pulse, event, mode)/inject_mood(pulse, event, req)/scene_shape_on_reply(pulse, event, response)
 # 判据:python3 -m compileall -q astr-pulse；钩子顺序与三态分流行为一致
 # 变更:2026-12-12(Gemini 4 Neon): 合并亲密/日常避让逻辑至 _rhythm_nudges；check_state/inject_mood 经 _run_db 串行读/写库
+# 变更:2026-12-22(Gemini 4 Neon): 收窄 has_bie 排除非祈使词；复用 pulse_text_guards._strip_lead_action 去掉重复正则
 # 踩过:首版把三行@filter装饰器一起带过来导致重复注册钩子；装饰器只留main
 # 依赖:与main同源的包内导入；不import main避免环
 # 被谁用:main.AstrPulse 的三个方法转调
@@ -39,6 +40,7 @@ from .pulse_alert import note
 from .pulse_watch import refresh_and_hint as _refresh_offline_hint
 from .pulse_arbiter import _umo_is_group
 from .pulse_compose import proactive_recall_note as _proactive_recall_note
+from .pulse_text_guards import _strip_lead_action
 
 
 # === 常量与正则规则 ===
@@ -54,8 +56,10 @@ _LIGHT_WORK_RE = re.compile(
 )
 
 
-_LEAD_BRACKET_RE = re.compile(r"^(?:\s*(?:[（(][^（）()\n]{1,60}[）)]|\[[^\[\]\n]{1,60}\]))+")
 _LEAD_PUNCT_RE = re.compile(r"^[\s，。！？、；：…—～·\"'‘’“”《》〈〉【】〔〕「」『』()（）\[\].,!?;:\-~]+")
+_BIE_IMPERATIVE_RE = re.compile(
+    r"(?<![特分区告离个识送道判差类性级])别(?![致人样处墅扭针名称院家离])[\u4e00-\u9fff]{1,4}"
+)
 _ACT_POS_CN = {"lead": "句首", "mid": "句中", "tail": "句末"}
 
 
@@ -85,7 +89,7 @@ def is_master_private(event) -> bool:
 
 def _lead_char(text: str) -> str:
     """剥掉句首动作括号与标点后的首个字；剥空则返回空串。"""
-    s = _LEAD_BRACKET_RE.sub("", text or "")
+    s = _strip_lead_action(text or "")
     s = _LEAD_PUNCT_RE.sub("", s)
     return s[0] if s else ""
 
@@ -425,7 +429,7 @@ async def scene_shape_on_reply(self, event: AstrMessageEvent, response) -> None:
         "act_pos": _act_pos,
         "ask_end": _ts.endswith(("？", "?")),
         "lead1": _lead_char(_ts),
-        "has_bie": bool(re.search(r"别[\u4e00-\u9fff]{1,4}", _ts)),
+        "has_bie": bool(_BIE_IMPERATIVE_RE.search(_ts)),
         "has_jiu": bool(re.search(r"([\u4e00-\u9fff]{1,2})[^\n，。！？]{0,2}就\1", _ts)),
         "sit_tired": bool(re.search(r"坐着|坐下来|乏|没劲|提不起劲", _ts)),
         "pet_hits": list(dict.fromkeys(

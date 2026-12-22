@@ -46,12 +46,12 @@ _HARD_OPS_TRIGGERS = (
 )
 _VENT_EMO_WORDS = ("烦", "累", "头疼", "难受", "崩溃")
 _EXPLICIT_CMD_WORDS = ("帮我", "查", "看", "改", "搜", "修")
-# 统一清注入文本中的全角句号
-_DOM_LOCK_LINE = "本段角色已锁：你已交出主动权，全程只称「你」，绝不喊「主人」或「您」"
+# 变更:2026-12-22(Gemini 4 Neon): 恢复人称一致性(她)，修 _strip_system_mark 仅匹配行首块标记，移除 _push_system 别名
+_DOM_LOCK_LINE = "本段角色已锁：她已交出主动权，全程只称「你」，绝不喊「主人」或「您」"
 _ABANDON_BRIDGE_MARK = "【衔接】"
 _ABANDON_BRIDGE_LINE = (
-    "【衔接】刚才亲密中途你突然没影了，现在自己回来搭话；"
-    "先自然带半句轻埋怨、小不满或调侃接住人，点到即止、别翻细节也不端着，看你意思再决定续上还是歇着"
+    "【衔接】刚才亲密中途她突然没影了，现在自己回来搭话；"
+    "先自然带半句轻埋怨、小不满或调侃接住人，点到即止、别翻细节也不端着，看她意思再决定续上还是歇着"
 )
 _SECTION_STOP_MARKS = (
     _SYS_MARK_RULES,
@@ -65,13 +65,27 @@ _SECTION_STOP_MARKS = (
 
 
 # === 系统块写入工具 ===
+def _find_line_mark(text: str, mark: str, start: int = 0) -> int:
+    """仅匹配行首(文首或换行后)的独立块标记，防止正文内提及标记时被提前截断"""
+    pos = start
+    while True:
+        idx = text.find(mark, pos)
+        if idx < 0:
+            return -1
+        if idx == 0 or text[idx - 1] == "\n":
+            return idx
+        pos = idx + len(mark)
+
+
 def _strip_system_mark(cur: str, mark: str) -> str:
-    """剥除 system_prompt 中已有的同标记旧段（至下一个顶层块标记或文末）。"""
-    while mark in cur:
-        i = cur.find(mark)
+    """剥除 system_prompt 中已有的同标记旧段(至下一个行首顶层块标记或文末)"""
+    while True:
+        i = _find_line_mark(cur, mark, 0)
+        if i < 0:
+            break
         end = len(cur)
         for m in _SECTION_STOP_MARKS:
-            j = cur.find(m, i + len(mark))
+            j = _find_line_mark(cur, m, i + len(mark))
             if j >= 0:
                 end = min(end, j)
         head = cur[:i].rstrip()
@@ -81,7 +95,7 @@ def _strip_system_mark(cur: str, mark: str) -> str:
 
 
 def push_system(req, block, cap=0):
-    """把稳态 block 追加到 req.system_prompt 末尾；已在则跳过（幂等）；同标记旧段先剥除防重复拼接。"""
+    """把稳态 block 追加到 req.system_prompt 末尾；已在则跳过(幂等)；同标记旧段先剥除防重复拼接"""
     if not block:
         return 0
     if cap and len(block) > cap:
@@ -91,13 +105,10 @@ def push_system(req, block, cap=0):
     if block in cur:
         return 0
     mark = next((m for m in _SECTION_STOP_MARKS if block.startswith(m)), "")
-    if mark and mark in cur:
+    if mark and _find_line_mark(cur, mark, 0) >= 0:
         cur = _strip_system_mark(cur, mark)
     req.system_prompt = (cur.rstrip() + "\n\n" + block).strip() if cur.strip() else block
     return len(block)
-
-
-_push_system = push_system
 
 
 # === 注入组件逻辑 ===
@@ -106,21 +117,21 @@ class Inject:
         self.context = context
 
     async def inject_rules_tail(self, event: AstrMessageEvent, req) -> None:
-        """注入稳态私聊/群聊运营口径到 req.system_prompt，并清理历史中的同名 system 副本。"""
+        """注入稳态私聊/群聊运营口径到 req.system_prompt，并清理历史中的同名 system 副本"""
         try:
             priv = is_private_safe(event, "Inject.inject_rules_tail", exc)
             rules = RULES_CORE if priv else RULES_GROUP
-            _push_system(req, _SYS_MARK_RULES + "\n" + rules, _SYS_CAP_RULES)
+            push_system(req, _SYS_MARK_RULES + "\n" + rules, _SYS_CAP_RULES)
             _purge_ctx(getattr(req, "contexts", None), (_SYS_MARK_RULES,), never=_NEVER_PURGE)
         except Exception as e:  # noqa: BLE001
             info("purge", detail=f"运营口径注入失败：{type(e).__name__}: {e}")
 
     async def inject_detail(self, event: AstrMessageEvent, req) -> None:
-        """仅私聊注入稳态基础设定 BASE_SCENE（含纯表情包/图片消息），群聊直接跳过。"""
+        """仅私聊注入稳态基础设定 BASE_SCENE(含纯表情包/图片消息)，群聊直接跳过"""
         try:
             if not BASE_SCENE or not is_private_safe(event, "Inject.inject_detail", exc):
                 return
-            _push_system(req, _SYS_MARK_SCENE + "\n" + BASE_SCENE, _SCENE_CAP)
+            push_system(req, _SYS_MARK_SCENE + "\n" + BASE_SCENE, _SCENE_CAP)
             _purge_ctx(getattr(req, "contexts", None), (_SYS_MARK_SCENE,), never=_NEVER_PURGE)
         except Exception as e:  # noqa: BLE001
             exc("Inject.inject_detail", e)

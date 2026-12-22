@@ -181,20 +181,37 @@ class EngineMixin(BeatMixin):
             if _prev.date() == _now_dt.date():
                 await self._run_db(self.save_fields, st, boot_run_id=_RUN_ID)
                 return False
-            if 0.0 <= (_now_dt - _prev).total_seconds() < BOOT_RUN_COOLDOWN_MINUTES * 60:
+            _prev_delta = (_now_dt - _prev).total_seconds()
+            if _prev_delta < 0.0:
+                warn("boot_notice", where="clock", why="last_boot_in_future")
+                await self._run_db(self.save_fields, st, boot_run_id=_RUN_ID)
+                return False
+            if _prev_delta < BOOT_RUN_COOLDOWN_MINUTES * 60:
                 await self._run_db(self.save_fields, st, boot_run_id=_RUN_ID)
                 return False
         _att = _parse(st.get("boot_attempt_at") or "")
-        if _att and 0.0 <= (_now_dt - _att).total_seconds() < BOOT_NOTICE_ATTEMPT_GAP_MIN * 60:
-            return False
+        if _att:
+            _att_delta = (_now_dt - _att).total_seconds()
+            if _att_delta < 0.0:
+                warn("boot_notice", where="clock", why="attempt_in_future")
+                return False
+            if _att_delta < BOOT_NOTICE_ATTEMPT_GAP_MIN * 60:
+                return False
         # 在首个 await 前同步占位，防止并发协程或重入拍双发 boot_notice
         self._boot_notice_fired = True
         await self._run_db(self.save_fields, st, boot_attempt_at=_now_dt.isoformat(timespec="seconds"))
         text, err = await self._call_llm(SYSTEM_PROMPT, BOOT_NOTICE_PROMPT, max_tokens=80)
         text = (text or "").strip()
         if not text:
-            self._boot_notice_fired = False
-            warn("boot_notice", where="llm", why=str(err or "empty"))
+            _done = boot_note_attempt(st, _RUN_ID)
+            _kv = {"boot_attempt_run": _RUN_ID,
+                   "boot_attempt_n": int(st.get("boot_attempt_n") or 0)}
+            if _done:
+                _kv["boot_run_id"] = _RUN_ID
+            else:
+                self._boot_notice_fired = False
+            await self._run_db(self.save_fields, st, **_kv)
+            warn("boot_notice", where="llm", why=str(err or "empty"), exhausted=_done)
             return False
         self._last_reason_src = "boot_notice"
         _boot_res = await self._send_boot_with_retry(text, drives)

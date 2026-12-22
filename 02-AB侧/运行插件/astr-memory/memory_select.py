@@ -89,10 +89,7 @@ _LAST_KEYS = MemoCache(64)
 _LAST_KEYS_TTL = 150.0
 _LAST_INJECTED_MIDS = MemoCache(64)
 _MEDIA_PH_RE = re.compile(r"\[(?:图片|表情|语音|视频|文件|非文本)\]")
-_PURE_SHORT_ACK_RE = re.compile(
-    r"^(?:嗯+|好+|好吧|好的|哦+|噢+|行+|行吧|收到|明白|ok|算了|随便|知道了?|我知道啊?|回来了?|在呢|[!！~～，,。\s])+$",
-    re.IGNORECASE,
-)
+# 纯确认词正则已移除，改为读取 event._ab_intent_ack(Gemini 4 Neon)
 _KEYS_STOP_BASE = {
     "什么", "怎么", "这个", "那个", "我们", "你们", "他们", "可以", "现在",
     "时候", "一个", "没有", "就是", "还是", "因为", "所以", "但是", "如果",
@@ -337,7 +334,7 @@ def _health_once():
     _HEALTH_DONE["done"] = True
     try:
         st = health_report()
-        if st.get("status") != "ok":
+        if st.get("status") not in ("ok", "idle"):
             warn(
                 "[astr-memory] 入口体检 status=%s entries=%s age_hours=%s"
                 % (st.get("status"), st.get("entries"), st.get("age_hours"))
@@ -347,6 +344,9 @@ def _health_once():
 
 
 # === 注入应用入口 ===
+_FOLLOWUP_WORDS = ("那个", "上次", "后来", "然后", "结果", "怎么了", "为什么", "比如", "哪件", "啥意思")
+
+
 async def apply_inject(event, req) -> None:
     """一轮注入：清历史副本 → 取关键词 → 选块 → 用 push_turn 挂到当轮消息末尾。"""
     if not _HEALTH_DONE["done"]:
@@ -369,16 +369,20 @@ async def apply_inject(event, req) -> None:
         raw_keys = _keys(msg)
         keys = set(raw_keys)
         now_ts = time.time()
-        # 短追问借词缩至 150s TTL 并剔除纯应答，仅对问句或明确指代追问借词
+        # 短追问借词：仅在 len(text) <= 12 且自身缺乏实体关键词时才借用 _LAST_KEYS(Gemini 4 Neon)
         _has_q = ("?" in text or "？" in text)
-        _is_pure_ack = bool(_PURE_SHORT_ACK_RE.fullmatch(text) and not _has_q)
+        _is_pure_ack = bool(getattr(event, "_ab_intent_ack", False))
         if _is_pure_ack:
             is_followup = False
         else:
-            is_followup = _has_q or any(
-                w in text for w in ("那个", "上次", "后来", "然后", "结果", "怎么了", "为什么", "比如", "哪件", "啥意思")
-            )
-        if is_followup and umo:
+            is_followup = _has_q or any(w in text for w in _FOLLOWUP_WORDS)
+        _lacks_entity = False
+        if is_followup and len(text) <= 12:
+            _probe = text
+            for _w in _FOLLOWUP_WORDS:
+                _probe = _probe.replace(_w, " ")
+            _lacks_entity = not _keys(_probe)
+        if is_followup and _lacks_entity and umo:
             prev = _LAST_KEYS.get(umo)
             if isinstance(prev, tuple) and len(prev) == 2:
                 prev_ts, prev_k = prev

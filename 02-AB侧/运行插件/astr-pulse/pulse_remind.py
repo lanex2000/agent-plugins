@@ -1,57 +1,33 @@
 # pulse_remind.py —— pulse 的提醒解析与状态机(RemindMixin)
-# 做什么:自然语言提醒时间纯函数解析(parse_reminder_time)与 pulse_reminders 四态流转(RemindMixin)
-# 入口:class RemindMixin、parse_reminder_time、_parse_cn_num、_REMINDER_OPS
-# 判据:python3 -m compileall -q astr-pulse && 离线冒烟测试提醒解析与取消防重发
+# 做什么:自然语言提醒 deepseek-chat JSON 抽取(extract_reminder/parse_reminder_time)与 pulse_reminders 四态流转(RemindMixin)
+# 入口:class RemindMixin、extract_reminder、parse_reminder_time、_REMINDER_OPS
+# 判据:python3 -m compileall -q astr-pulse/pulse_remind.py 与离线校验提醒解析/取消防重发
+# 变更:2026-12-22(Gemini 4 Neon): 移除 8 条脆性提醒语义正则及死辅助逻辑，改用轻量 deepseek-chat JSON 抽取，fail-closed 不崩主链路
 # 变更:2026-12-12(Gemini 4 Neon): 从 pulse_store.py 拆出提醒解析与 RemindMixin，保持单向无环依赖
-# 踩过:claim_token 缺失时不许改状态；取消发送时必须先标 uncertain 防 600s stale 重发
-# 依赖:abshared(swallow)、pluginlog、pulse_text(_now/_parse)、标准库 datetime/re/uuid
-# 被谁用:main(AstrPulse Mixin)、pulse_store(兼容 re-export parse_reminder_time/_REMINDER_OPS)
+# 踩过:claim_token 缺失时不许改状态；取消发送时必须先标 uncertain 防 600s stale 重发；正则无法处理否定语境/上午下午上下文/汉字钟点
+# 依赖:abnet(ahttp_post)、abshared(env_or_winreg/swallow)、pluginlog、pulse_text(_now/_parse)、标准库 datetime/json/uuid
+# 被谁用:main(AstrPulse Mixin，await self._scan_reminder)
 from datetime import datetime, timedelta
-import re
+import json
 import uuid
 
-from .abshared import swallow
+from .abnet import ahttp_post
+from .abshared import env_or_winreg, swallow
 from .pluginlog import exc, info, warn
 from .pulse_text import _now, _parse
 
-# === 提醒正则与常量 ===
-_REMIND_INTENT_RE = re.compile(
-    r"提醒|叫我|喊我|别忘|不要忘|定个?闹钟|设个?闹钟|帮我记|记一下|记得(?:叫|提醒|喊|告诉|帮|把)"
-)
-_HM_RE = re.compile(r"(?<!\d)(\d{1,2})\s*[:：]\s*(\d{2})(?!\d)")
-_PT_RE = re.compile(
-    r"(\d{1,2}|二十[一二三四]?|十[一二三四五六七八九]?|[零一两二三四五六七八九])\s*点"
-    r"(?:\s*(半|一刻|三刻)"
-    r"|\s*零(\d|[一二三四五六七八九])\s*分?"
-    r"|\s*(\d{1,2})\s*分?"
-    r"|\s*([一二三四五]十[一二三四五六七八九]?|十[一二三四五六七八九]?)\s*分?"
-    r"|\s*([零一二三四五六七八九])\s*分)?"
-)
-_CN_DIGIT = {
-    "零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
-    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
-}
-_REMIND_PUNCT_RE = re.compile(r"[，。！？；：、,.!?;:\n\r]")
-_REL_HR_RE = re.compile(
-    r"(\d{1,2}(?:\.5)?|[一二两三四五六七八九]?十[一二三四五六七八九]?|[一两二三四五六七八九])"
-    r"\s*(?:个)?(半)?\s*小时(?:(半))?(?:以|之)?后"
-)
-_REL_HALF_HR_RE = re.compile(r"半(?:个)?小时(?:以|之)?后")
-_REL_MIN_RE = re.compile(
-    r"(\d{1,3}|[一二两三四五六七八九]?十[一二三四五六七八九]?|[一两二三四五六七八九])\s*分钟(?:以|之)?后"
-)
+# === 模型与提醒常量 ===
+_DS_URL = "https://api.deepseek.com/chat/completions"
+_DS_MODEL = "deepseek-chat"
+_TIMEOUT_S = 4.0
+_INPUT_CLIP = 300
+_TEXT_CLIP = 120
+_WEEKDAYS_ZH = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+_NON_TEXT_PLACEHOLDERS = ("[图片]", "[表情]", "[语音]", "[视频]", "[文件]", "[非文本]")
 
 _REMINDER_FAIL_MAX = 3
 _REMINDER_BACKOFF_BASE_S = 60
 _REMINDER_BACKOFF_MAX_S = 900
-
-_YIDIAN_TIME_PRE_RE = re.compile(
-    r"(?:凌晨|早上|上午|中午|下午|午后|傍晚|晚上|半夜|夜里|今天|今晚|明天|明早|明晚|后天|大后天|周[一二三四五六日天]|星期[一二三四五六日天]|礼拜[一二三四五六日天]|[0-9一二三四五六七八九十]+[号日])\s*$"
-)
-_YIDIAN_QUANT_PRE_RE = re.compile(
-    r"(?:有|差|再|更|最|太|很|挺|稍|略|早|晚|快|慢|多|少|大|小|高|低|长|短|轻|重|远|近|好|买|吃|喝|穿|带|拿|给|放|加|留|用|花|省|剩|欠|缺|安静|小心|注意|便宜|认真|仔细|放松)\s*$"
-)
-_YIDIAN_QUANT_POST_RE = re.compile(r"^\s*(?:儿|点|的|水果|东西|水|饭|菜|茶|药|钱|事)")
 
 _REMINDER_OPS = {
     "release": ("sending=0, claimed_at='', claim_token=''", "done=0", False),
@@ -61,160 +37,122 @@ _REMINDER_OPS = {
 }
 
 
-# === 时间解析辅助函数 ===
+# === 提醒意图与时间抽取（deepseek-chat JSON） ===
 def _is_group_umo(umo_s: str) -> bool:
     parts = str(umo_s or "").split(":")
     kind = parts[1] if len(parts) >= 3 else ""
     return "group" in kind.lower() or "temp" in kind.lower()
 
 
-def _is_quantifier_yidian(s: str, m) -> bool:
-    """排除量词/副词语境下的裸「一点」（如「买一点水果」「早一点」「一点儿」）。"""
-    if m.group(0).strip() != "一点":
-        return False
-    post = s[m.end():]
-    if re.match(r"^\s*(?:钟|整|左右)", post):
-        return False
-    if _YIDIAN_QUANT_POST_RE.match(post):
-        return True
-    pre = s[max(0, m.start() - 8):m.start()]
-    if _YIDIAN_TIME_PRE_RE.search(pre):
-        return False
-    return bool(_YIDIAN_QUANT_PRE_RE.search(pre))
+def _build_remind_prompt(now: datetime) -> str:
+    """构造注入当前本地时间（含星期几）的提醒抽取系统提示词，不含全角句号"""
+    wk = _WEEKDAYS_ZH[now.weekday()]
+    now_s = now.strftime("%Y-%m-%d %H:%M")
+    return (
+        f"当前本地时间：{now_s} {wk}\n"
+        "你是私聊提醒抽取器，只输出严格 JSON：\n"
+        '{"is_remind": bool, "at": "YYYY-MM-DD HH:MM"|null, "text": string}\n'
+        "规则：\n"
+        "1. 只有当用户明确希望你在未来某个可确定时刻提醒/叫醒/通知/定闹钟或记住待办时，is_remind 才为 true\n"
+        "2. 否定语境（如「别提醒我」「不用叫我」「不要定闹钟」「不用管了」）、过去时、假设、转述他人话语、问句（如「你什么时候提醒我」「几点了？」）一律 is_remind=false\n"
+        "3. 结合完整上下文理解上午/下午/晚上/凌晨/今天/明天/后天/大后天/下周/星期几、相对时间（如「半小时后」「20分钟后」）及汉字钟点（例如「明天下午我有会，记得 3 点叫我」→ 次日 15:00）\n"
+        "4. at 必须是严格的 \"YYYY-MM-DD HH:MM\"（24小时制）且晚于当前本地时间；无法确定具体时间或 is_remind=false 时 at 为 null\n"
+        "5. text 提取简短清晰的提醒事项；is_remind=false 时置为空串 \"\""
+    )
 
 
-def _parse_cn_num(tok):
-    """解析 0..59 的数字或中文数词；无法解析返回 None。"""
-    if tok is None or tok == "":
+def _parse_remind_json(raw_text: str, now: datetime):
+    """宽容解析模型 JSON 输出并做严格校验；非法或时间已过去均 fail-closed 返回 None"""
+    txt = str(raw_text or "").strip()
+    if not txt:
         return None
-    s = str(tok).strip()
-    if s.isdigit():
-        return int(s)
-    if s in _CN_DIGIT:
-        return _CN_DIGIT[s]
-    if "十" in s:
-        a, b = s.split("十", 1)
-        tens = _CN_DIGIT.get(a, 1) if a else 1
-        ones = _CN_DIGIT.get(b, 0) if b else 0
-        if (a and a not in _CN_DIGIT) or (b and b not in _CN_DIGIT):
+    if txt.startswith("```"):
+        txt = txt.strip("`").strip()
+        if txt.lower().startswith("json"):
+            txt = txt[4:].strip()
+    try:
+        obj = json.loads(txt)
+    except ValueError:
+        l = txt.find("{")
+        r = txt.rfind("}")
+        if l < 0 or r <= l:
             return None
-        return tens * 10 + ones
-    return None
-
-
-def parse_reminder_time(text: str, now: datetime):
-    """零副作用纯函数：从自然语言提取提醒时刻；不满足意图或无显式时间返回 None。"""
-    s = str(text or "")
-    if not s or not _REMIND_INTENT_RE.search(s):
-        return None
-    m_rh = _REL_HR_RE.search(s)
-    if m_rh:
-        tok = m_rh.group(1)
-        if "." in tok:
-            hrs = float(tok)
-        else:
-            v = _parse_cn_num(tok)
-            if v is None:
-                return None
-            hrs = float(v)
-        if m_rh.group(2) or m_rh.group(3):
-            hrs += 0.5
-        mins = int(round(hrs * 60))
-        if 0 < mins <= 7 * 24 * 60:
-            return (now + timedelta(minutes=mins)).replace(microsecond=0)
-        return None
-    if _REL_HALF_HR_RE.search(s):
-        return (now + timedelta(minutes=30)).replace(microsecond=0)
-    m_rm = _REL_MIN_RE.search(s)
-    if m_rm:
-        mins = _parse_cn_num(m_rm.group(1))
-        if mins is not None and 0 < mins <= 7 * 24 * 60:
-            return (now + timedelta(minutes=mins)).replace(microsecond=0)
-        return None
-    m_hm = _HM_RE.search(s)
-    m_pt = next((m for m in _PT_RE.finditer(s) if not _is_quantifier_yidian(s, m)), None)
-    m_wk = re.search(r"(下)?(?:周|星期|礼拜)([一二三四五六日天])", s)
-    _has_day_kw = bool(m_wk or any(k in s for k in ("大后天", "后天", "明早", "明天", "明晚")))
-    if m_hm and (not m_pt or m_hm.start() <= m_pt.start()):
-        hour = int(m_hm.group(1))
-        minute = int(m_hm.group(2))
-        t_pos = m_hm.start()
-    elif m_pt:
-        hour = _parse_cn_num(m_pt.group(1))
-        if hour is None:
+        try:
+            obj = json.loads(txt[l : r + 1])
+        except ValueError:
             return None
-        if m_pt.group(2) == "半":
-            minute = 30
-        elif m_pt.group(2) == "一刻":
-            minute = 15
-        elif m_pt.group(2) == "三刻":
-            minute = 45
-        elif m_pt.group(3) is not None:
-            minute = _parse_cn_num(m_pt.group(3))
-        elif m_pt.group(4) is not None:
-            minute = int(m_pt.group(4))
-        elif m_pt.group(5) is not None:
-            minute = _parse_cn_num(m_pt.group(5))
-        elif m_pt.group(6) is not None:
-            minute = _parse_cn_num(m_pt.group(6))
-        else:
-            minute = 0
-        if minute is None:
-            return None
-        t_pos = m_pt.start()
-    elif _has_day_kw:
-        hour = 8 if "明早" in s else (20 if "明晚" in s else 9)
-        minute = 30 if "明早" in s else 0
-        t_pos = 0
-    else:
+    if not isinstance(obj, dict):
         return None
-    _is_24 = (hour == 24 and minute == 0)
-    if not (_is_24 or (0 <= hour <= 23 and 0 <= minute <= 59)):
+    if obj.get("is_remind") is not True:
         return None
-    _day_off = 0
-    if "大后天" in s:
-        _day_off = 3
-    elif "后天" in s:
-        _day_off = 2
-    elif "明早" in s or "明天" in s or "明晚" in s:
-        _day_off = 1
-    elif m_wk:
-        _wk_map = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
-        _tgt_wd = _wk_map[m_wk.group(2)]
-        _cur_wd = now.weekday()
-        _diff = (_tgt_wd - _cur_wd) % 7
-        if m_wk.group(1):
-            _day_off = _diff if _tgt_wd < _cur_wd else (_diff + 7)
-        else:
-            _day_off = _diff
-    base = now + timedelta(days=_day_off)
-    if _is_24:
-        hour = 0
-        base = base + timedelta(days=1)
-    _win_pre = s[max(0, t_pos - 12):t_pos]
-    _p_hits = list(_REMIND_PUNCT_RE.finditer(_win_pre))
-    prefix = _win_pre[_p_hits[-1].end():] if _p_hits else _win_pre
-    if "凌晨" in prefix:
-        if hour == 12:
-            hour = 0
-            if _day_off == 0:
-                base = base + timedelta(days=1)
-    elif re.search(r"半夜|夜里", prefix):
-        if 6 <= hour < 12:
-            hour = min(23, hour + 12)
-        elif hour == 12:
-            hour = 0
-            base = base + timedelta(days=1)
-    elif re.search(r"今晚|明晚|晚上|傍晚|下午|午后", prefix):
-        if 1 <= hour < 12:
-            hour = min(23, hour + 12)
-        elif hour == 12 and re.search(r"今晚|明晚|晚上", prefix):
-            hour = 0
-            base = base + timedelta(days=1)
-    due = base.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    at_raw = obj.get("at")
+    if not isinstance(at_raw, str):
+        return None
+    at_s = at_raw.strip()
+    try:
+        due = datetime.strptime(at_s, "%Y-%m-%d %H:%M")
+    except ValueError:
+        return None
+    if now.tzinfo is not None and due.tzinfo is None:
+        due = due.replace(tzinfo=now.tzinfo)
     if due <= now:
-        due = due + timedelta(days=7 if m_wk else 1)
-    return due
+        return None
+    rem_text = str(obj.get("text") or "").strip()[:_TEXT_CLIP]
+    return due.replace(second=0, microsecond=0), rem_text
+
+
+async def extract_reminder(text: str, now: datetime | None = None):
+    """异步调用 deepseek-chat 抽取提醒意图/时刻/事项；异常或无有效提醒均 fail-closed 返回 None"""
+    s = str(text or "").strip()
+    if not s or s.startswith("/") or s in _NON_TEXT_PLACEHOLDERS:
+        return None
+    api_key = (env_or_winreg("DEEPSEEK_API_KEY") or "").strip()
+    if not api_key:
+        warn("pulse_remind", why="missing DEEPSEEK_API_KEY")
+        return None
+    ref_now = now if isinstance(now, datetime) else _now()
+    payload = {
+        "model": _DS_MODEL,
+        "temperature": 0,
+        "max_tokens": 96,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": _build_remind_prompt(ref_now)},
+            {"role": "user", "content": s[:_INPUT_CLIP]},
+        ],
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + api_key,
+    }
+    try:
+        status, body, _ = await ahttp_post(
+            _DS_URL,
+            json_body=payload,
+            headers=headers,
+            timeout=_TIMEOUT_S,
+            retry_read=False,
+            breaker_key="pulse_remind",
+        )
+    except Exception as e:  # noqa: BLE001
+        warn("pulse_remind", where="http", err=type(e).__name__)
+        return None
+    if status < 200 or status >= 300 or not body:
+        warn("pulse_remind", where="status", code=status)
+        return None
+    try:
+        data = json.loads(body.decode("utf-8", "replace"))
+        content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+    except (ValueError, KeyError, IndexError, TypeError) as e:
+        warn("pulse_remind", where="decode", err=type(e).__name__)
+        return None
+    return _parse_remind_json(content, ref_now)
+
+
+async def parse_reminder_time(text: str, now: datetime):
+    """兼容导出：异步抽取提醒时刻，仅返回 datetime 或 None"""
+    res = await extract_reminder(text, now)
+    return res[0] if res is not None else None
 
 
 class RemindMixin:
@@ -252,7 +190,17 @@ class RemindMixin:
                 out = []
                 for rid, due, text, umo in rows:
                     dt = _parse(due)
-                    if not (dt and dt <= now + timedelta(seconds=30)):
+                    if dt is None:
+                        c.execute(
+                            "UPDATE pulse_reminders SET suppressed=1, suppressed_at=?, sending=0, "
+                            "claimed_at='', claim_token='' WHERE id=? AND done=0 AND suppressed=0",
+                            (now_iso, rid),
+                        )
+                        backoff.pop(int(rid), None)
+                        warn("reminder", action="suppress", rid=rid,
+                             why="invalid_due", due=str(due or "")[:40])
+                        continue
+                    if dt > now + timedelta(seconds=30):
                         continue
                     eff_umo = str(umo or getattr(self, "_umo", "") or "").strip()
                     if not eff_umo or _is_group_umo(eff_umo):
@@ -348,9 +296,11 @@ class RemindMixin:
             with self._conn() as c:
                 if arrived:
                     cur = c.execute("UPDATE pulse_reminders SET done=1, sending=0, claimed_at='', "
-                                    "uncertain=0 WHERE id=? AND done=0 AND uncertain=1", (int(rid),))
+                                    "claim_token='', uncertain=0, uncertain_at='' "
+                                    "WHERE id=? AND done=0 AND uncertain=1", (int(rid),))
                 else:
-                    cur = c.execute("UPDATE pulse_reminders SET uncertain=0, sending=0, claimed_at='' "
+                    cur = c.execute("UPDATE pulse_reminders SET uncertain=0, uncertain_at='', "
+                                    "sending=0, claimed_at='', claim_token='' "
                                     "WHERE id=? AND done=0 AND uncertain=1", (int(rid),))
                 if cur.rowcount == 1:
                     self._remind_backoff_map().pop(int(rid), None)
@@ -361,13 +311,15 @@ class RemindMixin:
 
     # === 到期提醒扫描 ===
     async def _scan_reminder(self, text, umo=""):
-        """从入站私聊解析提醒，调用纯函数 parse_reminder_time 并经单线程 DB 落库。"""
+        """从入站私聊异步抽取提醒（deepseek-chat JSON）并经单线程 DB 落库"""
         try:
             s = str(text or "")
-            due = parse_reminder_time(s, _now())
-            if due is None:
+            res = await extract_reminder(s, _now())
+            if res is None:
                 return
-            await self._run_db(self._add_reminder, due, s[:120], umo=umo)
-            info("mem", op="write", group="reminder", n=1, why=s[:20])
+            due, rem_text = res
+            content = (rem_text or s)[:_TEXT_CLIP]
+            await self._run_db(self._add_reminder, due, content, umo=umo)
+            info("mem", op="write", group="reminder", n=1, why=content[:20])
         except Exception as e:  # noqa: BLE001
             exc("_scan_reminder", e)

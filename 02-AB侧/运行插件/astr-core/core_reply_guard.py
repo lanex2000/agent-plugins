@@ -2,6 +2,7 @@
 # 做什么:群聊「您→你」、第三人称「他→她」、私聊人称归一、群内主仆词、报时冷却、禁词/波浪号/颜文字、段外粗话、定型句瘦身与篇幅记账
 # 入口:reply_guard / GROUP_ROLE_WORDS / DIRTY_WORDS / STOCK_PHRASES
 # 判据:python3 -m compileall -q astr-core 与离线冒烟测试通过
+# 变更:2026-12-22(Gemini 4 Neon): 去掉 STOCK_PHRASES 无条件首删、剔除 _KAOMOJI_RE 误删星级音符、防护非 dict ctx 并统一 _safe_float
 # 踩过:_ROLE_RE 须防「女主人设」被二分支改坏；_TIME_RE 须覆盖「十一点」且不误伤「暖和/走快一点了」
 # 依赖:abshared(last_time_tell_ts/mark_time_tell)、标准库(os/re/time)
 # 被谁用:core_guard、main(注册至 abshared.register_reply_guard)
@@ -63,7 +64,7 @@ _KAOMOJI_RE = re.compile(
     r"[（(](?!\.{2,}[）)]|…+[）)]|[?!？！]+[）)])[^（）()A-Za-z0-9\u4e00-\u9fff\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]{2,12}[）)][╯ﾉノシ]*"
     r"|(?<![A-Za-z0-9_])(?:orz|OTZ|QwQ|qwq|QAQ|TAT|T_T)(?![A-Za-z0-9_])"
     r"|>_<|\^_\^|\^\^|￣▽￣|￣︶￣"
-    r"|[｡･ωﾟ‿◕ㅂㅅㅇㅋ]+|[✧★☆♪♡♥ღ]"
+    r"|[｡･ωﾟ‿◕ㅂㅅㅇㅋ]+|[✧♡♥ღ]"
 )
 # 语气/句末波浪号清理，保留数字/中文范围间波浪线(如 3~5、三～五)
 _TILDE_RE = re.compile(
@@ -129,6 +130,13 @@ def _tidy(s):
     return s
 
 
+def _safe_float(val, default: float = 0.0) -> float:
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
 # === 回复守卫主流程 ===
 def reply_guard(text, ctx=None):
     """共享出口闸：纯字符串规则，返回 (改写后文本, marks)。
@@ -137,7 +145,8 @@ def reply_guard(text, ctx=None):
     禁词/波浪号/颜文字、段外粗话、定型句瘦身黑名单与篇幅记账。
     """
     src = "" if text is None else str(text)
-    ctx = ctx or {}
+    if not isinstance(ctx, dict):
+        ctx = {}
     if not _GUARD_ON or not src.strip():
         return src, []
     _rg_fences = []
@@ -230,12 +239,9 @@ def reply_guard(text, ctx=None):
     # 报时冷却(仅 friend)：按 umo 隔离；用户主动问时或设提醒时不砍
     _umo = str(ctx.get("umo") or "")
     if friend:
-        try:
-            _last = float(ctx.get("last_time_tell_ts") or 0)
-        except (TypeError, ValueError):
-            _last = 0.0
+        _last = _safe_float(ctx.get("last_time_tell_ts"))
         if not _last:
-            _last = float(last_time_tell_ts(_umo) or 0)
+            _last = _safe_float(last_time_tell_ts(_umo))
         _ask_time = (any(w in _utxt for w in ("几点", "提醒", "闹钟", "叫我", "到点"))
                      or bool(_TIME_RE.search(_utxt)))
         if _last and time.time() - _last <= _TIME_COOL_SEC and not _ask_time:
@@ -294,7 +300,7 @@ def reply_guard(text, ctx=None):
             out = _tidy("".join(_kept))
             marks.append("dirty:%d" % _n)
 
-    # 定型句黑名单：最多删两处，近 3 条重复优先
+    # 定型句黑名单：仅当近 3 条重复出现时瘦身，最多删两处
     _clauses = _split_clauses(out)
     _stock = []
     for _i, _c in enumerate(_clauses):
@@ -304,11 +310,6 @@ def reply_guard(text, ctx=None):
     _drop = []
     for _i, _hit in _stock:
         if any(p in _r for p in _hit for _r in recent[-3:]):
-            _drop.append(_i)
-    for _i, _hit in _stock:
-        if len(_drop) >= 2:
-            break
-        if _i not in _drop:
             _drop.append(_i)
     _drop = _drop[:2]
     if _drop:

@@ -61,11 +61,12 @@ BOOT_NOTICE_ATTEMPT_GAP_MIN = 10
 DS_URL = "https://api.deepseek.com/chat/completions"
 DS_MODEL = "deepseek-chat"
 
+# 变更:2026-12-22(Gemini 4 Neon): 收窄 CLOCK_RE 排除这一点/那一点/差一点/两点之间等非时间表达
 CLOCK_GAP_MIN = 120
 CLOCK_RE = re.compile(
     r"(凌晨|早上|上午|中午|下午|傍晚|晚上|半夜|夜里|天亮|天黑|"
     r"[0-9０-９一两二三四五六七八九十]{1,2}\s*[:：]\s*[0-9０-９]{2}|"
-    r"[0-9０-９一两二三四五六七八九十]{1,2}\s*点)"
+    r"(?<![这那差有])[0-9０-９一两二三四五六七八九十]{1,2}\s*点(?!之间|儿|点|也|都|头|赞|击|亮|燃|心))"
 )
 
 # === 询问窗口与情绪风格 ===

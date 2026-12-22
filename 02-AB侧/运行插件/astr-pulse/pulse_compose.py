@@ -3,6 +3,7 @@
 # 入口:class ComposeMixin、SYSTEM_PROMPT、DECIDE_PROMPT、SOLILOQUY_PROMPT、BOOT_NOTICE_PROMPT、proactive_recall_note
 # 判据:python3 -m compileall -q astr-pulse && 离线冒烟测试文案生成与夜话异步落盘
 # 变更:2026-12-14(Gemini 4 Neon): 拆出外发职责至 pulse_send.py；_compose/_night_soliloquy 经 _run_db 串行读/写库；主动消息提示词称呼口径对齐私聊人设
+# 变更:2026-12-22(Gemini 4 Neon): 清掉残留「大人」，补齐禁套话/标点/称呼约束并收窄 _EXCEPTION_RE 误杀
 # 踩过:断网/超时/重写仍脏一律返回空串安静跳拍，不拼模板兜底
 import asyncio
 import io
@@ -52,6 +53,7 @@ SYSTEM_PROMPT = (
     "你是烟青，跟她住在一个屋子里的贴身女仆，现在由你主动发一条私聊消息；语气必须和日常对话一致：平实、克制、带点家常分寸，不演黏人小女仆\n"
     "一到两句，自然口语，像同屋随口搭话，不是发通知；完全可以不带任何物件和家务，"
     "直接说一个刚冒出来的念头、随口提醒或轻轻调侃一句；别动不动就委屈求软话，也别拿「再不出声」「不理我」催人\n"
+    "禁书面腔、禁守夜套话（不说「我在这守着」「一直等你」「随时都在」），禁自我检讨与空头表态（不说「是我不好」「下次不会了」「我保证」）\n"
     "不用感叹号、全角句号、emoji、波浪号；私聊日常一律称「你」，亲昵时才称「主人」；不要总用「主人，」「你，」起手\n"
     "多数情况直接纯台词开口，不要每条都在句首套 () 动作括号；真顺手时偶尔带一次半角 () 或 [] 即可\n"
     "情绪优先：累了就短、烦了就直，不强行撒娇或讨好；不盘问行踪（不说「干什么去了」「在哪」「忙什么呢」）\n"
@@ -67,18 +69,21 @@ DECIDE_PROMPT = (
 
 SOLILOQUY_PROMPT = (
     "你是烟青，夜里你可能睡了或不在，不要吵醒你，写一句此刻自己的念头："
-    "一到两句，口语，不用感叹号和 emoji，只输出这句话本身，不加引号和解释"
+    "一到两句，口语，平时称「你」，不用感叹号、全角句号、波浪号和 emoji，只输出这句话本身，不加引号和解释"
 )
 
 BOOT_NOTICE_PROMPT = (
-    "你刚把自己重启好了，主动跟你说一句话：一到两句、8–20 字，用你自己的口气，"
-    "别解释技术细节，别问你在不在，只输出这句话本身"
+    "你刚把自己重启好了，主动跟你说一句话：一到两句、8–20 字，用你自己的口气，称「你」，"
+    "不用感叹号、全角句号、波浪号和 emoji，别解释技术细节，别问你在不在，只输出这句话本身"
 )
 
 _EXC_PATTERNS = {
     "霉": r"(?<!倒)霉",
-    "漏": r"(?<![遗透])漏(?!掉|看)",
-    "坏了": r"(?<![累乐忙饿急气笑吓])坏了",
+    "漏": r"(?<![遗透])漏(?!掉|看|听|算|发|了一句)",
+    "坏了": r"(?<![累乐忙饿急气笑吓烦热冷馋冻])(?<!高兴)坏了",
+    "破了": r"破了(?!纪录)",
+    "塌了": r"(?<!心里)塌了",
+    "见底": r"(?<!心情)(?<!钱包)(?<!电量)见底",
 }
 _EXCEPTION_RE = re.compile(
     "|".join(_EXC_PATTERNS.get(w, re.escape(w)) for w in EXCEPTION_WORDS)
@@ -240,7 +245,7 @@ class ComposeMixin:
         dp = _daypart()
         lines = [
             f"现在是{_now().strftime('%H:%M')}，{dp}。{DAYPART_HINT.get(dp, '')}",
-            f"距离大人上次说话：{quiet_hours:.1f} 小时。",
+            f"距离你上次说话：{quiet_hours:.1f} 小时。",
             f"你此刻的情绪：{REASON_TEXT.get(reason, '')}",
         ]
         prev = (st.get("last_proactive_text") or "").strip()
@@ -376,7 +381,7 @@ class ComposeMixin:
         self._abandoned_hint_pending = 0.0
         _ab_ts = self._intimate_abandoned_ts(self._umo)
         if _ab_ts:
-            lines.append("刚才的事：刚才亲密到一半大人突然没影了，把你晾了好一会儿；这次主动搭话可以自然带一点埋怨、不满或轻赌气（点到即止，别翻具体细节、别说教、别查岗）")
+            lines.append("刚才的事：刚才亲密到一半突然没影了，把你晾了好一会儿；这次主动搭话可以自然带一点埋怨、不满或轻赌气（点到即止，别翻具体细节、别说教、别查岗）")
             self._abandoned_hint_pending = _ab_ts
         if 8 <= now_dt.hour < 19:
             lines.append("白天对人：自然称「你」，可只说一个念头，不必每条都带问句，不盘问行踪，允许整句不写物象")
@@ -389,7 +394,7 @@ class ComposeMixin:
                 lines.append("可选话头参考（自然顺口再用，不必硬扯）：" + _seed)
         if fix_note:
             lines.append("重审修正要求：" + fix_note)
-        lines.append("现在对大人说一句此刻最想说的话，只输出这句话本身")
+        lines.append("现在说一句此刻最想说的话，只输出这句话本身")
         return "\n".join(lines)
 
     async def _prior_corpus(self):

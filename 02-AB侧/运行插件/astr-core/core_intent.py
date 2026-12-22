@@ -3,12 +3,17 @@
 # 入口:classify_and_apply(event, context)
 # 判据:python3 -m compileall -q astr-core 通过；云端 CI(scope=ab) 绿；私聊入站实测切换 phase/move/tone 无正则误杀
 # 变更:2026-12-22(Gemini 4 Neon): 扩充单次 JSON 返回 tone 字段并透传 event._ab_intent_tone，接管 astr-pulse 8 条情绪/态度正则
+# 变更:2026-12-22(Gemini 4 Neon): 新增 ack 与 repeat_ask 布尔字段并透传 event._ab_intent_ack / event._ab_intent_repeat_ask，max_tokens 放宽至 128
+# 变更:2026-12-22(Gemini 4 Neon): 按会话维护单调递增 _req_seq/_applied_seq 防止并发回包乱序覆盖状态
 # 踩过:正则永远追不上含蓄推进(如「你来呗」「交给她发挥」「关灯我不动」)、动补误伤(如「话放出去了」)及反讽玩笑(如「不想理你了，哈哈」)
 # 依赖:abnet(ahttp_post)、abshared(env_or_winreg)、core_const(is_private_safe)、core_intimate(apply_classified/phase/sess_key)、pluginlog
-# 被谁用:astr-core/main.py(on_msg priority=10)；产出 event._ab_intent_move 与 event._ab_intent_tone 供 astr-pulse/main.py(_on_msg) 直接消费
-# 不许做:不对群聊/命令/自身回显发请求；失败或超时绝不拦主回复，保持原 phase、move=none、tone=("neutral",)
+# 被谁用:astr-core/main.py(on_msg priority=10)；产出 event._ab_intent_move / _ab_intent_tone / _ab_intent_ack / _ab_intent_repeat_ask 供 astr-pulse 与 core_guard 直接消费
+# 不许做:不对群聊/命令/自身回显发请求；失败或超时绝不拦主回复，保持原 phase、move=none、tone=("neutral",)、ack=False、repeat_ask=False
 
+# 变更:2026-12-22(Gemini 4 Neon): _req_seq/_applied_seq 改 OrderedDict 真 LRU、纯多图/混合占位符过滤、is_private_safe 传轻错误日志
 import json
+import re
+from collections import OrderedDict
 
 from .abnet import ahttp_post
 from .abshared import env_or_winreg
@@ -23,11 +28,13 @@ _TIMEOUT_S = 4.0
 _MAX_HIST_MSGS = 6
 _MSG_CLIP = 120
 _USER_CLIP = 300
+_PLACEHOLDER_ITEM_RE = re.compile(r"\[(?:图片|表情|语音|视频|文件|非文本)\]")
 
 _SYS_PROMPT = (
     '你是私聊语境与意图分类器，只输出严格 JSON：'
     '{"phase":"intimate|afterglow|off","move":"away|return|none","role":"dom|default",'
-    '"tone":["warm|praise|coax|distress|joke|cold_filler|cold_reject|neutral"]}\n'
+    '"tone":["warm|praise|coax|distress|joke|cold_filler|cold_reject|neutral"],'
+    '"ack":false,"repeat_ask":false}\n'
     "规则：\n"
     "1. phase（结合 cur_phase 与最近对话判断当前整体所处阶段）：\n"
     '   - "intimate"：双方正在或明确要进入亲密、暧昧、身体接触或主导交付场景'
@@ -49,7 +56,9 @@ _SYS_PROMPT = (
     '   - "joke"：玩笑、反讽、调侃、逗弄（如“不想理你了，哈哈”“就这？”）；一旦带玩笑或反讽必须标 "joke"，不要单标 "cold_reject"/"cold_filler"\n'
     '   - "cold_filler"：纯冷淡敷衍应答（如单发“哦/呵呵/随便/无所谓/算了/懒得说”），积极短应答（“好的/哈哈/收到/ok”）算 "neutral"\n'
     '   - "cold_reject"：认真冷拒/赶人（如“别烦我/不想理你/滚/一边去”）；带玩笑或反讽时标 "joke" 而非 "cold_reject"\n'
-    '   - "neutral"：普通陈述、提问、工作指令、积极短应答或以上均不命中'
+    '   - "neutral"：普通陈述、提问、工作指令、积极短应答或以上均不命中\n'
+    '5. ack（布尔）：纯确认或应答（如“好的/收到/明白/ok/行吧/嗯嗯/知道了”）且非问句、无新信息或请求时为 true，否则 false\n'
+    '6. repeat_ask（布尔）：用户表示没看清/没听懂/让重复说一遍（如“没看清/没听清/再说一遍/重发/啥意思/你说啥”）时为 true，否则 false'
 )
 
 _VALID_PHASES = ("intimate", "afterglow", "off")
@@ -65,6 +74,24 @@ _VALID_TONES = (
     "cold_reject",
     "neutral",
 )
+
+
+# === 并发回包序号(真 LRU) ===
+_SEQ_LIMIT = 512
+_req_seq: OrderedDict[str, int] = OrderedDict()
+_applied_seq: OrderedDict[str, int] = OrderedDict()
+
+
+def _next_req_seq(key: str) -> int:
+    """按会话分配单调递增请求序号，LRU 淘汰最久未活跃条目"""
+    if key in _req_seq:
+        _req_seq.move_to_end(key)
+    elif len(_req_seq) >= _SEQ_LIMIT:
+        oldest, _ = _req_seq.popitem(last=False)
+        _applied_seq.pop(oldest, None)
+    seq = _req_seq.get(key, 0) + 1
+    _req_seq[key] = seq
+    return seq
 
 
 # === 上下文提取与解析 ===
@@ -163,15 +190,32 @@ def _parse_verdict(raw_text: str):
     if rl not in _VALID_ROLES:
         rl = "default"
     tones = _norm_tones(obj.get("tone"))
-    return ph, mv, rl, tones
+    ack = _norm_bool(obj.get("ack"))
+    repeat_ask = _norm_bool(obj.get("repeat_ask"))
+    return ph, mv, rl, tones, ack, repeat_ask
+
+
+def _norm_bool(raw) -> bool:
+    """宽容规整布尔字段，兼容旧 JSON 缺失或字符串值，默认 False"""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("true", "1", "yes")
+    return False
 
 
 # === 主入口 ===
 async def classify_and_apply(event, context):
-    """入站私聊单次轻分类：更新 core_intimate 状态并挂 event._ab_intent_move / _ab_intent_tone。"""
+    """入站私聊单次轻分类：更新 core_intimate 状态并挂 event._ab_intent_move / _ab_intent_tone / _ab_intent_ack / _ab_intent_repeat_ask"""
     setattr(event, "_ab_intent_move", "none")
     setattr(event, "_ab_intent_tone", ("neutral",))
-    if not is_private_safe(event):
+    setattr(event, "_ab_intent_ack", False)
+    setattr(event, "_ab_intent_repeat_ask", False)
+    if not is_private_safe(
+        event,
+        where="intent_clf.is_private_safe",
+        on_err=lambda w, e: warn("intent_clf", where=w, err=type(e).__name__),
+    ):
         return None
     sid = str(getattr(event, "get_sender_id", lambda: "")() or "")
     bid = str(getattr(event, "get_self_id", lambda: "")() or "")
@@ -180,7 +224,7 @@ async def classify_and_apply(event, context):
     text = str(getattr(event, "message_str", "") or "").strip()
     if not text or text.startswith("/"):
         return None
-    if text in ("[图片]", "[表情]", "[语音]", "[视频]", "[文件]", "[非文本]"):
+    if not _PLACEHOLDER_ITEM_RE.sub("", text).strip():
         return None
     key = sess_key(event)
     if bid and key.rsplit(":", 1)[-1] == bid:
@@ -201,7 +245,7 @@ async def classify_and_apply(event, context):
     payload = {
         "model": _DS_MODEL,
         "temperature": 0,
-        "max_tokens": 112,
+        "max_tokens": 128,
         "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": _SYS_PROMPT},
@@ -212,6 +256,7 @@ async def classify_and_apply(event, context):
         "Content-Type": "application/json",
         "Authorization": "Bearer " + api_key,
     }
+    seq = _next_req_seq(key)
     try:
         status, body, _ = await ahttp_post(
             _DS_URL,
@@ -239,11 +284,24 @@ async def classify_and_apply(event, context):
         warn("intent_clf", where="parse", raw=str(content)[:60])
         return None
 
-    new_phase, move, new_role, tones = verdict
+    _cur_applied = _applied_seq.get(key, 0)
+    if key in _applied_seq:
+        _applied_seq.move_to_end(key)
+    if seq < _cur_applied:
+        info("intent_clf", skip="stale_seq", seq=seq, applied=_cur_applied)
+        return None
+    _applied_seq[key] = seq
+    _applied_seq.move_to_end(key)
+    while len(_applied_seq) > _SEQ_LIMIT:
+        _applied_seq.popitem(last=False)
+
+    new_phase, move, new_role, tones, ack, repeat_ask = verdict
     old_phase = apply_classified(key, new_phase, new_role)
     setattr(event, "_ab_intent_move", move)
     setattr(event, "_ab_intent_tone", tones)
-    if old_phase != new_phase or move != "none" or tones != ("neutral",):
+    setattr(event, "_ab_intent_ack", ack)
+    setattr(event, "_ab_intent_repeat_ask", repeat_ask)
+    if old_phase != new_phase or move != "none" or tones != ("neutral",) or ack or repeat_ask:
         info(
             "intent_clf",
             prev=old_phase,
@@ -251,5 +309,14 @@ async def classify_and_apply(event, context):
             move=move,
             role=new_role,
             tone=",".join(tones),
+            ack=ack,
+            repeat_ask=repeat_ask,
         )
-    return {"phase": new_phase, "move": move, "role": new_role, "tone": list(tones)}
+    return {
+        "phase": new_phase,
+        "move": move,
+        "role": new_role,
+        "tone": list(tones),
+        "ack": ack,
+        "repeat_ask": repeat_ask,
+    }

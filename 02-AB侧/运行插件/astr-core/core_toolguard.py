@@ -2,6 +2,7 @@
 # 做什么:工具调用前轻护栏，命中危险模式就把可执行字段改写成无害命令，拿不准一律拒
 # 入口:class ToolGuard、_scan/_command_blob/_rewrite_value
 # 判据:python3 -m compileall -q astr-core 通过；危险命令样本(含嵌套 dict/list)命中并就地改写
+# 变更:2026-12-22(Gemini 4 Neon): R2 预筛改为单 token 防双空格绕过、_command_blob 兼容 dict tool、不可就地改写参数记警告、合并单一 _rewrite_node
 # 踩过:只改写既有字段、不新增键(防撞签名校验)；list/tuple/嵌套 dict 命令参数须同步改写防 Fail-Open
 # 依赖:core_const(RULES/RULE_GUARDS/CMD_FIELDS/CMD_TOOL_HINT/SAFE_CMD/_SCAN_MAX)、pluginlog、标准库 json
 # 被谁用:main
@@ -20,11 +21,21 @@ from .core_const import (
     SAFE_CMD,
     _SCAN_MAX,
 )
-from .pluginlog import info
+from .pluginlog import info, warn
 
 # === 配置与字段识别 ===
 _MAX_DEPTH = 8
 _CMD_FIELDS_LOWER = frozenset(f.lower() for f in CMD_FIELDS)
+# 避免 core_const 多词子串预筛被双空格(如 rm  -rf /)绕过
+_EFFECTIVE_GUARDS = dict(RULE_GUARDS)
+_EFFECTIVE_GUARDS["R2-递归强删"] = ("rm", "remove-item", "rmdir", "del", "-recurse", "/s")
+
+
+def _tool_name(tool) -> str:
+    name = getattr(tool, "name", None)
+    if name is None and isinstance(tool, dict):
+        name = tool.get("name")
+    return str(name or "")
 
 
 def _is_cmd_field(key) -> bool:
@@ -84,8 +95,8 @@ def _command_blob(tool, args) -> str:
     _collect_cmd_parts(args, parts, 0)
     if parts:
         return "\n".join(parts)
-    name = getattr(tool, "name", "") or ""
-    if CMD_TOOL_HINT.search(str(name)):
+    name = _tool_name(tool)
+    if CMD_TOOL_HINT.search(name):
         all_parts: list[str] = []
         _extract_leaf_strings(args, all_parts, 0)
         return "\n".join(all_parts) if all_parts else json.dumps(args, ensure_ascii=False, default=str)
@@ -103,7 +114,7 @@ def _scan(tool, args) -> list[str]:
         return hits
     hits = []
     for name, rx in RULES:
-        g = RULE_GUARDS.get(name)
+        g = _EFFECTIVE_GUARDS.get(name)
         if g and not any(k in low for k in g):
             continue
         if rx.search(blob):
@@ -112,67 +123,74 @@ def _scan(tool, args) -> list[str]:
 
 
 # === 参数改写工具 ===
-def _rewrite_seq(seq: list, blocked: str, rewritten: list[str], depth: int, prefix: str) -> None:
-    """有界递归改写 list；若含嵌套容器则逐项改写，否则整表替换为 [blocked]。"""
-    if depth >= _MAX_DEPTH or not any(isinstance(x, (dict, list, tuple)) for x in seq):
-        seq[:] = [blocked]
-        rewritten.append(prefix)
-        return
-    for i, item in enumerate(seq):
-        tag = f"{prefix}[{i}]"
-        if isinstance(item, str) and item.strip():
-            seq[i] = blocked
-            rewritten.append(tag)
-        elif isinstance(item, dict):
-            _rewrite_dict(item, blocked, rewritten, depth + 1, tag)
-        elif isinstance(item, list) and item:
-            _rewrite_seq(item, blocked, rewritten, depth + 1, tag)
-        elif isinstance(item, tuple) and item:
-            tmp = list(item)
-            _rewrite_seq(tmp, blocked, rewritten, depth + 1, tag)
-            seq[i] = tuple(tmp)
-
-
-def _rewrite_cmd_seq(seq: list, blocked: str, rewritten: list[str], depth: int, prefix: str) -> None:
+def _rewrite_node(
+    node,
+    blocked: str,
+    rewritten: list[str],
+    depth: int = 0,
+    prefix: str = "",
+    only_cmd: bool = False,
+):
+    """单一有界递归改写器（不新增键），返回改写后的节点（容器尽量就地修改）"""
     if depth > _MAX_DEPTH:
-        return
-    for i, item in enumerate(seq):
-        tag = f"{prefix}[{i}]"
-        if isinstance(item, dict):
-            _rewrite_dict(item, blocked, rewritten, depth + 1, tag, only_cmd=True)
-        elif isinstance(item, list) and item:
-            _rewrite_cmd_seq(item, blocked, rewritten, depth + 1, tag)
-        elif isinstance(item, tuple) and item:
-            tmp = list(item)
-            _rewrite_cmd_seq(tmp, blocked, rewritten, depth + 1, tag)
-            seq[i] = tuple(tmp)
-
-
-def _rewrite_dict(d: dict, blocked: str, rewritten: list[str], depth: int, prefix: str, only_cmd: bool = False) -> None:
-    """有界递归改写 dict；only_cmd=True 时仅改写 CMD_FIELDS 及嵌套容器里的 CMD_FIELDS。"""
-    if depth > _MAX_DEPTH:
-        return
-    if only_cmd:
-        for k, v in list(d.items()):
-            tag = f"{prefix}.{k}" if prefix else str(k)
+        return node
+    if isinstance(node, str):
+        if node.strip():
+            rewritten.append(prefix or "<str>")
+            return blocked
+        return node
+    if isinstance(node, dict):
+        if only_cmd:
+            for k in list(node.keys()):
+                v = node.get(k)
+                tag = f"{prefix}.{k}" if prefix else str(k)
+                if _is_cmd_field(k):
+                    nv = _rewrite_node(v, blocked, rewritten, depth + 1, tag, only_cmd=False)
+                    if nv is not v:
+                        node[k] = nv
+                elif isinstance(v, (dict, list, tuple)):
+                    nv = _rewrite_node(v, blocked, rewritten, depth + 1, tag, only_cmd=True)
+                    if nv is not v:
+                        node[k] = nv
+            return node
+        before = len(rewritten)
+        for k in list(node.keys()):
             if _is_cmd_field(k):
-                _rewrite_value(d, k, blocked, rewritten, depth, prefix)
-            elif isinstance(v, dict):
-                _rewrite_dict(v, blocked, rewritten, depth + 1, tag, only_cmd=True)
-            elif isinstance(v, list) and v:
-                _rewrite_cmd_seq(v, blocked, rewritten, depth + 1, tag)
-            elif isinstance(v, tuple) and v:
-                tmp = list(v)
-                _rewrite_cmd_seq(tmp, blocked, rewritten, depth + 1, tag)
-                d[k] = tuple(tmp)
-        return
-    before = len(rewritten)
-    for k in list(d.keys()):
-        if _is_cmd_field(k):
-            _rewrite_value(d, k, blocked, rewritten, depth, prefix)
-    if len(rewritten) == before:
-        for k in list(d.keys()):
-            _rewrite_value(d, k, blocked, rewritten, depth, prefix)
+                v = node.get(k)
+                tag = f"{prefix}.{k}" if prefix else str(k)
+                nv = _rewrite_node(v, blocked, rewritten, depth + 1, tag, only_cmd=False)
+                if nv is not v:
+                    node[k] = nv
+        if len(rewritten) == before:
+            for k in list(node.keys()):
+                v = node.get(k)
+                tag = f"{prefix}.{k}" if prefix else str(k)
+                nv = _rewrite_node(v, blocked, rewritten, depth + 1, tag, only_cmd=False)
+                if nv is not v:
+                    node[k] = nv
+        return node
+    if isinstance(node, list):
+        if not node:
+            return node
+        if not only_cmd and (depth >= _MAX_DEPTH or not any(isinstance(x, (dict, list, tuple)) for x in node)):
+            node[:] = [blocked]
+            rewritten.append(prefix or "[list]")
+            return node
+        for i, item in enumerate(node):
+            tag = f"{prefix}[{i}]" if prefix else f"[{i}]"
+            if only_cmd and not isinstance(item, (dict, list, tuple)):
+                continue
+            nv = _rewrite_node(item, blocked, rewritten, depth + 1, tag, only_cmd=only_cmd)
+            if nv is not item:
+                node[i] = nv
+        return node
+    if isinstance(node, tuple):
+        if not node:
+            return node
+        tmp = list(node)
+        _rewrite_node(tmp, blocked, rewritten, depth, prefix, only_cmd=only_cmd)
+        return tuple(tmp)
+    return node
 
 
 def _rewrite_value(
@@ -183,20 +201,12 @@ def _rewrite_value(
     depth: int = 0,
     prefix: str = "",
 ) -> None:
-    """有界递归就地改写 container[key]（不新增键），覆盖 str/list/tuple/嵌套 dict。"""
+    """兼容入口: 转调 _rewrite_node 就地改写 container[key]"""
     tag = f"{prefix}.{key}" if prefix else str(key)
     v = container.get(key)
-    if isinstance(v, str) and v.strip():
-        container[key] = blocked
-        rewritten.append(tag)
-    elif isinstance(v, dict) and depth < _MAX_DEPTH:
-        _rewrite_dict(v, blocked, rewritten, depth + 1, tag)
-    elif isinstance(v, list) and v:
-        _rewrite_seq(v, blocked, rewritten, depth + 1, tag)
-    elif isinstance(v, tuple) and v:
-        tmp = list(v)
-        _rewrite_seq(tmp, blocked, rewritten, depth + 1, tag)
-        container[key] = tuple(tmp)
+    nv = _rewrite_node(v, blocked, rewritten, depth + 1, tag, only_cmd=False)
+    if nv is not v:
+        container[key] = nv
 
 
 # === 工具守卫入口 ===
@@ -213,7 +223,7 @@ class ToolGuard:
             names = ["scan-error"]
         if not names:
             return
-        tn = getattr(tool, "name", "?")
+        tn = _tool_name(tool) or "?"
         akeys = ",".join(sorted(tool_args)) if isinstance(tool_args, dict) else type(tool_args).__name__
         info("gate", rule="tool", detail="拦下 %s｜命中 %s｜参数键=%s" % (tn, ",".join(names), akeys[:200]))
         blocked = (
@@ -223,13 +233,22 @@ class ToolGuard:
         rewritten: list[str] = []
         try:
             if isinstance(tool_args, dict):
-                _rewrite_dict(tool_args, blocked, rewritten, 0, "", only_cmd=True)
+                _rewrite_node(tool_args, blocked, rewritten, 0, "", only_cmd=True)
                 if not rewritten:
-                    _rewrite_dict(tool_args, blocked, rewritten, 0, "", only_cmd=False)
+                    _rewrite_node(tool_args, blocked, rewritten, 0, "", only_cmd=False)
             elif isinstance(tool_args, list):
-                _rewrite_seq(tool_args, blocked, rewritten, 0, "[list]")
-            elif isinstance(tool_args, str):
-                info("gate", rule="tool", detail="拦下但参数是裸字符串、无法改写：" + ",".join(names))
+                _rewrite_node(tool_args, blocked, rewritten, 0, "[list]", only_cmd=False)
+            else:
+                atype = type(tool_args).__name__
+                warn(
+                    "toolguard",
+                    where="guard_tool",
+                    tool=tn,
+                    rules=",".join(names),
+                    arg_type=atype,
+                    reason="unrewritable_arg_type",
+                )
+                info("gate", rule="tool", detail="拦下但参数类型不可就地改写(%s)：%s" % (atype, ",".join(names)))
         except Exception as e:  # noqa: BLE001
             info("gate", rule="tool", detail="改写失败：" + str(e))
         info("gate", rule="tool", detail="已改写字段：" + (",".join(rewritten) if rewritten else "（无）"))

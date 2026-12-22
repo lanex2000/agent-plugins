@@ -255,8 +255,9 @@ async def find_files(self, event: AstrMessageEvent, query: str, path: str = "",
     lines, _dropped = await asyncio.to_thread(_filter_rows, rows, _real_p, _fetch, n)
     if not lines:
         if _dropped:
+            # 用实际白名单首根 _roots[0] 动态生成提示(Gemini 4 Neon)
             return ("没找到可返回的条目：%d 条命中敏感或越界目录已丢弃。"
-                    "换更具体的目录再试，例如 E:/Dev 下的子目录。" % _dropped)
+                    "换更具体的目录再试，例如 %s 下的子目录。" % (_dropped, _roots[0]))
         return "没找到。"
     body = "\n".join(lines)
     if len(body) > OUT_MAX:

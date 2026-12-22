@@ -3,6 +3,7 @@
 # 入口:sess_key(event)/apply_classified(key,new_phase,new_role)/phase(key)/active(key)/role(key)/consume_abandoned(key)/flush_sync()
 # 判据:compile OK；apply_classified 正确切换三态与角色锁；静音超时直转 off 并记 abandoned；重启后状态仍在
 # 变更:2026-12-22(Gemini 4 Neon): 移除已下岗的 mark() 与全部正则/词表启发式，完全交由 core_intent.py 单次语义分类驱动
+# 变更:2026-12-22(Gemini 4 Neon): 修 off 误清 abandoned 死链、损坏 JSON 重复读盘、删死字段 quiet_turns/glow_turns、抽单一 _expire_rec
 # 依赖:标准库 atexit/contextlib/json/os/threading/time/uuid
 # 被谁用:core_intent(入站写入三态)、core_guard(出口取状态与会话键)、core_inject(段内注入亲密块)
 # 不许做:不写库、不发消息、不判业务对错；仅落本地 intimate_state.json
@@ -18,8 +19,8 @@ import uuid
 _WIN = 20 * 60                  # 点亮后二十分钟内仍算在段内：段里那句「嗯」不该熄灯
 _AFTERGLOW_WIN = 25 * 60        # 熄灯后转余韵25分钟，避免硬切回日常口径
 _ABANDON_WIN = 6 * 3600         # 亲密中途静音断联标记，供 45m 后主动搭话带轻埋怨/不满(6h 有效)
-_ACTIVE_FIELDS = ("state", "start", "role", "quiet_turns")
-_GLOW_FIELDS = ("afterglow", "glow_turns")
+_ACTIVE_FIELDS = ("state", "start", "role")
+_GLOW_FIELDS = ("afterglow",)
 _ALL_FIELDS = (*_ACTIVE_FIELDS, *_GLOW_FIELDS, "abandoned")
 _STATE_PATH = os.environ.get("AST_CORE_INTIMATE_STATE") or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "data", "intimate_state.json")
@@ -29,10 +30,8 @@ _PERSIST_FIELDS = (
     ("afterglow", float),
     ("abandoned", float),
     ("role", str),
-    ("quiet_turns", int),
-    ("glow_turns", int),
 )
-# 单状态 dict: 会话键 -> {"state": exp, "start": ts, "afterglow": exp, "abandoned": exp, "role": "dom"|"default", "quiet_turns": int, "glow_turns": int}
+# 单状态 dict: 会话键 -> {"state": exp, "start": ts, "afterglow": exp, "abandoned": exp, "role": "dom"|"default"}
 _sessions: dict[str, dict] = {}
 _loaded = False
 _STATE_LOCK = threading.RLock()
@@ -44,8 +43,34 @@ _flush_req = False
 _writer_thread: threading.Thread | None = None
 
 
+def _expire_rec(rec: dict, key: str, now: float, stamp_abandoned: bool = True) -> bool:
+    """统一清理单条记录的过期字段与孤儿字段；静音超时按需补写 abandoned，返回是否新写入 abandoned"""
+    changed = False
+    exp = rec.get("state")
+    if exp is not None and exp <= now:
+        if (
+            stamp_abandoned
+            and not key.startswith("anon:")
+            and now - exp <= _ABANDON_WIN
+            and rec.get("abandoned", 0) <= now
+        ):
+            rec["abandoned"] = exp + _ABANDON_WIN
+            changed = True
+        rec.pop("state", None)
+        rec.pop("start", None)
+        rec.pop("role", None)
+    if "state" not in rec:
+        rec.pop("start", None)
+        rec.pop("role", None)
+    if rec.get("afterglow", 0) <= now:
+        rec.pop("afterglow", None)
+    if rec.get("abandoned", 0) <= now:
+        rec.pop("abandoned", None)
+    return changed
+
+
 def _load() -> None:
-    """进程首访从盘恢复未过期三态(兼容列式主格式与旧版行式；仅读盘成功或文件不存在时置 _loaded)。"""
+    """进程首访从盘恢复未过期三态(兼容列式主格式与旧版行式；损坏按空表启动并置 _loaded 防止重复读盘)"""
     global _loaded
     if _loaded:
         return
@@ -55,7 +80,13 @@ def _load() -> None:
     except FileNotFoundError:
         _loaded = True
         return
-    except (OSError, ValueError):
+    except (OSError, ValueError) as e:
+        try:
+            from .pluginlog import warn
+            warn("intimate_state", where="load", err=f"{type(e).__name__}: {e}")
+        except Exception:  # noqa: BLE001
+            pass
+        _loaded = True
         return
     _loaded = True
     if not isinstance(raw, dict):
@@ -95,42 +126,18 @@ def _load() -> None:
             if cleaned:
                 by_key[k] = cleaned
     for k, cleaned in by_key.items():
-        if cleaned.get("state", 0) <= now:
-            cleaned.pop("state", None)
-            cleaned.pop("start", None)
-            cleaned.pop("role", None)
-            cleaned.pop("quiet_turns", None)
-        if cleaned.get("afterglow", 0) <= now:
-            cleaned.pop("afterglow", None)
-            cleaned.pop("glow_turns", None)
-        if cleaned.get("abandoned", 0) <= now:
-            cleaned.pop("abandoned", None)
+        _expire_rec(cleaned, k, now, stamp_abandoned=False)
         if cleaned:
             _sessions[k] = cleaned
 
 
 def _prune_locked(now: float) -> None:
-    """落盘前清脏键:静音超时直转 off 并记 abandoned（不补 afterglow），清孤儿 start/role 与 anon。"""
+    """落盘前清脏键:静音超时直转 off 并记 abandoned(不补 afterglow)，清孤儿 start/role 与 anon"""
     for k, rec in list(_sessions.items()):
         if k.startswith("anon:"):
             _sessions.pop(k, None)
             continue
-        exp = rec.get("state")
-        if exp is not None and exp <= now:
-            if now - exp <= _ABANDON_WIN:
-                rec["abandoned"] = exp + _ABANDON_WIN
-            rec.pop("state", None)
-            rec.pop("role", None)
-        if rec.get("afterglow", 0) <= now:
-            rec.pop("afterglow", None)
-        if rec.get("abandoned", 0) <= now:
-            rec.pop("abandoned", None)
-        if "state" not in rec:
-            rec.pop("start", None)
-            rec.pop("role", None)
-            rec.pop("quiet_turns", None)
-        if "afterglow" not in rec:
-            rec.pop("glow_turns", None)
+        _expire_rec(rec, k, now, stamp_abandoned=True)
         if not rec:
             _sessions.pop(k, None)
 
@@ -232,13 +239,19 @@ def _clear_fields(rec: dict, fields) -> None:
 
 
 def apply_classified(key: str, new_phase: str, new_role: str = "default") -> str:
-    """由语义分类器直接写入三态(intimate/afterglow/off)与角色锁，返回切换前旧态。"""
+    """由语义分类器直接写入三态(intimate/afterglow/off)与角色锁，返回切换前旧态"""
     now = time.time()
     target = new_phase if new_phase in ("intimate", "afterglow", "off") else "off"
     role_val = "dom" if new_role == "dom" else "default"
     with _STATE_LOCK:
         _load()
         rec = _sessions.get(key)
+        abandoned_stamped = False
+        if rec is not None:
+            abandoned_stamped = _expire_rec(rec, key, now, stamp_abandoned=True)
+            if not rec:
+                _sessions.pop(key, None)
+                rec = None
         if rec and rec.get("state", 0) > now:
             old_phase = "intimate"
         elif rec and rec.get("afterglow", 0) > now:
@@ -252,7 +265,6 @@ def apply_classified(key: str, new_phase: str, new_role: str = "default") -> str
             if "start" not in rec or old_phase != "intimate":
                 rec["start"] = now
             rec["state"] = now + _WIN
-            rec["quiet_turns"] = 0
             rec["role"] = role_val
             _clear_fields(rec, (*_GLOW_FIELDS, "abandoned"))
             _save()
@@ -262,62 +274,62 @@ def apply_classified(key: str, new_phase: str, new_role: str = "default") -> str
                 _sessions[key] = rec
             _clear_fields(rec, (*_ACTIVE_FIELDS, "abandoned"))
             rec["afterglow"] = now + _AFTERGLOW_WIN
-            rec["glow_turns"] = 0
             _save()
         else:
+            # 切 off 时保留未消费的 abandoned 标记，供后续 consume_abandoned 一次性衔接
+            dirty = abandoned_stamped
             if rec is not None:
-                _clear_fields(rec, _ALL_FIELDS)
+                before = set(rec.keys())
+                _clear_fields(rec, (*_ACTIVE_FIELDS, *_GLOW_FIELDS))
+                if set(rec.keys()) != before:
+                    dirty = True
                 if not rec:
                     _sessions.pop(key, None)
+            if dirty:
                 _save()
         return old_phase
 
 
 def phase(key: str) -> str:
-    """三态:intimate / afterglow / off。静音超时不再补转余韵，直接退 off 并写 abandoned。"""
+    """三态:intimate / afterglow / off；静音超时不再补转余韵，直接退 off 并写 abandoned"""
     now = time.time()
     with _STATE_LOCK:
         _load()
         rec = _sessions.get(key)
         if not rec:
             return "off"
-        exp = rec.get("state")
-        if exp and exp > now:
+        if _expire_rec(rec, key, now, stamp_abandoned=True):
+            _save()
+        if not rec:
+            _sessions.pop(key, None)
+            return "off"
+        if rec.get("state", 0) > now:
             return "intimate"
-        if exp is not None:
-            changed = False
-            if not key.startswith("anon:") and now - exp <= _ABANDON_WIN and rec.get("abandoned", 0) <= now:
-                rec["abandoned"] = exp + _ABANDON_WIN
-                changed = True
-            rec.pop("state", None)
-            rec.pop("start", None)
-            rec.pop("role", None)
-            if not rec:
-                _sessions.pop(key, None)
-            if changed:
-                _save()
-        if rec and rec.get("afterglow", 0) > now:
+        if rec.get("afterglow", 0) > now:
             return "afterglow"
         return "off"
 
 
 def role(key: str) -> str:
-    """返回亲密段角色锁('dom' 或 'default')；非亲密段恒返回 'default'。"""
+    """返回亲密段角色锁('dom' 或 'default')；非亲密段恒返回 'default'"""
     now = time.time()
     with _STATE_LOCK:
         _load()
         rec = _sessions.get(key)
         if not rec:
             return "default"
-        exp = rec.get("state")
-        if exp and exp > now:
+        if _expire_rec(rec, key, now, stamp_abandoned=True):
+            _save()
+        if not rec:
+            _sessions.pop(key, None)
+            return "default"
+        if rec.get("state", 0) > now:
             return rec.get("role", "default")
-        rec.pop("role", None)
         return "default"
 
 
 def consume_abandoned(key: str) -> bool:
-    """一次性消费静音断联标记：若未过期则弹出并立即落盘返回 True。"""
+    """一次性消费静音断联标记：若未过期则弹出并立即落盘返回 True"""
     now = time.time()
     with _STATE_LOCK:
         _load()
@@ -332,5 +344,5 @@ def consume_abandoned(key: str) -> bool:
 
 
 def active(key: str) -> bool:
-    """该会话此刻是否在亲密段内(余韵不算，粗话不放行)。"""
+    """该会话此刻是否在亲密段内(余韵不算，粗话不放行)"""
     return phase(key) == "intimate"

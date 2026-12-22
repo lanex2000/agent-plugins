@@ -72,6 +72,8 @@ class AstrMemory(star.Star):
         super().__init__(context, config)
         self.config = config
         self._extract_tasks = set()
+        # 每会话后台抽取 inflight 守卫，防止同会话并发重复触发(Gemini 4 Neon)
+        self._extract_running: set[str] = set()
         _ensure()
         self._turns = OrderedDict()
         self._pairs = OrderedDict()
@@ -149,6 +151,9 @@ class AstrMemory(star.Star):
             _regular_due = (self._turns[_umo_key] % EXTRACT_EVERY == 0)
             if not (_regular_due or _retry_due) or not self._pairs.get(_umo_key):
                 return
+            if _umo_key in self._extract_running:
+                _info("skip", reason="extract_inflight", where="memory.extract", umo_h=umo_hash(_umo_key))
+                return
             if _retry_due:
                 _set_bounded(self._extract_retry_pending, _umo_key, False)
             else:
@@ -163,23 +168,31 @@ class AstrMemory(star.Star):
             # 按单调 seq 精确裁剪已抽对话，失败仅挂单次重试；代次保护防旧任务覆盖新重试标记
             async def _run_bg(pairs, snap_last_seq, umo_k, gen):
                 try:
-                    await run_extract(pairs, umo_k, chat_fn=self._chat)
-                except Exception as _be:  # noqa: BLE001
-                    exc("AstrMemory.run_extract_bg", _be)
+                    try:
+                        await run_extract(pairs, umo_k, chat_fn=self._chat)
+                    except Exception as _be:  # noqa: BLE001
+                        exc("AstrMemory.run_extract_bg", _be)
+                        if self._extract_gen.get(umo_k) == gen:
+                            cnt = int(self._extract_retry_count.get(umo_k, 0))
+                            if cnt < 1:
+                                _set_bounded(self._extract_retry_count, umo_k, cnt + 1)
+                                _set_bounded(self._extract_retry_pending, umo_k, True)
+                        return
                     if self._extract_gen.get(umo_k) == gen:
-                        cnt = int(self._extract_retry_count.get(umo_k, 0))
-                        if cnt < 1:
-                            _set_bounded(self._extract_retry_count, umo_k, cnt + 1)
-                            _set_bounded(self._extract_retry_pending, umo_k, True)
-                    return
-                if self._extract_gen.get(umo_k) == gen:
-                    _set_bounded(self._extract_retry_pending, umo_k, False)
-                    _set_bounded(self._extract_retry_count, umo_k, 0)
-                cur = list(self._pairs.get(umo_k) or ())
-                tail = [item for item in cur if item[0] > snap_last_seq]
-                _set_bounded(self._pairs, umo_k, tail[-EXTRACT_EVERY:])
+                        _set_bounded(self._extract_retry_pending, umo_k, False)
+                        _set_bounded(self._extract_retry_count, umo_k, 0)
+                    cur = list(self._pairs.get(umo_k) or ())
+                    tail = [item for item in cur if item[0] > snap_last_seq]
+                    _set_bounded(self._pairs, umo_k, tail[-EXTRACT_EVERY:])
+                finally:
+                    self._extract_running.discard(umo_k)
 
-            _t = asyncio.create_task(_run_bg(_snap_pairs, _snap_last_seq, _umo_key, _gen))
+            self._extract_running.add(_umo_key)
+            try:
+                _t = asyncio.create_task(_run_bg(_snap_pairs, _snap_last_seq, _umo_key, _gen))
+            except Exception:
+                self._extract_running.discard(_umo_key)
+                raise
             self._extract_tasks.add(_t)
             _t.add_done_callback(self._extract_tasks.discard)
         except Exception as e:  # noqa: BLE001

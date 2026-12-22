@@ -3,6 +3,7 @@
 # 做什么:给 AstrBot 装一个 DeepSeek 语音合成适配器(类型 deepseek_tts_api)，按需借用 abnet 共享连接池
 # 入口:AstrTTS(加载即注册适配器)/ProviderDeepSeekTTS.get_audio(text)
 # 判据:python3 -m compileall -q astr-tts 通过；重启后日志出现 deepseek_tts_api 注册成功
+# 变更:2026-12-22(Gemini 4 Neon): 收紧舞台说明代码保护并保护中文注释括号; 去裸 suppress(Exception) 改记 warning; 重试加总预算 deadline 并统一 _parse_retry_after 走 _get_abnet()
 # 踩过:中文间去空白用\s+会吞掉多行中文间的换行停顿，必须限定为[ \t\f\v]+
 # 依赖:aiohttp(AstrBot自带)、astrbot核心provider接口、.abnet/.abshared；标准库asyncio/contextlib/math/os/re/sys/time/uuid
 # 被谁用:AstrBot的provider管理(按配置type=deepseek_tts_api实例化)与provider_tts_settings选的provider_id
@@ -37,8 +38,18 @@ MAX_AUDIO_BYTES = 8 * 1024 * 1024       # 8MB：正常整段语音远小于此�
 MAX_ERROR_BYTES = 4 * 1024              # 4KB：错误体只留头，避免把整页 HTML/JSON 读进内存
 _WAV_TYPES = ("audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave")
 _STAGE_PAREN_RE = re.compile(r"[（(]([^（）()\[\]\n]*)[）)]|\[([^\[\]\n]*)\]")
-_STAGE_CODE_RE = re.compile(r"[{}\[\]=<>/_;\\`\"']|(?:\b[A-Za-z_][A-Za-z0-9_]{2,}\b)")
-_STAGE_CN_NUM_RE = re.compile(r"^[一二三四五六七八九十百千万零〇两]+$")
+# 仅保护明显代码符号、snake_case 与 >=2 小写起头的 camelCase 标识符，避免放行 iPhone/App 等品牌词
+_STAGE_CODE_RE = re.compile(
+    r"[{}\[\]=<>/_;\\`\"']|\b[A-Za-z0-9]+_[A-Za-z0-9_]+\b|\b[a-z]{2,}[A-Z][A-Za-z0-9]*\b"
+)
+_STAGE_CN_NUM_RE = re.compile(
+    r"^(?:第[一二三四五六七八九十百千万零〇两\d]+|[一二三四五六七八九十百千万零〇两]+|\d+)$"
+)
+_STAGE_NOTE_RE = re.compile(
+    r"^(?:(?:含|不含)(?:税|运费|早餐|配送|服务费|安装)|免税|税后|税前|包邮|见附注|附注|备注|注[:：]|详见|示例|暂定|可选|必填|选填|单位[:：]|币种[:：]|"
+    r"[\u4e00-\u9fff]{1,6}(?:省|市|区|县|镇|乡|街道|路|巷|弄|号楼|栋|单元|室))$|"
+    r"^(?:见第|共\d|合计|总计|小计|折后|原价|现价|均价)"
+)
 _FENCE_CODE_RE = re.compile(r"```[\s\S]*?```")
 _BARE_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _MD_TABLE_RE = re.compile(r"(?:^|\n)\|[^\n]+\|\s*\n\|\s*[-:| ]+\|")
@@ -58,7 +69,7 @@ def _get_abnet():
 
 # === 文本清洗与截断 ===
 def _strip_stage_parens(text: str) -> str:
-    """剥离代码块/裸链接与动作括号旁白，放行带短数字中文动作描写使其被剥除，保留换行停顿与纯中文序号。"""
+    """剥离代码块/裸链接与动作括号旁白，放行带品牌词的中文动作描写，保留换行停顿、序号与中文注释括号。"""
     cleaned = str(text or "")
     if not cleaned:
         return ""
@@ -71,7 +82,7 @@ def _strip_stage_parens(text: str) -> str:
         inner = (m.group(1) if m.group(1) is not None else m.group(2)).strip()
         if not inner:
             return " "
-        if _STAGE_CN_NUM_RE.match(inner):
+        if _STAGE_CN_NUM_RE.match(inner) or _STAGE_NOTE_RE.search(inner):
             return m.group(0)
         if not _STAGE_CODE_RE.search(inner):
             return " "
@@ -175,7 +186,11 @@ def _write_wav_atomic(audio, final_path):
 
 
 def _parse_retry_after(raw, default: float = 0.3, cap: float = 2.0) -> float:
-    """委托同源 .abnet._parse_retry_after 解析 Retry-After。"""
+    """委托共享 abnet._parse_retry_after 解析 Retry-After。"""
+    abnet = _get_abnet()
+    fn = getattr(abnet, "_parse_retry_after", None)
+    if callable(fn):
+        return fn(raw, default=default, cap=cap)
     return _pkg_abnet._parse_retry_after(raw, default=default, cap=cap)
 
 
@@ -237,6 +252,7 @@ class ProviderDeepSeekTTS(TTSProvider):
         if not raw_text:
             raise ValueError("DeepSeek TTS 空文本不合成")
         if "```" in raw_text or _MD_TABLE_RE.search(raw_text):
+            logger.info("astr-tts skip=code_or_table len=%d", len(raw_text))
             return ""
         spoken = _soft_truncate_tts(
             _strip_stage_parens(raw_text),
@@ -244,6 +260,7 @@ class ProviderDeepSeekTTS(TTSProvider):
             hard_skip=max(self.max_tts_chars, SOFT_TRUNCATE_MAX_CHARS),
         )
         if not spoken:
+            logger.info("astr-tts skip=empty_or_over_limit raw_len=%d", len(raw_text))
             return ""
         if not self.api_key:
             raise RuntimeError("DeepSeek TTS api_key 为空，已跳过请求")
@@ -258,6 +275,7 @@ class ProviderDeepSeekTTS(TTSProvider):
             "Content-Type": "application/json",
         }
         timeout = aiohttp.ClientTimeout(total=self.timeout)
+        _deadline = time.monotonic() + self.timeout
         audio = b""
         # 复用 abnet 引用计数共享连接池(无 acquire 时回退 get_http_session，独立运行时回落局部 ClientSession)
         _abnet = _get_abnet()
@@ -274,13 +292,17 @@ class ProviderDeepSeekTTS(TTSProvider):
         _shared_sess = None
         _acquired = False
         if _abnet is not None:
-            with contextlib.suppress(Exception):
+            try:
                 _acq = getattr(_abnet, "acquire_http_session", None)
                 if callable(_acq):
                     _shared_sess = _acq()
                     _acquired = True
                 else:
                     _shared_sess = _abnet.get_http_session()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("astr-tts acquire_session_failed err=%r fallback=local_session", exc)
+                _shared_sess = None
+                _acquired = False
         try:
             async with contextlib.AsyncExitStack() as _stack:
                 session = (
@@ -289,12 +311,17 @@ class ProviderDeepSeekTTS(TTSProvider):
                     else await _stack.enter_async_context(aiohttp.ClientSession(timeout=timeout))
                 )
                 for _attempt in range(2):
+                    _remain = _deadline - time.monotonic()
+                    if _remain <= 0.1:
+                        _note_fail()
+                        raise asyncio.TimeoutError("DeepSeek TTS 总时间预算耗尽(%.1fs)" % self.timeout)
+                    _req_timeout = aiohttp.ClientTimeout(total=_remain)
                     try:
                         async with session.post(
                             self.api_base + "/v1/tools/tts",
                             headers=headers,
                             json=body,
-                            timeout=timeout,
+                            timeout=_req_timeout,
                         ) as resp:
                             if resp.status != 200:
                                 raw = await _read_bounded(resp.content, MAX_ERROR_BYTES)
@@ -305,8 +332,9 @@ class ProviderDeepSeekTTS(TTSProvider):
                                     delay = 0.3
                                     if resp.status == 429:
                                         delay = _parse_retry_after((resp.headers or {}).get("Retry-After"))
-                                    await asyncio.sleep(delay)
-                                    continue
+                                    if (_deadline - time.monotonic()) > delay + 0.2:
+                                        await asyncio.sleep(delay)
+                                        continue
                                 if resp.status >= 500 or (resp.status == 429 and _is_probe):
                                     _note_fail()
                                 raise RuntimeError("DeepSeek TTS 失败(%s) HTTP %s：%s"
@@ -326,7 +354,7 @@ class ProviderDeepSeekTTS(TTSProvider):
                             audio = await _read_bounded(resp.content, MAX_AUDIO_BYTES)
                             break
                     except (getattr(aiohttp, "ClientError", OSError), OSError, asyncio.TimeoutError):
-                        if _attempt == 0:
+                        if _attempt == 0 and (_deadline - time.monotonic()) > 0.5:
                             await asyncio.sleep(0.3)
                             continue
                         _note_fail()
@@ -337,8 +365,10 @@ class ProviderDeepSeekTTS(TTSProvider):
             if _acquired and _abnet is not None:
                 _rel = getattr(_abnet, "release_http_session", None)
                 if callable(_rel):
-                    with contextlib.suppress(Exception):
+                    try:
                         await _rel()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("astr-tts release_session_failed err=%r", exc)
         if not audio:
             _note_fail()
             raise RuntimeError("DeepSeek TTS 返回空音频")

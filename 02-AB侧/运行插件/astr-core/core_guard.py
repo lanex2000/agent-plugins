@@ -2,6 +2,7 @@
 # 做什么:出口规范器——标点归一、去 Markdown 残迹、尾巴问句、密文打码、同回合去重、跨回合重复闸与思考块兜底
 # 入口:class OutputGuard、normalize/fix_punct/_protect/_restore/_is_dup_send/_close_bracket_has_cjk
 # 判据:python3 -m compileall -q astr-core 通过；仅在 guard 跑单次 normalize，代码块与行内码完好
+# 变更:2026-12-22(Gemini 4 Neon): 移除重问语义正则，改读 event._ab_intent_repeat_ask; 修复 _is_dup_send/_URL_RE/_XML_THINK_TAG_RE 并保护 Markdown 链接免受动作括号剥除
 # 踩过:polish_response 与 guard 双跑 normalize 会剥掉围栏并破坏代码块 # 注释；fix_punct 扫整段前缀会误改代码标点
 # 依赖:core_const、core_intimate、core_reply_guard(reply_guard)、abshared(last_user_text/remember_user_text/archive_direct)、pluginlog、标准库
 # 被谁用:main
@@ -101,7 +102,6 @@ _PAREN_TECH_ALLOW = frozenset((
     "sklearn", "pillow", "opencv", "ffmpeg", "aiohttp", "asyncio", "httpx", "requests",
     "urllib", "pydantic", "celery", "gunicorn", "uvicorn",
 ))
-_REPEAT_ASK_RE = re.compile(r"没看清|没听清|再说一|再说|重复|重发|啥意思|你说啥|说什么")
 _BRACKET_OPEN = {")": "(", "]": "[", "）": "（", "】": "【", "」": "「", "』": "『", "》": "《"}
 _FALLBACK_REPLIES = ("嗯？", "我在听", "刚才走神了，你说")
 _FALLBACK_IDX = 0
@@ -113,8 +113,9 @@ def _next_fallback() -> str:
     _FALLBACK_IDX += 1
     return msg
 
+# 闭标签使用反向引用，避免跨标签错配或未闭合时吞掉后续正文
 _XML_THINK_TAG_RE = re.compile(
-    r"<(?:think|thought|system_reminder)\b[^>]*>[\s\S]*?(?:</(?:think|thought|system_reminder)>|$)",
+    r"<(think|thought|system_reminder)\b[^>]*>[\s\S]*?</\1>",
     re.I,
 )
 _SYS_BLOCK_LINE_RE = re.compile(
@@ -122,8 +123,8 @@ _SYS_BLOCK_LINE_RE = re.compile(
     r"【余韵】|【衔接】|【强制载入】|【本轮节奏避让】|【此刻状态】|【你还记得】)[^\n]*\n?"
 )
 _CODE_SAFE_SECRET_NAMES = frozenset(("进程号", "端口号", "进程号-中文语境"))
-# 优先保护含中文/参数 URL，避免 ?/, 被改全角或前后空格粘连
-_URL_RE = re.compile(r"https?://[^\s<>\"'，。；：！？（）【】「」]+")
+# 优先保护含中文/参数 URL，避免 ?/, 被改全角或前后空格粘连；排除尾部 ASCII 括号与标点
+_URL_RE = re.compile(r"https?://[^\s<>\"'，。；：！？（）【】「」]+(?<![)\],;!?])")
 
 # ── 预编译规范化正则 ──────────────────────────────────────────────────
 _FENCE_PAIR_RE = re.compile(r"```[\s\S]*?```")
@@ -348,7 +349,7 @@ def _is_dup_send(event, joined: str) -> bool:
             return True
         if len(n) < 8 or len(j) < 8:
             continue
-        if n.startswith(j):
+        if n.startswith(j) and (len(j) / max(1, len(n))) >= 0.85:
             return True
         if j.startswith(n) and not j[len(n):].strip():
             return True
@@ -361,7 +362,7 @@ def _sim_ratio(a: str, b: str) -> float:
 
 def _dup_of_last_sent(event, text: str) -> bool:
     """与上一轮真正发出去的那段比：同会话、窗口内、够长、够像 ⇒ True。"""
-    if _REPEAT_ASK_RE.search(str(getattr(event, "message_str", "") or "")):
+    if bool(getattr(event, "_ab_intent_repeat_ask", False)):
         return False
     prev = _LAST_SENT.get(_sess_key(event))
     if not prev:
@@ -616,6 +617,11 @@ def normalize(text: str, intimate: bool = False) -> tuple[str, list[str]]:
         nonlocal _brk_kept, _brk_dropped
         seg = m.group(0)
         inner = seg[1:-1]
+        s = m.string
+        if seg.startswith("[") and m.end() < len(s) and s[m.end()] == "(":
+            return seg
+        if seg.startswith("(") and m.start() > 0 and s[m.start() - 1] == "]":
+            return seg
         if "@@C" in inner or "@@U" in inner or "\x00FENCE" in inner:
             return seg
         if _BRK_EXPLAIN_SKIP_RE.search(inner):

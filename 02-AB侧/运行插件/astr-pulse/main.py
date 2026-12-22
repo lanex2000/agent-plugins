@@ -3,9 +3,11 @@
 # 入口:class AstrPulse；is_intimate；on_tick/on_select/on_send
 # 判据:python3 -m compileall -q astr-pulse && 离线冒烟测试单线程异步与优雅退出
 # 变更:2026-12-12(Gemini 4 Neon): 承接 is_intimate；Mixin 链扩充至 5 件；__init__ 显式保存 self.config 并释放主线程连接；terminate 优雅关闭 DB 池；_MainModule 补 pulse_send/pulse_remind
+# 变更:2026-12-22(Gemini 4 Neon): away_until 满 3 轮自动解除时同步回调 next_allowed；_last_touch_mid 加固为短窗 (mid, text_hash) 去重
 # 踩过:卸载钩子必须是类体内的 async def terminate(self)；__init__ 须显式设 self.config = config
 from datetime import timedelta
 import asyncio
+import hashlib
 import json
 import os
 import sys as _sys
@@ -77,6 +79,7 @@ class AstrPulse(StoreMixin, RemindMixin, EngineMixin, SendMixin, ComposeMixin, s
         self._peak_state = {}
         self._last_reply_asked = False
         self._last_touch_mid = ""
+        self._recent_touch_mids = {}
         self._last_tier = "daily"
         self._last_over = None
         self._last_line = ""
@@ -234,9 +237,22 @@ Args:
             if not any(type(c).__name__ in ("Image", "Record", "Face", "Video") for c in _comps):
                 return
         _mid = str(getattr(getattr(event, "message_obj", None), "message_id", "") or "")
-        if _mid and _mid == self._last_touch_mid:
-            return
         if _mid:
+            _now_mono = time.monotonic()
+            _recent_mids = getattr(self, "_recent_touch_mids", None)
+            if not isinstance(_recent_mids, dict):
+                _recent_mids = {}
+                self._recent_touch_mids = _recent_mids
+            _touch_key = (_mid, hashlib.blake2b(_t_strip.encode("utf-8", "replace"), digest_size=6).hexdigest())
+            _prev_at = _recent_mids.get(_touch_key)
+            if _prev_at is not None and (_now_mono - _prev_at) < 120.0:
+                return
+            if len(_recent_mids) >= 64:
+                for _k in [k for k, ts in _recent_mids.items() if (_now_mono - ts) >= 120.0]:
+                    _recent_mids.pop(_k, None)
+                while len(_recent_mids) >= 64:
+                    _recent_mids.pop(next(iter(_recent_mids)), None)
+            _recent_mids[_touch_key] = _now_mono
             self._last_touch_mid = _mid
         _imo = str(getattr(event, "unified_msg_origin", "") or "")
         _is_intimate_now = is_intimate(_imo)
@@ -260,10 +276,11 @@ Args:
             _joke = "joke" in _tones
             _cold_rej = (not _joke) and ("cold_reject" in _tones)
             _coax_now = (not _cold_rej) and ("coax" in _tones)
+            _pen = {}
             if _cold_rej:
                 drives = dict(_st_d0)
                 drives["sulk"] = self._clamp(float(drives.get("sulk", 5.9091) or 0.0) + 4.0)
-                _, _rej_pen = self._joy_pen(st, drives, 2.0, "冷拒")
+                _, _pen = self._joy_pen(st, drives, 2.0, "冷拒")
                 _t_scale = 0.0
             else:
                 drives = self._touch(
@@ -276,7 +293,6 @@ Args:
             self._last_reply_asked = False
             _is_cold_filler = "cold_filler" in _tones
             _low = False
-            _pen = {}
             if (
                 _is_cold_filler
                 and not _joke and not _cold_rej
@@ -361,6 +377,9 @@ Args:
                     if _acn >= 3:
                         fields["away_until"] = ""
                         fields["away_chat_n"] = 0
+                        # 同步回调由 away 推迟的 next_allowed，不误清短冷却或更长的独立锁定
+                        if _na and _min_until < _na <= _aw_cur:
+                            fields["next_allowed"] = _min_until.isoformat(timespec="seconds")
                     else:
                         fields["away_chat_n"] = _acn
             if (bool(st.get("last_proactive_text")) or bool(_parse_proactive_batch(st.get("proactive_batch")))) and st.get("last_proactive_replied") in (0, -1):

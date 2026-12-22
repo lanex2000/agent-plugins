@@ -12,7 +12,8 @@ from datetime import datetime, timedelta, timezone
 # === 日志配置与状态 ===
 TZ = timezone(timedelta(hours=8))
 _DEFAULT_LOG_ROOT = os.path.join(os.path.expanduser('~'), '.astrbot', 'data', 'logs', 'plugins')
-LOG_ROOT = (os.environ.get('AB_PLUGIN_LOG_ROOT') or os.environ.get('PLUGIN_LOG_ROOT') or _DEFAULT_LOG_ROOT).strip()
+# 不在导入期冻结环境变量，运行期/测试改环境变量可立即生效(Gemini 4 Neon)
+LOG_ROOT = _DEFAULT_LOG_ROOT
 KEEP_DAYS = 14
 MAX_BYTES = 20 * 1024 * 1024
 _LOG_LOCK = threading.Lock()
@@ -23,9 +24,9 @@ _warned = False
 # === 路径解析与清理 ===
 def _resolve_root():
     env_r = (os.environ.get('AB_PLUGIN_LOG_ROOT') or os.environ.get('PLUGIN_LOG_ROOT') or '').strip()
-    if LOG_ROOT and LOG_ROOT != _DEFAULT_LOG_ROOT:
-        return LOG_ROOT
-    return env_r or LOG_ROOT or _DEFAULT_LOG_ROOT
+    if env_r:
+        return env_r
+    return LOG_ROOT or _DEFAULT_LOG_ROOT
 
 
 def _plugin_name():

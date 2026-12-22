@@ -358,8 +358,7 @@ async def _read_guard(act, payload, umo, event, prefetched=None):
         warn("gate", rule="S4-read", action="bad_ctx", umo=umo, act=a, err=str(e)[:80])
         return "已拒绝（S4 读接口绑会话）：无法识别当前会话（%s）。" % e
     if a in ("get_msg", "set_msg_emoji_like"):
-        if a == "set_msg_emoji_like" and kind == "friend":
-            return ""
+        # 私聊也必须经过 get_msg 归属校验，_msg_in_session 已兼容私聊字段(Gemini 4 Neon)
         mid = payload.get("message_id")
         try:
             mid_i = int(mid)

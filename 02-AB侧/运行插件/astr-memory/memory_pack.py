@@ -11,7 +11,7 @@ import re
 from .abshared import set_memory_pack
 from .pluginlog import exc
 from .memory_const import (
-    PUB_MARK, SECTIONS, _DATE_STAMP_RE, _INJECT_RE, _MECH_RE, _SENSITIVE_RE, mid, pub_stripped,
+    PUB_MARK, SECTIONS, _DATE_STAMP_RE, _INJECT_RE, _SENSITIVE_RE, mid, pub_stripped,
 )
 from .memory_store import _load_sections, commit_facts, superseded_ids, write_lock
 from .memory_select import seed_block
@@ -51,7 +51,7 @@ def write(group: str, text: str) -> bool:
     raw_t = re.sub(r"[\r\n]+", " ", str(text or "")).replace(PUB_MARK, "").strip()
     if not raw_t:
         return False
-    if _SENSITIVE_RE.search(raw_t) or _INJECT_RE.search(raw_t) or _MECH_RE.search(raw_t):
+    if _SENSITIVE_RE.search(raw_t) or _INJECT_RE.search(raw_t):
         return False
     t = raw_t[:120]
     try:

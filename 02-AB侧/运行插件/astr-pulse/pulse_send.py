@@ -30,12 +30,15 @@ from .pluginlog import exc, info, warn
 from .pulse_breaker import FAIL_LIMIT, PAUSE_HOURS, note_fail
 from .pulse_drives import DEFAULTS
 from .pulse_rules import (
+    ASK_DECLINE_MIN,
     CLOCK_RE,
     COOLDOWN_RANGE,
     DAILY_SEND_CAP,
     DECIDE_GAP_S,
+    FLOOR_MIN_GAP_SEC,
     PRESENCE_MINUTES,
     QUIET_HOURS,
+    SHAPE_SILENT_S,
     SLOT_HOURS,
     exempt_flags,
     is_chat_reason,
@@ -50,7 +53,6 @@ from .pulse_text import (
     _now,
     _parse,
     _window,
-    min_interval_ok,
 )
 
 # === 常量与状态枚举 ===
@@ -111,6 +113,37 @@ async def anapcat_delete(message_id, timeout: float = 8.0) -> bool:
     return True
 
 
+# === 截止与间隔共享判定 ===
+def deadline_state(raw, now, max_sec):
+    """统一校验截止时间状态: none / active / expired / overflow"""
+    ts = _parse(raw) if raw is not None else None
+    if ts is None:
+        return "none"
+    delta = (ts - now).total_seconds()
+    if delta <= 0.0:
+        return "expired"
+    if delta > max_sec:
+        return "overflow"
+    return "active"
+
+
+def send_gap_ok(st, now=None, need=FLOOR_MIN_GAP_SEC):
+    """统一校验距 last_send 与 last_boot_notice_at 最新时刻是否已满 need 秒，返回 (ok, gap_seconds)"""
+    st = st or {}
+    now_dt = now or _now()
+    cands = []
+    for _k in ("last_send", "last_boot_notice_at"):
+        _ts = _parse(st.get(_k) or "")
+        if _ts is not None:
+            cands.append(_ts)
+    if not cands:
+        return True, float("inf")
+    gap = (now_dt - max(cands)).total_seconds()
+    if gap < 0.0:
+        return True, gap
+    return gap >= need, gap
+
+
 # === 发送前闸门检查 ===
 def check_send_gates(
     st,
@@ -155,22 +188,26 @@ def check_send_gates(
         return "", {}, bypasses, stale_updates
 
     if not early:
-        _sil = _parse(st.get("decline_silent_until") or "")
-        if not exempt_slot and not force and _sil and now_dt < _sil:
-            return "decline_silent", {"gate": "decline", "until": str(_sil)}, bypasses, stale_updates
-        if _sil and _sil <= now_dt and int(st.get("decline_n") or 0):
+        _sil_raw = st.get("decline_silent_until") or ""
+        _sil_st = deadline_state(_sil_raw, now_dt, SHAPE_SILENT_S * 2)
+        if not exempt_slot and not force and _sil_st == "active":
+            return "decline_silent", {"gate": "decline", "until": str(_sil_raw)}, bypasses, stale_updates
+        if _sil_st in ("expired", "overflow") and int(st.get("decline_n") or 0):
             stale_updates.update({"decline_n": 0, "decline_silent_until": ""})
-        _dec = _parse(st.get("ask_decline_until") or "")
-        if not exempt_slot and not force and _dec and now_dt < _dec:
-            return "decline_cooldown", {"gate": "decline", "until": str(_dec)}, bypasses, stale_updates
-        if _dec and (now_dt - _dec).total_seconds() >= 7 * 86400 and int(st.get("decline_n") or 0) and not _sil:
+        _dec_raw = st.get("ask_decline_until") or ""
+        _dec_max = max(ASK_DECLINE_MIN * 60 * 2, 3600)
+        _dec_st = deadline_state(_dec_raw, now_dt, _dec_max)
+        if not exempt_slot and not force and _dec_st == "active":
+            return "decline_cooldown", {"gate": "decline", "until": str(_dec_raw)}, bypasses, stale_updates
+        _dec = _parse(_dec_raw)
+        if _dec and (now_dt - _dec).total_seconds() >= 7 * 86400 and int(st.get("decline_n") or 0) and _sil_st != "active":
             stale_updates["decline_n"] = 0
     else:
         _try_dt = _parse(str(st.get("last_try") or ""))
         if _try_dt is not None and (now_dt - _try_dt).total_seconds() < DECIDE_GAP_S:
             return "decide_gap", {}, bypasses, stale_updates
 
-    _ok_i, _gap_i = min_interval_ok(st.get("last_send"), now=now_dt)
+    _ok_i, _gap_i = send_gap_ok(st, now=now_dt, need=MIN_INTERVAL_S)
     if not _ok_i:
         if not early and (exempt_slot or force):
             bypasses.append(("min_interval", {
@@ -635,6 +672,18 @@ class SendMixin:
             _msg_id = None
             _via_context = False
             _unknown_chan = ""
+            def _record_send_fail():
+                _fresh = self._load() or {}
+                _brk = dict(_fresh)
+                if note_fail(_brk, _now()):
+                    warn("breaker", action="open", fails=FAIL_LIMIT, hours=PAUSE_HOURS)
+                self.save_fields(
+                    _fresh,
+                    send_fail_n=int(_brk.get("send_fail_n") or 0),
+                    send_pause_until=str(_brk.get("send_pause_until") or ""),
+                )
+                self._release_quota(_reserved)
+
             try:
                 _in_flight = "napcat"
                 _mid, _why = await self._send_via_napcat(text, target_umo)
@@ -669,17 +718,7 @@ class SendMixin:
                     _same_onebot = any(k in str(target_umo) for k in ("FriendMessage", "GroupMessage", "aiocqhttp"))
                     _conn_dead = any(k in str(_why) for k in ("Cannot connect", "ConnectionRefused", "ClientConnectorError", "CircuitOpenError"))
                     if _same_onebot and _conn_dead:
-                        _brk = dict(st)
-                        if note_fail(_brk, _now()):
-                            warn("breaker", action="open", fails=FAIL_LIMIT, hours=PAUSE_HOURS)
-                        def _on_nap_dead():
-                            self.save_fields(
-                                st,
-                                send_fail_n=int(_brk.get("send_fail_n") or 0),
-                                send_pause_until=str(_brk.get("send_pause_until") or ""),
-                            )
-                            self._release_quota(_reserved)
-                        await self._run_db(_on_nap_dead)
+                        await self._run_db(_record_send_fail)
                         return SEND_FAIL
                     _ctx_in_flight = False
                     try:
@@ -720,17 +759,7 @@ class SendMixin:
                         else:
                             warn("send", via="context_fallback", err=type(_e2).__name__,
                                  msg=str(_e2)[:120], umo=target_umo)
-                            _brk = dict(st)
-                            if note_fail(_brk, _now()):
-                                warn("breaker", action="open", fails=FAIL_LIMIT, hours=PAUSE_HOURS)
-                            def _on_ctx_fail():
-                                self.save_fields(
-                                    st,
-                                    send_fail_n=int(_brk.get("send_fail_n") or 0),
-                                    send_pause_until=str(_brk.get("send_pause_until") or ""),
-                                )
-                                self._release_quota(_reserved)
-                            await self._run_db(_on_ctx_fail)
+                            await self._run_db(_record_send_fail)
                             return SEND_FAIL
 
                 _eff_reserved = _reserved

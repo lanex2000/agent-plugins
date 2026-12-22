@@ -329,8 +329,9 @@ def swallow(where):
 # ── NapCat 直发(仅标准库，不依赖各插件 const)─────────────────────────
 # === NapCat发送接口 ===
 _DEFAULT_NAPCAT_BASE = "http://127.0.0.1:3000"
-_NAPCAT_CFG = (os.environ.get("AB_NAPCAT_CFG") or "").strip()
-_NAPCAT_BASE = (os.environ.get("AB_NAPCAT_BASE") or os.environ.get("NAPCAT_BASE") or _DEFAULT_NAPCAT_BASE).rstrip("/")
+# 不在导入期冻结环境变量，保留空默认供测试直接打桩(Gemini 4 Neon)
+_NAPCAT_CFG = ""
+_NAPCAT_BASE = ""
 _log = logging.getLogger("abshared")
 _NAPCAT_SENT_MAX = 16
 
@@ -341,11 +342,13 @@ def bot_id() -> str:
 
 
 def napcat_base() -> str:
-    """统一读取 NapCat HTTP 基址：兼容模块级测试打桩与环境变量覆盖。"""
-    if _NAPCAT_BASE and _NAPCAT_BASE != _DEFAULT_NAPCAT_BASE:
-        return _NAPCAT_BASE.rstrip("/")
+    """统一读取 NapCat HTTP 基址：每次优先查环境变量，其次兼容模块级测试打桩(Gemini 4 Neon)"""
     env_b = (os.environ.get("AB_NAPCAT_BASE") or os.environ.get("NAPCAT_BASE") or "").strip().rstrip("/")
-    return env_b or _DEFAULT_NAPCAT_BASE
+    if env_b:
+        return env_b
+    if _NAPCAT_BASE:
+        return _NAPCAT_BASE.rstrip("/")
+    return _DEFAULT_NAPCAT_BASE
 
 
 _DEFAULT_NAPCAT_CFG_DIRS = (
@@ -356,12 +359,12 @@ _ONEBOT_CFG_PREFIXES = ("onebot11_", "onebot_")
 
 
 def napcat_cfg_path() -> str:
-    """统一读取 NapCat/SnowLuma OneBot 配置路径：AB_NAPCAT_CFG → 按 bot_id 推导 → 目录首匹配。"""
-    if _NAPCAT_CFG:
-        return _NAPCAT_CFG
+    """统一读取 NapCat/SnowLuma OneBot 配置路径：每次优先查 AB_NAPCAT_CFG，其次打桩或按 bot_id 推导(Gemini 4 Neon)"""
     env_p = (os.environ.get("AB_NAPCAT_CFG") or "").strip()
     if env_p:
         return env_p
+    if _NAPCAT_CFG:
+        return _NAPCAT_CFG
     env_dir = (os.environ.get("AB_NAPCAT_CFG_DIR") or "").strip()
     cfg_dirs = (env_dir,) if env_dir else _DEFAULT_NAPCAT_CFG_DIRS
     bid = bot_id()

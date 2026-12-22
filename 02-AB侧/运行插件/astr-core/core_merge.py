@@ -12,7 +12,8 @@ import time
 
 from astrbot.api.event import AstrMessageEvent
 
-from .core_const import DEFAULTS, STALE
+# 变更:2026-12-22(Gemini 4 Neon): _flush_into 增加 expected_st 桶身份校验，_is_private 复用 is_private_safe，__init__ 钳制数值配置
+from .core_const import DEFAULTS, STALE, is_private_safe
 from .pluginlog import error, exc, info, warn
 
 
@@ -32,6 +33,29 @@ class MsgMerge:
                         self._cfg[k] = cfg[k]
         except Exception as e:  # noqa: BLE001
             exc("MsgMerge.__init__", e)
+        self._cfg["win_min"] = self._clamp_float(self._cfg.get("win_min"), float(DEFAULTS["win_min"]), 0.0)
+        self._cfg["win_max"] = self._clamp_float(
+            self._cfg.get("win_max"), float(DEFAULTS["win_max"]), self._cfg["win_min"]
+        )
+        self._cfg["quiet"] = self._clamp_float(self._cfg.get("quiet"), float(DEFAULTS["quiet"]), 0.0)
+        self._cfg["max_merge"] = self._clamp_int(self._cfg.get("max_merge"), int(DEFAULTS["max_merge"]), 1)
+
+    @staticmethod
+    def _clamp_float(val, default: float, min_val: float) -> float:
+        try:
+            v = float(val)
+        except (TypeError, ValueError):
+            return max(min_val, default)
+        if v != v:  # NaN 兜底
+            return max(min_val, default)
+        return max(min_val, v)
+
+    @staticmethod
+    def _clamp_int(val, default: int, min_val: int) -> int:
+        try:
+            return max(min_val, int(val))
+        except (TypeError, ValueError):
+            return max(min_val, default)
 
     @staticmethod
     def _safe(fn, default=None):
@@ -42,7 +66,7 @@ class MsgMerge:
             return default
 
     def _key(self, event: AstrMessageEvent) -> str:
-        """分桶键＝会话来源 + 发送者（群里各人独立，私聊等价于会话级）。"""
+        """分桶键＝会话来源 + 发送者（群里各人独立，私聊等价于会话级）"""
         origin = self._safe(lambda: event.unified_msg_origin, "") or ""
         sender = self._safe(lambda: str(event.get_sender_id()), "") or ""
         return "%s|%s" % (origin, sender)
@@ -92,12 +116,7 @@ class MsgMerge:
         return any(isinstance(c, At) for c in self._components(event))
 
     def _is_private(self, event: AstrMessageEvent) -> bool:
-        mo = self._safe(lambda: event.message_obj, None)
-        t = self._safe(lambda: getattr(mo, "type", None), None)
-        if t is None:
-            return False
-        s = str(t).lower()
-        return ("private" in s) or ("friend" in s) or (s == "1")
+        return is_private_safe(event, "MsgMerge._is_private", exc)
 
     def _is_admin(self, event: AstrMessageEvent) -> bool:
         fn = getattr(event, "is_admin", None)
@@ -167,9 +186,11 @@ class MsgMerge:
             exc(where, e)
             return 0
 
-    def _flush_into(self, event: AstrMessageEvent, drop_last: bool = False) -> int:
+    def _flush_into(self, event: AstrMessageEvent, drop_last: bool = False, expected_st=None) -> int:
         try:
             key = self._key(event)
+            if expected_st is not None and self._st.get(key) is not expected_st:
+                return 0
             st = self._st.pop(key, None)
             if not st:
                 return 0
@@ -321,7 +342,7 @@ class MsgMerge:
         except Exception as e:  # noqa: BLE001
             try:
                 error("[astr-msg-merge] 出错（已放行本条）：%s" % e)
-                self._flush_into(event, drop_last=mine_buffered)
+                self._flush_into(event, drop_last=mine_buffered, expected_st=st)
             except Exception as e2:  # noqa: BLE001
                 exc("MsgMerge.on_msg", e2)
 

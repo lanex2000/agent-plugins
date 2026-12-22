@@ -529,11 +529,11 @@ def test_intimate_paren_and_pulse_hooks() -> None:
     # 语义分类解析与三态写入（core_intent + core_intimate.apply_classified）
     cint = importlib.import_module("_sm_int_core.core_intent")
     v1 = cint._parse_verdict('{"phase":"intimate","move":"none","role":"dom","tone":["warm","coax"]}')
-    assert v1 == ("intimate", "none", "dom", ("warm", "coax")), v1
+    assert v1 == ("intimate", "none", "dom", ("warm", "coax"), False, False), v1
     v2 = cint._parse_verdict('{"phase":"off","move":"none","role":"default","tone":["joke","cold_reject"]}')
-    assert v2 == ("off", "none", "default", ("joke", "cold_reject")), v2
+    assert v2 == ("off", "none", "default", ("joke", "cold_reject"), False, False), v2
     v3 = cint._parse_verdict('{"phase":"afterglow","move":"return","role":"default"}')
-    assert v3 == ("afterglow", "return", "default", ("neutral",)), v3
+    assert v3 == ("afterglow", "return", "default", ("neutral",), False, False), v3
     assert ci.apply_classified("pos_u1", "intimate", "dom") == "off" and ci.phase("pos_u1") == "intimate"
     assert ci.role("pos_u1") == "dom"
     assert ci.apply_classified("pos_u1", "afterglow", "default") == "intimate" and ci.phase("pos_u1") == "afterglow"
@@ -636,7 +636,7 @@ def test_v2_audit_regressions() -> None:
             for k, v in zip(node.keys, node.values):
                 if isinstance(k, ast.Constant) and k.value == "max_tokens" and isinstance(v, ast.Constant):
                     max_tok_vals.append(v.value)
-    assert max_tok_vals == [112], f"expected max_tokens == 112, got {max_tok_vals!r}"
+    assert max_tok_vals == [128], f"expected max_tokens == 128, got {max_tok_vals!r}"
 
     # 3) core_guard.normalize：26 字动作括号去重剥第 2 处、保留版本/标签括号、剥尾问号
     s_act = "(起身去按了灯，屋里只剩窗外的光，走回来的时候声音轻了)你歇会儿，(顿了顿)我就在旁边"
@@ -651,18 +651,308 @@ def test_v2_audit_regressions() -> None:
     out_q, _ = cg.normalize("我先回去了？")
     assert not out_q.endswith("？") and not out_q.endswith("?"), f"trailing question mark kept: {out_q!r}"
 
-    # 4) memory_select._PURE_SHORT_ACK_RE 匹配短应答
-    for ack in ("收到", "明白", "ok", "行吧", "算了", "随便"):
-        assert ms._PURE_SHORT_ACK_RE.match(ack), f"_PURE_SHORT_ACK_RE missed {ack!r}"
+    # 4) v3 已移除 _PURE_SHORT_ACK_RE 与 has_neg（改由 core_intent / KNOW_PROMPT 承接）
+    assert not hasattr(ms, "_PURE_SHORT_ACK_RE"), "_PURE_SHORT_ACK_RE should be removed"
+    assert not hasattr(mc, "has_neg"), "has_neg should be removed"
 
-    # 5) memory_const.has_neg() 伪否定 False 与真否定 True
-    for word in ("区别", "多少", "停车", "未来", "不过"):
-        assert mc.has_neg(word) is False, f"has_neg false positive on {word!r}"
-    for word in ("不吃", "没去"):
-        assert mc.has_neg(word) is True, f"has_neg false negative on {word!r}"
-
-    # 6) pulse_tick boredom_lt88 在 boredom=82 时为 False（打破吸引子）
+    # 5) pulse_tick boredom_lt88 在 boredom=82 时为 False（打破吸引子）
     assert pt._WHEN["boredom_lt88"]({"boredom": 82}, {}) is False, "boredom_lt88 should be False at 82"
+
+
+def test_v3_regex_cleanup() -> None:
+    """v3 回归测试：旧语义正则清剿 + core_intent ack/repeat_ask + pulse_remind JSON 解析 + memory_const 提示词。"""
+    import ast
+    from datetime import datetime
+    import time
+
+    for k in list(sys.modules):
+        if k.startswith("_sm_v3_"):
+            sys.modules.pop(k, None)
+    for alias, sub in (
+        ("_sm_v3_core", "astr-core"),
+        ("_sm_v3_mem", "astr-memory"),
+        ("_sm_v3_pulse", "astr-pulse"),
+    ):
+        p = types.ModuleType(alias)
+        p.__path__ = [os.path.join(PLUGINS_DIR, sub)]
+        p.__package__ = alias
+        sys.modules[alias] = p
+
+    cint = importlib.import_module("_sm_v3_core.core_intent")
+    cg = importlib.import_module("_sm_v3_core.core_guard")
+    pr = importlib.import_module("_sm_v3_pulse.pulse_remind")
+    mc = importlib.import_module("_sm_v3_mem.memory_const")
+    ms = importlib.import_module("_sm_v3_mem.memory_select")
+
+    # 1) core_intent: max_tokens == 128；_parse_verdict 兼容旧 JSON 与解析新 ack/repeat_ask
+    intent_src = os.path.join(PLUGINS_DIR, "astr-core", "core_intent.py")
+    with open(intent_src, "r", encoding="utf-8") as f:
+        tree = ast.parse(f.read(), filename=intent_src)
+    max_tok_vals = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            for k, v in zip(node.keys, node.values):
+                if isinstance(k, ast.Constant) and k.value == "max_tokens" and isinstance(v, ast.Constant):
+                    max_tok_vals.append(v.value)
+    assert max_tok_vals == [128], f"expected max_tokens == 128, got {max_tok_vals!r}"
+
+    v_old = cint._parse_verdict('{"phase":"off","move":"none","role":"default","tone":["neutral"]}')
+    assert v_old == ("off", "none", "default", ("neutral",), False, False), f"old JSON failed: {v_old!r}"
+    v_ack = cint._parse_verdict('{"phase":"off","move":"none","role":"default","tone":["neutral"],"ack":true,"repeat_ask":false}')
+    assert v_ack == ("off", "none", "default", ("neutral",), True, False), f"ack JSON failed: {v_ack!r}"
+    v_rep = cint._parse_verdict('{"phase":"off","move":"none","role":"default","tone":["neutral"],"ack":false,"repeat_ask":true}')
+    assert v_rep == ("off", "none", "default", ("neutral",), False, True), f"repeat_ask JSON failed: {v_rep!r}"
+
+    # 2) core_guard: 无 _REPEAT_ASK_RE 残留；_dup_of_last_sent 对 _ab_intent_repeat_ask=True 放行
+    assert not hasattr(cg, "_REPEAT_ASK_RE"), "_REPEAT_ASK_RE should be removed"
+    umo = "aiocqhttp:FriendMessage:40001"
+    sample = "这是一段足够长且完全相同的回复文本用于测试跨回合重复闸放行逻辑"
+    cg._LAST_SENT[umo] = (sample, time.time())
+    try:
+        ev_block = types.SimpleNamespace(unified_msg_origin=umo, is_private_chat=lambda: True, _ab_intent_repeat_ask=False)
+        ev_allow = types.SimpleNamespace(unified_msg_origin=umo, is_private_chat=lambda: True, _ab_intent_repeat_ask=True)
+        assert cg._dup_of_last_sent(ev_block, sample) is True, "expected duplicate to be blocked when repeat_ask=False"
+        assert cg._dup_of_last_sent(ev_allow, sample) is False, "expected duplicate to be allowed when repeat_ask=True"
+    finally:
+        cg._LAST_SENT.pop(umo, None)
+
+    # 3) astr-pulse/pulse_remind: 8 条旧语义正则已删；_parse_remind_json 正常解析与 fail-closed
+    for sym in (
+        "_REMIND_INTENT_RE",
+        "_PT_RE",
+        "_REL_HR_RE",
+        "_REL_HALF_HR_RE",
+        "_REL_MIN_RE",
+        "_YIDIAN_TIME_PRE_RE",
+        "_YIDIAN_QUANT_PRE_RE",
+        "_YIDIAN_QUANT_POST_RE",
+    ):
+        assert not hasattr(pr, sym), f"{sym} should be removed from pulse_remind"
+
+    now = datetime(2026, 12, 22, 10, 0)
+    ok = pr._parse_remind_json('{"is_remind": true, "at": "2026-12-23 15:00", "text": "开会"}', now)
+    assert ok == (datetime(2026, 12, 23, 15, 0), "开会"), f"valid remind JSON failed: {ok!r}"
+    assert pr._parse_remind_json('{"is_remind": false, "at": "2026-12-23 15:00", "text": "开会"}', now) is None
+    assert pr._parse_remind_json('{"is_remind": true, "at": "2026-12-22 09:00", "text": "过期"}', now) is None
+    assert pr._parse_remind_json("not json {{{", now) is None
+
+    # 4) astr-memory: 旧语义正则/函数已删；KNOW_PROMPT 无全角句号
+    for sym in (
+        "_DURABLE_RE",
+        "_SCENE_RE",
+        "_MECH_RE",
+        "_SELF_LOOK_RE",
+        "_LIMIT_RE",
+        "_PSEUDO_NEG_RE",
+        "_NEG_RE",
+        "has_neg",
+    ):
+        assert not hasattr(mc, sym), f"{sym} should be removed from memory_const"
+    assert not hasattr(ms, "_PURE_SHORT_ACK_RE"), "_PURE_SHORT_ACK_RE should be removed from memory_select"
+    assert "。" not in mc.KNOW_PROMPT, "KNOW_PROMPT should not contain full-width period '。'"
+
+
+def test_v4_stall_traps() -> None:
+    """2026-12-22(Gemini 4 Neon): v4 回归测试——core_intent 乱序序号保护、away_until 自动解除回调 next_allowed、负数 mid 短窗去重"""
+    from datetime import datetime, timedelta
+    import json
+    import tempfile
+
+    tmp = tempfile.mkdtemp(prefix="ab_smoke_v4_")
+    os.environ["AST_CORE_INTIMATE_STATE"] = os.path.join(tmp, "intimate_v4.json")
+    os.environ["DEEPSEEK_API_KEY"] = "sk-test-v4"
+    for k in list(sys.modules):
+        if k.startswith("_sm_v4_"):
+            sys.modules.pop(k, None)
+    for alias, sub in (
+        ("_sm_v4_core", "astr-core"),
+        ("_sm_v4_pulse", "astr-pulse"),
+    ):
+        p = types.ModuleType(alias)
+        p.__path__ = [os.path.join(PLUGINS_DIR, sub)]
+        p.__package__ = alias
+        sys.modules[alias] = p
+
+    ci = importlib.import_module("_sm_v4_core.core_intimate")
+    cint = importlib.import_module("_sm_v4_core.core_intent")
+    pm = importlib.import_module("_sm_v4_pulse.main")
+    ph = importlib.import_module("_sm_v4_pulse.pulse_hooks")
+
+    # 1) core_intent: 慢回包旧序号不得覆盖新序号状态
+    async def _run_intent_seq():
+        key = "aiocqhttp:FriendMessage:50001"
+        cint._req_seq.clear()
+        cint._applied_seq.clear()
+        ci._sessions.clear()
+        ev1 = types.SimpleNamespace(
+            is_private_chat=lambda: True,
+            unified_msg_origin=key,
+            message_str="第一句旧消息",
+            get_sender_id=lambda: "50001",
+            get_self_id=lambda: "99999",
+            raw_message=types.SimpleNamespace(group_id=None),
+        )
+        ev2 = types.SimpleNamespace(
+            is_private_chat=lambda: True,
+            unified_msg_origin=key,
+            message_str="第二句新消息",
+            get_sender_id=lambda: "50001",
+            get_self_id=lambda: "99999",
+            raw_message=types.SimpleNamespace(group_id=None),
+        )
+        gate_first = asyncio.Event()
+        call_idx = 0
+
+        async def _fake_post(*a, **k):
+            nonlocal call_idx
+            call_idx += 1
+            idx = call_idx
+            if idx == 1:
+                await gate_first.wait()
+                payload = {"choices": [{"message": {"content": json.dumps({
+                    "phase": "intimate", "move": "none", "role": "dom",
+                    "tone": ["warm"], "ack": False, "repeat_ask": False,
+                })}}]}
+            else:
+                payload = {"choices": [{"message": {"content": json.dumps({
+                    "phase": "off", "move": "none", "role": "default",
+                    "tone": ["neutral"], "ack": False, "repeat_ask": False,
+                })}}]}
+            return 200, json.dumps(payload).encode("utf-8"), {}
+
+        orig_post = cint.ahttp_post
+        orig_env = cint.env_or_winreg
+        orig_priv = cint.is_private_safe
+        try:
+            cint.ahttp_post = _fake_post
+            cint.env_or_winreg = lambda name: "sk-test-v4" if name == "DEEPSEEK_API_KEY" else ""
+            cint.is_private_safe = lambda ev, *a, **k: True
+            t1 = asyncio.create_task(cint.classify_and_apply(ev1, context=object()))
+            await asyncio.sleep(0.02)
+            r2 = await cint.classify_and_apply(ev2, context=object())
+            gate_first.set()
+            r1 = await t1
+            assert r2 is not None and r2["phase"] == "off", f"unexpected r2: {r2!r}"
+            assert r1 is None, f"stale response should be skipped, got: {r1!r}"
+            assert ci.phase(key) == "off", f"stale response overwrote phase: {ci.phase(key)!r}"
+            assert cint._applied_seq.get(key) == 2, f"unexpected applied_seq: {cint._applied_seq!r}"
+        finally:
+            cint.ahttp_post = orig_post
+            cint.env_or_winreg = orig_env
+            cint.is_private_safe = orig_priv
+
+    asyncio.run(_run_intent_seq())
+
+    # 2) astr-pulse/main.py: away_until 满 3 轮自动解除时回调 next_allowed；不误清更长独立锁定；负数 mid 不同文本不去重
+    async def _run_pulse_away_and_mid():
+        saved_updates = []
+        base_now = pm._parse("2026-12-22T12:00:00")
+        aw_dt = base_now + timedelta(hours=pm.AWAY_SILENT_HOURS)
+        state_holder = {}
+
+        class _FakePulse:
+            def __init__(self):
+                self._umo_private = "aiocqhttp:FriendMessage:50002"
+                self._umo_group = ""
+                self._last_touch_mid = ""
+                self._recent_touch_mids = {}
+                self._last_reply_asked = False
+                self._pos_pending = None
+
+            def _load(self):
+                return dict(state_holder)
+
+            def save_fields(self, st, **kw):
+                saved_updates.append(dict(kw))
+                state_holder.update(kw)
+
+            async def _run_db(self, fn, *a, **k):
+                return fn(*a, **k)
+
+            async def _scan_reminder(self, *a, **k):
+                return None
+
+            def _clamp(self, v):
+                return max(0.0, min(100.0, float(v)))
+
+            def _touch(self, d, gap, **kw):
+                return dict(d)
+
+            def _balance(self, d):
+                return dict(d)
+
+            def _joy_pen(self, st, d, amt, why):
+                return d, {}
+
+            def _mark_proactive_replied_log(self, *a, **k):
+                return None
+
+        def _mk_ev(mid, text):
+            return types.SimpleNamespace(
+                unified_msg_origin="aiocqhttp:FriendMessage:50002",
+                message_str=text,
+                message_obj=types.SimpleNamespace(message_id=mid, message=[]),
+                is_private_chat=lambda: True,
+                get_sender_id=lambda: "50002",
+                get_self_id=lambda: "99999",
+                is_stopped=lambda: False,
+                _ab_intent_move="none",
+                _ab_intent_tone=("neutral",),
+            )
+
+        orig_now = pm._now
+        orig_master = ph.is_master_sender
+        orig_intimate = pm.is_intimate
+        try:
+            pm._now = lambda: base_now
+            ph.is_master_sender = lambda ev: True
+            pm.is_intimate = lambda umo="": False
+
+            # Case A: away_chat_n=2，第 3 句解除 away_until 并把 next_allowed 从 +4h 回调至 +MIN_QUIET_HOURS
+            state_holder.clear()
+            state_holder.update({
+                "drives": json.dumps({"joy": 20.0, "closeness": 20.0, "trust": 20.0, "sulk": 5.0}),
+                "last_user_msg": (base_now - timedelta(minutes=5)).isoformat(timespec="seconds"),
+                "away_until": aw_dt.isoformat(timespec="seconds"),
+                "next_allowed": aw_dt.isoformat(timespec="seconds"),
+                "away_chat_n": 2,
+                "noreply": 0,
+            })
+            saved_updates.clear()
+            fp = _FakePulse()
+            await pm.AstrPulse._on_msg(fp, _mk_ev("-1265543319", "第一条内容"))
+            assert state_holder["away_until"] == "", f"away_until not cleared: {state_holder!r}"
+            assert state_holder["away_chat_n"] == 0
+            expected_na = (base_now + timedelta(hours=pm.MIN_QUIET_HOURS)).isoformat(timespec="seconds")
+            assert state_holder["next_allowed"] == expected_na, (
+                f"next_allowed not rolled back: got {state_holder['next_allowed']!r}, expected {expected_na!r}"
+            )
+
+            # Case B: 同一个负数 mid + 不同文本不得被误去重；同 mid + 同文本应去重
+            n_before = len(saved_updates)
+            await pm.AstrPulse._on_msg(fp, _mk_ev("-1265543319", "第二条不同内容"))
+            assert len(saved_updates) == n_before + 1, "negative mid with different text falsely deduped"
+            await pm.AstrPulse._on_msg(fp, _mk_ev("-1265543319", "第二条不同内容"))
+            assert len(saved_updates) == n_before + 1, "exact duplicate (mid, text) should be deduped"
+
+            # Case C: 若 next_allowed 晚于原 away_until（更长独立锁定），自动解除 away_until 不得覆盖它
+            longer_dt = base_now + timedelta(hours=pm.AWAY_SILENT_HOURS + 2.0)
+            state_holder.update({
+                "away_until": aw_dt.isoformat(timespec="seconds"),
+                "next_allowed": longer_dt.isoformat(timespec="seconds"),
+                "away_chat_n": 2,
+            })
+            await pm.AstrPulse._on_msg(fp, _mk_ev("-1265543320", "第三条测试独立锁"))
+            assert state_holder["away_until"] == ""
+            assert state_holder["next_allowed"] == longer_dt.isoformat(timespec="seconds"), (
+                f"longer lock unexpectedly overwritten: {state_holder['next_allowed']!r}"
+            )
+        finally:
+            pm._now = orig_now
+            ph.is_master_sender = orig_master
+            pm.is_intimate = orig_intimate
+
+    asyncio.run(_run_pulse_away_and_mid())
 
 
 def main() -> int:
@@ -681,6 +971,8 @@ def main() -> int:
         ("core_archive_gen_overlap_reload", test_core_archive_gen_overlap_reload),
         ("intimate_paren_and_pulse_hooks", test_intimate_paren_and_pulse_hooks),
         ("v2_audit_regressions", test_v2_audit_regressions),
+        ("v3_regex_cleanup", test_v3_regex_cleanup),
+        ("v4_stall_traps", test_v4_stall_traps),
     ]
     for name, fn in tests:
         fn()

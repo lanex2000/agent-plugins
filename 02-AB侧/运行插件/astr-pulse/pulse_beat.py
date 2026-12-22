@@ -74,6 +74,8 @@ from .pulse_send import (
     SEND_SUPPRESS,
     SEND_UNKNOWN,
     check_send_gates,
+    deadline_state,
+    send_gap_ok,
 )
 from .pulse_text import (
     _debt_step,
@@ -92,7 +94,7 @@ DAY_CAP = DAILY_SEND_CAP
 
 def _deadline_active(ts, now, max_sec):
     """截止时间未到期且未因时钟回拨超前于合理上限。"""
-    return ts is not None and 0.0 < (ts - now).total_seconds() <= max_sec
+    return deadline_state(ts, now, max_sec) == "active"
 
 
 class BeatMixin:
@@ -170,7 +172,7 @@ class BeatMixin:
         _ctx_ok = bool(self._context_ok())
         _had_pause = bool(st.get("send_pause_until"))
         _gate, _why = beat_gate(dict(st), _now(), _probe_ok, context_ok=_ctx_ok)
-        if _why == "context_only":
+        if _why in ("context_only", "context_only_recovered"):
             _ts_ctx = time.monotonic()
             _last_ctx = getattr(self, "_ctx_fb_log_ts", 0.0)
             if (_ts_ctx - _last_ctx) >= 600.0:
@@ -185,8 +187,8 @@ class BeatMixin:
                 info("skip", reason="transport_down", gate=_why_gate, force=bool(force))
             await self._run_db(self._evolve_offline, st)
             return
-        if _why == "breaker_recovered":
-            info("breaker", action="recovered", why="probe_ok")
+        if _why in ("breaker_recovered", "context_only_recovered"):
+            info("breaker", action="recovered", why="context_ok" if _why == "context_only_recovered" else "probe_ok")
             await self._run_db(self.save_fields, st, send_fail_n=0, send_pause_until="")
         drives = json.loads(st["drives"])
         _prev_drives = dict(drives)
@@ -415,17 +417,22 @@ class BeatMixin:
             _aft = AFTERMATH.get(_over["act"]) or {}
 
             def _mark_over():  # noqa: F811
+                _fresh = self._load() or st
+                _now_o = _now()
+                _day_o = _now_o.strftime("%Y-%m-%d")
+                _base_n = int(_fresh.get("over_n") or 0) if str(_fresh.get("over_day") or "") == _day_o else 0
                 self._last_over = _over
-                self._boost_renew(st)
+                self._boost_renew(_fresh)
                 self.save_fields(
-                    st,
+                    _fresh,
+                    over_day=_day_o,
                     over_key=_over["key"],
                     over_lvl=_over["lvl"],
-                    over_n=int(st.get("over_n") or 0) + (1 if _over_counts else 0),
-                    over_until=(_now() + timedelta(minutes=_over["silence_min"])).isoformat(timespec="seconds")
+                    over_n=_base_n + (1 if _over_counts else 0),
+                    over_until=(_now_o + timedelta(minutes=_over["silence_min"])).isoformat(timespec="seconds")
                     if _over["silence_min"] else "",
                     after_key=_over["act"] if _aft else "",
-                    after_until=(_now() + timedelta(hours=float(_aft.get("hours") or 0))).isoformat(timespec="seconds")
+                    after_until=(_now_o + timedelta(hours=float(_aft.get("hours") or 0))).isoformat(timespec="seconds")
                     if _aft else "",
                 )
 
@@ -931,17 +938,9 @@ class BeatMixin:
         q = self._quota(st)
         lo, hi = self._quota_limits(st, win)
         self._quota_floor = int(q.get(win, 0)) < int(lo)
-        _last_send_ts = _parse(st.get("last_send") or "")
-        _last_boot_ts = _parse(st.get("last_boot_notice_at") or "")
-        _gap_candidates = [t for t in (_last_send_ts, _last_boot_ts) if t is not None]
-        _last_any_ts = max(_gap_candidates) if _gap_candidates else None
-        if _last_any_ts:
-            try:
-                _send_gap = (_now_dt - _last_any_ts).total_seconds()
-            except Exception:  # noqa: BLE001
-                _send_gap = None
-            if _send_gap is not None and 0.0 <= _send_gap < FLOOR_MIN_GAP_SEC:
-                return False, "距上一条不足 %d 秒（保底也要过最小间隔）" % FLOOR_MIN_GAP_SEC
+        _gap_ok, _ = send_gap_ok(st, now=_now_dt, need=FLOOR_MIN_GAP_SEC)
+        if not _gap_ok:
+            return False, "距上一条不足 %d 秒（保底也要过最小间隔）" % FLOOR_MIN_GAP_SEC
         if not self._quota_floor:
             nxt = _parse(st.get("next_allowed") or "")
             if _deadline_active(nxt, _now_dt, 12 * 3600):
@@ -954,16 +953,19 @@ class BeatMixin:
         if sum(int(q.get(k, 0)) for k in ("day", "night", "dawn")) >= DAY_CAP:
             return False, "今天说得够多了"
         _dn = int(st.get("decline_n") or 0)
-        _sil = _parse(st.get("decline_silent_until") or "")
-        if _deadline_active(_sil, _now_dt, SHAPE_SILENT_S * 2):
+        _sil_raw = st.get("decline_silent_until") or ""
+        _sil_st = deadline_state(_sil_raw, _now_dt, SHAPE_SILENT_S * 2)
+        if _sil_st == "active":
             return False, "连拒三次静默中"
-        if _sil and _dn:
+        if _sil_st in ("expired", "overflow") and _dn:
             self.save_fields(st, decline_n=0, decline_silent_until="")
             st["decline_n"] = 0
-        _dec = _parse(st.get("ask_decline_until") or "")
-        if _deadline_active(_dec, _now_dt, max(ASK_DECLINE_MIN * 60 * 2, 3600)):
+        _dec_raw = st.get("ask_decline_until") or ""
+        _dec_st = deadline_state(_dec_raw, _now_dt, max(ASK_DECLINE_MIN * 60 * 2, 3600))
+        if _dec_st == "active":
             return False, "被拒后 %d 分钟冷却" % ASK_DECLINE_MIN
-        if _dec and (_now() - _dec).total_seconds() >= 7 * 86400 and int(st.get("decline_n") or 0):
+        _dec = _parse(_dec_raw)
+        if _dec and (_now_dt - _dec).total_seconds() >= 7 * 86400 and int(st.get("decline_n") or 0) and _sil_st != "active":
             self.save_fields(st, decline_n=0)
             st["decline_n"] = 0
         if not self._umo:

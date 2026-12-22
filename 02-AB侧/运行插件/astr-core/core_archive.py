@@ -2,6 +2,7 @@
 # 做什么:入站与出站各另存一份到 SQLite(永不裁剪)，图片按内容哈希落动态 media/ 并异步回填 media.local，供回溯与排障
 # 入口:class ChatArchive(archive_in / archive_out / close)、_arch_connect/_arch_write/_arch_media_save/_arch_out_msg_id/_arch_out_receipt/note_receipt
 # 判据:python3 -m compileall -q astr-core 通过；11 列 DDL 与 9 列老库降级均正常落库
+# 变更:2026-12-22(Gemini 4 Neon): _ARCH_READY_PATHS 严格门控、异常关闭重抛、支持语音/视频/文件归档、出站 msg_id 含媒体指纹、_arch_release 按原 key 释放
 # 踩过:首次 URL 过 SSRF 不代表跳转安全，必须逐跳复校；按库绝对路径分槽记录 schema 防切库污染
 # 依赖:core_const(ARCHIVE_DIR/_ARCH_DDL)、abshared(_archive_state/archive_db_path)、pluginlog、标准库
 # 被谁用:main / core_guard
@@ -31,6 +32,7 @@ from .pluginlog import exc, warn
 
 _ARCH_READY_PATHS: set[str] = set()
 _ARCH_CONNS: dict[str, sqlite3.Connection] = {}
+_ARCH_CONN_KEYS: dict[int, str] = {}
 # 代际计数器替代布尔 _ARCH_CLOSING，防热重载交叠时旧 close 踩坏新代际状态
 _ARCH_GEN: int = 0
 _ARCH_CLOSED_GEN: int = 0
@@ -87,6 +89,7 @@ def _arch_close_all() -> None:
             with contextlib.suppress(Exception):
                 con.close()
         _ARCH_CONNS.clear()
+        _ARCH_CONN_KEYS.clear()
 
 
 def _arch_connect():
@@ -97,6 +100,7 @@ def _arch_connect():
     if not is_tmp:
         cached = _ARCH_CONNS.get(key)
         if cached is not None:
+            _ARCH_CONN_KEYS[id(cached)] = key
             return cached
     parent = os.path.dirname(key) or ARCHIVE_DIR
     try:
@@ -107,37 +111,35 @@ def _arch_connect():
     if key not in _ARCH_READY_PATHS:
         try:
             con.executescript(_ARCH_DDL)
+            ok = _arch_migrate(con)
+            has_receipt = bool(ok) and ("receipt_id" in _arch_cols(con))
+            con.execute("pragma journal_mode=wal")
+            con.commit()
         except Exception:
-            con.close()
+            with contextlib.suppress(Exception):
+                con.close()
             raise
-        ok = _arch_migrate(con)
-        try:
-            _ARCH_SCHEMA[key] = bool(ok) and ("receipt_id" in _arch_cols(con))
-        except Exception as e:  # noqa: BLE001
-            exc("_arch_connect", e)
-            _ARCH_SCHEMA[key] = False
-        if not _ARCH_SCHEMA[key] and not _ARCH_WARNED["degrade"]:
+        _ARCH_SCHEMA[key] = has_receipt
+        if has_receipt:
+            _ARCH_READY_PATHS.add(key)
+        elif not _ARCH_WARNED["degrade"]:
             _ARCH_WARNED["degrade"] = True
             with contextlib.suppress(Exception):
                 warn("archive", where="migrate", reason="receipt_id_missing", fallback="9cols")
-        try:
-            con.execute("pragma journal_mode=wal")
-        except Exception as e:  # noqa: BLE001
-            exc("_arch_connect", e)
-        con.commit()
-        _ARCH_READY_PATHS.add(key)
     if not is_tmp and not _is_arch_closed():
         _ARCH_CONNS[key] = con
+    _ARCH_CONN_KEYS[id(con)] = key
     return con
 
 
 def _arch_release(con, *, force_close: bool = False) -> None:
     if con is None:
         return
-    key = os.path.abspath(archive_db_path())
+    key = _ARCH_CONN_KEYS.get(id(con)) or os.path.abspath(archive_db_path())
     if force_close or _is_arch_closed() or _is_temp_db(key) or _ARCH_CONNS.get(key) is not con:
         if _ARCH_CONNS.get(key) is con:
             _ARCH_CONNS.pop(key, None)
+        _ARCH_CONN_KEYS.pop(id(con), None)
         with contextlib.suppress(Exception):
             con.close()
 
@@ -301,12 +303,15 @@ def _arch_media_save_and_backfill(
 
 
 # === 出站回执与写入 ===
-def _arch_out_msg_id(event, text: str) -> str:
-    """给出站消息生成稳定合成 msg_id（a:入站id:正文指纹）。"""
+def _arch_out_msg_id(event, text: str, media: list | None = None) -> str:
+    """给出站消息生成稳定合成 msg_id（a:入站id:正文+媒体指纹）"""
     base = str(getattr(getattr(event, "message_obj", None), "message_id", "") or "").strip()
     if not base:
         return ""
-    fp = hashlib.sha1(str(text or "").encode("utf-8", "replace")).hexdigest()[:8]
+    raw = str(text or "")
+    if media:
+        raw += "\n" + json.dumps(media, ensure_ascii=False, sort_keys=True, default=str)
+    fp = hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:8]
     return "a:%s:%s" % (base, fp)
 
 
@@ -342,7 +347,13 @@ def _arch_write(umo: str, role: str, text: str, msg_id: str = "", sender: str = 
     media = media or []
     if not str(text or "").strip() and not media:
         return None
-    kind = "image" if media and not str(text or "").strip() else ("mixed" if media else "text")
+    if not media:
+        kind = "text"
+    elif str(text or "").strip():
+        kind = "mixed"
+    else:
+        kinds = {str(m.get("type") or "image") for m in media if isinstance(m, dict)}
+        kind = next(iter(kinds)) if len(kinds) == 1 else "mixed"
     lock, _ready = _archive_state()
     con = None
     row_id: int | None = None
@@ -411,18 +422,29 @@ class ChatArchive:
 
     @staticmethod
     def _extract_images(comps) -> list:
-        """从消息组件序列抽取图片条目元信息（实际落盘与回填在写库后异步触发）。"""
+        """从消息组件序列抽取图片及语音/视频/文件元信息（仅图片在写库后异步落盘与回填）"""
         media: list = []
         for c in comps or ():
-            if "image" in type(c).__name__.lower():
+            cname = type(c).__name__.lower()
+            if "image" in cname:
                 url = str(getattr(c, "url", "") or getattr(c, "file", "") or "")
                 fname = str(getattr(c, "file", "") or "")
                 media.append({"type": "image", "url": url, "file": fname, "local": ""})
+            elif any(k in cname for k in ("record", "voice", "audio")):
+                fname = str(getattr(c, "file", "") or getattr(c, "url", "") or "")
+                media.append({"type": "audio", "url": "", "file": fname, "local": ""})
+            elif "video" in cname:
+                fname = str(getattr(c, "file", "") or getattr(c, "url", "") or "")
+                media.append({"type": "video", "url": "", "file": fname, "local": ""})
+            elif "file" in cname:
+                fname = str(getattr(c, "name", "") or getattr(c, "file", "") or getattr(c, "url", "") or "")
+                media.append({"type": "file", "url": "", "file": fname, "local": ""})
         return media
 
     def _spawn_media_batch(self, media: list, row_id: int | None, umo: str, msg_id: str) -> None:
         for idx, item in enumerate(media):
-            self._spawn_media_save(item["url"], item["file"], row_id=row_id, umo=umo, msg_id=msg_id, idx=idx)
+            if item.get("type") == "image" and item.get("url"):
+                self._spawn_media_save(item["url"], item["file"], row_id=row_id, umo=umo, msg_id=msg_id, idx=idx)
 
     async def close(self) -> None:
         """按代际置位停止标记并取消回收后台图片落盘任务；仅当前活跃代际才关闭归档长连接"""
@@ -483,7 +505,7 @@ class ChatArchive:
             media = self._extract_images(chain)
             umo = str(getattr(event, "unified_msg_origin", "") or "")
             if txt or media:
-                out_mid = _arch_out_msg_id(event, txt)
+                out_mid = _arch_out_msg_id(event, txt, media)
                 row_id = await asyncio.to_thread(
                     _arch_write, umo, "assistant", txt,
                     msg_id=out_mid, media=media,

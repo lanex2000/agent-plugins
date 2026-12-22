@@ -23,8 +23,8 @@ from .abshared import BJ_TZ, now_bj
 from .pluginlog import exc, info, warn
 from .memory_const import (
     CAP_ADULT, CAP_SELF, DAILY_CAP, JINKUANG_TTL, MAX_ENTRIES, MIN_BLOB, PUB_MARK, SECTIONS, STALE_DAYS, WRITE_OFF,
-    _COUNTS_MAX_KEYS, _COUNTS_WRITE_MIN_GAP, _DATE_STAMP_RE, _DURABLE_RE, _PUT_STOP_BIGRAM, _SCENE_RE,
-    count_key, days_since, extract_terms, has_neg, mid, pub_stripped, similar, squeeze_punct, strip_date_stamp, topic_key,
+    _COUNTS_MAX_KEYS, _COUNTS_WRITE_MIN_GAP, _DATE_STAMP_RE,
+    count_key, days_since, mid, pub_stripped, similar, squeeze_punct, strip_date_stamp, topic_key,
 )
 
 # === 路径与并发锁 ===
@@ -122,36 +122,61 @@ def _write_off_skip(where: str) -> None:
 
 
 def health_report(now=None):
-    """记忆入口体检：条目数、最后一次 inject 距今多久，给出 empty/stale/ok。"""
+    """记忆入口体检：有效条目数与最近 inject 距今时长，区分 empty/idle/stale/ok(Gemini 4 Neon)"""
     now = now or now_bj()
     try:
         with io.open(MEM, encoding="utf-8") as f:
-            entries = sum(1 for ln in f if ln.strip().startswith("- "))
+            entries = _active_count(_parse_sections(f.read()))
     except (OSError, UnicodeError, TypeError):
         entries = 0
+
+    def _align_tz(dt):
+        if dt is not None and dt.tzinfo is None and now.tzinfo is not None:
+            return dt.replace(tzinfo=now.tzinfo)
+        return dt
+
     last = None
+    last_any = None
     try:
         with io.open(USAGE, encoding="utf-8") as f:
             for ln in f:
-                if '"inject"' not in ln:
+                s = ln.strip()
+                if not s:
                     continue
                 try:
-                    last = datetime.fromisoformat(json.loads(ln)["ts"])
+                    rec = json.loads(s)
+                    if not isinstance(rec, dict):
+                        continue
+                    ts_raw = rec.get("ts")
+                    if not ts_raw:
+                        continue
+                    ts = _align_tz(datetime.fromisoformat(str(ts_raw)))
                 except (ValueError, KeyError, TypeError):
                     continue
+                if last_any is None or ts > last_any:
+                    last_any = ts
+                if rec.get("event") == "inject" and (last is None or ts > last):
+                    last = ts
     except (OSError, UnicodeError, TypeError):
         last = None
-    if last is not None and last.tzinfo is None and now.tzinfo is not None:
-        last = last.replace(tzinfo=now.tzinfo)
-    elif last is not None and last.tzinfo is not None and now.tzinfo is None:
+        last_any = None
+    if last is not None and last.tzinfo is not None and now.tzinfo is None:
         now = now.replace(tzinfo=last.tzinfo)
+    elif last_any is not None and last_any.tzinfo is not None and now.tzinfo is None:
+        now = now.replace(tzinfo=last_any.tzinfo)
     age_h = None if last is None else (now - last).total_seconds() / 3600.0
     if entries == 0:
         status = "empty"
-    elif age_h is None or age_h > 24.0:
+    elif last is None:
+        # 有其他运行记录但从未发生 inject 才是真 stale，全新库/空流水记为 idle(Gemini 4 Neon)
+        status = "stale" if last_any is not None else "idle"
+    elif age_h <= 24.0:
+        status = "ok"
+    elif last_any is not None and last_any > last:
+        # 停注期间仍有 extract 等新活动发生才判真 stale，单纯停聊 >24h 记为 idle(Gemini 4 Neon)
         status = "stale"
     else:
-        status = "ok"
+        status = "idle"
     return {
         "entries": entries,
         "last_inject": None if last is None else last.isoformat(),
@@ -405,14 +430,10 @@ def _today_written() -> int:
 
 
 def _worth_recording(blob: str, min_chars: int = MIN_BLOB) -> tuple[bool, str]:
-    """按需记的闸门：太短不记、场景不记、无耐久词不记、配额满不记、总条数满不记。"""
+    """按需记的闸门：太短不记、配额满不记、总条数满不记(场景与耐久由 LLM 抽取端判定, Gemini 4 Neon)"""
     s = str(blob or "")
     if len(s.strip()) < int(min_chars):
         return False, "对话太短"
-    if _SCENE_RE.search(s):
-        return False, "亲密场景不入长期记忆"
-    if not _DURABLE_RE.search(s):
-        return False, "这段没有值得长期记住的信息"
     _written = _today_written()
     if _written >= DAILY_CAP:
         info(f"[astr-memory] 今日配额已满（{_written}/{DAILY_CAP}），本轮跳过抽取")
@@ -687,13 +708,8 @@ def _append_if_absent(secs: dict, group: str, body: str) -> bool:
     return True
 
 
-def _put_features(text: str) -> set:
-    """提取极性覆写重叠特征——中文按连续片段 2 字滑窗去停用词，连续英文/数字按整词计 1 token。"""
-    return extract_terms(text, en_min=1, max_n=2, by_run=True, stop=_PUT_STOP_BIGRAM)
-
-
 def _put(secs: dict, group: str, body: str, ev: dict = None, dead: set = None):
-    """纯内存变换：去重/同组极性覆写/同组同主题取代/新增，返回待写断言 dict（跳过则返回 None）；不触盘。"""
+    """纯内存变换：去重/同组同主题取代/新增，返回待写断言 dict（跳过则返回 None）；不触盘(极性反转交由 LLM 抽取端判定, Gemini 4 Neon)"""
     ev = dict(ev or {})
     body = _stamp_body(group, body)
     body_cmp = strip_date_stamp(body)
@@ -705,22 +721,8 @@ def _put(secs: dict, group: str, body: str, ev: dict = None, dead: set = None):
         for old in items:
             if mid(old) not in _sup and similar(body_cmp, strip_date_stamp(old)):
                 return None
-    # 同组极性覆写：整词英文 + shared>=3 且覆盖较短句特征 >=50%
-    same_group = list(secs.get(group) or ())
-    new_neg = has_neg(body_cmp)
-    new_feats = _put_features(body_cmp)
-    for old in same_group:
-        if mid(old) in _sup:
-            continue
-        old_cmp = strip_date_stamp(old)
-        if new_neg != has_neg(old_cmp):
-            old_feats = _put_features(old_cmp)
-            shared = new_feats & old_feats
-            min_len = min(len(new_feats), len(old_feats))
-            if len(shared) >= 3 and min_len > 0 and len(shared) * 2 >= min_len:
-                _append_if_absent(secs, group, body)
-                return dict(ev, ev="supersede", id=mid(body), supersedes=mid(old), group=group, old=old[:60])
     # 同组同主题取代
+    same_group = list(secs.get(group) or ())
     if key:
         for old in same_group:
             if mid(old) not in _sup and topic_key(old) == key:

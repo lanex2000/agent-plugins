@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 # memory_extract.py —— 从对话里抽可记的事实，判值不值得记(Layer 2)
 # 做什么:从近期对话抽长期事实，过敏感/注入/机制/外形过滤并走 commit_facts 单一写事务入库
-# 入口:run_extract _gen_facts _scrub_upstream _MECH_RE _SELF_LOOK_RE
-# 判据:python3 -m compileall -q astr-memory 通过；敏感/注入/机制/外形过滤不误伤正常句
-# 踩过:外部校验可能直接读取本模块 _MECH_RE 与 _SELF_LOOK_RE，须在模块顶层导入保留
+# 入口:run_extract _gen_facts _scrub_upstream
+# 判据:python3 -m compileall -q astr-memory 通过；敏感与注入过滤不误伤正常句
+# 踩过:耐久/场景/机制/外形/边界过滤已收口到 KNOW_PROMPT，避免正则误伤(Gemini 4 Neon)
 # 依赖:标准库 + .pluginlog + .memory_const + .memory_store
 
 import asyncio
@@ -14,7 +14,7 @@ import re
 from .pluginlog import debug, exc, info
 from .memory_const import (
     KNOW_PROMPT, MAX_NEW_PER_RUN, PUB_MARK, SECTIONS,
-    _INJECT_RE, _LIMIT_RE, _MECH_RE, _SELF_LOOK_RE, _SENSITIVE_RE, extract_terms, umo_hash,
+    _INJECT_RE, _SENSITIVE_RE, extract_terms, umo_hash,
 )
 from .memory_store import (
     _load_sections, _route, _usage, _worth_recording, commit_facts, mid, superseded_ids,
@@ -135,11 +135,6 @@ async def run_extract(pairs, umo="", chat_fn=None) -> None:
     candidates = []
     for raw in facts:
         raw_s = str(raw or "")
-        if _LIMIT_RE.search(raw_s):
-            continue
-        if _MECH_RE.search(raw_s):
-            info(f"[astr-memory] 拦下内部机制读数，不入库：len={len(raw_s)}")
-            continue
         if _SENSITIVE_RE.search(raw_s):
             info(f"[astr-memory] 拦下敏感内容，不入库：len={len(raw_s)}")
             continue
@@ -167,9 +162,6 @@ async def run_extract(pairs, umo="", chat_fn=None) -> None:
             continue
         if not who:
             group = _route(f)
-        if group == "她自己" and _SELF_LOOK_RE.search(f):
-            info(f"[astr-memory] 外形/来历归人设，不入她自己段：len={len(f)}")
-            continue
         candidates.append((group, f))
     if not candidates:
         return

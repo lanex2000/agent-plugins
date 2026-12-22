@@ -94,8 +94,8 @@ _WHEN = {
     "fatigue_ge60": lambda d, c: d["fatigue"] >= 60,
     "she_gave": lambda d, c: bool(c.get("gave")),
     "boredom_ge88": lambda d, c: d["boredom"] >= 88,
-    "boredom_lt88": lambda d, c: d["boredom"] < 65,
-    "boredom_ge70": lambda d, c: d["boredom"] >= 70,   # 滞回带下沿
+    "boredom_lt88": lambda d, c: d["boredom"] < 70,
+    "boredom_ge70": lambda d, c: d["boredom"] >= 70,   # 与 boredom_lt88 衔接无死区
     "boredom_gt40": lambda d, c: d["boredom"] > 40,
 }
 
@@ -196,7 +196,7 @@ DRIVE_TABLE = {
     "afterglow": {"sources": []},
     "trust": {"sources": []},
     "boredom": {
-        # 无状态滞回带：>=88 快速回落(-12/h)，70~88 缓降(-1/h)，<70 缓慢累积
+        # 连续分段(无死区)：<70 缓慢累积(+0.4/h×quiet_hab)，70~88 缓降(-3.0/h)，>=88 快速回落(-15.0/h)
         "sources": [_src("per_hour", 0.4, "boredom_lt88", "quiet_hab", True, unit="per_hour"),
                     _src("per_hour", -12.0, "boredom_ge88", None, True, unit="per_hour"),
                     _src("per_hour", -3.0, "boredom_ge70", None, True, unit="per_hour")],
@@ -502,11 +502,10 @@ def balance_table(d, dt_hours=None):
         cap("missing", 72.0)
     if _BAL_WHEN["stress_ge75"]:
         cap("desire", 35.0)
-        cap_joy(70.0, "压力 %.0f≥75" % ctx["stress"])
+        cap_joy(70.0, "压力 %.0f≥22" % ctx["stress"])
     if _BAL_WHEN["fatigue_ge88"]:
-        # 软逼近 28.0；加 >28.0 守卫避免低欲时反向抬升
-        if cur("desire") > 28.0:
-            d["desire"] = 28.0 + (cur("desire") - 28.0) * 0.5
+        # 走 pull() 按 dt_hours 软逼近 28.0，避免每拍固定砍半
+        pull("desire", 28.0)
         cap("closeness", 48.0)
     if _BAL_WHEN["sulk_ge58"]:
         cap_joy(62.0, "委屈 %.0f≥58" % ctx["sulk"])
