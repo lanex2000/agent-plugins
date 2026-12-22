@@ -124,7 +124,13 @@ def _sweep_db(live_head: str = "") -> tuple[int, int]:
         return nt, sv > 0
 
     try:
-        rows = list(conn.execute("SELECT conversation_id, content FROM conversations"))
+        # 2026-12-22 上游 4.30 起会话改为 conversation_events 事件表，旧 conversations 表不再存在
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        legacy_table = "conversations" if "conversations" in tables else None
+        if legacy_table:
+            rows = list(conn.execute("SELECT conversation_id, content FROM conversations"))
+        else:
+            rows = []
         updates = []
         skipped_think = 0
         for cid, raw in rows:
@@ -171,6 +177,9 @@ def _sweep_db(live_head: str = "") -> tuple[int, int]:
                     for _old_k in list(_CLEAN_CONV_HASHES)[:_CLEAN_CONV_MAX // 2]:
                         _CLEAN_CONV_HASHES.pop(_old_k, None)
                 _CLEAN_CONV_HASHES[_cid_k] = _raw_h
+        if not legacy_table:
+            info("purge", detail="扫库跳过：新版会话事件表无需后台扫库")
+            return 0, 0
         if skipped_think:
             info("purge", detail="扫库跳过：只有思考块（think-only）的消息保持原样 %d 条" % skipped_think)
         if updates:
