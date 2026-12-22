@@ -265,7 +265,15 @@ class ComposeMixin:
             if not cid:
                 return []
             conv = await cm.get_conversation(self._umo, cid)
-            hist = list(getattr(conv, "content", None) or [])
+            raw_hist = getattr(conv, "history", None)
+            if isinstance(raw_hist, str) and raw_hist.strip():
+                parsed = json.loads(raw_hist)
+                hist = parsed if isinstance(parsed, list) else []
+            elif isinstance(raw_hist, list):
+                hist = list(raw_hist)
+            else:
+                legacy = getattr(conv, "content", None)
+                hist = list(legacy) if isinstance(legacy, list) else []
         except Exception:  # noqa: BLE001
             swallow("pulse_compose._recent_chat")
             return []

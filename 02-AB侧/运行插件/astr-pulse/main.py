@@ -229,8 +229,6 @@ Args:
             return
         if _umo_is_group(umo) or not _hooks.is_master_sender(event):
             return
-        if umo:
-            self._umo_private = str(umo)
         _sid = str(getattr(event, "get_sender_id", lambda: "")() or "")
         _bid = str(getattr(event, "get_self_id", lambda: "")() or "")
         if _sid and _bid and _sid == _bid:
@@ -238,6 +236,8 @@ Args:
         _stopped = getattr(event, "is_stopped", None)
         if (callable(_stopped) and _stopped()) or getattr(event, "_is_stopped", False):
             return
+        if umo and not (_bid and str(umo).rsplit(":", 1)[-1] == _bid):
+            self._umo_private = str(umo)
         _t_strip = _txt.strip()
         if not _t_strip:
             _comps = getattr(getattr(event, "message_obj", None), "message", None) or []
