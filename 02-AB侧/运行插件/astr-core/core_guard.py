@@ -148,6 +148,9 @@ _TAIL_INVITE_RE = re.compile(
     r"还有什么(?:可以|需要|能)帮"
     r")[^\n]*[ \t]*$"
 )
+_DECL_TAIL_Q_RE = re.compile(
+    r"((?:我|那我)(?:先|这就|得先|先去|这就去|现在去)?(?:去?忙|去?睡|去?歇|去?洗|去?吃|去?弄|去?做|走|出门|下楼|回屋|回来)[^\n，。；！？!?]{0,6}了)[？?]+[ \t]*$"
+)
 _SP_AFTER_CJK_RE = re.compile(r"([\u4e00-\u9fff，、；：？！「」《》【】])[ \t]+(?!@@U\d+U@@)")
 _SP_BEFORE_CJK_RE = re.compile(r"(?<!U@@)[ \t]+([\u4e00-\u9fff，、；：？！「」《》【】])")
 _SP_BEFORE_BRK_RE = re.compile(
@@ -587,6 +590,10 @@ def normalize(text: str, intimate: bool = False) -> tuple[str, list[str]]:
         if cand:
             hits.append("尾巴邀请问句")
             body = cand
+
+    body, n_dq = _DECL_TAIL_Q_RE.subn(r"\1", body)
+    if n_dq:
+        hits.append("陈述尾问号")
 
     # 保留 URL 占位符 @@U<n>U@@ 前后空格，防正文与链接粘连
     body = _SP_AFTER_CJK_RE.sub(r"\1", body)
