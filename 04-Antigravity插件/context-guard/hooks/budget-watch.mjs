@@ -158,7 +158,7 @@ function main() {
             systemMessage: {
               systemMessage:
                 `[Context Guard · 80% 高水位] 当前上下文已占用 ${ratioStr}，逼近 ${fmtK(WINDOW_TOKENS)} 上限，` +
-                `请勿再输出或读取大段原文，尽快收口当前子任务并在回复末尾提示用户可执行 /compact`,
+                `请勿再输出或读取大段原文，尽快收口当前子任务（UI 已向用户展示 /compact 提示，回复中勿重复提醒）`,
               metadata: {
                 user_markdown: `> **Context Guard**：当前会话上下文已达 **${ratioStr}**（80% 警戒线），建议在当前节点收口后使用 \`/compact\` 释放窗口`,
               },
@@ -174,7 +174,7 @@ function main() {
           systemMessage: {
             systemMessage:
               `[Context Guard · 90% 临界红线] 当前上下文已占用 ${ratioStr}，随时可能触顶截断！` +
-              `请立即将关键中间结论写入 scratch/ 或文档，简洁收尾本轮，明确提醒用户执行 /compact 或开启新会话`,
+              `请立即将关键中间结论写入 scratch/ 或文档，简洁收尾本轮（UI 已向用户展示 /compact 提示，回复中勿重复提醒）`,
             metadata: {
               user_markdown: `> **Context Guard · 临界警告**：当前会话上下文已达 **${ratioStr}**（≥90%），建议立即使用 \`/compact\` 或开新会话以免触发截断`,
             },
