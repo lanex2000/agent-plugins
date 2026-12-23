@@ -4,7 +4,7 @@ description: 任务级裁决(对应GitHub PR Review)——审什么、怎么写�
 ---
 # 任务级裁决
 
-> 2026-12-20: 同步改动卡入口为 `maid_review(action=scope)`、裁决为 `maid_review(action=verdict)`，`maid_flow`/`maid_review` 均禁写者自审，所有检查仅在大人批准后由云端三侧 `checks.yml` 手动触发执行(本地零检查、禁轮询 CI)
+> 2026-12-22(Gemini 4 Neon): 输入补批末单一脚本读数或改动卡/变更单(多轮精修只复核 diff 与定点行号,不重读全篇)，常见坑补无目的全篇重读打回项
 
 ## 何时用
 改动完工、置complete之前；跨任务提交前
@@ -12,6 +12,7 @@ description: 任务级裁决(对应GitHub PR Review)——审什么、怎么写�
 ## 输入
 - task_id、commit短号、声明的写作用域
 - 改动卡(`maid_review(action=scope)`)与校验读数(本地零检查，未获准触发 CI 时标「待 CI」；完整流程附仓根`.github/workflows/checks.yml`三侧校验读数(获大人批准手动触发))
+- 批末单一脚本读数或改动卡/变更单(多轮精修只复核 diff 与定点行号,不重读全篇)
 
 ## 步骤
 1. 跑`maid_review(action=scope)`看改动卡：件数、命中作用域、越界清单
@@ -30,6 +31,7 @@ description: 任务级裁决(对应GitHub PR Review)——审什么、怎么写�
 - 采信执行者口头自证：验证格一律复核 `git diff` 与 CI 原始读数
 - 越界件用「顺手」解释放行
 - 退回理由不落行号，执行格无法改
+- 发无目的「从头精读到末行」口令,或多格各自复读整篇,无基线/变更单直接打回
 
 ## 产出
 裁决记录(verdict＋notes)＋改动卡与CI状态/读数；退回项清单

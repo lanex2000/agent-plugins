@@ -12,17 +12,24 @@
  * 2026-12-12(Gemini 4 Neon): 复用shared.js的READ_TOOLS/WRITE_INVALIDATE_TOOLS/hasOkFlag并合并重复warn分支
  * 2026-12-17(Gemini 4 Neon): v10 P0-3——新指纹分支改samePolls:0消除Track B首轮误报;maid_session(read)按requestId/会话分桶;BOARD_RESET_TOOLS补maid_session(send);outcomeDigest剔除ts/timestamp/requestId/durationMs等易变元字段
  * 2026-12-20(Gemini 4 Neon): 新增网络熔断(3min内git push/pull/fetch/clone、gh、curl/wget/iwr/irm连续失败2次即硬拦,先于REPEAT_OK=1生效,补纯文本curl超时识别)
+ * 2026-12-22(Gemini 4 Neon): 新增严格模式未修改文件同区间/子区间重复读取硬拦截(5min窗,>=2次直接block,先于REPEAT_OK生效,readSlices限128,写/删自动失效,stat失败跳过)
+ * 2026-12-22(Gemini 4 Neon): 根治加固——rec.ranges有序合并并集、<=1MB算sha1+totalLines实现EOF钳制与同size+同mtime防误拦、view/mode白名单归一、realpathSync符号链接归一、ops_read_files任意项命中即拦且不污染未读缓存、空/只读ops_batch不清缓存、跨会话按路径失效、PTC内层(exec.parent!=null)豁免严拦保read-cache契约、空值/脏参数防崩溃
  * ⚠ 踩过:计累计会把正常反复读文件误伤,故A轨只计连续同参,B轨严格区分模型轮次与阶段穿插重置
  */
 import { createHash } from 'node:crypto';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 import {
   COMMAND_TOOLS,
   JOB_TOOLS,
   READ_TOOLS,
+  REMOVE_TOOLS,
   WRITE_INVALIDATE_TOOLS,
   commandSegments,
+  extractWritePaths,
   hasOkFlag,
+  normPath,
+  resolveAnyPath,
   stripComments,
   stripSafeQuoted,
   trimMap,
@@ -35,6 +42,11 @@ const LIMIT = 5;
 const TURN_GAP_MS = 250;
 const DECAY_MS = 90_000;
 const SHORT_CMD_MAX = 120;
+const MAX_READ_SLICES = 128;
+const MAX_RANGES_PER_FILE = 64;
+const MAX_HASH_BYTES = 1024 * 1024;
+const READ_UNCHANGED_WINDOW_MS = 300_000;
+const ALLOWED_READ_VIEWS = new Set(['outline', 'raw', 'symbols', 'meta']);
 // job_output/ops_job_output移出永久EXEMPT,交由B轨空轮询硬闸治理
 const EXEMPT = new Set(['maid_ask', 'inbox_read']);
 const CMD_SET = new Set(COMMAND_TOOLS);
@@ -153,6 +165,7 @@ function freshState() {
     jobs: new Map(),
     boards: new Map(),
     netFails: new Map(),
+    readSlices: new Map(),
     undos: new Map(),
     undoByExec: new WeakMap(),
     bucketSeq: { find: 0, cmd: 0, read: 0, edit: 0 },
@@ -263,6 +276,300 @@ function readSliceLines(args) {
     if (Number.isFinite(sn) && Number.isFinite(en) && en >= sn) return en - sn + 1;
   }
   return 0;
+}
+
+/** 统计 Buffer 行数(空文件返回 0,无末尾换行的末行计 1 行) */
+function countBufferLines(buf) {
+  if (!buf || buf.length === 0) return 0;
+  let count = 0;
+  for (let i = 0; i < buf.length; i += 1) {
+    if (buf[i] === 0x0a) count += 1;
+  }
+  return buf[buf.length - 1] === 0x0a ? count : count + 1;
+}
+
+/** 将真实路径归一为规范键(优先 realpathSync 防符号链接绕过,失败回退词法路径) */
+function canonicalPathInfo(resolved, fallbackNorm) {
+  if (!resolved) return { resolved: '', norm: '' };
+  try {
+    const real = realpathSync(resolved);
+    return { resolved: real, norm: real.replace(/\\/g, '/').toLowerCase() };
+  } catch {
+    return { resolved, norm: fallbackNorm };
+  }
+}
+
+/** 读取磁盘修订指纹与行数(<=1MB 附 sha1 防同 size+同 mtime 改写误拦;忽略非普通文件与非法 mtime) */
+function statFileMeta(resolvedPath) {
+  if (!resolvedPath) return null;
+  let baseRev = '';
+  let sizeBytes = Infinity;
+  try {
+    const s = statSync(resolvedPath, { bigint: true });
+    if (!s.isFile() || s.mtimeNs <= 0n) return null;
+    baseRev = String(s.mtimeNs) + ':' + String(s.ctimeNs) + ':' + String(s.size);
+    sizeBytes = Number(s.size);
+  } catch {
+    try {
+      const s = statSync(resolvedPath);
+      if (!s.isFile() || !Number.isFinite(s.mtimeMs) || s.mtimeMs <= 0) return null;
+      baseRev = String(s.mtimeMs) + ':' + String(s.ctimeMs) + ':' + String(s.size);
+      sizeBytes = s.size;
+    } catch {
+      return null;
+    }
+  }
+  if (Number.isFinite(sizeBytes) && sizeBytes <= MAX_HASH_BYTES) {
+    try {
+      const buf = readFileSync(resolvedPath);
+      const sha1 = createHash('sha1').update(buf).digest('hex').slice(0, 16);
+      return {
+        revision: baseRev + ':' + sha1,
+        totalLines: countBufferLines(buf),
+        sha1,
+      };
+    } catch {
+      return { revision: baseRev, totalLines: null, sha1: '' };
+    }
+  }
+  return { revision: baseRev, totalLines: null, sha1: '' };
+}
+
+/** 仅保留白名单 view/mode 桶,其他任意值统一归一为默认桶 '' */
+function normalizeReadView(raw) {
+  const v = String(raw ?? '').trim().toLowerCase();
+  return ALLOWED_READ_VIEWS.has(v) ? v : '';
+}
+
+/** 读取显式切片参数:未提供返回 { present: false, value: null },显式提供但非法返回 { present: true, valid: false } */
+function parseExplicitPosNum(src, keys, minVal = 1) {
+  for (const k of keys) {
+    if (src[k] !== undefined && src[k] !== null && src[k] !== '') {
+      const n = Number(src[k]);
+      if (!Number.isFinite(n) || n < minVal) return { present: true, valid: false, value: null };
+      return { present: true, valid: true, value: Math.floor(n) };
+    }
+  }
+  return { present: false, valid: true, value: null };
+}
+
+function parseReadSliceEntry(entry, base) {
+  if (typeof entry !== 'string' && (!entry || typeof entry !== 'object')) return null;
+  const isStr = typeof entry === 'string';
+  const obj = !isStr ? entry : {};
+  const raw = isStr
+    ? entry
+    : (obj.file_path ?? obj.filePath ?? obj.path ?? obj.AbsolutePath ?? obj.target_file ?? '');
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return null;
+  const rawResolved = resolveAnyPath(trimmed, base);
+  const rawNorm = normPath(trimmed, base);
+  if (!rawResolved || !rawNorm) return null;
+  const { resolved, norm: np } = canonicalPathInfo(rawResolved, rawNorm);
+
+  const off = isStr ? { present: false, valid: true, value: null } : parseExplicitPosNum(obj, ['offset', 'start_line', 'startLine', 'StartLine'], 1);
+  const lim = isStr ? { present: false, valid: true, value: null } : parseExplicitPosNum(obj, ['limit', 'lines', 'line_count', 'max_lines', 'num_lines'], 1);
+  const endP = isStr ? { present: false, valid: true, value: null } : parseExplicitPosNum(obj, ['end_line', 'endLine', 'EndLine'], 1);
+  // 显式传了切片参数但值为非法(NaN/<=0/非有限数)时直接跳过记录,防退化为 [1,Infinity] 误杀
+  if (!off.valid || !lim.valid || !endP.valid) return null;
+  if (off.present && endP.present && !lim.present && endP.value < off.value) return null;
+
+  const view = isStr ? '' : normalizeReadView(obj.view ?? obj.mode);
+
+  let start = 1;
+  let end = Infinity;
+  let rangeDesc = 'full';
+  if (off.present || lim.present || endP.present) {
+    start = off.present ? off.value : 1;
+    if (lim.present) {
+      end = start + lim.value - 1;
+    } else if (endP.present) {
+      end = endP.value;
+    } else {
+      end = Infinity;
+    }
+    rangeDesc = Number.isFinite(end) ? (start + '-' + end) : (start + '+');
+  }
+  if (view) rangeDesc += ':' + view;
+  const fileKey = view ? (np + '|' + view) : np;
+  return { normPath: np, resolved, fileKey, start, end, rangeDesc };
+}
+
+/** 区间有序合并(重叠或相邻即合并:prev[1] + 1 >= cur[0]) */
+function mergeRanges(ranges) {
+  if (!Array.isArray(ranges) || ranges.length <= 1) return ranges || [];
+  const sorted = ranges.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged = [[sorted[0][0], sorted[0][1], sorted[0][2], sorted[0][3]]];
+  for (let i = 1; i < sorted.length; i += 1) {
+    const cur = sorted[i];
+    const prev = merged[merged.length - 1];
+    if (prev[1] === Infinity || prev[1] + 1 >= cur[0]) {
+      if (cur[1] > prev[1]) prev[1] = cur[1];
+      if (cur[2] > prev[2]) prev[2] = cur[2];
+      if (cur[3] > prev[3]) prev[3] = cur[3];
+    } else {
+      merged.push([cur[0], cur[1], cur[2], cur[3]]);
+    }
+  }
+  return merged;
+}
+
+function clampEndToEof(end, totalLines) {
+  if (end === Infinity) return Infinity;
+  if (totalLines === null || totalLines === undefined) return end;
+  if (totalLines === 0 || end >= totalLines) return Infinity;
+  return end;
+}
+
+function extractReadSliceEntries(exec) {
+  const args = exec?.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
+  const base = String(args.cwd || args.workdir || exec?.cwd || '');
+  if (Array.isArray(args.files) && args.files.length > 0) {
+    return args.files.map((item) => parseReadSliceEntry(item, base)).filter(Boolean);
+  }
+  const single = parseReadSliceEntry(args, base);
+  return single ? [single] : [];
+}
+
+const READONLY_BATCH_OP_RE = /^(?:read|read_file|ops_read_file|inspect|list|ls|stat|exists|find|search|grep|info|meta|noop|get|view)$/i;
+const MUTATING_BATCH_OP_RE = /^(?:write|write_file|ops_write_file|edit|edit_file|ops_edit_file|ops_replace|replace|patch|apply_patch|create|create_file|save|save_file|delete|delete_file|ops_delete_file|remove|ops_remove|unlink|rm|rename|move|mv|append)$/i;
+
+function isMutatingBatchOp(op) {
+  if (!op || typeof op !== 'object') return false;
+  const action = String(op.type ?? op.action ?? op.op ?? op.tool ?? op.kind ?? op.method ?? '').trim().toLowerCase();
+  if (action) {
+    if (READONLY_BATCH_OP_RE.test(action)) return false;
+    return MUTATING_BATCH_OP_RE.test(action) || WRITE_INVALIDATE_TOOLS.has(action) || REMOVE_TOOLS.has(action);
+  }
+  return op.content !== undefined || op.new_string !== undefined || op.newString !== undefined
+    || op.old_string !== undefined || op.oldString !== undefined || op.edits !== undefined
+    || op.patch !== undefined || op.diff !== undefined || op.replacement !== undefined;
+}
+
+/** 写/删事件失效全部会话 readSlices 中对应规范路径;空或只读 ops_batch 严禁清空全局缓存 */
+function invalidateReadSlices(st, name, exec) {
+  const isWrite = WRITE_INVALIDATE_TOOLS.has(name);
+  const isRemove = REMOVE_TOOLS.has(name);
+  if (!isWrite && !isRemove) return;
+
+  const args = exec?.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
+  const base = String(args.cwd || args.workdir || exec?.cwd || '');
+
+  if (name === 'ops_batch') {
+    const ops = Array.isArray(args.operations) ? args.operations
+      : (Array.isArray(args.ops) ? args.ops : (Array.isArray(args.edits) ? args.edits : []));
+    const mutatingOps = ops.filter(isMutatingBatchOp);
+    if (!mutatingOps.length) return;
+    const rawPaths = [];
+    for (const op of mutatingOps) {
+      const p = op.path ?? op.file_path ?? op.filePath ?? op.file ?? op.target_file ?? '';
+      if (typeof p === 'string' && p.trim()) rawPaths.push(p.trim());
+    }
+    if (!rawPaths.length) {
+      if (st?.readSlices) st.readSlices.clear();
+      return;
+    }
+    const targetSet = new Set();
+    for (const rp of rawPaths) {
+      const r = resolveAnyPath(rp, base);
+      const n = normPath(rp, base);
+      if (n) targetSet.add(n);
+      const canon = canonicalPathInfo(r, n);
+      if (canon.norm) targetSet.add(canon.norm);
+    }
+    for (const s of STATES.values()) {
+      if (!s?.readSlices) continue;
+      for (const [k, rec] of s.readSlices.entries()) {
+        if (targetSet.has(rec.normPath)) s.readSlices.delete(k);
+      }
+    }
+    return;
+  }
+
+  const rawPaths = extractWritePaths(exec, { normalize: false, tools: isRemove ? REMOVE_TOOLS : WRITE_INVALIDATE_TOOLS });
+  if (!rawPaths.length) {
+    if (st?.readSlices) st.readSlices.clear();
+    return;
+  }
+  const targetSet = new Set();
+  for (const rp of rawPaths) {
+    const n = normPath(rp, base);
+    if (n) targetSet.add(n);
+    const canon = canonicalPathInfo(rp, n);
+    if (canon.norm) targetSet.add(canon.norm);
+  }
+  for (const s of STATES.values()) {
+    if (!s?.readSlices) continue;
+    for (const [k, rec] of s.readSlices.entries()) {
+      if (targetSet.has(rec.normPath)) s.readSlices.delete(k);
+    }
+  }
+}
+
+/** 严格模式未修改文件同区间/子区间重复读拦截:5min内>=2次直接block,不可被REPEAT_OK绕过 */
+function checkUnchangedReadRepeat(st, exec, name, now) {
+  if (!READ_TOOLS.has(name)) return null;
+  // PTC run_code 内部调用(exec.parent!=null)交由 read-cache 非破坏性契约处理,绝不放开外部普通读工具
+  if (exec?.parent !== undefined && exec?.parent !== null) return null;
+  const entries = extractReadSliceEntries(exec);
+  if (!entries.length) return null;
+
+  const evaluated = [];
+  const hits = [];
+  for (const entry of entries) {
+    const meta = statFileMeta(entry.resolved);
+    if (!meta) continue;
+    let rec = st.readSlices.get(entry.fileKey);
+    const isFresh = !rec || rec.revision !== meta.revision;
+    if (isFresh) {
+      rec = { normPath: entry.normPath, revision: meta.revision, totalLines: meta.totalLines, sha1: meta.sha1, ranges: [] };
+    } else {
+      if (rec.totalLines === null && meta.totalLines !== null) rec.totalLines = meta.totalLines;
+      rec.ranges = mergeRanges(rec.ranges.filter((r) => (now - r[3]) <= READ_UNCHANGED_WINDOW_MS));
+    }
+    const effEnd = clampEndToEof(entry.end, rec.totalLines);
+    const cover = rec.ranges.find((r) => r[0] <= entry.start && effEnd <= r[1]);
+    evaluated.push({ entry, rec, effEnd, cover });
+    if (cover) hits.push({ entry, rec, cover, count: cover[2] + 1 });
+  }
+
+  // 任意项命中即整批拦(any-hit block);未命中的新文件不写入 readSlices
+  if (hits.length > 0) {
+    for (const h of hits) {
+      h.cover[2] += 1;
+      h.cover[3] = now;
+      st.readSlices.delete(h.entry.fileKey);
+      st.readSlices.set(h.entry.fileKey, h.rec);
+      trimMap(st.readSlices, MAX_READ_SLICES);
+    }
+    const first = hits[0];
+    const hitList = [...new Set(hits.map((h) => h.entry.normPath))].join(', ');
+    return trackBHit(
+      'block',
+      'read-unchanged-repeat',
+      name,
+      first.count,
+      'BLOCK read-unchanged-repeat ' + first.entry.normPath + ' [' + first.entry.rangeDesc + '] x' + first.count,
+      hits.length > 1 || evaluated.length > 1
+        ? '[重复闸]批量读取命中未修改已读文件(' + hitList + '),已整批拦截;请剔除已读项后仅请求未读文件,严格模式不可用repeat_ok绕过'
+        : '[重复闸]文件未修改(' + first.entry.normPath + '),该区间[' + first.entry.rangeDesc + ']在5分钟内已重复读取第' + first.count + '次;请直接复用上下文或改用diff/不重叠分片读取,严格模式不可用repeat_ok绕过',
+      { fixHint: '复用已有上下文,仅在文件修改后或读取不重叠区间时重读 ' + hitList },
+    );
+  }
+
+  for (const ev of evaluated) {
+    const { entry, rec, effEnd } = ev;
+    rec.ranges.push([entry.start, effEnd, 1, now]);
+    rec.ranges = mergeRanges(rec.ranges);
+    if (rec.ranges.length > MAX_RANGES_PER_FILE) {
+      rec.ranges.sort((a, b) => a[3] - b[3]);
+      rec.ranges = mergeRanges(rec.ranges.slice(rec.ranges.length - MAX_RANGES_PER_FILE));
+    }
+    st.readSlices.delete(entry.fileKey);
+    st.readSlices.set(entry.fileKey, rec);
+    trimMap(st.readSlices, MAX_READ_SLICES);
+  }
+  return null;
 }
 
 function jobIdOf(args) {
@@ -389,7 +696,7 @@ function checkTrackB(st, exec, name, turnId, now) {
 
   // 3. 短只读命令(单段<=120字):跨轮第3次block并拼cmd1 && cmd2 && cmd3
   if (CMD_SET.has(name)) {
-    const rawCmd = exec._cmd.trim();
+    const rawCmd = String(exec._cmd ?? args?.command ?? args?.cmd ?? '').trim();
     resetNonJobBuckets(st, 'cmd');
     st.phase = 'cmd';
     if (!isShortReadOnlyCmd(rawCmd)) {
@@ -542,6 +849,7 @@ function netFuseCheck(st, exec, now) {
 }
 
 export function decide(exec) {
+  if (!exec || typeof exec !== 'object') return null;
   const name = exec._tool;
   if (EXEMPT.has(name)) return null;
   const sid = sessionOf(exec);
@@ -559,6 +867,11 @@ export function decide(exec) {
   const nowFuse = tsOf(exec);
   const netHit = netFuseCheck(st, exec, nowFuse);
   if (netHit) return netHit;
+
+  // 严格模式:写/删先失效已读区间,未修改文件同区间/子区间重复读必须先于 REPEAT_OK 生效
+  invalidateReadSlices(st, name, exec);
+  const readRepeatHit = checkUnchangedReadRepeat(st, exec, name, nowFuse);
+  if (readRepeatHit) return readRepeatHit;
 
   if (hasOkFlag('REPEAT_OK', exec)) return null;
 
@@ -639,6 +952,7 @@ function analyzeJobOutcome(res) {
 
 /** 执行结果回传——失败重试回滚碎步计数,job_output回传是否空轮询/状态变更 */
 export function noteOutcome(exec, res) {
+  if (!exec || typeof exec !== 'object') return;
   const name = exec._tool;
   if (EXEMPT.has(name)) return;
   const sid = sessionOf(exec);

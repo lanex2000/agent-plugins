@@ -5,6 +5,7 @@
  * 变更:2026-11-04~12-09 H0 硬规则、默认自己动手、拉人票、usedSlugs/standby 持久化、轮次指纹与同回合锁
  *      2026-12-12(Gemini 4 Neon) 合并 patchModeState/extractLastUser；切 _shared/core/atomic-fs.mjs；授权拆 level 1/2 并先排否定词；拉人票按 sessionId 分桶加锁
  *      2026-12-14 WORK_GRANT_RE 移除「放开」「动手」过宽词,只认明确开工指令
+ *      2026-12-22(Gemini 4 Neon) renderSection() 执行态提示段补读取预算与共享基线/变更单指针
  * ⚠ 踩过:单一布尔授权会让 level 1 在同回合先 duo(standby=true) 再 maid_mode({standby:false}) 绕过待命锁；未排否定词会把「别叫/不要开团/名叫」误判为授权
  */
 import { createHash } from 'node:crypto';
@@ -492,7 +493,7 @@ export function renderSection(state) {
     '【女仆·分工模式】现行=`' + state.mode + '`(' + m.label + '):' + m.who + ';' + m.rule,
     isTeam ? '· 硬规则H0(长不执行):女仆长不做执行性改盘(写码/改配置/跑构建/批量替换/删文件);执行落女仆,长只做规划、派单、验收、汇报' : '',
     isStandby ? '· [待命只读锁] standby=true(待命/分工期):物理禁主格派活与写盘/git提交、禁子格一切读写/执行工具,仅做纸面分工并报「人齐待命」;等大人下开工令并由女仆长调 `maid_mode({ standby: false })` 解锁后再派活' : '',
-    (isTeam && !isStandby) ? '· [执行态禁早退] 子格吐纯文本即刻休眠;收到派单后把单内能修的项按范围改完并核 git diff(本地零检查,标「待 CI」)再汇报,严禁每改一点就写「下一步…」停步交权;女仆长见一次骂一次' : '',
+    (isTeam && !isStandby) ? '· [执行态禁早退] 子格吐纯文本即刻休眠;收到派单后把单内能修的项按范围改完并核 git diff(本地零检查,标「待 CI」)再汇报,严禁每改一点就写「下一步…」停步交权;女仆长见一次骂一次;派单限读取预算(基线1+终验1,中间只定点读/diff,禁「从头精读到末行」),多格共享基线与变更单,细则见 maid-brief' : '',
     '· 叫人三判据(**同时**成立才叫):①可切互不依赖的块 ②每块都改盘 ③单人串行明显更慢;全体≤6,**同文件禁双写**,缺验收标准不派',
     '· 三级链路:长定计划与终审→助理进门钉3行口径(范围上限/明确不动区/完工判据)→女仆执行报账→助理出门初验打回或关悬空子卡(**不代落最终 `approved`**);女仆长紧急纠偏可直插点名叫停女仆',
     '· 桌面分工:`spawn_teammate`由长调(固定4工位`maid1~4`,duo=长1+助理1+女仆1默认2票);`team_task_create`/`send_message`可由助理执行;任务板为唯一进度真源;助理禁写源码/禁重`pwsh`/禁高频轮询且不对用户开口',

@@ -5,6 +5,7 @@ description: Use when about to run tools one call at a time — batch searches, 
 # 工具调用手艺（PTC 批处理）
 
 > 2026-12-12(Neon小姐): 同步工具面精简口径——跨会话互通收口为 `maid_session`（`send` 支持 `waitMs` 0~8000ms 短等回执），技能收口为 `skill`
+> 2026-12-22(Gemini 4 Neon): 补齐多轮精修「开工基线 1 次 + 中间定点读/diff + 批末单一脚本读数 + 定稿终验 1 次」硬纪律
 
 ## 何时用
 每次要动工具前先扫一眼：这一步里的搜、读、改、验，能不能塞进同一个 `run_code`
@@ -63,7 +64,7 @@ console.log(rows.join("\n"))
 ## 三条硬纪律
 
 1. **读文件一次读齐**：改文件前用 `read` 的 `offset`/`limit` 一次读够 300~400 行，多文件就并发多个 `read`
-   对同一文件第二次读＝第一次没读够的信号，别靠 `inspect` 一段段试
+   对同一文件第二次读＝第一次没读够的信号，别靠 `inspect` 一段段试；多轮精修按「开工基线 1 次 + 中间定点读/diff + 批末单一脚本读数 + 定稿终验 1 次」执行,禁因写后缓存失效就整篇重读
 2. **搜内容先确认路径**：`dsh_find` 用 `content:` 前，先确认那个目录里有这个文件
    空结果优先判「Everything 没索引到」，不是「没有」；多个词一次查（`content:"a|b"`）
 3. **编辑一次改完整段**：同一文件要改几处先想清边界，能一次 replace 大块就一次

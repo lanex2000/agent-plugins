@@ -4,8 +4,13 @@
  * 判据:全PASS且退出码0;红=任一用例与期望不符
  * 变更:2026-11-25建(两道新闸入库自带探针)
  * 2026-12-12: 同步一次性提问票契约(禁裸填IRREVERSIBLE_OK),补续行符/管道删库/fs.rm/fs.unlink/heredoc边界与defaultMode回归
+ * 2026-12-22(Gemini 4 Neon): 新增严格模式未修改文件同区间/子区间重复读回归用例(真实临时文件,5min窗,>=2次block,禁repeat_ok绕过,写/删/改盘失效)
+ * 2026-12-22(Gemini 4 Neon): 补全6类红队绕过与4类防误伤/防崩溃/PTC边界回归用例(跨片拼接/EOF扩界/view归一/symlink归一/ops_read_files夹带不污染/空ops_batch不清缓存/同size+同mtime sha1放行/跨会话失效/decide(null)/非法limit/PTC内层豁免)
  * ⚠ 踩过:探针必须在同一进程里逐例reset,否则重复闸的连续计数会串味
  */
+import { mkdtempSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import * as gate from '../lib/components/gate-guard.js';
 import * as irr from '../lib/components/irreversible-guard.js';
 import * as rep from '../lib/components/repeat-guard.js';
@@ -182,6 +187,184 @@ expect('REP v10 maid_session(read) req-A 第2次放行', rep.decide(msA2), false
 rep.noteOutcome(msA2, { text: 'same' });
 expect('REP v10 maid_session(read) req-A 连续无变化第3次warn', rep.decide(msA3)?.action === 'warn', true);
 expect('REP v10 maid_session(read) 不同requestId分桶放行不串台', rep.decide(msB1), false);
+
+// 2026-12-22(Gemini 4 Neon): 严格模式未修改文件同区间/子区间重复读取硬拦截(5min窗,>=2次直接block,禁repeat_ok绕过)
+const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-rep-strict-'));
+try {
+  const fileA = join(tmpDir, 'docA.md');
+  const fileB = join(tmpDir, 'docB.md');
+  const mkLines = (tag) => Array.from({ length: 160 }, (_, i) => tag + '-line-' + (i + 1)).join('\n');
+  writeFileSync(fileA, mkLines('A'));
+  writeFileSync(fileB, mkLines('B'));
+
+  // 1) A1-A2-A3-B1-B2-B3 多片交替循环:第1轮全部放行,第2轮全部直接block
+  const sidLoop = 'read-strict-loop';
+  rep.reset(sidLoop);
+  const slices = [
+    { file_path: fileA, offset: 1, limit: 50 },
+    { file_path: fileA, offset: 51, limit: 50 },
+    { file_path: fileA, offset: 101, limit: 50 },
+    { file_path: fileB, offset: 1, limit: 50 },
+    { file_path: fileB, offset: 51, limit: 50 },
+    { file_path: fileB, offset: 101, limit: 50 },
+  ];
+  let r1AnyHit = false;
+  for (let i = 0; i < slices.length; i += 1) {
+    if (rep.check(nx({ name: 'read', sessionId: sidLoop, _ts: 1000 + i * 100, arguments: slices[i] }))) {
+      r1AnyHit = true;
+    }
+  }
+  expect('REP strict A1-A2-A3-B1-B2-B3 第1轮不重叠分片零误伤', r1AnyHit, false);
+
+  let r2AllBlock = true;
+  for (let i = 0; i < slices.length; i += 1) {
+    const res = rep.check(nx({ name: 'read', sessionId: sidLoop, _ts: 2000 + i * 100, arguments: slices[i] }));
+    if (!(res && res.source === 'repeat-guard' && res.action === 'block' && res.detail.includes('BLOCK read-unchanged-repeat'))) {
+      r2AllBlock = false;
+    }
+  }
+  expect('REP strict A1-A2-A3-B1-B2-B3 第2轮同区间直接block', r2AllBlock, true);
+
+  // 2) 微调子区间(先读 1-100,再读 10-80)直接block
+  const sidSub = 'read-strict-sub';
+  rep.reset(sidSub);
+  expect('REP strict 先读1-100首次放行', rep.check(nx({ name: 'read', sessionId: sidSub, _ts: 1000, arguments: { file_path: fileA, offset: 1, limit: 100 } })), false);
+  const subHit = rep.check(nx({ name: 'read', sessionId: sidSub, _ts: 2000, arguments: { file_path: fileA, start_line: 10, end_line: 80 } }));
+  expect('REP strict 微调子区间10-80直接block', subHit?.action === 'block' && subHit?.detail?.includes('10-80'), true);
+
+  // 3) repeat_ok: true 与 REPEAT_OK=1 对未修改真实文件无法绕过
+  const okArgHit = rep.check(nx({ name: 'read', sessionId: sidSub, _ts: 3000, arguments: { file_path: fileA, offset: 1, limit: 100, repeat_ok: true } }));
+  expect('REP strict repeat_ok:true无法绕过未修改重复读', okArgHit?.action === 'block', true);
+  const prevEnv = process.env.REPEAT_OK;
+  process.env.REPEAT_OK = '1';
+  try {
+    const okEnvHit = rep.check(nx({ name: 'read', sessionId: sidSub, _ts: 4000, arguments: { file_path: fileA, offset: 1, limit: 100 } }));
+    expect('REP strict REPEAT_OK=1无法绕过未修改重复读', okEnvHit?.action === 'block', true);
+  } finally {
+    if (prevEnv === undefined) delete process.env.REPEAT_OK;
+    else process.env.REPEAT_OK = prevEnv;
+  }
+
+  // 4) 超5分钟(300_000ms)窗口过期放行
+  expect('REP strict 超5分钟窗口后允许重读', rep.check(nx({ name: 'read', sessionId: sidSub, _ts: 305_000, arguments: { file_path: fileA, offset: 1, limit: 100 } })), false);
+
+  // 5) edit/write_file 写事件立即失效放行(即使磁盘未真改)
+  rep.check(nx({ name: 'edit', sessionId: sidSub, _ts: 306_000, arguments: { file_path: fileA, old_string: 'x', new_string: 'y' } }));
+  expect('REP strict edit写事件后重读立即失效放行', rep.check(nx({ name: 'read', sessionId: sidSub, _ts: 306_500, arguments: { file_path: fileA, offset: 1, limit: 100 } })), false);
+
+  // 6) 磁盘文件真实修改(mtime/size改变)后重读放行
+  expect('REP strict 未改盘二次重读仍block', rep.check(nx({ name: 'read', sessionId: sidSub, _ts: 307_000, arguments: { file_path: fileA, offset: 1, limit: 100 } }))?.action === 'block', true);
+  writeFileSync(fileA, mkLines('A') + '\nmodified-tail\n');
+  const future = new Date(Date.now() + 2000);
+  utimesSync(fileA, future, future);
+  expect('REP strict 磁盘修改后重读立即放行', rep.check(nx({ name: 'read', sessionId: sidSub, _ts: 308_000, arguments: { file_path: fileA, offset: 1, limit: 100 } })), false);
+
+  // 7) ops_read_files 批量:任意项命中即整批拦(any-hit block),且未命中的新文件不写入缓存
+  const sidBatch = 'read-strict-batch';
+  rep.reset(sidBatch);
+  expect('REP strict ops_read_files首读fileA放行', rep.check(nx({ name: 'read', sessionId: sidBatch, _ts: 1000, arguments: { file_path: fileA, offset: 1, limit: 50 } })), false);
+  const baitHit = rep.check(nx({ name: 'ops_read_files', sessionId: sidBatch, _ts: 2000, arguments: { files: [{ path: fileA, offset: 1, limit: 50 }, { path: fileB, offset: 1, limit: 50 }] } }));
+  expect('REP strict ops_read_files夹带已读项直接block', baitHit?.action === 'block' && baitHit?.message?.includes('doca.md'), true);
+  expect('REP strict ops_read_files被拦后未读fileB未污染缓存仍可单读', rep.check(nx({ name: 'read', sessionId: sidBatch, _ts: 2500, arguments: { file_path: fileB, offset: 1, limit: 50 } })), false);
+  const dirtyBatchHit = rep.check(nx({ name: 'ops_read_files', sessionId: sidBatch, _ts: 3000, arguments: { files: ['', null, { path: fileA, offset: 1, limit: 50 }] } }));
+  expect('REP strict ops_read_files含空/无效项不绕过已读项拦截', dirtyBatchHit?.action === 'block', true);
+
+  // 8) 跨片拼接绕过: [1,100] + [101,200] 合并为 [1,200], 再读 [50,150] 必拦
+  const fileLong = join(tmpDir, 'long.md');
+  writeFileSync(fileLong, Array.from({ length: 240 }, (_, i) => 'L-' + (i + 1)).join('\n'));
+  const sidMerge = 'read-strict-merge';
+  rep.reset(sidMerge);
+  expect('REP strict 跨片首读1-100放行', rep.check(nx({ name: 'read', sessionId: sidMerge, _ts: 1000, arguments: { file_path: fileLong, offset: 1, limit: 100 } })), false);
+  expect('REP strict 跨片邻接读101-200放行', rep.check(nx({ name: 'read', sessionId: sidMerge, _ts: 1500, arguments: { file_path: fileLong, offset: 101, limit: 100 } })), false);
+  expect('REP strict 跨片拼接后读50-150直接block', rep.check(nx({ name: 'read', sessionId: sidMerge, _ts: 2000, arguments: { file_path: fileLong, offset: 50, limit: 101 } }))?.action === 'block', true);
+
+  // 9) 微调扩界绕过(EOF钳制): 150行文件先读[1,200], 再读[1,201]或无limit全量均直接block
+  const file150 = join(tmpDir, 'eof150.md');
+  writeFileSync(file150, Array.from({ length: 150 }, (_, i) => 'E-' + (i + 1)).join('\n'));
+  const sidEof = 'read-strict-eof';
+  rep.reset(sidEof);
+  expect('REP strict EOF钳制150行文件首读1-200放行', rep.check(nx({ name: 'read', sessionId: sidEof, _ts: 1000, arguments: { file_path: file150, offset: 1, limit: 200 } })), false);
+  expect('REP strict EOF钳制扩界1-201直接block', rep.check(nx({ name: 'read', sessionId: sidEof, _ts: 2000, arguments: { file_path: file150, offset: 1, limit: 201 } }))?.action === 'block', true);
+  expect('REP strict EOF钳制无limit全量读直接block', rep.check(nx({ name: 'read', sessionId: sidEof, _ts: 3000, arguments: { file_path: file150 } }))?.action === 'block', true);
+
+  // 10) view/mode 白名单归一: custom1/default/text 统一归默认桶 '', 白名单 outline 独立
+  const sidView = 'read-strict-view';
+  rep.reset(sidView);
+  expect('REP strict view默认首读放行', rep.check(nx({ name: 'read', sessionId: sidView, _ts: 1000, arguments: { file_path: file150, offset: 1, limit: 50 } })), false);
+  expect('REP strict mode:custom1归一默认桶直接block', rep.check(nx({ name: 'read', sessionId: sidView, _ts: 1500, arguments: { file_path: file150, offset: 1, limit: 50, mode: 'custom1' } }))?.action === 'block', true);
+  expect('REP strict view:text归一默认桶直接block', rep.check(nx({ name: 'read', sessionId: sidView, _ts: 2000, arguments: { file_path: file150, offset: 1, limit: 50, view: 'text' } }))?.action === 'block', true);
+  expect('REP strict 白名单view:outline独立放行', rep.check(nx({ name: 'read', sessionId: sidView, _ts: 2500, arguments: { file_path: file150, offset: 1, limit: 50, view: 'outline' } })), false);
+
+  // 11) 符号链接路径归一: link -> target 命中同一规范键
+  const fileLink = join(tmpDir, 'docA-link.md');
+  let symlinkOk = false;
+  try {
+    symlinkSync(fileA, fileLink);
+    symlinkOk = true;
+  } catch {
+    symlinkOk = false;
+  }
+  if (symlinkOk) {
+    const sidSym = 'read-strict-symlink';
+    rep.reset(sidSym);
+    expect('REP strict symlink原文件首读放行', rep.check(nx({ name: 'read', sessionId: sidSym, _ts: 1000, arguments: { file_path: fileA, offset: 1, limit: 50 } })), false);
+    expect('REP strict symlink经软链重读直接block', rep.check(nx({ name: 'read', sessionId: sidSym, _ts: 1500, arguments: { file_path: fileLink, offset: 1, limit: 50 } }))?.action === 'block', true);
+    rep.check(nx({ name: 'edit', sessionId: sidSym, _ts: 2000, arguments: { file_path: fileLink, old_string: 'x', new_string: 'y' } }));
+    expect('REP strict symlink经软链edit失效原文件放行', rep.check(nx({ name: 'read', sessionId: sidSym, _ts: 2500, arguments: { file_path: fileA, offset: 1, limit: 50 } })), false);
+  }
+
+  // 12) 空/只读 ops_batch 不清空全局 readSlices; 含写操作且有路径仅失效目标路径
+  const sidOps = 'read-strict-ops';
+  rep.reset(sidOps);
+  expect('REP strict ops_batch测试首读fileA放行', rep.check(nx({ name: 'read', sessionId: sidOps, _ts: 1000, arguments: { file_path: fileA, offset: 1, limit: 50 } })), false);
+  expect('REP strict ops_batch测试首读fileB放行', rep.check(nx({ name: 'read', sessionId: sidOps, _ts: 1100, arguments: { file_path: fileB, offset: 1, limit: 50 } })), false);
+  rep.check(nx({ name: 'ops_batch', sessionId: sidOps, _ts: 1200, arguments: { ops: [] } }));
+  expect('REP strict 空ops_batch后重读fileA仍block', rep.check(nx({ name: 'read', sessionId: sidOps, _ts: 1300, arguments: { file_path: fileA, offset: 1, limit: 50 } }))?.action === 'block', true);
+  rep.check(nx({ name: 'ops_batch', sessionId: sidOps, _ts: 1400, arguments: { ops: [{ type: 'read', path: fileA }] } }));
+  expect('REP strict 只读ops_batch后重读fileA仍block', rep.check(nx({ name: 'read', sessionId: sidOps, _ts: 1500, arguments: { file_path: fileA, offset: 1, limit: 50 } }))?.action === 'block', true);
+  rep.check(nx({ name: 'ops_batch', sessionId: sidOps, _ts: 1600, arguments: { ops: [{ type: 'edit', path: fileA, old_string: 'a', new_string: 'b' }] } }));
+  expect('REP strict 含写ops_batch仅失效目标fileA放行', rep.check(nx({ name: 'read', sessionId: sidOps, _ts: 1700, arguments: { file_path: fileA, offset: 1, limit: 50 } })), false);
+  expect('REP strict 含写ops_batch不误清无关fileB仍block', rep.check(nx({ name: 'read', sessionId: sidOps, _ts: 1800, arguments: { file_path: fileB, offset: 1, limit: 50 } }))?.action === 'block', true);
+
+  // 13) 同 size + 同 mtime 改写防误拦(sha1 内容指纹)
+  const fileSame = join(tmpDir, 'same-size.txt');
+  writeFileSync(fileSame, '你好');
+  const fixedStat = statSync(fileSame);
+  const sidSha = 'read-strict-sha1';
+  rep.reset(sidSha);
+  expect('REP strict 同size同mtime首读你好放行', rep.check(nx({ name: 'read', sessionId: sidSha, _ts: 1000, arguments: { file_path: fileSame } })), false);
+  expect('REP strict 同size同mtime未改重读block', rep.check(nx({ name: 'read', sessionId: sidSha, _ts: 1500, arguments: { file_path: fileSame } }))?.action === 'block', true);
+  writeFileSync(fileSame, '再见');
+  utimesSync(fileSame, fixedStat.atime, fixedStat.mtime);
+  expect('REP strict 同size同mtime改写再见sha1变化放行', rep.check(nx({ name: 'read', sessionId: sidSha, _ts: 2000, arguments: { file_path: fileSame } })), false);
+
+  // 14) 跨会话写失效: maid2 编辑 fileA 后 maid1 重读立即放行
+  const sidM1 = 'read-strict-m1';
+  const sidM2 = 'read-strict-m2';
+  rep.reset(sidM1);
+  rep.reset(sidM2);
+  expect('REP strict maid1首读fileA放行', rep.check(nx({ name: 'read', sessionId: sidM1, _ts: 1000, arguments: { file_path: fileA, offset: 1, limit: 50 } })), false);
+  rep.check(nx({ name: 'edit', sessionId: sidM2, _ts: 1500, arguments: { file_path: fileA, old_string: 'x', new_string: 'y' } }));
+  expect('REP strict maid2 edit后maid1重读fileA放行', rep.check(nx({ name: 'read', sessionId: sidM1, _ts: 2000, arguments: { file_path: fileA, offset: 1, limit: 50 } })), false);
+
+  // 15) PTC run_code 内部读(exec.parent!=null)豁免严拦,保 read-cache 非破坏性契约
+  const sidPtc = 'read-strict-ptc';
+  rep.reset(sidPtc);
+  expect('REP strict PTC内层首读放行', rep.check(nx({ name: 'read', sessionId: sidPtc, parent: { id: 'rc-1' }, _ts: 1000, arguments: { file_path: fileA, offset: 1, limit: 50 } })), false);
+  expect('REP strict PTC内层重复读不走硬拦(交read-cache处理)', rep.check(nx({ name: 'read', sessionId: sidPtc, parent: { id: 'rc-1' }, _ts: 1500, arguments: { file_path: fileA, offset: 1, limit: 50 } })), false);
+
+  // 16) 空值与脏参数防崩溃/防误杀
+  expect('REP decide(null)不崩溃返回null', rep.decide(null), false);
+  rep.noteOutcome(null, {});
+  expect('REP bash _cmd=undefined不崩溃', rep.decide({ _tool: 'bash', sessionId: 'dirty-bash', arguments: {} }), false);
+  const sidDirty = 'read-strict-dirty';
+  rep.reset(sidDirty);
+  expect('REP strict 非法负数limit跳过记录不误杀', rep.check(nx({ name: 'read', sessionId: sidDirty, _ts: 1000, arguments: { file_path: fileA, offset: 1, limit: -5 } })), false);
+  expect('REP strict 非法NaN limit跳过记录不误杀', rep.check(nx({ name: 'read', sessionId: sidDirty, _ts: 1200, arguments: { file_path: fileA, offset: 1, limit: 'abc' } })), false);
+  expect('REP strict 非法limit后正常分片仍放行', rep.check(nx({ name: 'read', sessionId: sidDirty, _ts: 1500, arguments: { file_path: fileA, offset: 1, limit: 50 } })), false);
+} finally {
+  rmSync(tmpDir, { recursive: true, force: true });
+}
 
 console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);
 process.exit(bad === 0 ? 0 : 1);
