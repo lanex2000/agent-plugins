@@ -431,8 +431,8 @@ export function apply(ctx, config = {}) {
       return { ok: false, count: 0, lines: '', files: [], note: String(e?.message ?? e), reason: 'invalid-args' };
     }
     const { argv, limit, offset, query, paths, exts } = built;
-    if (!query && !exts.length) {
-      return { ok: false, count: 0, lines: '', files: [], note: '搜索词为空（名字检索给query/queries，内容检索给content+path/paths）' };
+    if (!query && !exts.length && paths.length === 0) {
+      return { ok: false, count: 0, lines: '', files: [], reason: 'invalid-args', note: '搜索词为空（名字检索给query/queries，看目录给path/paths，内容检索给content+path/paths）' };
     }
     if (!es) {
       return { ok: false, count: 0, lines: '', files: [], note: '没找到es.exe（Everything命令行版）；用config.esPath或DSH_EVERYTHING_ES指定', reason: 'es-missing' };

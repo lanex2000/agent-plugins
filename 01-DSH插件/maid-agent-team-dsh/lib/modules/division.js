@@ -481,19 +481,35 @@ export function judge(v = {}) {
   };
 }
 
+/** 按当前会话实际已占 slug 格式化编队描述,未拉人前退回模式默认编制 */
+export function formatModeWho(state) {
+  const mode = state?.mode && MODES[state.mode] ? state.mode : 'solo';
+  if (mode === 'solo') return MODES.solo.who;
+  const slugs = normUsedSlugs(state?.usedSlugs);
+  if (slugs.length === 0) return MODES[mode].who;
+  const hasAssistant = slugs.some((s) => /^assistant$/i.test(s));
+  const maids = slugs.filter((s) => !/^assistant$/i.test(s));
+  return '女仆长1'
+    + (hasAssistant ? '+女仆助理1' : '')
+    + (maids.length ? '+女仆' + maids.length : '')
+    + '（共' + (1 + slugs.length) + '格；在岗:' + slugs.join(',') + '）';
+}
+
 /** 注入段正文:当前模式 + 判据 + 硬约束，随每轮上下文常驻 */
 export function renderSection(state) {
   const m = MODES[state.mode] || MODES.solo;
+  const who = formatModeWho(state);
   const others = MODE_NAMES.filter((n) => n !== state.mode)
     .map((n) => '`' + n + '`（' + MODES[n].label + '）')
     .join('、');
   const isTeam = state.mode !== 'solo';
   const isStandby = isTeam && state.standby === true;
   return [
-    '【女仆·分工模式】现行=`' + state.mode + '`(' + m.label + '):' + m.who + ';' + m.rule,
+    '【女仆·分工模式】现行=`' + state.mode + '`(' + m.label + '):' + who + ';' + m.rule,
     isTeam ? '· 硬规则H0(长不执行):女仆长不做执行性改盘(写码/改配置/跑构建/批量替换/删文件);执行落女仆,长只做规划、派单、验收、汇报' : '',
     isStandby ? '· [待命只读锁] standby=true(待命/分工期):物理禁主格派活与写盘/git提交、禁子格一切读写/执行工具,仅做纸面分工并报「人齐待命」;等大人下开工令并由女仆长调 `maid_mode({ standby: false })` 解锁后再派活' : '',
     (isTeam && !isStandby) ? '· [执行态禁早退] 子格吐纯文本即刻休眠;收到派单后把单内能修的项按范围改完并核 git diff(本地零检查,标「待 CI」)再汇报,严禁每改一点就写「下一步…」停步交权;女仆长见一次骂一次;派单限读取预算(基线1+终验1,中间只定点读/diff,禁「从头精读到末行」),多格共享基线与变更单,细则见 maid-brief' : '',
+    isTeam ? '· [压缩后防倒带] 若刚经历自动压缩或续聊，**先核对实时 `maid_mode({})`、任务板(`team_task_list`)与进度树**再动作；压缩摘要可能滞后，严禁仅凭旧摘要重派/回滚/覆盖已完成项' : '',
     '· 叫人三判据(**同时**成立才叫):①可切互不依赖的块 ②每块都改盘 ③单人串行明显更慢;全体≤6,**同文件禁双写**,缺验收标准不派',
     '· 三级链路:长定计划与终审→助理进门钉3行口径(范围上限/明确不动区/完工判据)→女仆执行报账→助理出门初验打回或关悬空子卡(**不代落最终 `approved`**);女仆长紧急纠偏可直插点名叫停女仆',
     '· 桌面分工:`spawn_teammate`由长调(固定4工位`maid1~4`,duo=长1+助理1+女仆1默认2票);`team_task_create`/`send_message`可由助理执行;任务板为唯一进度真源;助理禁写源码/禁重`pwsh`/禁高频轮询且不对用户开口',

@@ -9,7 +9,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DSH_SCRATCH } from "../../../_shared/core/dsh-paths.mjs";
 import { bjTimestamp } from "../../../_shared/core/obs-writer.mjs";
-import { AUQ_NO_RE, AUQ_YES_RE, AUQ_TEAM_Q_RE } from "../../../_shared/core/auq-match.mjs";
+import { AUQ_NO_RE, AUQ_YES_RE, AUQ_TEAM_YES_RE, AUQ_TEAM_Q_RE } from "../../../_shared/core/auq-match.mjs";
 import * as gateGuard from "./gate-guard.js";
 import { trimMap } from "./shared.js";
 // Gemini 4 Neon: 顶层 await 可选加载 division.getUserTurnSeq, 既防脱离女仆插件崩溃又消除首轮异步竞态
@@ -65,30 +65,30 @@ function extractOptionText(v) {
   return "";
 }
 
-function classifyText(v, allowCustom = false) {
+function classifyText(v, allowCustom = false, isTeam = false) {
   const t = String(v || "").trim();
   if (!t) return "neutral";
   if (NO_RE.test(t) || CUSTOM_NO_RE.test(t)) return "no";
-  if (YES_RE.test(t) || (allowCustom && CUSTOM_YES_RE.test(t))) return "yes";
+  if (YES_RE.test(t) || (allowCustom && (CUSTOM_YES_RE.test(t) || (isTeam && AUQ_TEAM_YES_RE.test(t))))) return "yes";
   return "neutral";
 }
 
-function classifyAnswerItem(a) {
-  if (typeof a === "string") return classifyText(a, true);
+function classifyAnswerItem(a, isTeam = false) {
+  if (typeof a === "string") return classifyText(a, true, isTeam);
   if (!a || typeof a !== "object") return "neutral";
   if ("selected" in a || "custom" in a) {
     const rawSel = a.selected;
     const sel = (Array.isArray(rawSel) ? rawSel : (rawSel != null ? [rawSel] : []))
       .map(extractOptionText)
       .filter(Boolean);
-    const customCls = classifyText(a.custom, true);
-    // 兼容宿主卡片描述性按钮文案(如「同意开团(叫1女仆)」): 仍保持否定词绝对优先
-    if (customCls === "no" || sel.some((v) => classifyText(v, true) === "no")) return "no";
-    if (customCls === "yes" || sel.some((v) => classifyText(v, true) === "yes")) return "yes";
+    const customCls = classifyText(a.custom, true, isTeam);
+    // 兼容宿主卡片描述性按钮文案(如「同意开团(叫1女仆)」及编队选项): 仍保持否定词绝对优先
+    if (customCls === "no" || sel.some((v) => classifyText(v, true, isTeam) === "no")) return "no";
+    if (customCls === "yes" || sel.some((v) => classifyText(v, true, isTeam) === "yes")) return "yes";
     return "neutral";
   }
   const s = a.verdict ?? (Array.isArray(a.choice) ? a.choice.map(extractOptionText).join(" ") : extractOptionText(a.choice ?? a.answer ?? a.value ?? a.label ?? a.text));
-  return classifyText(s, true);
+  return classifyText(s, true, isTeam);
 }
 
 /** 按题 id/dedupeKey 及关联题面识别票据作用域 */
@@ -131,15 +131,18 @@ function matchQuestionForAnswer(questions, key, idx, totalEntries) {
 }
 
 /** 判定 answers 是否明确同意:任一题明确拒绝即拒签,其余须至少一题同意 */
-export function parseAskApproval(raw) {
+export function parseAskApproval(raw, defaultIsTeam = false) {
   let obj = raw;
   if (typeof raw === "string") {
     try { obj = JSON.parse(raw); } catch { obj = { _raw: raw }; }
   }
-  const vals = Array.isArray(obj) ? obj : (obj && typeof obj === "object" ? Object.values(obj) : [obj]);
+  const entries = Array.isArray(obj)
+    ? obj.map((v) => [String(v?.id || v?.question || v?.header || ""), v])
+    : (obj && typeof obj === "object" ? Object.entries(obj) : [["", obj]]);
   let approved = false;
-  for (const v of vals) {
-    const cls = classifyAnswerItem(v);
+  for (const [k, v] of entries) {
+    const isTeam = defaultIsTeam || scopeOfKey(k) === "team";
+    const cls = classifyAnswerItem(v, isTeam);
     if (cls === "no") return false;
     if (cls === "yes") approved = true;
   }
@@ -234,9 +237,13 @@ export function noteAskApproval(normExec, res, sid, savedPartial = null, emit = 
     }
     // 严禁回退信任模型入参 normExec.arguments: 仅依据宿主返回 payload 判定
     const structured = payload && typeof payload === "object" ? payload.approval : undefined;
+    const isTeamCard = payload?.teamApproved === true
+      || scopeOfKey(payload?.scope) === "team"
+      || scopeOfKey(payload?.dedupeKey) === "team"
+      || scopeOfKey(opened.dedupeKey) === "team";
     const approved = (structured && structured !== "none")
       ? structured === "approve"
-      : (payload?.answers !== undefined && parseAskApproval(payload.answers));
+      : (payload?.answers !== undefined && parseAskApproval(payload.answers, isTeamCard));
     if (!approved) {
       if (structured === "deny" || structured === "reject") openedPanels.delete(key);
       return;
@@ -253,7 +260,8 @@ export function noteAskApproval(normExec, res, sid, savedPartial = null, emit = 
         ? payload.answers.map((a) => [String(a?.id || ""), a])
         : Object.entries(payload.answers);
       for (const [k, v] of ansEntries) {
-        if (classifyAnswerItem(v) === "yes" && k) scopes.add(scopeOfKey(k));
+        const sc = scopeOfKey(k);
+        if (classifyAnswerItem(v, isTeamCard || sc === "team") === "yes" && k) scopes.add(sc);
       }
     } else {
       for (const qid of opened.questionIds) scopes.add(scopeOfKey(qid));
@@ -285,12 +293,11 @@ export function noteAskApproval(normExec, res, sid, savedPartial = null, emit = 
     const scopes = new Set();
     for (let i = 0; i < entries.length; i += 1) {
       const [k, v] = entries[i];
-      const cls = classifyAnswerItem(v);
+      const q = matchQuestionForAnswer(questions, k, i, entries.length);
+      const sc = scopeOfKey(k, q);
+      const cls = classifyAnswerItem(v, sc === "team");
       if (cls === "no") return;
-      if (cls === "yes") {
-        const q = matchQuestionForAnswer(questions, k, i, entries.length);
-        scopes.add(scopeOfKey(k, q));
-      }
+      if (cls === "yes") scopes.add(sc);
     }
     for (const sc of scopes) {
       gateGuard.markAskApproved?.(realSid, sc);

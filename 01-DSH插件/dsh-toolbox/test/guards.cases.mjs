@@ -1134,9 +1134,96 @@ expect('BLK 前台sleep 10单独成句硬拦', blk.decide(cmd('sleep 10')), true
   );
   const unlockCheck = div.checkMaidModeGate({ curMode: 'duo', want: '', hasStandbyArg: true, standby: false, sessionId: sidL2 });
   expect('CALLGATE 开工提问同意授予L2解锁standby', unlockCheck.ok, true);
+  // 6) 开团卡片自定义回复与编队按钮文案签票通过
+  askMod.noteAskApproval(
+    nx({ name: 'ask_user_question', sessionId: 'auq_custom_duo', arguments: { questions: [{ id: 'maid_team_custom', question: '是否开团？' }] } }),
+    { ok: true, answers: { maid_team_custom: { custom: '2,duo,再补个女仆' } } },
+    'auq_custom_duo',
+  );
+  expect('ASK 开团卡片自定义回复2,duo,再补个女仆签票通过', gateMod.hasRecentAsk('auq_custom_duo', 'team'), true);
+
+  askMod.noteAskApproval(
+    nx({ name: 'ask_user_question', sessionId: 'auq_btn_duo', arguments: { questions: [{ id: 'maid_team_btn', question: '请选择编队' }] } }),
+    { ok: true, answers: { maid_team_btn: { selected: ['长1+助理1+女仆2(duo再补1位)'] } } },
+    'auq_btn_duo',
+  );
+  expect('ASK 开团卡片点选长1+助理1+女仆2(duo再补1位)签票通过', gateMod.hasRecentAsk('auq_btn_duo', 'team'), true);
+
+  // 7) 解锁卡片点选「解锁并开工读稿」签票通过
+  const sidUnlockRead = 'auq_unlock_read_1';
+  askMod.noteAskApproval(
+    nx({ name: 'ask_user_question', sessionId: sidUnlockRead, arguments: { questions: [{ id: 'maid_team_unlock', question: '是否解锁并开工读稿？' }] } }),
+    { ok: true, answers: { maid_team_unlock: { selected: ['解锁并开工读稿'] } } },
+    sidUnlockRead,
+  );
+  expect('ASK 解锁卡片点选解锁并开工读稿签发team票', gateMod.hasRecentAsk(sidUnlockRead, 'team'), true);
+  div.resetTurnAuth(sidUnlockRead);
+  div.noteUserTurn(sidUnlockRead, 'fp-3', '准备好了吗');
+  await cgFn(
+    { name: 'ask_user_question', sessionId: sidUnlockRead, arguments: { questions: [{ id: 'maid_team_unlock', question: '是否解锁并开工读稿？' }] } },
+    async () => ({ ok: true, answers: { maid_team_unlock: { selected: ['解锁并开工读稿'] } } }),
+  );
+  const unlockReadCheck = div.checkMaidModeGate({ curMode: 'duo', want: '', hasStandbyArg: true, standby: false, sessionId: sidUnlockRead });
+  expect('CALLGATE 解锁并开工读稿授予L2解锁standby', unlockReadCheck.ok, true);
+
+  // 8) 否定/拒绝表达（算了/先别解锁/保持单独/不要开工）绝不误放行
+  const negSamples = ['算了', '先别解锁', '保持单独', '不要开工'];
+  for (let i = 0; i < negSamples.length; i += 1) {
+    const negSid = 'auq_neg_sample_' + i;
+    const label = negSamples[i];
+    askMod.noteAskApproval(
+      nx({ name: 'ask_user_question', sessionId: negSid, arguments: { questions: [{ id: 'maid_team_neg_' + i, question: '是否开团解锁开工？' }] } }),
+      { ok: true, answers: { ['maid_team_neg_' + i]: { custom: label } } },
+      negSid,
+    );
+    expect('ASK 否定表达绝不误放行:' + label, gateMod.hasRecentAsk(negSid, 'team'), false);
+    div.resetTurnAuth(negSid);
+    div.noteUserTurn(negSid, 'fp-neg-' + i, '等等');
+    await cgFn(
+      { name: 'ask_user_question', sessionId: negSid, arguments: { questions: [{ id: 'maid_team_neg_' + i, question: '是否开团解锁开工？' }] } },
+      async () => ({ ok: true, answers: { ['maid_team_neg_' + i]: { selected: [label] } } }),
+    );
+    const negGate = div.checkMaidModeGate({ curMode: 'duo', want: '', hasStandbyArg: true, standby: false, sessionId: negSid });
+    expect('CALLGATE 否定表达绝不解锁L2:' + label, negGate.ok, false);
+    div.resetTurnAuth(negSid);
+  }
+
+  // 9) 非开团题面不会被 duo/再补 误触发肯定
+  askMod.noteAskApproval(
+    nx({ name: 'ask_user_question', sessionId: 'auq_nonteam_duo', arguments: { questions: [{ id: 'q_style', question: '请选择文案风格' }] } }),
+    { ok: true, answers: { q_style: { custom: 'duo' } } },
+    'auq_nonteam_duo',
+  );
+  expect('ASK 非开团题面duo不误签gate或team票',
+    gateMod.hasRecentAsk('auq_nonteam_duo', 'gate') === false && gateMod.hasRecentAsk('auq_nonteam_duo', 'team') === false, true);
+  askMod.noteAskApproval(
+    nx({ name: 'ask_user_question', sessionId: 'auq_nonteam_bu', arguments: { questions: [{ id: 'q_note', question: '是否调整排版间距？' }] } }),
+    { ok: true, answers: { q_note: { custom: '再补一点留白' } } },
+    'auq_nonteam_bu',
+  );
+  expect('ASK 非开团题面再补不误签gate或team票',
+    gateMod.hasRecentAsk('auq_nonteam_bu', 'gate') === false && gateMod.hasRecentAsk('auq_nonteam_bu', 'team') === false, true);
+
   div.resetTurnAuth(sidBlk);
   div.resetTurnAuth(sidL2);
+  div.resetTurnAuth(sidUnlockRead);
   gateMod.resetCounters();
+}
+
+// 2026-12-23(小Neon-3): ptc-monitor 同一文件不同分片不误报重复读，同分片重复读仍正常提示
+{
+  const { trackInnerPostExecute } = await import('../lib/components/ptc-monitor.js');
+  const { createGuardState } = await import('../lib/components/guard-state.js');
+  const stSlice = createGuardState();
+  const sidSlice = 'ptc-slice-dedup';
+  const filePath = '/repo/src/big.js';
+  trackInnerPostExecute({ name: 'read', sessionId: sidSlice, _turn: 1, arguments: { file_path: filePath, offset: 1, limit: 200 } }, 'rk-s1', [], stSlice);
+  trackInnerPostExecute({ name: 'read', sessionId: sidSlice, _turn: 1, arguments: { file_path: filePath, offset: 201, limit: 200 } }, 'rk-s2', [], stSlice);
+  const diffSliceRepeats = stSlice.rootPtcReadRepeats.get('rk-s2');
+  expect('PTC 同文件不同分片(1:200与201:200)不误报重复读', Boolean(diffSliceRepeats && diffSliceRepeats.size > 0), false);
+  trackInnerPostExecute({ name: 'read', sessionId: sidSlice, _turn: 2, arguments: { file_path: filePath, offset: 1, limit: 200 } }, 'rk-s3', [], stSlice);
+  const sameSliceRepeats = stSlice.rootPtcReadRepeats.get('rk-s3');
+  expect('PTC 同文件同分片(1:200)重复读仍正常提示', Boolean(sameSliceRepeats && sameSliceRepeats.size > 0), true);
 }
 
 console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);

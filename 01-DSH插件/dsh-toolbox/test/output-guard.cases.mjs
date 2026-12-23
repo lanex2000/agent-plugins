@@ -213,6 +213,17 @@ try {
   expect("JSON v10 多块中>64KB超大JSON按预算截断不豁免",
     Array.isArray(multiHuge) && multiHuge[0].text.length <= 6800 && multiHuge[0].text.includes("完整输出已落盘"), true);
 
+  // 2026-12-23(小Neon-3): 中文 9KB~15KB run_code 输出不因过紧字节阈值误截断，且超字符上限仍正常落盘
+  const cjkMid = "中".repeat(4200); // 4200 chars, 12600 UTF-8 bytes (~12.3KB)
+  const cjkMidBytes = Buffer.byteLength(cjkMid, "utf8");
+  const cjkMidOut = og.guardResult({ name: "run_code", arguments: {} }, cjkMid, { spillRoot });
+  expect("CJK 9KB~15KB中文run_code输出不误截断",
+    cjkMidBytes >= 9 * 1024 && cjkMidBytes <= 15 * 1024 && cjkMidOut === cjkMid, true);
+  const cjkOver = "汉".repeat(8000); // 8000 chars (>7168 MAX_CHARS), 24000 UTF-8 bytes
+  const cjkOverOut = og.guardResult({ name: "run_code", arguments: {} }, cjkOver, { spillRoot });
+  expect("CJK 超字符上限中文run_code输出仍正常截断落盘",
+    typeof cjkOverOut === "string" && cjkOverOut.includes("完整输出已落盘") && cjkOverOut.length < cjkOver.length, true);
+
   if (typeof effectDispose === "function") effectDispose();
   expect("INTEGRATION ctx.effect卸载清除监听", handler === null && postHandler === null);
 } finally {

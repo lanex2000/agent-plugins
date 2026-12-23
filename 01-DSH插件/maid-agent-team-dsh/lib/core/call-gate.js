@@ -85,6 +85,8 @@ function extractAuqOptionText(x) {
   return '';
 }
 
+const AUQ_WORK_NO_RE = /(?:先别|别|不要|不|没|未|暂不|暂缓|先不|禁止|严禁)[^\n，。！？、；,;]{0,4}(?:解锁(?:写盘)?|开工|解除待命|解除只读|开干|动盘|写盘)/i;
+
 /** 宿主 ask_user_question(id 以 maid_team 开头或题面涉及开团/叫人)点选同意后同步授予本回合结构化授权 */
 function maybeGrantFromAskUserQuestion(toolName, res, sid, args = null) {
   if (!/(?:^|[:/.])ask_user_question$/i.test(String(toolName || ''))) return;
@@ -120,10 +122,11 @@ function maybeGrantFromAskUserQuestion(toolName, res, sid, args = null) {
     const raw = typeof v === 'string'
       ? v
       : (v && typeof v === 'object' ? [v.custom, ...selected, v.verdict, extractAuqOptionText(v.choice), v.answer, v.label, v.text].flat().filter(Boolean).join(' ') : '');
-    if (AUQ_NO_RE.test(raw)) return;
-    if (AUQ_YES_RE.test(raw.trim())) {
-      const rawHold = AUQ_HOLD_L1_RE.test(raw);
-      const rawWork = AUQ_WORK_L2_RE.test(raw);
+    const rawTrim = raw.trim();
+    if (AUQ_NO_RE.test(rawTrim) || AUQ_WORK_NO_RE.test(rawTrim)) return;
+    const rawHold = AUQ_HOLD_L1_RE.test(rawTrim);
+    const rawWork = AUQ_WORK_L2_RE.test(rawTrim);
+    if (AUQ_YES_RE.test(rawTrim) || (rawWork && !rawHold)) {
       const metaHold = AUQ_HOLD_L1_RE.test(metaText);
       const metaWork = AUQ_WORK_L2_RE.test(metaText);
       const lv = rawHold ? 1 : (rawWork ? 2 : (!metaHold && metaWork ? 2 : 1));
@@ -430,16 +433,19 @@ export function mountCallGate(ctx, config, deps) {
             const curModeForSpawn = division.readMode(DATA_ROOT, modeSid);
             const isStandbySpawn = Boolean(curModeForSpawn && curModeForSpawn.mode !== 'solo' && curModeForSpawn.standby === true);
             const standbyPrompt = tag + '\n[待命只读锁] 你刚被唤入团队，当前处于待命阶段(standby=true)，大人尚未下开工令;严禁调用任何工具、严禁开始分析或干活，请只用一句话简短报到「已到位待命」，等大人下开工令并由女仆长解锁后再接收任务';
-            const promptFields = ['prompt', 'task', 'instructions', 'message', 'description'].filter((k) => typeof args[k] === 'string');
-            const standbyTargets = promptFields.length > 0 ? promptFields : ['prompt'];
-            const field = promptFields[0] || (isStandbySpawn ? 'prompt' : null);
+            const standbyDesc = tag + '｜女仆团成员(实时待命/开工状态以 maid_mode 与门禁为准)';
+            const taskFields = ['prompt', 'task', 'instructions', 'message'].filter((k) => typeof args[k] === 'string');
+            const hasDesc = typeof args.description === 'string';
+            const standbyTaskTargets = taskFields.length > 0 ? taskFields : ['prompt'];
+            const field = taskFields[0] || (isStandbySpawn ? 'prompt' : (hasDesc ? 'description' : null));
             const needName = pendingSlot.slug !== rawName;
             const needTag = Boolean(!isStandbySpawn && field && !args[field].includes('[本窗名号]'));
             if (needName || needTag || isStandbySpawn) {
               const patched = { ...args };
               if (needName) patched.name = pendingSlot.slug;
               if (isStandbySpawn) {
-                for (const k of standbyTargets) patched[k] = standbyPrompt;
+                for (const k of standbyTaskTargets) patched[k] = standbyPrompt;
+                if (hasDesc) patched.description = standbyDesc;
               } else if (needTag) {
                 patched[field] = tag + '\n' + args[field];
               }
@@ -452,7 +458,8 @@ export function mountCallGate(ctx, config, deps) {
                 } else if (!Object.isFrozen(args)) {
                   if (needName) args.name = patched.name;
                   if (isStandbySpawn) {
-                    for (const k of standbyTargets) args[k] = standbyPrompt;
+                    for (const k of standbyTaskTargets) args[k] = standbyPrompt;
+                    if (hasDesc) args.description = standbyDesc;
                   } else if (needTag) {
                     args[field] = patched[field];
                   }

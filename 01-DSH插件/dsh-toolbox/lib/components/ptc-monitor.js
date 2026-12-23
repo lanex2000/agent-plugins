@@ -205,6 +205,17 @@ export function collectPostExecHints(normExec, res, emit) {
 }
 
 // === post-execute 编排 ===
+function readSliceKey(normP, args) {
+  if (!normP) return "";
+  const a = args && typeof args === "object" ? args : {};
+  const off = a.offset ?? a.start_line ?? a.startLine ?? a.from_line ?? a.fromLine ?? a.line;
+  const lim = a.limit ?? a.end_line ?? a.endLine ?? a.to_line ?? a.toLine ?? a.lines ?? a.count;
+  const hasOff = off !== undefined && off !== null && off !== "";
+  const hasLim = lim !== undefined && lim !== null && lim !== "";
+  if (!hasOff && !hasLim) return normP;
+  return normP + "#" + (hasOff ? String(off).trim() : "") + ":" + (hasLim ? String(lim).trim() : "");
+}
+
 /** post-execute 内层调用统计:记录写失效、跨轮重复读、子调用数与提示暂存 */
 export function trackInnerPostExecute(exec, rootKey, ownHints, state) {
   const innerSid = resolveSessionId(exec);
@@ -214,7 +225,13 @@ export function trackInnerPostExecute(exec, rootKey, ownHints, state) {
     readCache.invalidateWrite(innerSid, writeExec);
     const sReads = state.ptcRecentReads.get(innerSid);
     if (sReads) {
-      for (const wt of extractWritePaths(writeExec)) sReads.delete(wt);
+      for (const wt of extractWritePaths(writeExec)) {
+        sReads.delete(wt);
+        const prefix = wt + "#";
+        for (const k of sReads.keys()) {
+          if (k.startsWith(prefix)) sReads.delete(k);
+        }
+      }
     }
   } else if (READ_TOOLS.has(innerTool)) {
     const sReads = state.ptcRecentReads.ensure(innerSid, () => new Map());
@@ -222,11 +239,12 @@ export function trackInnerPostExecute(exec, rootKey, ownHints, state) {
     for (const rawP of extractReadPaths(exec?.arguments || {})) {
       const normP = normPath(rawP);
       if (!normP) continue;
-      const prevTurn = sReads.get(normP);
+      const sliceKey = readSliceKey(normP, exec?.arguments);
+      const prevTurn = sReads.get(sliceKey);
       if (prevTurn !== undefined && (topTurn - prevTurn) <= PTC_READ_HOT_TURNS && rootKey) {
         addBoundedSet(state.rootPtcReadRepeats.ensure(rootKey, () => new Set()), rawP, 32);
       }
-      sReads.set(normP, topTurn);
+      sReads.set(sliceKey, topTurn);
       trimMap(sReads, 128);
     }
   }

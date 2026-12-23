@@ -20,11 +20,11 @@ const SHORT_MARKER = "[输出已截断]";
 const MARKER_BANNER_RE = /\[output-guard 已截断 \| 原长:\d+B\/\d+字\/\d+行 \| 工具:[a-z0-9_-]+ \| (?:完整输出已落盘:[^|\]]+|落盘跳过) \| 按需用read(?:\/ops_read_file)?分片读取\]/;
 const FULL_OK_LINE_RE = /^\s*(?:\/\/\s*|#\s*)?FULL_OUTPUT_OK(?:\s*=\s*1)?\s*(?:\r?\n|$)/;
 
-const DEFAULT_MAX_BYTES = 10240;
-const CMD_MAX_BYTES = 8192;
+const DEFAULT_MAX_BYTES = 20480;
+const CMD_MAX_BYTES = 16384;
 const MAX_CHARS = 7168;
 const MAX_LINES = 180;
-const MIN_LINE_TRUNC_BYTES = 2048;
+const MIN_LINE_TRUNC_BYTES = 4096;
 const HEAD_LINES = 60;
 const HEAD_MAX_CHARS = 3800;
 const TAIL_LINES = 35;

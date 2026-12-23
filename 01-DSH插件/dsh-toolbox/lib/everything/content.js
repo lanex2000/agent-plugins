@@ -17,7 +17,7 @@ const MAX_BYTES_CAP = 8 << 20;
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 128;
 const DEFAULT_DEPTH = 8;
-const DEFAULT_TIME_BUDGET_MS = 6000;
+const DEFAULT_TIME_BUDGET_MS = 10000;
 const MAX_TIME_BUDGET_MS = 30000;
 const TEXT = 200;
 const PREVIEW_MAX = 160;
@@ -352,7 +352,9 @@ export function searchContent(args = {}) {
     nextOffset,
     truncated: truncated || textTruncated || hasMorePages,
     note: timedOut
-      ? '已达内容检索时间预算(' + timeBudgetMs + 'ms)提前停止;可收窄path/ext/maxBytesPerFile'
+      ? (files.length > 0
+        ? '已达内容检索时间预算(' + timeBudgetMs + 'ms)提前停止(已扫' + scanned + '文件,保留' + files.length + '个命中文件/' + totalLines + '处匹配);可收窄path/ext/maxBytesPerFile或调大timeBudgetMs'
+        : '已达内容检索时间预算(' + timeBudgetMs + 'ms)提前停止(已扫' + scanned + '文件,暂未命中);可收窄path/ext/maxBytesPerFile或调大timeBudgetMs')
       : (textTruncated
         ? '正文超过6000字符已截断;可收窄path/ext或降低单文件匹配数'
         : (hasMorePages

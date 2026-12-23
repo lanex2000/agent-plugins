@@ -12,6 +12,7 @@ import * as deskassist from '../modules/deskassist.js';
 import * as division from '../modules/division.js';
 import * as ask from '../modules/ask.js';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
+import { AUQ_WORK_L2_RE, AUQ_HOLD_L1_RE } from '../../../_shared/core/auq-match.mjs';
 import { toolSpec } from './tool-spec.js';
 import { defineTool } from './define-tool.js';
 
@@ -184,7 +185,19 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
               const ans = typeof args.answers === 'string' ? JSON.parse(args.answers) : args.answers;
               const st = ask.answerAsk(args.id, ans, undefined, turnOpts);
               if (st && st.newlyTeamApproved === true) {
-                division.noteStructuredGrant(sid, 1);
+                const items = Array.isArray(st.items) ? st.items : [];
+                const metaText = [st.dedupeKey, ...items.flatMap((q) => [q?.id, q?.title])].filter(Boolean).join(' ');
+                const ansText = items.flatMap((q) => {
+                  const a = st.answers?.[q?.id];
+                  if (!a || a.skipped) return [];
+                  return [a.text, ...(Array.isArray(a.choice) ? a.choice : [])].filter(Boolean);
+                }).join(' ');
+                const rawHold = AUQ_HOLD_L1_RE.test(ansText);
+                const rawWork = AUQ_WORK_L2_RE.test(ansText);
+                const metaHold = AUQ_HOLD_L1_RE.test(metaText);
+                const metaWork = AUQ_WORK_L2_RE.test(metaText);
+                const grantLv = rawHold ? 1 : (rawWork ? 2 : (!metaHold && metaWork ? 2 : 1));
+                division.noteStructuredGrant(sid, grantLv);
               }
               return askReply(true, action, st.id, ask.renderAsk(st), st);
             }

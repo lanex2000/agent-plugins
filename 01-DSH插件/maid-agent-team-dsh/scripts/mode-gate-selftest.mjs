@@ -514,7 +514,77 @@ try {
     assert.equal(strippedAsm.tools.some((t) => t.name === 'glob'), false, '存在 dsh_find 且 restrict 成功后应摘除 assembly.tools 中的 glob');
   }
 
-  console.log('MODE GATE SELFTEST PASS', JSON.stringify({ cases: 18, soloStandbyBlocked: true, sameTurnBypassBlocked: true, negExcluded: true, suspectStandbyBlocked: true, v10Regressions: true, holisticRegressions: true }));
+  // 用例 18(session-4e7adaea): ask_user_question 解锁/开工选项(不含「同意」)授 L2，否定短语与保持待命严禁误授
+  {
+    const runAuq = async (sId, qArgs, ansPayload) => {
+      division.resetTurnAuth(sId);
+      division.noteUserTurn(sId, 'fp-auq-' + sId, '你们4个分工下，按照不同的线去读正文，看有什么问题');
+      const payload = {
+        name: 'ask_user_question',
+        toolName: 'ask_user_question',
+        tool: { name: 'ask_user_question' },
+        arguments: qArgs,
+        agent: { session: { id: sId } },
+      };
+      await execHooks[0](payload, async () => ansPayload);
+      return division.getUserGrantLevel(sId);
+    };
+    const unlockQ = {
+      questions: [{
+        id: 'maid_team_unlock',
+        header: '解除待命锁',
+        question: '确认现在解除待命锁并开工读稿?',
+        options: [
+          { label: '解锁并开工读稿 (Recommended)' },
+          { label: '先别解锁' },
+        ],
+      }],
+    };
+    assert.equal(await runAuq('auq-unlock-ok', unlockQ, { answers: [{ id: 'maid_team_unlock', selected: ['解锁并开工读稿'] }] }), 2, '点选「解锁并开工读稿」应授 level 2');
+    const gUnlock = division.checkMaidModeGate({ curMode: 'duo', want: '', hasStandbyArg: true, standby: false, sessionId: 'auq-unlock-ok' });
+    assert.equal(gUnlock.ok, true, '点选「解锁并开工读稿」后应放行 maid_mode({ standby: false })');
+    assert.equal(await runAuq('auq-unlock-no', unlockQ, { answers: [{ id: 'maid_team_unlock', selected: ['先别解锁'] }] }), 0, '点选「先别解锁」不得授予任何授权');
+    assert.equal(await runAuq('auq-unlock-hold', unlockQ, { answers: [{ id: 'maid_team_unlock', selected: ['保持待命'] }] }), 0, '点选「保持待命」不得授 level 2');
+    assert.equal(await runAuq('auq-unlock-custom-ok', unlockQ, { answers: [{ id: 'maid_team_unlock', custom: '好，解锁开工吧' }] }), 2, '自定义文本「好，解锁开工吧」应授 level 2');
+    assert.equal(await runAuq('auq-unlock-custom-no', unlockQ, { answers: [{ id: 'maid_team_unlock', custom: '先不解锁，继续待命' }] }), 0, '自定义文本「先不解锁，继续待命」不得授予授权');
+    const toolfaceSrc = readFileSync(join(__dir, '../lib/core/toolface.js'), 'utf8');
+    assert.ok(toolfaceSrc.includes('AUQ_WORK_L2_RE') && toolfaceSrc.includes('noteStructuredGrant(sid, grantLv)'), 'toolface.js maid_ask 审批应动态区分 level 1/2');
+  }
+
+  // 用例 19(session-4e7adaea): formatModeWho 动态编队口径与 renderSection 压缩后防倒带指引
+  {
+    assert.equal(division.formatModeWho({ mode: 'solo', usedSlugs: [] }), '只有长一格');
+    assert.equal(division.formatModeWho({ mode: 'duo', usedSlugs: [] }), division.MODES.duo.who);
+    const duoExpanded = { mode: 'duo', standby: false, usedSlugs: ['assistant', 'maid1', 'maid2'], nameSetIndex: 0 };
+    assert.equal(division.formatModeWho(duoExpanded), '女仆长1+女仆助理1+女仆2（共4格；在岗:assistant,maid1,maid2）', 'duo 加补 1 位女仆后应如实反映 4 格在岗');
+    const duoSec = division.renderSection(duoExpanded);
+    assert.ok(duoSec.includes('女仆长1+女仆助理1+女仆2（共4格；在岗:assistant,maid1,maid2）'), 'renderSection 应注入真实编队口径');
+    assert.ok(duoSec.includes('[压缩后防倒带]') && duoSec.includes('team_task_list') && duoSec.includes('进度树'), '团队态 renderSection 应注入压缩后防倒带对账指引');
+    const indexSrcNow = readFileSync(join(__dir, '../lib/index.js'), 'utf8');
+    assert.ok(indexSrcNow.includes('division.formatModeWho(preCur)') && indexSrcNow.includes('division.formatModeWho(st)'), 'maid_mode 状态输出应使用 formatModeWho');
+  }
+
+  // 用例 20(session-4e7adaea): 待命态 spawn_teammate 静态 description 不得写入过期 standby=true 禁令，同时仍剥离任务词
+  {
+    const sidDesc = sid + '-standby-desc';
+    division.writeMode(tempRoot, 'duo', 'desc-test', 'model', [], true, sidDesc);
+    division.grantSpawnTickets(tempRoot, 2, 'desc-test', sid);
+    const execDesc = {
+      name: 'spawn_teammate',
+      toolName: 'spawn_teammate',
+      tool: { name: 'spawn_teammate' },
+      arguments: { name: 'maid1', description: '偷塞任务:马上改代码', prompt: '请立即修改 src/app.js' },
+      agent: { session: { id: sidDesc } },
+    };
+    await execHooks[0](execDesc, async () => ({ ok: true }));
+    assert.ok(!execDesc.arguments.description.includes('standby=true'), '静态 description 不得写死过期 standby=true');
+    assert.ok(!execDesc.arguments.description.includes('严禁调用任何工具'), '静态 description 不得写死过期禁工具文案');
+    assert.ok(!execDesc.arguments.description.includes('偷塞任务'), '待命态 description 仍必须剥离任务词');
+    assert.ok(execDesc.arguments.description.includes('maid_mode'), '静态 description 应指向实时 maid_mode 状态');
+    assert.ok(execDesc.arguments.prompt.includes('[待命只读锁]'), 'prompt 仍应强制覆写待命报到指令');
+  }
+
+  console.log('MODE GATE SELFTEST PASS', JSON.stringify({ cases: 21, soloStandbyBlocked: true, sameTurnBypassBlocked: true, negExcluded: true, suspectStandbyBlocked: true, v10Regressions: true, holisticRegressions: true, session4e7adaeaRegressions: true }));
 } finally {
   division.resetTurnAuth();
   try { rmSync(tempRoot, { recursive: true, force: true }); } catch { /* 可吞:清理临时目录失败不影响测试结果 */ }

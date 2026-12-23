@@ -405,7 +405,7 @@ export async function apply(ctx, config = {}) {
               updatedAt: preCur.updatedAt || '',
               reason: preCur.reason || '',
               spawnTickets: tk.remaining,
-              note: division.MODES[preCur.mode].label + '：' + division.MODES[preCur.mode].who + '（待命锁=' + (preCur.standby ? '开' : '关') + '，剩余拉人票 ' + tk.remaining + ' 张）',
+              note: division.MODES[preCur.mode].label + '：' + division.formatModeWho(preCur) + '（待命锁=' + (preCur.standby ? '开' : '关') + '，剩余拉人票 ' + tk.remaining + ' 张）',
             });
           }
           if (want && want !== 'solo' && a.confirm !== true) {
@@ -427,7 +427,7 @@ export async function apply(ctx, config = {}) {
                 updatedAt: st.updatedAt || '',
                 reason: st.reason || '',
                 spawnTickets: tk.remaining,
-                note: (st.standby ? '已开启待命双端锁(standby=true,禁主格派活与写盘/git提交、禁子格一切工具)' : '已解锁开工(standby=false,可按写域派活与写盘)') + '(保留拉人票=' + tk.remaining + '张与已占名册)',
+                note: (st.standby ? '已开启待命双端锁(standby=true,禁主格派活与写盘/git提交、禁子格一切工具)' : '已解锁开工(standby=false,可按写域派活与写盘)') + '(' + division.formatModeWho(st) + '；保留拉人票=' + tk.remaining + '张与已占名册)',
               });
             }
             const wantSlots = want === 'solo'

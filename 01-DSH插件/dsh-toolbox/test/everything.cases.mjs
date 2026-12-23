@@ -344,6 +344,19 @@ try {
   expect('MULTI holistic-review按deadline耗尽早停返回部分结果并标truncated',
     multiBudgetRes.ok && singleTimeoutSeen.length === 1 && multiBudgetRes.count === 1 && multiBudgetRes.truncated === true && /时间预算/.test(multiBudgetRes.note),
     true);
+
+  // 2026-12-23(小Neon-3): 仅传 path 不再报「搜索词为空」，全空参仍报错；content.js 默认超时预算为 10000ms
+  singleTimeoutSeen.length = 0;
+  const pathOnlyRes = await hrTool.execute({ path: 'E:/Dev/dir1' });
+  expect('PATHONLY dsh_find仅传path不报搜索词为空且正常调es',
+    pathOnlyRes.ok === true && singleTimeoutSeen.length === 1, true);
+  const allEmptyRes = await hrTool.execute({});
+  expect('EMPTY dsh_find全空参仍报搜索词为空且invalid-args',
+    allEmptyRes.ok === false && allEmptyRes.reason === 'invalid-args' && /搜索词为空/.test(allEmptyRes.note), true);
+
+  const { readFileSync } = await import('node:fs');
+  const contentSrc = readFileSync(new URL('../lib/everything/content.js', import.meta.url), 'utf8');
+  expect('CONTENT 默认超时预算为10000ms', /const\s+DEFAULT_TIME_BUDGET_MS\s*=\s*10000\s*;/.test(contentSrc), true);
 }
 
 console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);
