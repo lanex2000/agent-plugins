@@ -199,7 +199,7 @@ export function evaluateCommand(text) {
     findings.push({
       rule: 'P3-永久删除（非回收站）',
       level: 'report',
-      why: '本仓纪律：删除一律走回收站，可恢复。',
+      why: '本仓纪律：删除一律走回收站，可恢复',
       sample: delMatch[0],
     });
   }
@@ -209,7 +209,7 @@ export function evaluateCommand(text) {
     findings.push({
       rule: 'P4-大范围递归',
       level: 'report',
-      why: '递归扫描前先想清范围与上限；本机多次因长路径静默截断导致计数失真。',
+      why: '递归扫描前先想清范围与上限；本机多次因长路径静默截断导致计数失真',
       sample: String(firstEnum[0]),
     });
   }

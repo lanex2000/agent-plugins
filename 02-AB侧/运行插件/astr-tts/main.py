@@ -228,6 +228,8 @@ class ProviderDeepSeekTTS(TTSProvider):
         super().__init__(provider_config, provider_settings)
         self.api_key = resolve_key(provider_config.get("api_key", ""))
         self.api_base = str(provider_config.get("api_base") or DEFAULT_API_BASE).rstrip("/")
+        if self.api_base.lower().endswith("/v1"):
+            self.api_base = self.api_base[:-3]
         if not self.api_base.lower().startswith(("http://", "https://")):
             raise ValueError("astr-tts api_base 必须以 http:// 或 https:// 开头：%r" % self.api_base)
         self.voice_id = str(provider_config.get("voice_id") or DEFAULT_VOICE)
@@ -240,10 +242,15 @@ class ProviderDeepSeekTTS(TTSProvider):
             logger.warning("astr-tts invalid_timeout raw=%r fallback=18.0", provider_config.get("timeout"))
             self.timeout = 18.0
         try:
-            _mc = int(provider_config.get("max_tts_chars") or 220)
+            _raw_mc = provider_config.get("max_tts_chars")
+            if _raw_mc is None or (isinstance(_raw_mc, str) and not _raw_mc.strip()):
+                _raw_mc = _PLUGIN_MAX_TTS_CHARS
+            if isinstance(_raw_mc, bool):
+                raise ValueError("bool max_tts_chars")
+            _mc = int(_raw_mc)
             self.max_tts_chars = max(40, min(MAX_TEXT_CHARS, _mc))
         except (TypeError, ValueError):
-            self.max_tts_chars = 220
+            self.max_tts_chars = _PLUGIN_MAX_TTS_CHARS
         if not self.api_key:
             logger.warning("astr-tts ev=key_missing provider=%s hint=api_key_empty_401", ADAPTER_TYPE)
 
@@ -303,83 +310,101 @@ class ProviderDeepSeekTTS(TTSProvider):
                 logger.warning("astr-tts acquire_session_failed err=%r fallback=local_session", exc)
                 _shared_sess = None
                 _acquired = False
+        _settled = False
         try:
-            async with contextlib.AsyncExitStack() as _stack:
-                session = (
-                    _shared_sess
-                    if _shared_sess is not None
-                    else await _stack.enter_async_context(aiohttp.ClientSession(timeout=timeout))
-                )
-                for _attempt in range(2):
-                    _remain = _deadline - time.monotonic()
-                    if _remain <= 0.1:
-                        _note_fail()
-                        raise asyncio.TimeoutError("DeepSeek TTS 总时间预算耗尽(%.1fs)" % self.timeout)
-                    _req_timeout = aiohttp.ClientTimeout(total=_remain)
-                    try:
-                        async with session.post(
-                            self.api_base + "/v1/tools/tts",
-                            headers=headers,
-                            json=body,
-                            timeout=_req_timeout,
-                        ) as resp:
-                            if resp.status != 200:
-                                raw = await _read_bounded(resp.content, MAX_ERROR_BYTES)
-                                detail = bytes(raw[:MAX_ERROR_BYTES]).decode("utf-8", "replace")
-                                if len(raw) > MAX_ERROR_BYTES:
-                                    detail += "…（错误体已截断）"
-                                if _attempt == 0 and (resp.status == 429 or resp.status >= 500):
-                                    delay = 0.3
-                                    if resp.status == 429:
-                                        delay = _parse_retry_after((resp.headers or {}).get("Retry-After"))
-                                    if (_deadline - time.monotonic()) > delay + 0.2:
-                                        await asyncio.sleep(delay)
-                                        continue
-                                if resp.status >= 500 or (resp.status == 429 and _is_probe):
+            try:
+                async with contextlib.AsyncExitStack() as _stack:
+                    session = (
+                        _shared_sess
+                        if _shared_sess is not None
+                        else await _stack.enter_async_context(aiohttp.ClientSession(timeout=timeout))
+                    )
+                    for _attempt in range(2):
+                        _remain = _deadline - time.monotonic()
+                        if _remain <= 0.1:
+                            _note_fail()
+                            _settled = True
+                            raise asyncio.TimeoutError("DeepSeek TTS 总时间预算耗尽(%.1fs)" % self.timeout)
+                        _req_timeout = aiohttp.ClientTimeout(total=_remain)
+                        try:
+                            async with session.post(
+                                self.api_base + "/v1/tools/tts",
+                                headers=headers,
+                                json=body,
+                                timeout=_req_timeout,
+                            ) as resp:
+                                if resp.status != 200:
+                                    raw = await _read_bounded(resp.content, MAX_ERROR_BYTES)
+                                    detail = bytes(raw[:MAX_ERROR_BYTES]).decode("utf-8", "replace")
+                                    if len(raw) > MAX_ERROR_BYTES:
+                                        detail += "…（错误体已截断）"
+                                    if _attempt == 0 and (resp.status == 429 or resp.status >= 500):
+                                        delay = 0.3
+                                        if resp.status == 429:
+                                            delay = _parse_retry_after((resp.headers or {}).get("Retry-After"))
+                                        if (_deadline - time.monotonic()) > delay + 0.2:
+                                            await asyncio.sleep(delay)
+                                            continue
+                                    if resp.status >= 500 or (resp.status == 429 and _is_probe):
+                                        _note_fail()
+                                        _settled = True
+                                    elif _is_probe:
+                                        # 4xx（非 429）说明上游已可达并正常应答，复位半开探针闭合熔断器
+                                        if callable(_brk_ok):
+                                            _brk_ok("deepseek_tts")
+                                        _settled = True
+                                    raise RuntimeError("DeepSeek TTS 失败(%s) HTTP %s：%s"
+                                                     % (http_hint(resp.status), resp.status, detail))
+                                ctype = str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                                if ctype not in _WAV_TYPES:
                                     _note_fail()
-                                raise RuntimeError("DeepSeek TTS 失败(%s) HTTP %s：%s"
-                                                 % (http_hint(resp.status), resp.status, detail))
-                            ctype = str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-                            if ctype not in _WAV_TYPES:
-                                _note_fail()
-                                raise RuntimeError("DeepSeek TTS 返回类型不是 WAV：Content-Type=%r" % ctype)
-                            try:
-                                declared = int(resp.headers.get("Content-Length") or 0)
-                            except (TypeError, ValueError):
-                                declared = 0
-                            if declared > MAX_AUDIO_BYTES:
-                                _note_fail()
-                                raise RuntimeError("DeepSeek TTS 音频过大：Content-Length=%d > %d"
-                                                 % (declared, MAX_AUDIO_BYTES))
-                            audio = await _read_bounded(resp.content, MAX_AUDIO_BYTES)
-                            break
-                    except (getattr(aiohttp, "ClientError", OSError), OSError, asyncio.TimeoutError):
-                        if _attempt == 0 and (_deadline - time.monotonic()) > 0.5:
-                            await asyncio.sleep(0.3)
-                            continue
-                        _note_fail()
-                        raise
+                                    _settled = True
+                                    raise RuntimeError("DeepSeek TTS 返回类型不是 WAV：Content-Type=%r" % ctype)
+                                try:
+                                    declared = int(resp.headers.get("Content-Length") or 0)
+                                except (TypeError, ValueError):
+                                    declared = 0
+                                if declared > MAX_AUDIO_BYTES:
+                                    _note_fail()
+                                    _settled = True
+                                    raise RuntimeError("DeepSeek TTS 音频过大：Content-Length=%d > %d"
+                                                     % (declared, MAX_AUDIO_BYTES))
+                                audio = await _read_bounded(resp.content, MAX_AUDIO_BYTES)
+                                break
+                        except (getattr(aiohttp, "ClientError", OSError), OSError, asyncio.TimeoutError):
+                            if _attempt == 0 and (_deadline - time.monotonic()) > 0.5:
+                                await asyncio.sleep(0.3)
+                                continue
+                            _note_fail()
+                            _settled = True
+                            raise
+            finally:
+                if _acquired and _abnet is not None:
+                    _rel = getattr(_abnet, "release_http_session", None)
+                    if callable(_rel):
+                        try:
+                            await _rel()
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("astr-tts release_session_failed err=%r", exc)
+            # 先完成响应校验与熔断结算，未结算（如取消/非预期异常）才在 outer finally 释放半开探针位
+            if not audio:
+                _note_fail()
+                _settled = True
+                raise RuntimeError("DeepSeek TTS 返回空音频")
+            if len(audio) > MAX_AUDIO_BYTES:
+                _note_fail()
+                _settled = True
+                raise RuntimeError("DeepSeek TTS 音频过大：> %d bytes" % MAX_AUDIO_BYTES)
+            if not _wav_ok(audio):
+                _note_fail()
+                _settled = True
+                raise RuntimeError("DeepSeek TTS 返回的不是 RIFF/WAVE")
+            if callable(_brk_ok):
+                _brk_ok("deepseek_tts")
+            _settled = True
         finally:
-            if _is_probe and callable(_brk_rel):
+            if _is_probe and not _settled and callable(_brk_rel):
                 _brk_rel("deepseek_tts")
-            if _acquired and _abnet is not None:
-                _rel = getattr(_abnet, "release_http_session", None)
-                if callable(_rel):
-                    try:
-                        await _rel()
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning("astr-tts release_session_failed err=%r", exc)
-        if not audio:
-            _note_fail()
-            raise RuntimeError("DeepSeek TTS 返回空音频")
-        if len(audio) > MAX_AUDIO_BYTES:
-            _note_fail()
-            raise RuntimeError("DeepSeek TTS 音频过大：> %d bytes" % MAX_AUDIO_BYTES)
-        if not _wav_ok(audio):
-            _note_fail()
-            raise RuntimeError("DeepSeek TTS 返回的不是 RIFF/WAVE")
-        if callable(_brk_ok):
-            _brk_ok("deepseek_tts")
         temp_dir = get_astrbot_temp_path()
         path = os.path.join(temp_dir, "deepseek_tts_api_%s_%s.wav"
                             % (generate_timestamp_id(), uuid.uuid4().hex))
@@ -425,10 +450,26 @@ def register_adapter() -> bool:
     return ADAPTER_TYPE in provider_cls_map
 
 
+# 单实例全局默认 max_tts_chars：AstrTTS 为单实例插件，启动时同步到此供 ProviderDeepSeekTTS 未显式配置时回落
+_PLUGIN_MAX_TTS_CHARS = 220
+
+
 class AstrTTS(star.Star):
     def __init__(self, context, config=None):
+        global _PLUGIN_MAX_TTS_CHARS
         super().__init__(context, config)
         self.config = config
+        if isinstance(config, dict):
+            _raw_cfg_mc = config.get("max_tts_chars")
+            if (
+                _raw_cfg_mc is not None
+                and not isinstance(_raw_cfg_mc, bool)
+                and not (isinstance(_raw_cfg_mc, str) and not _raw_cfg_mc.strip())
+            ):
+                try:
+                    _PLUGIN_MAX_TTS_CHARS = max(40, min(MAX_TEXT_CHARS, int(_raw_cfg_mc)))
+                except (TypeError, ValueError):
+                    pass
         ok = register_adapter()
         if ok:
             logger.info("astr-tts adapter type=%s ok=1", ADAPTER_TYPE)

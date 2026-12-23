@@ -524,7 +524,7 @@ class StoreMixin:
         st = self._load() or {}
         with self._conn() as c:
             rows = c.execute(
-                "SELECT substr(ts,1,10) d, COUNT(*) FROM pulse_log WHERE kind LIKE 'sent%' GROUP BY d"
+                "SELECT substr(ts,1,10) d, COUNT(*) FROM pulse_log WHERE kind LIKE 'sent%' AND kind NOT IN ('sent:reminder', 'sent:boot_notice') GROUP BY d"
             ).fetchall()
         return _sends_audit(st.get("sent_day"), st.get("sent_count"), [(r[0], r[1]) for r in rows], cap=cap, tol=tol)
 
@@ -771,10 +771,11 @@ class StoreMixin:
 
     def hist_slot_head(self):
         try:
-            s, e = slot_bounds(_now().hour)
-            day = _now().strftime("%Y-%m-%d")
-            t0 = "%sT%02d:00:00" % (day, s)
-            t1 = "%sT%02d:00:00" % (day, e)
+            _dt = _now()
+            s, e = slot_bounds(_dt.hour)
+            _start = _dt.replace(hour=s, minute=0, second=0, microsecond=0)
+            t0 = _start.isoformat(timespec="seconds")
+            t1 = (_start + timedelta(hours=max(1, e - s))).isoformat(timespec="seconds")
             with self._conn() as c:
                 row = c.execute(
                     "select drives from pulse_history where ts >= ? and ts < ? order by ts asc limit 1",

@@ -62,14 +62,14 @@ const RISKY = [
 ];
 
 const GIT_LEAD_RE = /(^|[\s;&|(])(?:"(?:[^"\n]*[\\/])?git(?:\.exe)?"|'(?:[^'\n]*[\\/])?git(?:\.exe)?'|(?:[^\s;&|("']*[\\/])?git(?:\.exe)?)(?=\s)/gi;
-const GIT_DANGEROUS_CFG_RE = /\s-c(?:\s+|=)["']?(core\.(?:sshCommand|hooksPath)|alias\.[\w-]+)\s*=/i;
+const GIT_DANGEROUS_CFG_RE = /\s-c(?:\s+|=)["']?(core\.(?:sshCommand|hooksPath)|alias\.[\w-]+)["']?\s*=/i;
 const GIT_GLOBAL_OPT_RE = /\bgit\s+(?:(?:-C|-c|--git-dir|--work-tree|--namespace|--super-prefix|--config-env|--exec-path|--list-cmds)(?:=|\s+)(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s]+)|--[a-zA-Z0-9-]+(?:=(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s]+))?|-[a-zA-Z])\s+/gi;
 
 const GH_FLAGS_PART = '(?:\\s+(?:(?:-R|--repo|--hostname)(?:=(?:"[^"]*"|\'[^\']*\'|\\S+)|\\s+(?:"[^"]*"|\'[^\']*\'|[^\\s;&|]+))|-[a-zA-Z]+|--[a-zA-Z0-9-]+(?:=(?:"[^"]*"|\'[^\']*\'|\\S+))?))*';
 const GH_REPO_PRIV_RE = new RegExp('(?:^|[\\s;&|(])(?:[^\\s;&|("\']*[\\\\/])?gh(?:\\.exe)?' + GH_FLAGS_PART + '\\s+repo\\s+(?:create|edit)\\b[^\\n;&|]*(?:--private\\b|--visibility(?:=|\\s+)["\']?private["\']?)', 'i');
 const GH_API_CMD_RE = new RegExp('(?:^|[\\s;&|(])(?:[^\\s;&|("\']*[\\\\/])?gh(?:\\.exe)?' + GH_FLAGS_PART + '\\s+api\\b\\s*(?:-[A-Za-z]+\\s+(?:[A-Z]+|\\S+)\\s+|--[a-z-]+(?:=\\S+|\\s+\\S+)\\s+)*["\']?\\/?((?:user\\/repos|orgs\\/[^/\\s"\'?]+\\/repos|repos\\/[^/\\s"\'?]+\\/[^/\\s"\'?]+)(?:\\/[^\\s"\'?]*)?)', 'i');
 const NON_REPO_SUBRES_RE = /^repos\/[^/]+\/[^/]+\/(?:issues|pulls|comments|discussions|labels|milestones|contents|releases|actions|workflows|commits|branches|tags|git|hooks|pages|collaborators|teams|topics|stargazers|subscribers|forks|events|notifications)\b/i;
-const PRIV_PAYLOAD_RE = /(?:\bprivate\s*=\s*(?:\$?true|1)\b|\bvisibility\s*=\s*["']?private["']?|["']private["']\s*:\s*(?:\$?true|1)\b|["']visibility["']\s*:\s*["']private["']|@\{[^}]*\bprivate\s*=\s*(?:\$?true|1)\b)/i;
+const PRIV_PAYLOAD_RE = /(?:\bprivate\s*=\s*["']?(?:\$?true|1)["']?(?=\s|$|[;&|},])|\bvisibility\s*=\s*["']?private["']?|["']private["']\s*:\s*["']?(?:\$?true|1)["']?(?=\s|$|[;&|},])|["']visibility["']\s*:\s*["']private["']|@\{[^}]*\bprivate\s*=\s*["']?(?:\$?true|1)["']?)/i;
 const PRIV_VERB_LEAD_RE = /^\s*(?:(?:[A-Za-z_]\w*=\S*\s+)*(?:sudo|env|command|nohup|&)\s+)*(?:["']?(?:[A-Za-z]:)?[^\s;&|("']*[\\/])?(?:gh|curl|Invoke-RestMethod|irm|Invoke-WebRequest|iwr)(?:\.exe)?(?=["'\s]|$)/i;
 const HTTP_REPO_API_RE = /(?:^|[\s;&|(])(?:[^\s;&|("']*[\\/])?(?:curl|Invoke-RestMethod|irm|Invoke-WebRequest|iwr)(?:\.exe)?\b[^\n;&|]*api\.github\.com\/(?:user\/repos|orgs\/[^/\s"'?]+\/repos|repos\/[^/\s"'?]+\/[^/\s"'?]+)(?!\/(?:issues|pulls|comments|contents|releases|actions|workflows|commits|branches|tags|git)\b)/i;
 const CLONE_RE = /(?:^|[\s;&|(])(?:[^\s;&|("']*[\\/])?(?:git(?:\.exe)?(?:\s+-\S+(?:\s+[^\s;&|-][^\s;&|]*)?)*\s+clone|gh(?:\.exe)?\s+repo\s+clone)\b/i;
@@ -120,7 +120,7 @@ export function classifyShell(cmd) {
 
 function readScriptFile(sp, args) {
   const baseDir = String(args.cwd ?? args.workdir ?? '').trim();
-  const resolved = isAbsolute(sp) ? sp : (baseDir ? resolve(baseDir, sp) : resolve(sp));
+  const resolved = resolveAnyPath(sp, baseDir);
   let fd = null;
   try {
     fd = openSync(resolved, 'r');
@@ -137,8 +137,9 @@ function readScriptFile(sp, args) {
 // === 对外检查与挂载 ===
 /** 纯判定:返回null或 { source, detail, message } */
 export function check(exec) {
+  if (!exec || typeof exec !== 'object') return null;
   const tn = exec.name ?? exec.tool?.name ?? exec._tool;
-  const args = exec.arguments;
+  const args = exec.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
   const key = exec._tool;
 
   if (REMOVE_TOOLS.has(key)) {

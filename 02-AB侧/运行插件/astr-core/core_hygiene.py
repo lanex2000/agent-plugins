@@ -104,6 +104,7 @@ def _map_msg_texts(msg: dict, fn, text_types=("text",)) -> bool:
 
 _CLEAN_CONV_HASHES: dict[str, int] = {}
 _CLEAN_CONV_MAX = 2048
+_LEGACY_DB_MISSING = False
 
 
 def _sweep_db(live_head: str = "") -> tuple[int, int]:
@@ -127,10 +128,13 @@ def _sweep_db(live_head: str = "") -> tuple[int, int]:
         # 2026-12-22 上游 4.30 起会话改为 conversation_events 事件表，旧 conversations 表不再存在
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         legacy_table = "conversations" if "conversations" in tables else None
+        global _LEGACY_DB_MISSING
         if legacy_table:
+            _LEGACY_DB_MISSING = False
             rows = list(conn.execute("SELECT conversation_id, content FROM conversations"))
         else:
-            rows = []
+            _LEGACY_DB_MISSING = True
+            return 0, 0
         updates = []
         skipped_think = 0
         for cid, raw in rows:
@@ -177,9 +181,6 @@ def _sweep_db(live_head: str = "") -> tuple[int, int]:
                     for _old_k in list(_CLEAN_CONV_HASHES)[:_CLEAN_CONV_MAX // 2]:
                         _CLEAN_CONV_HASHES.pop(_old_k, None)
                 _CLEAN_CONV_HASHES[_cid_k] = _raw_h
-        if not legacy_table:
-            info("purge", detail="扫库跳过：新版会话事件表无需后台扫库")
-            return 0, 0
         if skipped_think:
             info("purge", detail="扫库跳过：只有思考块（think-only）的消息保持原样 %d 条" % skipped_think)
         if updates:
@@ -466,6 +467,9 @@ class Hygiene:
         while True:
             try:
                 n, freed = await asyncio.to_thread(_sweep_db, self._live_head())
+                if _LEGACY_DB_MISSING:
+                    info("purge", detail="检测到新版会话表结构（无旧 conversations 表），自动停止 20 分钟扫库循环")
+                    break
                 if n or freed:
                     info("purge", detail=f"扫库：剥去思考块/旧前缀 {n} 段，回收 {freed} 字符")
             except Exception as e:  # noqa: BLE001

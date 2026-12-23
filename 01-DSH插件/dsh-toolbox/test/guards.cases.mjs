@@ -71,7 +71,8 @@ expect('BLK setInterval5分钟拦', blk.decide(code('setInterval(()=>{},300000)'
 expect('BLK 睡29秒前台硬拦(>=3s)', blk.decide(cmd('sleep 29')), true);
 expect('BLK 800毫秒放行', blk.decide(cmd('Start-Sleep -Milliseconds 800')), false);
 expect('BLK 90000毫秒拦', blk.decide(cmd('Start-Sleep -Milliseconds 90000')), true);
-expect('BLK setTimeout5秒放行', blk.decide(code('setTimeout(r,5000)')), false);
+expect('BLK setTimeout5秒拦截(>=3s新规)', Boolean(blk.decide(code('setTimeout(r,5000)'))), true);
+expect('BLK setTimeout2秒放行', blk.decide(code('setTimeout(r,2000)')), false);
 expect('BLK 块注释里的样例放行', blk.decide(code('/* await new Promise(r=>setTimeout(r,999999)) */ console.log(1)')), false);
 expect('BLK commit文案含sleep 60放行', blk.decide(cmd('git commit -m "fix sleep 60"')), false);
 expect('BLK echo含sleep 120放行', blk.decide(cmd('echo "sleep 120"')), false);
@@ -822,7 +823,8 @@ expect('SG run_code直接spawnSync es.exe拦', Boolean(sg.check(code('spawnSync(
   expect('BLK 多参sleep 30s 35s求和>=60s拦', Boolean(blk.decide(cmd('sleep 30s 35s'))), true);
   expect('BLK 无/t timeout 120拦', Boolean(blk.decide(cmd('timeout 120'))), true);
   expect('BLK 无/t timeout -1拦', Boolean(blk.decide(cmd('timeout -1'))), true);
-  expect('BLK 无/t timeout 5放行', Boolean(blk.decide(cmd('timeout 5'))), false);
+  expect('BLK 无/t timeout 5拦截(>=3s新规)', Boolean(blk.decide(cmd('timeout 5'))), true);
+  expect('BLK 无/t timeout 2连命令放行', Boolean(blk.decide(cmd('timeout 2 && echo ok'))), false);
   expect('BLK cat -Wait拦', Boolean(blk.decide(cmd('cat -Wait app.log'))), true);
   expect('BLK Python while True+sleep(5)拦', Boolean(blk.decide(code('while True:\n  time.sleep(5)'))), true);
   expect('BLK Python while True+短轮询0.2s放行', Boolean(blk.decide(code('while True:\n  time.sleep(0.2)'))), false);
@@ -1058,6 +1060,84 @@ expect('RG clone到dsh-scratch硬拦', rg.check(cmd('git clone https://github.co
 expect('RG clone无depth硬拦', rg.check(cmd('git clone https://github.com/a/b.git')), true);
 expect('RG clone带depth 1放行', rg.check(cmd('git clone --depth 1 https://github.com/a/b.git')), false);
 expect('BLK 前台sleep 10单独成句硬拦', blk.decide(cmd('sleep 10')), true);
+
+// 2026-12-23(Gemini 4 Neon): 叫人闸提问式批准回归(描述性点选文案 / 题面键映射 / spawn拦截后同轮审批解锁 / L2开工卡)
+{
+  const askMod = await import('../lib/components/ask-lifecycle.js');
+  const gateMod = await import('../lib/components/gate-guard.js');
+  const div = await import('../../maid-agent-team-dsh/lib/modules/division.js');
+  const { mountCallGate } = await import('../../maid-agent-team-dsh/lib/core/call-gate.js');
+  gateMod.resetCounters();
+  askMod.reset();
+
+  // 1) 描述性选项文案 + 字符串 selected 均能签发 team 票
+  askMod.noteAskApproval(
+    nx({ name: 'ask_user_question', sessionId: 'auq_desc_1', arguments: { questions: [{ id: 'maid_team_1', question: '是否开团?' }] } }),
+    { ok: true, answers: { maid_team_1: { selected: ['同意开团（叫助理+1女仆）'] } } },
+    'auq_desc_1',
+  );
+  expect('ASK 描述性按钮文案签发team票', gateMod.hasRecentAsk('auq_desc_1', 'team'), true);
+
+  askMod.noteAskApproval(
+    nx({ name: 'ask_user_question', sessionId: 'auq_desc_2', arguments: { questions: [{ id: 'maid_team_2', question: '是否开团?' }] } }),
+    { ok: true, answers: { maid_team_2: { selected: '批准，切 duo 待命' } } },
+    'auq_desc_2',
+  );
+  expect('ASK 字符串selected签发team票', gateMod.hasRecentAsk('auq_desc_2', 'team'), true);
+
+  // 2) 题面键 / 非 maid_team 前缀 id 也能按题面识别为 team 票
+  askMod.noteAskApproval(
+    nx({ name: 'ask_user_question', sessionId: 'auq_qkey_1', arguments: { questions: [{ id: 'q1', question: '是否同意开启小组叫女仆协助？' }] } }),
+    { ok: true, answers: { '是否同意开启小组叫女仆协助？': { selected: ['可以，叫1人帮忙'] } } },
+    'auq_qkey_1',
+  );
+  expect('ASK 题面键+非maid_team前缀按题面签发team票', gateMod.hasRecentAsk('auq_qkey_1', 'team'), true);
+
+  // 3) 描述性否定按钮仍严格拒签
+  askMod.noteAskApproval(
+    nx({ name: 'ask_user_question', sessionId: 'auq_neg_desc', arguments: { questions: [{ id: 'maid_team_3', question: '是否开团?' }] } }),
+    { ok: true, answers: { maid_team_3: { selected: ['先不叫，自己动手'] } } },
+    'auq_neg_desc',
+  );
+  expect('ASK 描述性否定按钮严格拒签team票', gateMod.hasRecentAsk('auq_neg_desc', 'team'), false);
+
+  // 4) call-gate 同步授予 L1/L2 且清除 spawn-blocked-same-turn 自授锁
+  let cgFn = null;
+  const fakeCtx = { on: (_ev, fn) => { cgFn = fn; return () => {}; } };
+  mountCallGate(fakeCtx, {}, {
+    LOGGER: { info() {}, warn() {} },
+    RECORDER: { note() {} },
+    CALLS: { tool() {} },
+    procedure: { evaluateCommand: () => ({ level: 'ok', findings: [] }), probeLineEnding: () => null, compareProfiles: () => ({ broke: false }), clipCommand: (s) => s },
+    DATA_ROOT: '/tmp',
+    ledgerRoot: () => '/tmp',
+    spawnGate: null,
+  });
+  const sidBlk = 'auq_unblock_1';
+  div.resetTurnAuth(sidBlk);
+  div.noteUserTurn(sidBlk, 'fp-1', '帮忙看看这个问题');
+  div.markSpawnBlocked(sidBlk);
+  await cgFn(
+    { name: 'ask_user_question', sessionId: sidBlk, arguments: { questions: [{ id: 'q_team', question: '是否同意开团叫女仆？' }] } },
+    async () => ({ ok: true, answers: { q_team: { selected: ['同意开团（叫1女仆）'] } } }),
+  );
+  const afterApprove = div.checkMaidModeGate({ curMode: 'solo', want: 'duo', hasStandbyArg: false, standby: undefined, sessionId: sidBlk });
+  expect('CALLGATE 提问同意后解除spawn被拦锁并放行duo', afterApprove.ok, true);
+
+  // 5) 提问卡批准开工直接授予 L2 解锁 standby=false
+  const sidL2 = 'auq_l2_1';
+  div.resetTurnAuth(sidL2);
+  div.noteUserTurn(sidL2, 'fp-2', '人齐了吗');
+  await cgFn(
+    { name: 'ask_user_question', sessionId: sidL2, arguments: { questions: [{ id: 'maid_team_work', question: '人齐了，是否解锁开工？' }] } },
+    async () => ({ ok: true, answers: { maid_team_work: { selected: ['同意，开工吧'] } } }),
+  );
+  const unlockCheck = div.checkMaidModeGate({ curMode: 'duo', want: '', hasStandbyArg: true, standby: false, sessionId: sidL2 });
+  expect('CALLGATE 开工提问同意授予L2解锁standby', unlockCheck.ok, true);
+  div.resetTurnAuth(sidBlk);
+  div.resetTurnAuth(sidL2);
+  gateMod.resetCounters();
+}
 
 console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);
 process.exit(bad === 0 ? 0 : 1);

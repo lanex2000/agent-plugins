@@ -121,12 +121,15 @@ _DENY_PARTS = frozenset({".ssh", ".gnupg", ".aws", "appdata", ".astrbot", ".dsh"
 
 
 def _hits_deny(fp: str) -> bool:
-    """结果级黑名单:路径任一段(含末级目录)命中敏感段，或文件名是.env/onebot11_/onebot_开头。"""
+    """结果级黑名单:路径任一段(含末级目录)命中敏感段，或文件名是.env/onebot11_/onebot_配置文件及其备份。"""
     parts = [seg.lower() for seg in os.path.normpath(fp).split(os.sep) if seg]
     if any(seg in _DENY_PARTS for seg in parts):
         return True
     name = parts[-1] if parts else ""
-    return name == ".env" or name.startswith(("onebot11_", "onebot_"))
+    return name == ".env" or (
+        name.startswith(("onebot11_", "onebot_"))
+        and (".json" in name or name.endswith((".yaml", ".yml", ".toml", ".conf", ".bak", ".old")))
+    )
 
 
 def _under(real_fp: str, real_root: str) -> bool:
@@ -167,12 +170,12 @@ async def find_files(self, event: AstrMessageEvent, query: str, path: str = "",
                      newest_first: bool = False) -> str:
     """按名字或正则在本机找文件（Everything 索引，仅私聊、限白名单根）。"""
     if not _is_private(event):
-        return "本机文件检索只在私聊里用。"
+        return "本机文件检索只在私聊里用"
     if (os.environ.get("AB_MASTER_ID") or "").strip() and not _is_master(event):
-        return "本机文件检索仅限主人私聊使用。"
+        return "本机文件检索仅限主人私聊使用"
     q = (query or "").strip()
     if not q:
-        return "搜索词为空。"
+        return "搜索词为空"
 
     n = safe_int(max_results, NUM_DEFAULT, lo=1, hi=NUM_MAX)
     _fetch = min(max(n * 2, 30), 100)
@@ -182,7 +185,7 @@ async def find_files(self, event: AstrMessageEvent, query: str, path: str = "",
     if m == "regex":
         # es.exe 只认紧跟 -regex 后的那个参数为表达式；必须先挂 -regex 与 q，之后再挂 /a-d、-path、-sort
         if q.startswith(("-", "/")):
-            return "搜索词不能以 - 或 / 开头（防止命令行选项注入）。"
+            return "搜索词不能以 - 或 / 开头（防止命令行选项注入）"
         args += ["-regex", q]
     elif m == "path":
         args += ["-match-path"]
@@ -202,12 +205,17 @@ async def find_files(self, event: AstrMessageEvent, query: str, path: str = "",
         _roots = [r"E:\Dev", os.path.expanduser("~")]
     p = (path or "").strip() or _roots[0]
     if p.startswith(("-", "/")):
-        return "检索路径不能以 - 或 / 开头。"
-    _real_p = os.path.realpath(p)
-    if not any(_under(_real_p, os.path.realpath(_r)) for _r in _roots):
-        return "检索路径不在允许的根目录白名单内（可通过 AB_FIND_FILES_ROOTS 配置）。"
-    if _hits_deny(_real_p):
-        return "检索路径命中敏感目录，已拒绝。"
+        return "检索路径不能以 - 或 / 开头"
+    def _resolve_and_check():
+        rp = os.path.realpath(p)
+        allowed = any(_under(rp, os.path.realpath(_r)) for _r in _roots)
+        return rp, allowed, _hits_deny(rp)
+
+    _real_p, _allowed, _denied = await asyncio.to_thread(_resolve_and_check)
+    if not _allowed:
+        return "检索路径不在允许的根目录白名单内（可通过 AB_FIND_FILES_ROOTS 配置）"
+    if _denied:
+        return "检索路径命中敏感目录，已拒绝"
     args += ["-path", _real_p]
 
     s = (sort or "path").strip().lower()
@@ -224,9 +232,9 @@ async def find_files(self, event: AstrMessageEvent, query: str, path: str = "",
                   for x in re.findall(r'(?:[^\s"\']|"[^"]*"|\'[^\']*\')+', q)]
         tokens = [t for t in tokens if t]
         if not tokens:
-            return "搜索词为空。"
+            return "搜索词为空"
         if any(t.startswith(("-", "/")) for t in tokens):
-            return "搜索词不能以 - 或 / 开头（防止命令行选项注入；排除词请用 !词）。"
+            return "搜索词不能以 - 或 / 开头（防止命令行选项注入；排除词请用 !词）"
         args += tokens
 
     try:
@@ -235,30 +243,30 @@ async def find_files(self, event: AstrMessageEvent, query: str, path: str = "",
         return str(e)
     except subprocess.TimeoutExpired:
         warn("tool", name="find_files", ok=0, err="timeout")
-        return "检索超时，换个更具体的词再试。"
+        return "检索超时，换个更具体的词再试"
     except Exception as e:  # noqa: BLE001
         exc("find_files", e)
         return f"检索失败：{type(e).__name__}: {e}"
 
     text = (out or "").strip()
     if not text:
-        return "没找到。"
+        return "没找到"
     try:
         rows = json.loads(text)
     except json.JSONDecodeError:
-        return text[:OUT_MAX] or "没找到。"
+        return text[:OUT_MAX] or "没找到"
     if not isinstance(rows, list):
-        return text[:OUT_MAX] or "没找到。"
+        return text[:OUT_MAX] or "没找到"
     if not rows:
-        return "没找到。"
+        return "没找到"
 
     lines, _dropped = await asyncio.to_thread(_filter_rows, rows, _real_p, _fetch, n)
     if not lines:
         if _dropped:
             # 用实际白名单首根 _roots[0] 动态生成提示(Gemini 4 Neon)
-            return ("没找到可返回的条目：%d 条命中敏感或越界目录已丢弃。"
-                    "换更具体的目录再试，例如 %s 下的子目录。" % (_dropped, _roots[0]))
-        return "没找到。"
+            return ("没找到可返回的条目：%d 条命中敏感或越界目录已丢弃；"
+                    "换更具体的目录再试，例如 %s 下的子目录" % (_dropped, _roots[0]))
+        return "没找到"
     body = "\n".join(lines)
     if len(body) > OUT_MAX:
         body = body[:OUT_MAX] + "\n……（截断）"

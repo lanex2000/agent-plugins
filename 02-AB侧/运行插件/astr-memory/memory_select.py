@@ -392,8 +392,6 @@ async def apply_inject(event, req) -> None:
                     _LAST_KEYS.pop(umo, None)
         if umo and raw_keys and not _is_pure_ack and ((not is_followup and len(text) >= 4) or len(text) >= 10):
             _LAST_KEYS.set(umo, (now_ts, set(raw_keys)))
-        if len(text) < 4 and not keys:
-            return
         if not keys:
             return
         _private = is_private_event(event, on_err=lambda e: exc("AstrMemory.inject", e))

@@ -18,7 +18,6 @@
         "dsh-context",
         "dsh-session-manager",
         "@deepseek-ai/dsh-experimental-plugin-market-bundle",
-        "dsh-ops",
         "@local/dsh-google-proxy",
         "dsh-toolbox",
         "maid-agent-team-dsh",
@@ -28,15 +27,12 @@
         "@deepseek-ai/dsh-deepseek-chat-import"
       ],
       "inserts": [
-        "dsh-ops-legacy-shell",
         "google-proxy"
       ],
       "deps": [
-        "@dsh-ops/bash-win32-x64",
         "@local/dsh-bmpt-preset",
         "@local/dsh-google-proxy",
         "dsh-context",
-        "dsh-ops",
         "dsh-session-manager",
         "dsh-toolbox",
         "maid-agent-team-dsh"
@@ -121,7 +117,7 @@
       ],
       "calls": {},
       "skills": [],
-      "tests": 12
+      "tests": 11
     },
     {
       "name": "@local/dsh-google-proxy",

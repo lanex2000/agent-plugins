@@ -7,6 +7,7 @@
 # 被谁用:tools_napcat.py、tools_recall.py
 """NapCat(OneBot v11 HTTP)底层：127.0.0.1:3000，基址/token 复用 abshared 真源。"""
 
+import asyncio
 import os
 import re
 import threading
@@ -160,7 +161,7 @@ async def aresolve_bot_id() -> int:
             return _BOT_CACHE["id"]
         if _BOT_CACHE["miss_at"] and now - _BOT_CACHE["miss_at"] < _BOT_MISS_TTL:
             return 0
-    for bid, _path in _scan_cfgs():
+    for bid, _path in await asyncio.to_thread(_scan_cfgs):
         if bid > 0:
             with _BOT_LOCK:
                 _BOT_CACHE["id"] = bid

@@ -277,7 +277,7 @@ export function truncateText(text, meta = {}) {
   // 极窄预算(avail===0)保留完整极简标记保障幂等;error/stack绝不塌缩为SHORT_MARKER
   const out = (avail > 0 || preserveHeadTail) ? (head + usedBanner + usedErr + tail) : SHORT_MARKER;
   const fixHint = spillPath
-    ? '用 read(file_path:"' + spillPath + '",offset:1,limit:120) 分片读落盘全文,或传 no_truncate:true 重跑'
+    ? '用 read(file_path:"' + spillPath + '",offset:1,limit:200) 分片读落盘全文,或传 no_truncate:true 重跑'
     : '缩小输出范围或传 no_truncate:true / 首行加 FULL_OUTPUT_OK 重跑';
   const finalText = preserveHeadTail
     ? out

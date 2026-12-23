@@ -13,12 +13,12 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 export const NAME = 'gitx';
 
 export const CLASSES = {
-  A: { key: 'A', label: '受控件', git: '必须', rule: '代码/技能/文档/注册表：走分支 + 提交，合并由大人定。' },
-  B: { key: 'B', label: '运行时数据', git: '不入', rule: '台账/审计/载入日志：append-only，写在仓外 _logs，靠纪律不靠版本。' },
-  C: { key: 'C', label: '交接结算件', git: '入', rule: '交接卡、回件台账：交接卡入 git（可追溯），台账 append-only 不入。' },
-  D: { key: 'D', label: '会话产物', git: '不入', rule: '会话日志、记忆库：在用户目录，容量大且高频，不版本化。' },
-  E: { key: 'E', label: '临时件', git: '不入', rule: 'scratch/预览/抓取：用完即清，绝不落仓。' },
-  F: { key: 'F', label: '用户配置', git: '可选', rule: 'profile/AGENTS.md：默认不动；要做 dotfiles 版本化另议。' },
+  A: { key: 'A', label: '受控件', git: '必须', rule: '代码/技能/文档/注册表：走分支 + 提交，合并由大人定' },
+  B: { key: 'B', label: '运行时数据', git: '不入', rule: '台账/审计/载入日志：append-only，写在仓外 _logs，靠纪律不靠版本' },
+  C: { key: 'C', label: '交接结算件', git: '入', rule: '交接卡、回件台账：交接卡入 git（可追溯），台账 append-only 不入' },
+  D: { key: 'D', label: '会话产物', git: '不入', rule: '会话日志、记忆库：在用户目录，容量大且高频，不版本化' },
+  E: { key: 'E', label: '临时件', git: '不入', rule: 'scratch/预览/抓取：用完即清，绝不落仓' },
+  F: { key: 'F', label: '用户配置', git: '可选', rule: 'profile/AGENTS.md：默认不动；要做 dotfiles 版本化另议' },
 };
 
 const RULES = [
@@ -31,7 +31,7 @@ const RULES = [
   [/[\\/]DSH-Plugins[\\/]|[\\/]Lane-DSH-TUI[\\/]|[\\/]thsvar-mcp[\\/]|skills[\\/].*SKILL\.md$/i, 'A', '受控件'],
 ];
 
-/** 分类一个路径 → { class, label, git, rule, why }。 */
+/** 分类一个路径 → { class, label, git, rule, why } */
 export function classifyPath(p) {
   const s = String(p || '');
   for (const [re, key, why] of RULES) {
@@ -40,7 +40,7 @@ export function classifyPath(p) {
       return { class: c.key, label: c.label, git: c.git, rule: c.rule, why };
     }
   }
-  return { class: '?', label: '未分类', git: '待判', rule: '先归类再动：放进 A–F 之一，别留野件。', why: '' };
+  return { class: '?', label: '未分类', git: '待判', rule: '先归类再动：放进 A–F 之一，别留野件', why: '' };
 }
 
 // === 仓库探测与状态 ===
@@ -50,7 +50,7 @@ function git(dir, args) {
       cwd: dir,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 24000,
+      timeout: 24000, windowsHide: true,
       maxBuffer: 16 * 1024 * 1024,
     }).trim();
   } catch {
@@ -174,7 +174,7 @@ export function commitAll(path, message, opts = {}) {
   return { ok: true, sha: git(st.repo, ['rev-parse', '--short', 'HEAD']) || '', branch: st.branch };
 }
 
-/** 留痕用:一条锚(HEAD + 分支)，失败返回null，绝不抛。 */
+/** 留痕用:一条锚(HEAD + 分支)，失败返回null，绝不抛 */
 export function anchorOf(path) {
   const st = statusOf(path);
   return st.repo ? { repo: st.repo, branch: st.branch, head: st.head } : null;

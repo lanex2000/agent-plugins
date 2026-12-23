@@ -69,32 +69,68 @@ function isAssistantAgent(exec, ctx = null) {
 }
 
 
-const AUQ_NO_RE = /(?:不同意|不要|不批准|不确认|不通过|没同意|未同意|不开团|别开团|不想开团|暂不开团|拒绝|取消|否决|延后|稍后|暂缓|先缓|再等等|\b(?:no|deny|reject|cancel|nope|defer|later)\b|^\s*否(?:\s|[，,。.;；]|$)|[，,。.;；]\s*否(?:\s|[，,。.;；]|$))/i;
-const AUQ_YES_RE = /(?:同意|开团|批准|确认|^\s*(?:yes|y|ok|approve)\s*$)/i;
+// 复用 _shared/core/auq-match.mjs 单一真源, 与 ask-lifecycle.js 共用同一套判定口径
+import {
+  AUQ_NO_RE,
+  AUQ_YES_RE,
+  AUQ_TEAM_Q_RE,
+  AUQ_WORK_L2_RE,
+  AUQ_HOLD_L1_RE,
+} from '../../../_shared/core/auq-match.mjs';
 
-/** 宿主 ask_user_question(id 以 maid_team 开头)点选同意后同步授予本回合结构化 level 1 授权 */
-function maybeGrantFromAskUserQuestion(toolName, res, sid) {
+function extractAuqOptionText(x) {
+  if (x == null) return '';
+  if (typeof x === 'string' || typeof x === 'number') return String(x);
+  if (typeof x === 'object') return [x.value, x.label, x.text, x.answer, x.option].filter((p) => p != null && String(p).trim()).join(' ');
+  return '';
+}
+
+/** 宿主 ask_user_question(id 以 maid_team 开头或题面涉及开团/叫人)点选同意后同步授予本回合结构化授权 */
+function maybeGrantFromAskUserQuestion(toolName, res, sid, args = null) {
   if (!/(?:^|[:/.])ask_user_question$/i.test(String(toolName || ''))) return;
   if (!res || typeof res !== 'object' || res.isError === true) return;
   const payload = res.value && typeof res.value === 'object' ? res.value : res;
-  const answers = payload?.answers;
+  const answers = payload?.answers ?? payload?.data?.answers ?? res?.data?.answers ?? res?.result?.answers;
   if (!answers || typeof answers !== 'object') return;
   const entries = Array.isArray(answers)
-    ? answers.map((a) => [String(a?.id || ''), a])
+    ? answers.map((a) => [String(a?.id || a?.question || a?.header || ''), a])
     : Object.entries(answers);
-  let teamYes = false;
-  for (const [k, v] of entries) {
-    const key = String(k || '').toLowerCase();
-    if (!key.startsWith('maid_team')) continue;
+  let rawQs = args && typeof args === 'object' ? args.questions : null;
+  if (typeof rawQs === 'string') {
+    try { rawQs = JSON.parse(rawQs); } catch { rawQs = []; }
+  }
+  const questions = Array.isArray(rawQs) ? rawQs : [];
+  let grantLevel = 0;
+  for (let i = 0; i < entries.length; i += 1) {
+    const [k, v] = entries[i];
+    const key = String(k || '').trim();
+    const q = questions.find((item) => item && (
+      String(item.id || '').trim() === key
+      || String(item.header || '').trim() === key
+      || String(item.question || '').trim() === key
+      || String(item.title || '').trim() === key
+    )) || (questions.length === 1 && entries.length === 1 ? questions[0] : (i < questions.length ? questions[i] : null));
+    const metaText = [key, q?.id, q?.header, q?.question, q?.title].filter((x) => typeof x === 'string' && x.trim()).join(' ');
+    const isTeamQ = key.toLowerCase().startsWith('maid_team')
+      || String(q?.id || '').trim().toLowerCase().startsWith('maid_team')
+      || AUQ_TEAM_Q_RE.test(metaText);
+    if (!isTeamQ) continue;
     const selectedRaw = v && typeof v === 'object' ? v.selected : undefined;
-    const selected = Array.isArray(selectedRaw) ? selectedRaw : (typeof selectedRaw === 'string' ? [selectedRaw] : []);
+    const selected = (Array.isArray(selectedRaw) ? selectedRaw : (selectedRaw != null ? [selectedRaw] : [])).map(extractAuqOptionText);
     const raw = typeof v === 'string'
       ? v
-      : (v && typeof v === 'object' ? [v.custom, ...selected, v.verdict, v.choice].flat().filter(Boolean).join(' ') : '');
+      : (v && typeof v === 'object' ? [v.custom, ...selected, v.verdict, extractAuqOptionText(v.choice), v.answer, v.label, v.text].flat().filter(Boolean).join(' ') : '');
     if (AUQ_NO_RE.test(raw)) return;
-    if (AUQ_YES_RE.test(raw.trim())) teamYes = true;
+    if (AUQ_YES_RE.test(raw.trim())) {
+      const rawHold = AUQ_HOLD_L1_RE.test(raw);
+      const rawWork = AUQ_WORK_L2_RE.test(raw);
+      const metaHold = AUQ_HOLD_L1_RE.test(metaText);
+      const metaWork = AUQ_WORK_L2_RE.test(metaText);
+      const lv = rawHold ? 1 : (rawWork ? 2 : (!metaHold && metaWork ? 2 : 1));
+      if (lv > grantLevel) grantLevel = lv;
+    }
   }
-  if (teamYes) division.noteStructuredGrant(sid, 1);
+  if (grantLevel > 0) division.noteStructuredGrant(sid, grantLevel);
 }
 
 /** 识别女仆子格(非主格),供待命只读锁精准拦截(复用 resolveParentSessionId 并查 subagents.namesOf) */
@@ -437,8 +473,8 @@ export function mountCallGate(ctx, config, deps) {
             }
           }
           const res = await next();
-          safeRun(() => maybeGrantFromAskUserQuestion(tn, res, execSid));
-          const spawnResultError = Boolean(res && typeof res === 'object' && (res.isError === true || res.ok === false));
+          safeRun(() => maybeGrantFromAskUserQuestion(tn, res, execSid, args));
+          const spawnResultError = Boolean(res && typeof res === 'object' && (res.isError === true || res.ok === false || Boolean(res.error) || String(res.status || '').toLowerCase() === 'error'));
           if (spawnReserved || spawnSlot) {
             if (spawnResultError) {
               // 宿主以 {isError:true} 错误信封返回(不抛异常)时不能 commit 烧票; 按失败退票并回滚 slug

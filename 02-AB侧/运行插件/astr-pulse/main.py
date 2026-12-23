@@ -73,6 +73,7 @@ class AstrPulse(StoreMixin, RemindMixin, EngineMixin, SendMixin, ComposeMixin, s
         self._terminated = False
         self._closing = False
         self._manual_tasks = set()
+        self._bg_tasks = set()
         self._db_executor = None
         self._umo_private = None
         self._umo_group = None
@@ -128,7 +129,6 @@ Args:
             try:
                 await asyncio.sleep(TICK_SECONDS)
                 await self._beat()
-                await self._run_db(_weekly.weekly_tick, self)
             except asyncio.CancelledError:
                 _cancelled = True
                 return
@@ -160,7 +160,7 @@ Args:
     async def terminate(self) -> None:
         self._stopping = True
         self._closing = True
-        tasks = [t for t in (self._task, self._burst_task, *list(self._manual_tasks))
+        tasks = [t for t in (self._task, self._burst_task, *list(self._manual_tasks), *list(getattr(self, "_bg_tasks", ())))
                  if t is not None and not t.done()]
         for task in tasks:
             task.cancel()
@@ -172,6 +172,8 @@ Args:
         self._task = None
         self._burst_task = None
         self._manual_tasks.clear()
+        if hasattr(self, "_bg_tasks"):
+            self._bg_tasks.clear()
         self._terminated = True
         self._last_reply_asked = False
         try:
@@ -222,8 +224,10 @@ Args:
             return
         if _umo_is_group(umo) or not _hooks.is_master_sender(event):
             return
-        _sid = str(getattr(event, "get_sender_id", lambda: "")() or "")
-        _bid = str(getattr(event, "get_self_id", lambda: "")() or "")
+        _fn_sid = getattr(event, "get_sender_id", None)
+        _fn_bid = getattr(event, "get_self_id", None)
+        _sid = str((_fn_sid() if callable(_fn_sid) else "") or "")
+        _bid = str((_fn_bid() if callable(_fn_bid) else "") or "")
         if _sid and _bid and _sid == _bid:
             return
         _stopped = getattr(event, "is_stopped", None)
@@ -402,11 +406,24 @@ Args:
         except Exception as e:  # noqa: BLE001
             exc("_on_msg.db", e)
             return
-        if _ok and _t_strip:
-            try:
-                await self._scan_reminder(_txt, str(umo or ""))
-            except Exception as e:  # noqa: BLE001
-                exc("_on_msg.reminder", e)
+        if _ok and _t_strip and not (
+            getattr(self, "_stopping", False)
+            or getattr(self, "_closing", False)
+            or getattr(self, "_terminated", False)
+        ):
+            async def _bg_scan(_t=_txt, _u=str(umo or "")):
+                try:
+                    await self._scan_reminder(_t, _u)
+                except Exception as e:  # noqa: BLE001
+                    exc("_on_msg.reminder", e)
+
+            _task = asyncio.create_task(_bg_scan())
+            _bg_set = getattr(self, "_bg_tasks", None)
+            if _bg_set is None:
+                _bg_set = set()
+                self._bg_tasks = _bg_set
+            _bg_set.add(_task)
+            _task.add_done_callback(_bg_set.discard)
 
     # === 命令入口处理 ===
     @filter.command("pulse")

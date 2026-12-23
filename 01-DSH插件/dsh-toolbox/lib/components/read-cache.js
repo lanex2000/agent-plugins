@@ -6,7 +6,7 @@
  * ⚠ 踩过:顶层post-execute返回可读短提示,PTC内层execute严禁替换res.value剥离data/items[].content或注入额外字段;短路时不刷新lastTurn,保证原文出热窗后必放行重读
  */
 import { createHash } from 'node:crypto';
-import { statSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 import {
   READ_TOOLS,
@@ -92,9 +92,11 @@ function extraParamsHash(rawItem, topExtra = null) {
 function normPathKey(rawPath, base = '') {
   const resolved = resolveAnyPath(rawPath, base);
   if (!resolved) return { resolved: '', norm: '' };
+  let real = resolved;
+  try { real = realpathSync(resolved); } catch { /* 路径尚未落盘或无权限时退回词法路径 */ }
   return {
-    resolved,
-    norm: resolved.replace(/\\/g, '/').toLowerCase(),
+    resolved: real,
+    norm: real.replace(/\\/g, '/').toLowerCase(),
   };
 }
 

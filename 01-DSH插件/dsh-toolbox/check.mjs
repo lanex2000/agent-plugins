@@ -28,7 +28,7 @@ function walk(dir, out) {
 const files = walk(LIB, []).sort();
 let failed = 0;
 for (const f of files) {
-  const r = spawnSync(process.execPath, ['--check', f], { encoding: 'utf8' });
+  const r = spawnSync(process.execPath, ['--check', f], { encoding: 'utf8', timeout: 15000, windowsHide: true });
   if (r.status !== 0) { failed += 1; console.log('FAIL ' + f + '\n' + String(r.stderr || '').trim()); }
 }
 // 2026-11-29:语法过不等于能加载——对exports里的js子路径做真实import，堵住改名漏改引用的盲区

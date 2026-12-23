@@ -130,7 +130,7 @@ foreach ($f in @($agedDeleted)) {
 $archRoot = Join-Path $logsDir '归档'
 $reArch = '^(?:old-|aged-)?(audit|calls|load)-(\d{8})\.(jsonl|log)$'
 if (Test-Path -LiteralPath $archRoot) {
-  foreach ($af in @(Get-ChildItem -LiteralPath $archRoot -Recurse -File -ErrorAction SilentlyContinue)) {
+  foreach ($af in @(Get-ChildItem -LiteralPath $archRoot -Recurse -File -Attributes !ReparsePoint -ErrorAction SilentlyContinue)) {
     $ma = [regex]::Match($af.Name, $reArch)
     if (-not $ma.Success) { continue }
     try { $da = [datetime]::ParseExact($ma.Groups[2].Value, 'yyyyMMdd', $null) } catch { continue }

@@ -93,6 +93,7 @@ export function mountObsLog(ctx, config = {}) {
   const cleanups = []
   const runCleanups = () => {
     disposed = true
+    try { pluginSeen.clear() } catch { /* 可吞 */ }
     while (cleanups.length) {
       const fn = cleanups.pop()
       try { fn() } catch { /* 可吞:卸载清理失败不阻断退出 */ }

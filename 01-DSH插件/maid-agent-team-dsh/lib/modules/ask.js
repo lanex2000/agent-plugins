@@ -294,7 +294,7 @@ export function openAsk(questions, meta = {}) {
           if (sessionId !== null && old.sessionId && old.sessionId !== sessionId) return null;
           old.triggerCount = Number(old.triggerCount || 1) + 1;
           if (hasTurnCtx) {
-            old.openedTurnSeq = openedTurnSeq;
+            if (old.openedTurnSeq == null) old.openedTurnSeq = openedTurnSeq;
             if (!old.sessionId && sessionId) old.sessionId = sessionId;
           }
           writeLocked(old);

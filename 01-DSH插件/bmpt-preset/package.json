@@ -6,8 +6,7 @@
   "license": "UNLICENSED",
   "type": "module",
   "files": [
-    "cordis.patch.yml",
-    "README.md"
+    "cordis.patch.yml"
   ],
   "exports": {
     "./cordis.patch.yml": "./cordis.patch.yml",

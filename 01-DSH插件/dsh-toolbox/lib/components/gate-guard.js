@@ -219,7 +219,7 @@ const HEAVY_GATE_RE = [
 
 /** 放行白名单:严格零本地检查,仅保留 gen-persona.mjs --write */
 const WHITELIST_RE = [
-  /^\s*(?:[^\s;&|]*[\\/])?node(?:\.exe)?\s+(?:"[^"]*gen-persona\.mjs"|'[^']*gen-persona\.mjs'|[^\s;&|]*gen-persona\.mjs)\s+--write\s*$/i,
+  /^\s*(?:"[^"]*node(?:\.exe)?"|'[^']*node(?:\.exe)?'|(?:[^\s;&|]*[\\/])?node(?:\.exe)?)\s+(?:"[^"]*gen-persona\.mjs"|'[^']*gen-persona\.mjs'|[^\s;&|]*gen-persona\.mjs)\s+--write\s*$/i,
 ];
 
 /** 女仆子格特征:命中preset/name/role关键词或isSubagent标志 */
@@ -367,21 +367,27 @@ const NODE_FLAGS_PART = '(?:\\s+(?:--[a-zA-Z0-9-]+(?:=\\S+)?|-[a-zA-Z]+))*';
 const LOCAL_CHECK_RE = [
   new RegExp('\\bnode(?:\\.exe)?' + NODE_FLAGS_PART + '\\s+(?:--check|-c)\\b', 'i'),
   new RegExp('\\b' + PY_BIN_RE + PY_FLAGS_PART + '\\s+-m\\s+(?:py_compile|compileall|ast|pytest|unittest|ruff|flake8|pylint|mypy|pyright)\\b', 'i'),
-  /\b(?:eslint|tsc|ruff|flake8|pylint|mypy|pyright)\b/i,
+  /(?:^|[;&|(\s]|npx\s+|pnpm\s+(?:exec\s+)?|yarn\s+|bunx\s+)(?:eslint|tsc|ruff|flake8|pylint|mypy|pyright)(?:\.exe|\.cmd)?(?=$|\s)(?!\.(?:config|json|ya?ml|js|mjs|cjs|ts|toml|ini|cfg)\b)/i,
   /\bprettier\s+--check\b/i,
   /\bbiome\s+check\b/i,
 ];
 const INLINE_CHECK_INTERP_RE = new RegExp('\\b(?:node' + NODE_FLAGS_PART + '\\s+(?:-[ep]|--eval|--print)|' + PY_BIN_RE + PY_FLAGS_PART + '\\s+-c)\\b', 'i');
 const INLINE_CHECK_SEMANTICS_RE = /\b(?:py_compile|compileall|ast\.parse|eslint|tsc|typescript|unittest|pytest|ruff|flake8|pylint|mypy|pyright|prettier|biome|node:test|node:assert|assert\.(?:strictEqual|deepStrictEqual)|new\s+Function|vm\.Script|acorn|esprima|babel\.parse)\b|(?<!re\.)\bcompile\s*\([^)]*['"](?:exec|eval|single)['"]/i;
+const NON_EXEC_FILEOP_LEAD_RE = /^\s*(?:rm|Remove-Item|ri|del|erase|mv|Move-Item|cp|Copy-Item|cat|Get-Content|gc|ls|dir|echo|Write-Output)\b/i;
 function isLocalCheckSeg(seg, rawSeg = seg) {
-  if (LOCAL_CHECK_RE.some((re) => re.test(seg))) return true;
-  const raw = String(rawSeg || seg);
-  if (INLINE_CHECK_INTERP_RE.test(raw) && INLINE_CHECK_SEMANTICS_RE.test(raw)) return true;
+  const s = String(seg || '');
+  if (!NON_EXEC_FILEOP_LEAD_RE.test(s) && LOCAL_CHECK_RE.some((re) => re.test(s))) return true;
+  const raw = String(rawSeg || s);
+  if (INLINE_CHECK_INTERP_RE.test(raw) && INLINE_CHECK_SEMANTICS_RE.test(raw)) {
+    // 排除纯字符串打印误伤, 如 node -e "console.log('eslint')"
+    if (!/^\s*node(?:\.exe)?\s+(?:-e|--eval|-p|--print)\s+["']\s*console\.log\([^)]*\)\s*;?\s*["']\s*$/i.test(raw)) return true;
+  }
   return false;
 }
 
 /** 纯判定(无副作用):返回null或{tool,matched,kind,noBypass,subagent,okToken,envOk,requireTicket,sid} */
 export function decide(exec) {
+  if (!exec || typeof exec !== 'object') return null;
   const tn = exec._tool;
   if (!SHELL_TOOLS.has(tn)) return null;
   const cmd = exec._cmd;
@@ -522,12 +528,12 @@ export function check(exec, mode = defaultMode) {
     const msg = hit.kind === 'ci-dispatch'
       ? '[CI审批闸] 禁止擅自触发或轮询 CI，推完代码立即停手汇报 commit hash，等大人明确批准后再手动触发'
       : hit.kind === 'local-check'
-      ? '[重门禁闸] 本地严禁任何形式的语法、Lint、类型、干跑或单测检查(' + hit.matched + '),改完直接 git commit + push 并停手汇报。'
+      ? '[重门禁闸] 本地严禁任何形式的语法、Lint、类型、干跑或单测检查(' + hit.matched + '),改完直接 git commit + push 并停手汇报'
       : hit.kind === 'no-backup-copy'
-      ? '[重门禁闸]Git 仓库内禁止物理备份、before/ 目录或工作克隆(' + hit.matched + ');原始版本已在 git HEAD,对比请用 git diff,暂存用 git stash,回退用 git restore(无任何逃生口)'
+      ? '[重门禁闸] Git 仓库内禁止物理备份、before/ 目录或工作克隆(' + hit.matched + ');原始版本已在 git HEAD,对比请用 git diff,暂存用 git stash,回退用 git restore(无任何逃生口)'
       : hit.kind === 'no-dumb-diff'
-        ? '[重门禁闸]禁止跨目录/无索引全量对比或逐文件对比(' + hit.matched + ');Git 仓内请用标准 git diff,补丁包读完说明后直接覆盖(无任何逃生口)'
-        : '[重门禁闸]严禁在本地运行 AB/DSH/反重力 仓库测试与门禁(' + hit.matched + '),无任何逃生口(GATE_OK/GATE_RUN_OK/GATE_GUARD_OFF/审批票均不可绕过);请推送仓库走 GitHub Actions CI';
+        ? '[重门禁闸] 禁止跨目录/无索引全量对比或逐文件对比(' + hit.matched + ');Git 仓内请用标准 git diff,补丁包读完说明后直接覆盖(无任何逃生口)'
+        : '[重门禁闸] 严禁在本地运行 AB/DSH/反重力 仓库测试与门禁(' + hit.matched + '),无任何逃生口(GATE_OK/GATE_RUN_OK/GATE_GUARD_OFF/审批票均不可绕过);请推送仓库走 GitHub Actions CI';
     return {
       source: NAME,
       detail: 'HARD_BLOCK ' + hit.kind + ' :: ' + hit.matched,

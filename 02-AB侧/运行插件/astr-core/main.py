@@ -7,6 +7,8 @@
 # 被谁用:AstrBot 插件加载器(模块路径 data.plugins.astr-core.main)
 # 不许做:不写业务计算、不写字面量文案、不写 SQL/正则/裸阈值；方法体只做转发
 
+import asyncio
+
 from astrbot.api import star
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.event.filter import EventMessageType
@@ -80,12 +82,12 @@ class AstrCorePlugin(Hygiene, Inject, OutputGuard, ToolGuard, MsgMerge, ChatArch
             except Exception as e:  # noqa: BLE001
                 exc(f"AstrCorePlugin.terminate.{_name}", e)
         try:
-            intimate_flush_sync(timeout=2.0)
+            await asyncio.to_thread(intimate_flush_sync, 2.0)
         except Exception as e:  # noqa: BLE001
             exc("AstrCorePlugin.terminate.intimate_flush_sync", e)
 
-    @filter.event_message_type(EventMessageType.ALL, priority=10)
     # === 消息接收与注入 ===
+    @filter.event_message_type(EventMessageType.ALL, priority=10)
     async def on_msg(self, event: AstrMessageEvent):
         await MsgMerge.on_msg(self, event)
         _stopped = getattr(event, "is_stopped", None)
@@ -117,12 +119,12 @@ class AstrCorePlugin(Hygiene, Inject, OutputGuard, ToolGuard, MsgMerge, ChatArch
     async def budget_warn(self, event: AstrMessageEvent, req) -> None:
         Hygiene._warn_inject_budget(self, req)
 
-    @filter.on_using_llm_tool()
     # === 输出防护与归档 ===
+    @filter.on_using_llm_tool(priority=0)
     async def remember_send(self, event: AstrMessageEvent, tool, tool_args) -> None:
         await OutputGuard.remember_send(self, event, tool, tool_args)
 
-    @filter.on_using_llm_tool()
+    @filter.on_using_llm_tool(priority=10)
     async def guard_tool(self, event: AstrMessageEvent, tool, tool_args) -> None:
         await ToolGuard.guard_tool(self, event, tool, tool_args)
 

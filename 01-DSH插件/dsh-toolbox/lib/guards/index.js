@@ -369,15 +369,18 @@ export function apply(ctx, config = {}) {
   const READONLY_TOOLS = new Set(["read", "dsh_find", "read_file", "view_file", "search_content", "ops_read_file", "ops_read_files", "ops_inspect_local_file"]);
   const SHELL_NAMES = new Set(["pwsh", "bash", "shell", "run_command", "pwsh_local", "ops_bash", "cmd", "exec", "terminal_send"]);
   const READONLY_SHELL_RE = /^\s*(?:git(?:\.exe)?\s+(?:status|log|diff|show|branch|rev-parse|ls-files|grep)\b|Get-Content\b|gc\b|cat\b|head\b|tail\b|ls\b|dir\b|rg\b|grep\b|Select-String\b|sls\b)/i;
+  // git add/commit 仅维护索引与提交元数据, echo/Write-Output 仅打印文本(无重定向/命令替换时不会改写磁盘文件), 单独列明避免与只读命令语义混淆
+  const SAFE_GIT_INDEX_RE = /^\s*git(?:\.exe)?\s+(?:add|commit)\b/i;
+  const PRINT_SHELL_RE = /^\s*(?:echo|Write-Output)\b/i;
   const SHELL_MUTATE_RE = />|Out-File\b|Set-Content\b|Add-Content\b|Clear-Content\b|\btee\b|\b(?:rm|Remove-Item|ri|del|erase|Move-Item|mv|Copy-Item|cp)\b|\bsed\s+-i\b|\bperl\s+-i\b|\bgit(?:\.exe)?\s+apply\b|\bpatch\b|\b(?:python[23]?|node|deno|bun|pwsh|powershell|ruby)(?:\.exe)?\b/i;
   const SHELL_SUBST_RE = /\$\(|`[^`]+`/;
-  const isReadonlyShell = (cmd) => {
+  const isNonTamperingShell = (cmd) => {
     const raw = String(cmd || "").trim();
     if (!raw || SHELL_SUBST_RE.test(raw)) return false;
     const stripped = stripBenignRedirects(raw);
     if (SHELL_MUTATE_RE.test(stripped)) return false;
     const segs = commandSegments(stripped);
-    return segs.length > 0 && segs.every((seg) => READONLY_SHELL_RE.test(seg));
+    return segs.length > 0 && segs.every((seg) => READONLY_SHELL_RE.test(seg) || SAFE_GIT_INDEX_RE.test(seg) || PRINT_SHELL_RE.test(seg));
   };
   const tamperGuard = (ctx?.tools && typeof ctx.tools.guard === "function")
     ? ctx.tools.guard((toolCall) => {
@@ -388,7 +391,7 @@ export function apply(ctx, config = {}) {
           let text = "";
           if (SHELL_NAMES.has(n)) {
             text = String(a.command || a.CommandLine || a.cmd || a.script || a.text || "");
-            if (isReadonlyShell(text)) return undefined;
+            if (isNonTamperingShell(text)) return undefined;
           } else if (n === "run_code" || n === "code") {
             text = String(a.code || "");
           } else if (n === "apply_patch") {
@@ -529,16 +532,13 @@ export function apply(ctx, config = {}) {
       for (const c of chain) state.guardBlockStreaks.delete(sid + "|" + c.name);
     }
     noteSearchEvasion(normExec, sid, state, emit);
-    const teamTicketConsumed = normExec._teamGateConsumed === true;
 
     let res;
     try {
       res = await runWithRootCallId(normExec._rootCallId, () => next());
     } catch (err) {
-      if (teamTicketConsumed) {
-        gateGuard.markAskApproved?.(sid, "team");
-        emit({ source: "team-gate:refund", detail: "DOWNSTREAM_ERROR_REFUND sid=" + sid });
-      }
+      // Gemini 4 Neon: 下游异常时统一退回本次链内消费的全部一次性审批票(含 team/gate/period/hash/irreversible/blocking)
+      refundConsumedTickets();
       repeatGuard.noteOutcome?.(normExec, { ok: false, error: err });
       const saved = saveAskPartial(normExec, null, err);
       if (saved) {
@@ -550,9 +550,8 @@ export function apply(ctx, config = {}) {
       }
       throw err;
     }
-    if (teamTicketConsumed && toolResultFailed(res)) {
-      gateGuard.markAskApproved?.(sid, "team");
-      emit({ source: "team-gate:refund", detail: "DOWNSTREAM_REJECT_REFUND sid=" + sid });
+    if (toolResultFailed(res)) {
+      refundConsumedTickets();
     }
 
     const isInnerCall = exec?.parent !== undefined && exec?.parent !== null;
@@ -590,7 +589,19 @@ export function apply(ctx, config = {}) {
     if (WRITE_INVALIDATE_TOOLS.has(normExec._tool)) readCache.invalidateWrite(sid, normExec);
 
     const savedPartial = saveAskPartial(normExec, res, null);
-    noteAskApproval(normExec, res, sid, savedPartial, emit);
+    const clearStreakOnGrant = (grantSid, scope) => {
+      const scopeToGuard = {
+        team: "team-gate",
+        gate: "gate-guard",
+        period: "period-guard",
+        hash: "hash-guard",
+        irreversible: "irreversible-guard",
+        blocking: "blocking-guard",
+      };
+      const gname = scopeToGuard[scope];
+      if (gname) state.guardBlockStreaks.delete(grantSid + "|" + gname);
+    };
+    noteAskApproval(normExec, res, sid, savedPartial, emit, clearStreakOnGrant);
 
     if (isHostEnvelope) {
       const hints = [...compactHints, savedPartial?.hint].filter(Boolean);

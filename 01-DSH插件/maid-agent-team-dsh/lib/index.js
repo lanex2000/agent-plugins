@@ -541,7 +541,7 @@ export async function apply(ctx, config = {}) {
               }
               const rawFiles = await new Promise((resolve, reject) => {
                 cp.execFile('git', ['-C', repo, '-c', 'core.quotepath=false', 'diff-tree', '--no-commit-id', '--name-only', '-r', '--root', '-m', '--first-parent', '-z', '--end-of-options', commit],
-                  { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, timeout: 15000 },
+                  { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, timeout: 15000, windowsHide: true },
                   (err, out) => (err ? reject(err) : resolve(out)));
               });
               const touched = rawFiles.split('\0').filter(Boolean);

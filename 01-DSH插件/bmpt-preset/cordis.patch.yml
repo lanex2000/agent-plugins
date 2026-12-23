@@ -8,7 +8,7 @@
 # 3) 不挂skill/workflow/goal/schedule/present
 # 4) 分层上下文治理：
 #    - L1(单条防爆): tool-result-pruner 8k/4k/1k 裁剪超长单条工具输出
-#    - L2(高频保缓存): dsh-toolbox/dedupe.js 跨回合清思考 + stepToolTurns=120 阶梯折旧(含热区外超长run_code入参)
+#    - L2(高频保缓存): dsh-toolbox/lib/stream/components/dedupe.js 跨回合清思考 + stepToolTurns=120 阶梯折旧(含热区外超长run_code入参)
 #    - L3(宿主兜底): compaction-basic 保留 thresholdRatio=0.7(保护99%+ KV缓存,避免过早整段摘要打穿前缀), headroomTokens=24576(匹配128K窗口0.7余量), 摘要走flash
 # 5) 挂dsh-tool-cordis只读运行时巡检(宿主已在web-app层provide,本件只inject)
 - insert:

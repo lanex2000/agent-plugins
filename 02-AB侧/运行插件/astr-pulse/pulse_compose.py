@@ -11,6 +11,7 @@ import json
 import os
 import re
 import time
+import uuid
 import urllib.error
 import urllib.request
 
@@ -62,19 +63,19 @@ SYSTEM_PROMPT = (
 )
 
 DECIDE_PROMPT = (
-    "你是烟青，正在决定此刻要不要主动给你发一条消息，"
-    "如果这股情绪确实想让你接一下，答「有」；如果打算自己消化，答「没有」，"
+    "你是烟青，正在决定此刻要不要主动给对方发一条消息，"
+    "如果这股情绪确实想让对方接一下，答「有」；如果打算自己消化，答「没有」，"
     "只回答「有」或「没有」，不要解释"
 )
 
 SOLILOQUY_PROMPT = (
-    "你是烟青，夜里你可能睡了或不在，不要吵醒你，写一句此刻自己的念头："
+    "你是烟青，夜里对方可能睡了或不在，不要吵醒对方，写一句此刻自己的念头："
     "一到两句，口语，平时称「你」，不用感叹号、全角句号、波浪号和 emoji，只输出这句话本身，不加引号和解释"
 )
 
 BOOT_NOTICE_PROMPT = (
-    "你刚把自己重启好了，主动跟你说一句话：一到两句、8–20 字，用你自己的口气，称「你」，"
-    "不用感叹号、全角句号、波浪号和 emoji，别解释技术细节，别问你在不在，只输出这句话本身"
+    "你刚把自己重启好了，主动跟对方说一句话：一到两句、8–20 字，用你自己的口气，称「你」，"
+    "不用感叹号、全角句号、波浪号和 emoji，别解释技术细节，别问对方在不在，只输出这句话本身"
 )
 
 _EXC_PATTERNS = {
@@ -191,7 +192,7 @@ class ComposeMixin:
                 if len(_raw) > _max_bytes:
                     raise ValueError("LLM 响应体超过上限 %d 字节" % _max_bytes)
                 body = json.loads(_raw.decode("utf-8", "replace"))
-            text = (body.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
+            text = ((body.get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
             text = text.replace("~", "").replace("～", "").strip()
             return (text or None), ("" if text else "empty")
         except urllib.error.HTTPError as e:
@@ -223,10 +224,12 @@ class ComposeMixin:
                 provider = ctx.get_using_provider()
             if not provider:
                 return None, "no_provider"
+            # Gemini 4 Neon: 隔离内部控制请求 session_id, 避免污染用户实时会话历史
+            _ephemeral_sid = "pulse-internal-%s" % uuid.uuid4().hex[:8]
             resp = await asyncio.wait_for(
                 provider.text_chat(
                     prompt=user_prompt,
-                    session_id=self._umo or "",
+                    session_id=_ephemeral_sid,
                     system_prompt=system_prompt,
                 ),
                 timeout=MODEL_TIMEOUT_S,
@@ -415,11 +418,11 @@ class ComposeMixin:
             except Exception as e:  # noqa: BLE001
                 warn("gate", rule="invented_context", where="platform_history", etype=type(e).__name__)
         try:
-            parts.extend(pulse_memory.near_lines())
+            parts.extend(await asyncio.to_thread(pulse_memory.near_lines))
         except Exception as e:  # noqa: BLE001
             warn("gate", rule="invented_context", where="memory_near", etype=type(e).__name__)
         try:
-            _sd = pulse_memory.seed_text()
+            _sd = await asyncio.to_thread(pulse_memory.seed_text)
             if _sd:
                 parts.append(_sd)
         except Exception as e:  # noqa: BLE001
@@ -535,16 +538,21 @@ class ComposeMixin:
                 lines.append("你白天对她说过：")
                 for t in recent:
                     lines.append(f"  - {t}")
-            seed = self._memory_seed()
+            seed = await asyncio.to_thread(self._memory_seed)
             if seed:
                 lines.append(f"你心里挂着这件事：{seed}")
-            lines.append("写一句此刻的念头，不发给任何人。只输出这句话本身。")
+            lines.append("写一句此刻的念头，不发给任何人，只输出这句话本身")
             text, err = await self._call_llm(SOLILOQUY_PROMPT, "\n".join(lines), max_tokens=120)
             if not text:
                 warn("exc", where="_night_soliloquy", etype=str(err or "empty"), msg="独白生成失败")
                 return
-            with io.open(SOLILOQUY_FILE, "a", encoding="utf-8") as f:
-                f.write("- [%s] %s\n" % (_now().strftime("%Y-%m-%d %H:%M"), text))
+            _sol_line = "- [%s] %s\n" % (_now().strftime("%Y-%m-%d %H:%M"), text)
+
+            def _append_sol():
+                with io.open(SOLILOQUY_FILE, "a", encoding="utf-8") as f:
+                    f.write(_sol_line)
+
+            await asyncio.to_thread(_append_sol)
 
             def _commit_sol():
                 self._save_if_changed(st=st, last_soliloquy_at=_now().isoformat(timespec="seconds"))

@@ -341,22 +341,22 @@ async def _read_guard(act, payload, umo, event, prefetched=None):
     # set_online_status/get_stranger_info 虽在白名单，但会改全局在线状态/查陌生人资料，群聊非主人禁止触发
     if a in PRIVATE_OR_MASTER_ACTS and not _is_private(event) and not _is_master(event):
         warn("gate", rule="S4-read", action="reject_private_or_master", umo=umo, act=a)
-        return "已拒绝（S4 权限边界）：%s 仅允许私聊或主人调用，群聊非主人禁止。" % a
+        return "已拒绝（S4 权限边界）：%s 仅允许私聊或主人调用，群聊非主人禁止" % a
     if a in GLOBAL_LIST_ACTS:
         if not _is_private(event) and not _is_master(event):
             warn("gate", rule="S4-read", action="reject_global_list", umo=umo, act=a)
-            return "已拒绝（S4 跨群隔离）：%s 仅允许私聊或主人调用，群聊非主人禁止查询全量群/好友列表。" % a
+            return "已拒绝（S4 跨群隔离）：%s 仅允许私聊或主人调用，群聊非主人禁止查询全量群/好友列表" % a
         return ""
     if not read_scope_param(a, payload, umo):
         warn("gate", rule="S4-read", action="reject_param", umo=umo, act=a)
-        return "已拒绝（S4 读接口绑会话）：目标不属于当前会话。"
+        return "已拒绝（S4 读接口绑会话）：目标不属于当前会话"
     if a not in ("get_msg", "set_msg_emoji_like", "get_forward_msg", "get_image", "get_record", "get_file"):
         return ""
     try:
         kind, target = _ctx(event)
     except ValueError as e:
         warn("gate", rule="S4-read", action="bad_ctx", umo=umo, act=a, err=str(e)[:80])
-        return "已拒绝（S4 读接口绑会话）：无法识别当前会话（%s）。" % e
+        return "已拒绝（S4 读接口绑会话）：无法识别当前会话（%s）" % e
     if a in ("get_msg", "set_msg_emoji_like"):
         # 私聊也必须经过 get_msg 归属校验，_msg_in_session 已兼容私聊字段(Gemini 4 Neon)
         mid = payload.get("message_id")
@@ -371,14 +371,14 @@ async def _read_guard(act, payload, umo, event, prefetched=None):
             return "已拒绝（S4 读接口读不到原消息）：%s" % e
         if not _msg_in_session(got.get("data") or {}, kind, target):
             warn("gate", rule="S4-read", action="reject_scope", umo=umo, act=a)
-            return "已拒绝（S4 读接口绑会话）：这条消息不属于当前会话。"
+            return "已拒绝（S4 读接口绑会话）：这条消息不属于当前会话"
         if a == "get_msg" and isinstance(prefetched, dict):
             prefetched["res"] = got
         return ""
     # 无会话参数的 4 个读媒体/转发接口：仅私聊放行，群聊一律拒绝(不再拉 120 条历史做全量扫描)
     if kind != "friend":
         warn("gate", rule="S4-read", action="reject_group_media", umo=umo, act=a)
-        return "已拒绝（S4 读接口绑会话）：%s 仅限私聊放行，群聊一律拒绝。" % a
+        return "已拒绝（S4 读接口绑会话）：%s 仅限私聊放行，群聊一律拒绝" % a
     return ""
 
 
@@ -399,8 +399,8 @@ async def recall_messages(self, event: AstrMessageEvent,
     if gid:
         if self._gate("recall_scope") and (cur_kind != "group" or gid != cur_target):
             warn("gate", rule="S11", hits=1, action="reject_scope", umo=umo)
-            return ("已拒绝（S11 只撤本会话）：当前会话是 %s %s，请求撤的是群 %s。"
-                    "要撤哪个会话的消息，就在那个会话里说。" % (cur_kind, cur_target, gid))
+            return ("已拒绝（S11 只撤本会话）：当前会话是 %s %s，请求撤的是群 %s；"
+                    "要撤哪个会话的消息，就在那个会话里说" % (cur_kind, cur_target, gid))
         kind, target = "group", gid
     else:
         kind, target = cur_kind, cur_target
@@ -431,8 +431,8 @@ async def recall_messages(self, event: AstrMessageEvent,
             break
     if cmd_idx is None:
         warn("tool", name="recall.messages", ok=0, err="no_cmd_anchor", umo=umo)
-        return ("这条我撤不掉：历史里定位不到这条撤回令（令 id=%s）。"
-                "撤回必须有令的位置，不准从末尾猜。" % (cmd_mid or "空"))
+        return ("这条我撤不掉：历史里定位不到这条撤回令（令 id=%s）；"
+                "撤回必须有令的位置，不准从末尾猜" % (cmd_mid or "空"))
 
     prior = msgs[:cmd_idx]
     after_cmd = 0
@@ -468,15 +468,15 @@ async def recall_messages(self, event: AstrMessageEvent,
         if after_id:
             k = pos.get(str(safe_int(after_id, 0, lo=0, hi=ID_MAX, strict_digits=True)))
             if k is None:
-                return "这条我撤不掉：after_id 锚点不在令之前的历史里。"
+                return "这条我撤不掉：after_id 锚点不在令之前的历史里"
             lo = k + 1
         if before_id:
             k = pos.get(str(safe_int(before_id, 0, lo=0, hi=ID_MAX, strict_digits=True)))
             if k is None:
-                return "这条我撤不掉：before_id 锚点不在令之前的历史里。"
+                return "这条我撤不掉：before_id 锚点不在令之前的历史里"
             hi = k
         if lo > hi:
-            return "这条我撤不掉：两个锚点之间没有消息。"
+            return "这条我撤不掉：两个锚点之间没有消息"
         for m in prior[lo:hi]:
             if not _is_mine(m, bot_id):
                 not_mine += 1
@@ -493,7 +493,7 @@ async def recall_messages(self, event: AstrMessageEvent,
     else:
         _scope = classify_recall_scope(_cmd_text(event))
         if _scope == "not_recall":
-            return "这句不算撤回令（带否定词），我没动。要撤请说「这几条都撤」或给 id。"
+            return "这句不算撤回令（带否定词），我没动；要撤请说「这几条都撤」或给 id"
         cands, _skip = collect_recall_candidates(
             msgs, cmd_mid, now, win, bot_id, RECALL_CAND_MAX,
             skip_concl=(_scope == "single"),
@@ -506,7 +506,7 @@ async def recall_messages(self, event: AstrMessageEvent,
                  reason="rule:single_newest", conf=1.0)
             _ok, _rej = execute_recheck([_newest["id"]], cands, win)
             if not _ok:
-                return ("这条我撤不掉：最新一条 %s 过不了执行前复检（%s）。"
+                return ("这条我撤不掉：最新一条 %s 过不了执行前复检（%s）"
                         % (_newest["id"],
                            "、".join("%s:%s" % (r["id"], r["why"]) for r in _rej)))
             todo = [(a, mid, "") for a, mid in _ok]
@@ -573,7 +573,7 @@ async def recall_messages(self, event: AstrMessageEvent,
     if self._gate("recall_scope") and not confirm and not (kind == "friend" and len(todo) == 1):
         info("gate", rule="S11", hits=len(todo), action="dry_run", umo=umo)
         shown = "、".join("id=%s(龄%ss)" % (x[1], x[0]) for x in todo[:8])
-        return ("dry-run（S11）：将撤 %d 条 —— %s%s。确认无误再调一次 confirm=true。"
+        return ("dry-run（S11）：将撤 %d 条 —— %s%s；确认无误再调一次 confirm=true"
                 % (len(todo), shown, "…" if len(todo) > 8 else "")) + _bad_note + _extra
 
     _refresh_rej = []
@@ -594,7 +594,7 @@ async def recall_messages(self, event: AstrMessageEvent,
     _claim_set = set(_claimed)
     todo = [it for it in todo if str(it[1]) in _claim_set]
     if not todo:
-        return "这条令已撤过或正在撤（记账去重，未再发 delete_msg）：跳过 %d 条。" % _dup_n
+        return "这条令已撤过或正在撤（记账去重，未再发 delete_msg）：跳过 %d 条" % _dup_n
 
     async def _one(item):
         """撤一条(异步通道)；NTEvent 超时是偶发，重试 2 次（间隔 350ms）。"""
@@ -672,8 +672,8 @@ async def onebot_action(self, event: AstrMessageEvent,
         return "参数不合法：action 只能是动作名（字母数字下划线），如 get_group_list"
     if act not in OB_ALLOW:
         warn("tool", name="onebot_action", ok=0, ms=0, err="not_allowlisted:" + act[:32])
-        return ("已拒绝：%s 不在白名单内（默认拒）。可用的只有读类与发消息类动作；"
-                "撤消息用 recall_messages，群管动作不允许由模型触发。" % act)
+        return ("已拒绝：%s 不在白名单内（默认拒）；可用的只有读类与发消息类动作，"
+                "撤消息用 recall_messages，群管动作不允许由模型触发" % act)
     raw = ("" if params is None else str(params)).strip() or "{}"
     try:
         payload = json.loads(raw)
@@ -704,8 +704,8 @@ async def onebot_action(self, event: AstrMessageEvent,
         if side:
             why = "、".join(list(dict.fromkeys(side))[:6])
             warn("gate", rule="S8", hits=why, action="reject", umo=umo)
-            return ("已拒发（S8 私域词表）：这条命中了 %s。群里只说公域内容；"
-                    "带称呼、身体/亲密细节、状态数值的话请私聊说。" % why)
+            return ("已拒发（S8 私域词表）：这条命中了 %s；群里只说公域内容，"
+                    "带称呼、身体/亲密细节、状态数值的话请私聊说" % why)
 
     if self._gate("image_dir"):
         bad = [(p, why) for p, why in ((p, _bad_image_path(p))
@@ -713,7 +713,7 @@ async def onebot_action(self, event: AstrMessageEvent,
         if bad:
             detail = "；".join("%s → %s" % (p[:80], why) for p, why in bad)
             warn("gate", rule="S10", hits=detail[:160], action="reject", umo=umo)
-            return ("已拒发（S10 发图限目录）：%s。图只许放在 %s 下，按文件名取。"
+            return ("已拒发（S10 发图限目录）：%s；图只许放在 %s 下，按文件名取"
                     % (detail, ARTWORKS_ROOT))
 
     if act == "delete_msg" and self._gate("recall_scope"):
@@ -727,17 +727,17 @@ async def onebot_action(self, event: AstrMessageEvent,
             cur_kind, cur_target = _ctx(event)
         except ValueError as e:
             warn("gate", rule="S11'", hits=mid_i, action="bad_ctx", umo=umo)
-            return "已拒绝（S11' 只撤本会话）：无法识别当前会话（%s）。" % e
+            return "已拒绝（S11' 只撤本会话）：无法识别当前会话（%s）" % e
         _win = self._recall_window(umo)
         ok_rec, why = await _refresh_one(mid_i, _win, cur_kind, cur_target)
         if ok_rec is None:
             warn("gate", rule="S11'", hits=mid_i, action="reject", umo=umo, err=why[:60])
-            return "已拒绝（S11' 撤回复检）：%s。" % why
+            return "已拒绝（S11' 撤回复检）：%s" % why
 
     if act in _SEND_ACTS:
         if not same_session(umo, act, payload):
             warn("gate", rule="S4-D1", action="reject_cross_session", umo=umo, act=act)
-            return ("已拒绝（S4 D1 跨会话）：当前会话 %r，目标 %r 不属于它，未发送。"
+            return ("已拒绝（S4 D1 跨会话）：当前会话 %r，目标 %r 不属于它，未发送"
                     % (session_of(umo), payload))
 
     _priv_uid = _private_send_uid(act, payload)

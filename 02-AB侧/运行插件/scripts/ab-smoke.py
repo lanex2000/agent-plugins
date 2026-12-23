@@ -621,7 +621,7 @@ def test_v2_audit_regressions() -> None:
     assert ci.role(key_leg) == "dom"
     assert ci._sessions.get(key_leg, {}).get("abandoned", 0) > now
 
-    # 2) core_intent._SYS_PROMPT、_norm_tones 按 | 拆分上限 3、max_tokens == 112
+    # 2) core_intent._SYS_PROMPT、_norm_tones 按 | 拆分上限 3、max_tokens == 128
     sp = cint._SYS_PROMPT
     assert "冷拒" in sp and "退场" in sp, f"missing cold-reject exit rule in _SYS_PROMPT"
     assert '"away"' in sp, f"missing away rule in _SYS_PROMPT"
@@ -825,7 +825,7 @@ def test_v4_stall_traps() -> None:
         orig_priv = cint.is_private_safe
         try:
             cint.ahttp_post = _fake_post
-            cint.env_or_winreg = lambda name: "sk-test-v4" if name == "DEEPSEEK_API_KEY" else ""
+            cint.env_or_winreg = lambda *names: "sk-test-v4" if "DEEPSEEK_API_KEY" in names else ""
             cint.is_private_safe = lambda ev, *a, **k: True
             t1 = asyncio.create_task(cint.classify_and_apply(ev1, context=object()))
             await asyncio.sleep(0.02)

@@ -40,7 +40,9 @@ const COMPACT_EXEMPT_EXACT = new Set([
 const AI_SDK_OUTPUT_TYPES = /^(?:text|json|error-text|error-json|content|execution-denied)$/
 
 function isCompactExemptTool(name) {
-  const n = String(name || '').toLowerCase()
+  // Gemini 4 Neon: 剥离命名空间前缀(如 dsh/ask_user_question)防审批/计划工具结果被折旧误吞
+  const raw = String(name || '').trim().toLowerCase()
+  const n = raw.split(/[/:.]/).pop() || raw
   if (!n) return false
   if (COMPACT_EXEMPT_EXACT.has(n)) return true
   return /^maid_/i.test(n) || /^todo_/i.test(n)
@@ -803,7 +805,7 @@ export function mountDedupe(ctx, config = {}) {
   const wrap = (options, next) => {
     try {
       // compaction 摘要请求直接透传, 不推进状态也不剥跨轮 thinking, 保住摘要前缀的 KV-Cache
-      if (options?.purpose === 'compaction') return next(options)
+      if (options?.purpose === 'compaction') return typeof next === 'function' ? next(options) : null
       const msgs = options?.messages
       if (Array.isArray(msgs)) {
         stats.calls += 1

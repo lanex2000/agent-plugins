@@ -152,7 +152,7 @@ async def _post(url: str, payload: dict):
             timeout=float(HTTP_TIMEOUT),
             retry_read=True,
             max_bytes=MAX_BYTES,
-            breaker_key="deepseek_tools",
+            breaker_key="deepseek_fetch" if urllib.parse.urlparse(str(url)).path.rstrip("/").endswith("/fetch") else "deepseek_search",
         )
     except Exception as e:
         exc("_post.abnet", e)

@@ -11,6 +11,7 @@
 
 import os
 import re
+from urllib.parse import unquote, urlparse
 
 if __package__:
     from .pluginlog import warn
@@ -246,14 +247,29 @@ def _bad_image_path(path: str, root: str = ARTWORKS_ROOT) -> str:
     if not raw:
         return "空路径"
     low = raw.lower()
-    if low.startswith(("http://", "https://", "base64://", "file://")):
+    if low.startswith(("http://", "https://", "base64://")):
         return "只认本地路径（收到 %s://）" % low.split("://", 1)[0]
+    if low.startswith("file://"):
+        _u = urlparse(raw)
+        _net = _u.netloc or ""
+        _p = unquote(_u.path or "")
+        if len(_net) == 2 and _net[0].isalpha() and _net[1] == ":":
+            _p = _net + _p
+        elif _net and _net.lower() != "localhost":
+            return "只认本地路径（拒绝远程 file:// 主机）"
+        if len(_p) >= 3 and _p[0] == "/" and _p[1].isalpha() and _p[2] == ":":
+            _p = _p[1:]
+        raw = _p.strip()
+        if not raw:
+            return "空路径"
+    if "\x00" in raw:
+        return "路径含非法空字符"
     if ".." in raw.replace("/", "\\").split("\\"):
         return "路径里不许有 .."
     try:
         root_abs = os.path.realpath(root)
         p = os.path.realpath(raw)
-    except OSError as e:
+    except (OSError, ValueError) as e:
         return "路径解析失败：%s" % e
     if os.path.normcase(p) == os.path.normcase(root_abs):
         return "这是目录不是文件"

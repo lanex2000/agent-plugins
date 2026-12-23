@@ -164,7 +164,7 @@ try {
   try {
     writeFileSync(join(truncDir, 'big.txt'), Array.from({ length: 50 }, () => 'NEEDLE ' + 'x'.repeat(193)).join('\n') + '\n');
     const tr = searchContent({ path: truncDir, content: 'NEEDLE', literal: true, max: 60 });
-    expect('SCAN 8192截断联动truncated与尾注', tr.truncated === true && tr.lines.length > 8192 && tr.lines.endsWith('……（截断）'), true);
+    expect('SCAN 6000截断联动truncated与尾注', tr.truncated === true && tr.lines.length > 6000 && tr.lines.length <= 6020 && tr.lines.endsWith('……（截断）'), true);
   } finally {
     rmSync(truncDir, { recursive: true, force: true });
   }

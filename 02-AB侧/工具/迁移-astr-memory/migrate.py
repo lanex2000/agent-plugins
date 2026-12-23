@@ -62,6 +62,8 @@ def _superseded_ids(assert_path):
                     ids.discard(str(rec["id"]))
             elif ev == "add" and rec.get("id"):
                 ids.discard(str(rec["id"]))
+            elif ev == "del" and rec.get("id"):
+                ids.add(str(rec["id"]))
     return ids
 
 
@@ -138,7 +140,7 @@ def _read_stage(pulse_db):
     if not pulse_db or not os.path.exists(pulse_db):
         return ""
     uri_path = urllib.parse.quote(os.path.abspath(pulse_db).replace("\\", "/"), safe="/:")
-    con = sqlite3.connect("file:%s?mode=ro" % uri_path, uri=True)
+    con = sqlite3.connect("file:%s?mode=ro" % uri_path, uri=True, timeout=10.0)
     try:
         row = con.execute("SELECT stage FROM pulse_state WHERE id=1").fetchone()
     except sqlite3.Error:
@@ -216,7 +218,7 @@ def _db_core_state(target):
     """直接读目标 SQLite 库的 core_memories 行数与已有 ID/内容集合（无 1000 条硬顶）。"""
     if not os.path.exists(target):
         return 0, set(), set(), {}
-    con = sqlite3.connect(target)
+    con = sqlite3.connect(target, timeout=10.0)
     try:
         tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         tbl = "core_memories" if "core_memories" in tables else (
@@ -382,7 +384,10 @@ async def _write_store(target, plan):
     except Exception:
         await _aclose_store(store)
         store = None
-        _restore_target(backup_path, target, existed_before)
+        try:
+            _restore_target(backup_path, target, existed_before)
+        except Exception:
+            pass
         raise
     finally:
         if store is not None:

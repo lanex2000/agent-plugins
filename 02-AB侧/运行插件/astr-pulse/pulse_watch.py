@@ -54,6 +54,11 @@ def state_path() -> str:
 
 
 _BOT_LOG_DIR = r"C:\ProgramData\NapCatQQ Desktop\logs\bots\bots"
+_BOT_LOG_DIRS = (
+    r"C:\ProgramData\SnowLuma\logs\bots\bots",
+    r"C:\ProgramData\SnowLuma\logs",
+    _BOT_LOG_DIR,
+)
 _BOT_ID = (os.environ.get("AB_BOT_ID") or os.environ.get("BOT_ID") or "").strip()
 DEFAULT_LOG = os.path.join(_BOT_LOG_DIR, "%s.log" % _BOT_ID) if _BOT_ID else ""
 
@@ -63,7 +68,7 @@ def log_candidates():
     out, seen = [], set()
     env_p = os.environ.get("AB_NAPCAT_LOG", "").strip()
     bid = (os.environ.get("AB_BOT_ID") or os.environ.get("BOT_ID") or "").strip()
-    derived = os.path.join(_BOT_LOG_DIR, "%s.log" % bid) if bid else DEFAULT_LOG
+    derived = next((os.path.join(_d, "%s.log" % bid) for _d in _BOT_LOG_DIRS if os.path.exists(os.path.join(_d, "%s.log" % bid))), os.path.join(_BOT_LOG_DIR, "%s.log" % bid)) if bid else DEFAULT_LOG
     for p in (env_p, derived):
         if p and p not in seen:
             seen.add(p)

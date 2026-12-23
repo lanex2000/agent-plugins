@@ -1,7 +1,7 @@
 /**
  * 做什么:components/resident-process-guard.js —— 常驻子进程硬闸:禁止从工具层以 Start-Process/saps/start/cmd start/nohup/setsid/Start-Job/sajb/Start-ThreadJob 挂宿主子进程
  * 入口:NAME、defaultMode、check、mount
- * 判据:node --check;node test/guards.cases.mjs 与 STRICT_MATRIX=1 node test/guard-matrix.cases.mjs(Get-Process/tasklist 只读查询与 .md/.txt 文档写入放行,壳包装与混淆拉起硬拦)
+ * 判据:node --check;node test/guards.cases.mjs 与 npm run check(Get-Process/tasklist 只读查询与 .md/.txt 文档写入放行,壳包装与混淆拉起硬拦)
  * 变更:2026-12-20(Gemini 4 Neon): 收敛现役实现——限SHELL_TOOLS并跳过write/edit/apply_patch的.md/.txt正文;剥cmd ^与PS词内反引号并递归展开壳包装器/iex载荷;经stripComments->stripSafeQuoted按段判定
  * ⚠ 踩过:宿主关闭会连带杀掉工具层子进程,常驻进程必须经 explorer 脱壳或计划任务拉起;末尾拼接 # tasklist 或 ; Get-Process 不可放行
  */

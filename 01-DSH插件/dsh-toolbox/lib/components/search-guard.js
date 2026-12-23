@@ -1,7 +1,7 @@
 /**
  * 做什么:components/search-guard.js —— 搜索死闸:只放dsh_find/read与特殊用途命令,其余搜索方式全拦
  * 入口:NAME、EXEC_TOOLS、scanInlineCode、decide、check、mount
- * 判据:node --check;node test/guards.cases.mjs 与 STRICT_MATRIX=1 node test/guard-matrix.cases.mjs 全PASS(漏拦搜索形态或误拦特殊用途命令/纯管道过滤即为红)
+ * 判据:node --check;node test/guards.cases.mjs 与 npm run check 全PASS(漏拦搜索形态或误拦特殊用途命令/纯管道过滤即为红)
  * 变更:2026-12-20(Gemini 4 Neon): 收敛现役实现——按注册表做分段命令位判定与包装器递归剥壳;scanInlineCode同挂cmd/code两路并折叠字符串拼接与方括号访问;detectSpawnSearch解析spawn/exec/subprocess实参;拦ops_load_sdk动态加载搜索工具;读盘扫描临时或本会话写入脚本(<=64KB);放行纯管道过滤、API/HTTP响应管道下游jq及Get-ChildItem纯PS Provider查询;跳过变量赋值(如rg=)防误拦
  * ⚠ 踩过:前缀式字符类会误伤参数(ls规则曾误拦mkdir dir与git ls-files);只认命令位+注册表才治得住
  */

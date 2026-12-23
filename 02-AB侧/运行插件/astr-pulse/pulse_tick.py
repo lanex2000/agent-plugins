@@ -51,8 +51,8 @@ def _now():
 
 
 # 表驱动引擎：条件一律用具名谓词(_WHEN/_SCALE)，禁止 eval；
-# STAGES 顺序影响演化结果，同一段同一维的多源先求和再落地一次。
-# 仅 AB_PULSE_TRACE=1 时开启每拍 top3 贡献日志，关闭时零额外分配。
+# STAGES 顺序影响演化结果，同一段同一维的多源先求和再落地一次
+# 仅 AB_PULSE_TRACE=1 时开启每拍 top3 贡献日志，关闭时零额外分配
 _TRACE = os.environ.get("AB_PULSE_TRACE") == "1"
 _TRACE_N = 0   # 仅 _TRACE 开启时自增
 

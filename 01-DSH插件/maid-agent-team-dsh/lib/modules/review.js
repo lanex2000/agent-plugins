@@ -75,8 +75,8 @@ export function record(dataRoot, { taskId, verdict, notes = [], reviewer = '' } 
         if (flowRec.verdict === 'changes_requested' && (g.verdict === 'approved' || g.verdict === 'pending')) {
           throw new Error('flow 处于 changes_requested 未重提，禁止写入 ' + g.verdict + ':' + tid);
         }
-        if (flowRec.verdict !== 'approved' && g.verdict === 'approved') {
-          throw new Error('flow 处于 ' + flowRec.verdict + '，请走 maid_flow(action=review) 统一裁决而非单写 maid_review(approved):' + tid);
+        if (flowRec.verdict !== g.verdict && (g.verdict === 'approved' || g.verdict === 'changes_requested')) {
+          throw new Error('flow 处于 ' + flowRec.verdict + '，请走 maid_flow(action=review) 统一裁决而非单写 maid_review(' + g.verdict + '):' + tid);
         }
       }
     }

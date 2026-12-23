@@ -217,8 +217,10 @@ async def classify_and_apply(event, context):
         on_err=lambda w, e: warn("intent_clf", where=w, err=type(e).__name__),
     ):
         return None
-    sid = str(getattr(event, "get_sender_id", lambda: "")() or "")
-    bid = str(getattr(event, "get_self_id", lambda: "")() or "")
+    _fn_sid = getattr(event, "get_sender_id", None)
+    _fn_bid = getattr(event, "get_self_id", None)
+    sid = str((_fn_sid() if callable(_fn_sid) else "") or "")
+    bid = str((_fn_bid() if callable(_fn_bid) else "") or "")
     if sid and bid and sid == bid:
         return None
     text = str(getattr(event, "message_str", "") or "").strip()
@@ -230,7 +232,7 @@ async def classify_and_apply(event, context):
     if bid and key.rsplit(":", 1)[-1] == bid:
         return None
 
-    api_key = (env_or_winreg("DEEPSEEK_API_KEY") or "").strip()
+    api_key = (env_or_winreg("DEEPSEEK_API_KEY", "DS_API_KEY") or "").strip()
     if not api_key:
         warn("intent_clf", why="missing DEEPSEEK_API_KEY")
         return None

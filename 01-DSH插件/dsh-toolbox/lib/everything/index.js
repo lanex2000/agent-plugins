@@ -95,6 +95,8 @@ function runEs(es, args, timeoutMs = TIMEOUT_MS) {
           }
           // es在无结果时退出码可能非 0，stdout为空即视为空结果
           if (outEmpty) { resolve(''); return; }
+          reject(new Error(err.message || ('es exit ' + String(err.code ?? 'error'))));
+          return;
         }
         if (outEmpty && errText) { reject(new Error(errText)); return; }
         resolve(stdout);
@@ -142,7 +144,9 @@ async function runEsWithRevive(es, argv, timeoutMs = TIMEOUT_MS) {
       await new Promise((r) => setTimeout(r, Math.min(150, Math.max(1, deadline - Date.now()))));
       if (Date.now() >= deadline) break;
       try {
-        return await runEs(es, argv, Math.max(1000, deadline - Date.now()));
+        const rem = deadline - Date.now();
+        if (rem < 100) break;
+        return await runEs(es, argv, Math.max(100, rem));
       } catch (again) {
         if (!RE_ES_IPC.test(String(again?.message || again))) throw again;
       }
@@ -303,7 +307,7 @@ export function buildArgs(args = {}) {
     }
     return p;
   };
-  const dirKey = (d) => (/^\\\\[^\\]/.test(d) || /^[A-Z]:/.test(d)) ? d.toLowerCase() : d;
+  const dirKey = (d) => { const s = String(d || '').replace(/\\/g, '/').replace(/^([a-z]:\/.+?)\/+$/i, '$1').replace(/^(\/.+?)\/+$/, '$1'); return (/^\/\/[^/]/.test(s) || /^[a-z]:/i.test(s)) ? s.toLowerCase() : s; };
   const dirList = [];
   const seenDir = new Set();
   if (Array.isArray(args.paths)) {
@@ -457,7 +461,7 @@ export function apply(ctx, config = {}) {
             multiTimedOut = true;
             break;
           }
-          const remMs = Math.max(1000, deadline - Date.now());
+          const remMs = Math.max(100, deadline - Date.now());
           const sub = buildArgs({ ...safeArgs, path: dir, paths: undefined, offset: 0, max: subCap });
           const buf = await execEs(es, sub.argv, remMs);
           const parsed = parseRows(decode(buf));
@@ -466,7 +470,7 @@ export function apply(ctx, config = {}) {
           }
           if (parsed.rows.length >= subCap) multiSubCapped = true;
           for (const row of parsed.rows) {
-            const fn = String(row?.filename || '');
+            const fn = dedupFileKey(row?.filename);
             if (fn && seenFile.has(fn)) continue;
             if (fn) seenFile.add(fn);
             merged.push(row);
@@ -562,10 +566,10 @@ export function apply(ctx, config = {}) {
       let subRes;
       if (contentMatch) {
         const remainingMs = Math.max(1, batchDeadline - Date.now());
-        subRes = customSearchContent({ ...safeArgs, queries: undefined, query: undefined, content: contentMatch[1].trim(), offset: 0, max: limit, timeBudgetMs: remainingMs });
+        subRes = await customSearchContent({ ...safeArgs, queries: undefined, query: undefined, content: contentMatch[1].trim(), offset: 0, max: limit, timeBudgetMs: remainingMs });
       } else if (isContentMode) {
         const remainingMs = Math.max(1, batchDeadline - Date.now());
-        subRes = customSearchContent({ ...safeArgs, queries: undefined, query: undefined, content: q, offset: 0, max: limit, timeBudgetMs: remainingMs });
+        subRes = await customSearchContent({ ...safeArgs, queries: undefined, query: undefined, content: q, offset: 0, max: limit, timeBudgetMs: remainingMs });
       } else {
         const remainingMs = Math.max(1, batchDeadline - Date.now());
         subRes = await runFilenameQuery({ ...safeArgs, queries: undefined, content: undefined, query: q, offset: 0, max: limit }, remainingMs);

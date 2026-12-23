@@ -281,10 +281,10 @@ export function apply(ctx, config = {}) {
     try {
       res = await pending;
     } catch (e) {
-      removePendingRequest(sessionId, request.requestId);
       if (/超时|timeout/i.test(String(e?.message || e))) {
         setSentKey(key, { at: new Date().toISOString(), ts: Date.now(), key, sessionId, mode, requestId: request.requestId, timedOut: true });
       } else {
+        removePendingRequest(sessionId, request.requestId);
         sentByKey.delete(key);
       }
       throw e;

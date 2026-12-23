@@ -25,13 +25,12 @@ export function check(exec) {
     };
   }
   if (gateGuard.consumeTicketForExec(exec, sid, "team")) {
-    exec._teamGateConsumed = true;
     return null;
   }
   return {
     source: NAME,
     detail: "BLOCK_TEAM_NO_ASK mode=" + wantMode,
-    message: "[工序闸·拦] 开团要先问过大人:单题审批优先调 ask_user_question(id 以 maid_team 开头,有GUI点选卡片),多题长确认可用 maid_ask(纯文本落盘无弹窗,须把题面贴进对话正文等大人文字回复后再跨轮 answer 回填),传 confirm=true 不可绕过",
+    message: "[工序闸·拦] 开团要先问过大人:统一调 ask_user_question(弹窗点选卡片,建议 id 以 maid_team 开头) 请大人点选同意后再带 confirm=true 切 " + wantMode + ",传 confirm=true 不可绕过",
     fixHint: '先调 ask_user_question(id 以 maid_team 开头,如 maid_team_confirm) 请大人点选同意后再切 ' + wantMode,
   };
 }

@@ -31,15 +31,15 @@ export function recommend(p = {}, env = process.env) {
   const d = detect(env);
   const mode = String(p.mode || 'solo');
   if (mode === 'solo') {
-    return { ...d, channel: 'solo', why: '模式 solo：单格；默认自己动手，唯一例外是大人点名开团。' };
+    return { ...d, channel: 'solo', why: '模式 solo：单格；默认自己动手，唯一例外是大人点名开团' };
   }
   if (!p.canSplit) {
-    return { ...d, channel: 'solo', why: '分工判据未过（三条不同时成立）：自己动手；齐了也只报可以叫，开团须大人点名。' };
+    return { ...d, channel: 'solo', why: '分工判据未过（三条不同时成立）：自己动手；齐了也只报可以叫，开团须大人点名' };
   }
   if (d.caps.agentTeams) {
-    return { ...d, channel: 'teammate', why: '用智能体团队（team_task_create → spawn_teammate → send_message），最多 5 位女仆、全体≤6 人。' };
+    return { ...d, channel: 'teammate', why: '用智能体团队（team_task_create → spawn_teammate → send_message），最多 5 位女仆、全体≤6 人' };
   }
-  return { ...d, channel: 'solo', why: '宿主没有团队工具：自己动手。' };
+  return { ...d, channel: 'solo', why: '宿主没有团队工具：自己动手' };
 }
 
 /** 注入段用的一行摘要 */

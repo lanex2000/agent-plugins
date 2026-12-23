@@ -6,11 +6,10 @@
  * ⚠ 踩过:不校工具名会把聊天或任务卡中讨论SQL的文本误拦;读script_path不可达时不能静默放行
  */
 import { openSync, readSync, closeSync } from 'node:fs';
-import { isAbsolute, resolve } from 'node:path';
 import { resolveRootCallId } from '../../../_shared/core/obs-writer.mjs';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 import * as gateGuard from './gate-guard.js';
-import { SHELL_TOOLS, stripComments, stripDocHeredoc, stripSafeQuoted } from './shared.js';
+import { SHELL_TOOLS, stripComments, stripDocHeredoc, stripSafeQuoted, resolveAnyPath } from './shared.js';
 
 // === 常量与规则表 ===
 export const NAME = 'irreversible-guard';
@@ -61,7 +60,7 @@ function findHit(exec) {
   let body = text;
   if (sp) {
     const baseDir = String(args.cwd ?? args.workdir ?? '').trim();
-    const resolved = isAbsolute(sp) ? sp : (baseDir ? resolve(baseDir, sp) : resolve(sp));
+    const resolved = resolveAnyPath(sp, baseDir);
     let fd = null;
     try {
       fd = openSync(resolved, 'r');

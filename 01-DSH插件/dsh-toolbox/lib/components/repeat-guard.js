@@ -136,10 +136,16 @@ function tsOf(exec) {
 }
 
 /** 键序归一的JSON:同一份参数换个键序不该算不同,循环引用直接抛给调用方兜底 */
-function stableJson(v) {
+function stableJson(v, seen = new WeakSet()) {
   if (v === null || typeof v !== 'object') return JSON.stringify(v) ?? 'null';
-  if (Array.isArray(v)) return '[' + v.map(stableJson).join(',') + ']';
-  return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + stableJson(v[k])).join(',') + '}';
+  if (seen.has(v)) return '"[Circular]"';
+  seen.add(v);
+  try {
+    if (Array.isArray(v)) return '[' + v.map((x) => stableJson(x, seen)).join(',') + ']';
+    return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + stableJson(v[k], seen)).join(',') + '}';
+  } finally {
+    seen.delete(v);
+  }
 }
 
 function keyOf(exec, name) {
@@ -300,6 +306,8 @@ function canonicalPathInfo(resolved, fallbackNorm) {
 }
 
 /** 读取磁盘修订指纹与行数(<=1MB 附 sha1 防同 size+同 mtime 改写误拦;忽略非普通文件与非法 mtime) */
+const STAT_META_CACHE = new Map();
+
 function statFileMeta(resolvedPath) {
   if (!resolvedPath) return null;
   let baseRev = '';
@@ -320,14 +328,21 @@ function statFileMeta(resolvedPath) {
     }
   }
   if (Number.isFinite(sizeBytes) && sizeBytes <= MAX_HASH_BYTES) {
+    // Gemini 4 Neon: 按 (resolvedPath, baseRev) 缓存哈希与行数, 避免热路径重复同步 readFileSync
+    const cached = STAT_META_CACHE.get(resolvedPath);
+    if (cached && cached.baseRev === baseRev) return cached.meta;
     try {
       const buf = readFileSync(resolvedPath);
       const sha1 = createHash('sha1').update(buf).digest('hex').slice(0, 16);
-      return {
+      const meta = {
         revision: baseRev + ':' + sha1,
         totalLines: countBufferLines(buf),
         sha1,
       };
+      STAT_META_CACHE.delete(resolvedPath);
+      STAT_META_CACHE.set(resolvedPath, { baseRev, meta });
+      trimMap(STAT_META_CACHE, 256);
+      return meta;
     } catch {
       return { revision: baseRev, totalLines: null, sha1: '' };
     }
@@ -367,7 +382,7 @@ function parseReadSliceEntry(entry, base) {
   if (!rawResolved || !rawNorm) return null;
   const { resolved, norm: np } = canonicalPathInfo(rawResolved, rawNorm);
 
-  const off = isStr ? { present: false, valid: true, value: null } : parseExplicitPosNum(obj, ['offset', 'start_line', 'startLine', 'StartLine'], 1);
+  const off = isStr ? { present: false, valid: true, value: null } : parseExplicitPosNum(obj, ['offset', 'start_line', 'startLine', 'StartLine'], 0);
   const lim = isStr ? { present: false, valid: true, value: null } : parseExplicitPosNum(obj, ['limit', 'lines', 'line_count', 'max_lines', 'num_lines'], 1);
   const endP = isStr ? { present: false, valid: true, value: null } : parseExplicitPosNum(obj, ['end_line', 'endLine', 'EndLine'], 1);
   // 显式传了切片参数但值为非法(NaN/<=0/非有限数)时直接跳过记录,防退化为 [1,Infinity] 误杀
@@ -380,7 +395,7 @@ function parseReadSliceEntry(entry, base) {
   let end = Infinity;
   let rangeDesc = 'full';
   if (off.present || lim.present || endP.present) {
-    start = off.present ? off.value : 1;
+    start = off.present ? Math.max(1, off.value) : 1;
     if (lim.present) {
       end = start + lim.value - 1;
     } else if (endP.present) {
@@ -395,15 +410,16 @@ function parseReadSliceEntry(entry, base) {
   return { normPath: np, resolved, fileKey, start, end, rangeDesc };
 }
 
-/** 区间有序合并(重叠或相邻即合并:prev[1] + 1 >= cur[0]) */
-function mergeRanges(ranges) {
-  if (!Array.isArray(ranges) || ranges.length <= 1) return ranges || [];
+/** 区间有序合并:默认仅合并重叠区间(prev[1] >= cur[0])避免相邻非重叠区间互串TTL;mergeAdjacent=true 仅供覆盖率只读判定 */
+function mergeRanges(ranges, mergeAdjacent = false) {
+  if (!Array.isArray(ranges) || ranges.length <= 1) return ranges ? ranges.map((r) => [r[0], r[1], r[2], r[3]]) : [];
   const sorted = ranges.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
   const merged = [[sorted[0][0], sorted[0][1], sorted[0][2], sorted[0][3]]];
   for (let i = 1; i < sorted.length; i += 1) {
     const cur = sorted[i];
     const prev = merged[merged.length - 1];
-    if (prev[1] === Infinity || prev[1] + 1 >= cur[0]) {
+    const touches = mergeAdjacent ? (prev[1] + 1 >= cur[0]) : (prev[1] >= cur[0]);
+    if (prev[1] === Infinity || touches) {
       if (cur[1] > prev[1]) prev[1] = cur[1];
       if (cur[2] > prev[2]) prev[2] = cur[2];
       if (cur[3] > prev[3]) prev[3] = cur[3];
@@ -446,6 +462,27 @@ function isMutatingBatchOp(op) {
     || op.patch !== undefined || op.diff !== undefined || op.replacement !== undefined;
 }
 
+function invalidateTargets(rawPaths, base) {
+  if (!rawPaths.length) {
+    for (const s of STATES.values()) s?.readSlices?.clear();
+    return;
+  }
+  const targetSet = new Set();
+  for (const rp of rawPaths) {
+    const r = resolveAnyPath(rp, base);
+    const n = normPath(rp, base);
+    if (n) targetSet.add(n);
+    const canon = canonicalPathInfo(r, n);
+    if (canon.norm) targetSet.add(canon.norm);
+  }
+  for (const s of STATES.values()) {
+    if (!s?.readSlices) continue;
+    for (const [k, rec] of s.readSlices.entries()) {
+      if (targetSet.has(rec.normPath)) s.readSlices.delete(k);
+    }
+  }
+}
+
 /** 写/删事件失效全部会话 readSlices 中对应规范路径;空或只读 ops_batch 严禁清空全局缓存 */
 function invalidateReadSlices(st, name, exec) {
   const isWrite = WRITE_INVALIDATE_TOOLS.has(name);
@@ -462,48 +499,17 @@ function invalidateReadSlices(st, name, exec) {
     if (!mutatingOps.length) return;
     const rawPaths = [];
     for (const op of mutatingOps) {
-      const p = op.path ?? op.file_path ?? op.filePath ?? op.file ?? op.target_file ?? '';
-      if (typeof p === 'string' && p.trim()) rawPaths.push(p.trim());
-    }
-    if (!rawPaths.length) {
-      if (st?.readSlices) st.readSlices.clear();
-      return;
-    }
-    const targetSet = new Set();
-    for (const rp of rawPaths) {
-      const r = resolveAnyPath(rp, base);
-      const n = normPath(rp, base);
-      if (n) targetSet.add(n);
-      const canon = canonicalPathInfo(r, n);
-      if (canon.norm) targetSet.add(canon.norm);
-    }
-    for (const s of STATES.values()) {
-      if (!s?.readSlices) continue;
-      for (const [k, rec] of s.readSlices.entries()) {
-        if (targetSet.has(rec.normPath)) s.readSlices.delete(k);
+      for (const k of ['path', 'file_path', 'filePath', 'file', 'target_file', 'from', 'to', 'src', 'dest', 'source', 'destination', 'AbsolutePath']) {
+        const p = op?.[k];
+        if (typeof p === 'string' && p.trim()) rawPaths.push(p.trim());
       }
     }
+    invalidateTargets(rawPaths, base);
     return;
   }
 
   const rawPaths = extractWritePaths(exec, { normalize: false, tools: isRemove ? REMOVE_TOOLS : WRITE_INVALIDATE_TOOLS });
-  if (!rawPaths.length) {
-    if (st?.readSlices) st.readSlices.clear();
-    return;
-  }
-  const targetSet = new Set();
-  for (const rp of rawPaths) {
-    const n = normPath(rp, base);
-    if (n) targetSet.add(n);
-    const canon = canonicalPathInfo(rp, n);
-    if (canon.norm) targetSet.add(canon.norm);
-  }
-  for (const s of STATES.values()) {
-    if (!s?.readSlices) continue;
-    for (const [k, rec] of s.readSlices.entries()) {
-      if (targetSet.has(rec.normPath)) s.readSlices.delete(k);
-    }
-  }
+  invalidateTargets(rawPaths, base);
 }
 
 /** 严格模式未修改文件同区间/子区间重复读拦截:5min内>=2次直接block,不可被REPEAT_OK绕过 */
@@ -527,17 +533,26 @@ function checkUnchangedReadRepeat(st, exec, name, now) {
       if (rec.totalLines === null && meta.totalLines !== null) rec.totalLines = meta.totalLines;
       rec.ranges = mergeRanges(rec.ranges.filter((r) => (now - r[3]) <= READ_UNCHANGED_WINDOW_MS));
     }
+    const coverRanges = mergeRanges(rec.ranges, true);
     const effEnd = clampEndToEof(entry.end, rec.totalLines);
-    const cover = rec.ranges.find((r) => r[0] <= entry.start && effEnd <= r[1]);
+    const cover = coverRanges.find((r) => r[0] <= entry.start && effEnd <= r[1]);
     evaluated.push({ entry, rec, effEnd, cover });
-    if (cover) hits.push({ entry, rec, cover, count: cover[2] + 1 });
+    if (cover) hits.push({ entry, rec, effEnd, cover, count: cover[2] + 1 });
   }
 
   // 任意项命中即整批拦(any-hit block);未命中的新文件不写入 readSlices
   if (hits.length > 0) {
     for (const h of hits) {
-      h.cover[2] += 1;
-      h.cover[3] = now;
+      let touched = false;
+      for (const r of h.rec.ranges) {
+        const overlaps = r[1] === Infinity ? h.effEnd >= r[0] : (r[0] <= h.effEnd && h.entry.start <= r[1]);
+        if (overlaps) {
+          r[2] += 1;
+          r[3] = now;
+          touched = true;
+        }
+      }
+      if (!touched) h.rec.ranges.push([h.entry.start, h.effEnd, h.count, now]);
       st.readSlices.delete(h.entry.fileKey);
       st.readSlices.set(h.entry.fileKey, h.rec);
       trimMap(st.readSlices, MAX_READ_SLICES);
@@ -557,8 +572,17 @@ function checkUnchangedReadRepeat(st, exec, name, now) {
     );
   }
 
+  // Gemini 4 Neon: 记录写前快照以便下游读取失败时在 noteOutcome 回滚, 避免失败重读被5分钟硬拦
+  const prevSnapshots = [];
   for (const ev of evaluated) {
     const { entry, rec, effEnd } = ev;
+    const hadKey = st.readSlices.has(entry.fileKey);
+    const oldRec = hadKey ? st.readSlices.get(entry.fileKey) : null;
+    prevSnapshots.push({
+      fileKey: entry.fileKey,
+      hadKey,
+      oldRec: oldRec ? { ...oldRec, ranges: oldRec.ranges.map((r) => r.slice()) } : null,
+    });
     rec.ranges.push([entry.start, effEnd, 1, now]);
     rec.ranges = mergeRanges(rec.ranges);
     if (rec.ranges.length > MAX_RANGES_PER_FILE) {
@@ -568,6 +592,23 @@ function checkUnchangedReadRepeat(st, exec, name, now) {
     st.readSlices.delete(entry.fileKey);
     st.readSlices.set(entry.fileKey, rec);
     trimMap(st.readSlices, MAX_READ_SLICES);
+  }
+  if (prevSnapshots.length > 0) {
+    const ukey = callIdKeyOf(exec);
+    const undoFn = () => {
+      for (const snap of prevSnapshots) {
+        if (snap.hadKey && snap.oldRec) st.readSlices.set(snap.fileKey, snap.oldRec);
+        else st.readSlices.delete(snap.fileKey);
+      }
+    };
+    if (!st.readSliceUndos) st.readSliceUndos = new Map();
+    if (!st.readSliceUndoByExec) st.readSliceUndoByExec = new WeakMap();
+    if (ukey) {
+      st.readSliceUndos.set(ukey, undoFn);
+      trimMap(st.readSliceUndos, MAX_UNDOS_PER_SESSION);
+    } else if (exec && typeof exec === 'object') {
+      st.readSliceUndoByExec.set(exec, undoFn);
+    }
   }
   return null;
 }
@@ -1031,10 +1072,21 @@ export function noteOutcome(exec, res) {
     undoRec = st.undoByExec.get(exec);
     st.undoByExec.delete(exec);
   }
-  if (isFailedResult(res) && undoRec && typeof undoRec.fn === 'function') {
-    // 仅当该桶未被后续并发调用覆盖时才回滚,防前序失败误回滚后序状态
-    if (st.bucketSeq[undoRec.bucket] === undoRec.seq) {
-      undoRec.fn();
+  let sliceUndo = null;
+  if (ukey && st.readSliceUndos) {
+    sliceUndo = st.readSliceUndos.get(ukey);
+    st.readSliceUndos.delete(ukey);
+  } else if (exec && typeof exec === 'object' && st.readSliceUndoByExec) {
+    sliceUndo = st.readSliceUndoByExec.get(exec);
+    st.readSliceUndoByExec.delete(exec);
+  }
+  if (isFailedResult(res)) {
+    if (typeof sliceUndo === 'function') sliceUndo();
+    if (undoRec && typeof undoRec.fn === 'function') {
+      // 仅当该桶未被后续并发调用覆盖时才回滚,防前序失败误回滚后序状态
+      if (st.bucketSeq[undoRec.bucket] === undoRec.seq) {
+        undoRec.fn();
+      }
     }
   }
 }

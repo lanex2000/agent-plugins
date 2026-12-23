@@ -71,7 +71,9 @@ export function registerAntiEarlyExit(ctx, options = {}) {
       if (!verdict.shouldSteer) { if (used < maxSteer) counts.delete(k); return undefined; }
       if (typeof agent?.steer === 'function') {
         agent.steer(makeSteerMessage(verdict.msg));
+        counts.delete(k);
         counts.set(k, used + 1);
+        if (counts.size > 256) counts.delete(counts.keys().next().value);
       }
     } catch { /* 可吞: 钩子异常绝不打断主循环 */ }
     return undefined;

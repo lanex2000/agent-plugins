@@ -139,7 +139,7 @@ def session_tail(umo: str, n: int = TAIL_DEFAULT) -> str:
         # 回人话：探针读库异常直接并入返回值
         return "读回失败：%s" % e
     if not rows:
-        out = "本会话在归档库里 0 条。%s" % note
+        out = "本会话在归档库里 0 条；%s" % note
     else:
         row_lines = []
         for ts, role, sender, text in rows:

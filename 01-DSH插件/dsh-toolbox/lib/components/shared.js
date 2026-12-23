@@ -199,6 +199,7 @@ export function extractWritePaths(exec, { normalize = true, tools = WRITE_INVALI
     for (const op of ops) {
       if (!op || typeof op !== 'object') continue;
       add(op.path ?? op.file_path ?? op.filePath ?? op.file ?? op.target_file ?? '');
+      add(op.to ?? op.dest ?? op.destination ?? op.target ?? op.new_path ?? op.newPath ?? '');
     }
   } else if (name === 'apply_patch') {
     const raw = String(args.patch ?? args.input ?? args.diff ?? args.content ?? '');

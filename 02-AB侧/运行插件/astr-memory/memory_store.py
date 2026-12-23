@@ -456,10 +456,9 @@ def _prune_counts_and_keys(d: dict) -> None:
             d.pop(k2, None)
     try:
         live = _entry_key_map()
-        if live:
-            for k2 in [k for k in d if k not in live]:
-                d.pop(k2, None)
-            _atomic_write(KEYS, json.dumps(live, ensure_ascii=False))
+        for k2 in [k for k in d if k not in live]:
+            d.pop(k2, None)
+        _atomic_write(KEYS, json.dumps(live, ensure_ascii=False))
     except Exception as e:  # noqa: BLE001
         exc("_flush_counts.keys", e)
 
@@ -945,22 +944,37 @@ def mem_cmd_text(arg: str) -> str:
                         continue
                 out.append(_line)
             _atomic_write(MEM, "\n".join(out) + "\n")
+            # Gemini 4 Neon: 若 memory.md 中仍保留同文副本则不写 ev=del, 避免把剩余副本一并隐藏
+            _target_id = str(mid(target))
+            _still_present = any(
+                _l.strip().startswith("- ") and str(mid(_l.strip()[2:].strip())) == _target_id
+                for _l in out
+            )
             try:
-                _append_assertions([{
-                    "ev": "del",
-                    "id": str(mid(target)),
-                    "ts": now_bj().strftime("%Y-%m-%dT%H:%M:%S"),
-                }])
+                if not _still_present:
+                    _append_assertions([{
+                        "ev": "del",
+                        "id": _target_id,
+                        "ts": now_bj().strftime("%Y-%m-%dT%H:%M:%S"),
+                    }])
             except Exception:
                 try:
                     _atomic_write(MEM, raw)
                 except Exception as rb_err:  # noqa: BLE001
                     exc("mem_cmd.del.rollback", rb_err)
                 raise
-            with _counts_sc.lock:
-                _cd = _counts_sc._raw_locked()
-                if _cd.pop(count_key(target), None) is not None:
-                    _counts_sc.mark_dirty()
-                    _flush_counts()
+            if not _still_present:
+                with _counts_sc.lock:
+                    _cd = _counts_sc._raw_locked()
+                    if _cd.pop(count_key(target), None) is not None:
+                        _counts_sc.mark_dirty()
+                        _flush_counts(force=True)
+                with _stale_sc.lock:
+                    _sd = _stale_sc._raw_locked()
+                    _popped_id = _sd.pop(_target_id, None) is not None
+                    _popped_ck = _sd.pop(count_key(target), None) is not None
+                    if _popped_id or _popped_ck:
+                        _stale_sc.mark_dirty()
+                        _stale_sc.flush(force=True)
         return "删掉了：%s" % target[:40]
     return "用法：/mem | /mem add 正文 | /mem del 序号"

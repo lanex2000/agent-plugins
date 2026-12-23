@@ -109,7 +109,7 @@ def _scan(tool, args) -> list[str]:
         return []
     low = blob.lower()
     if len(blob) > _SCAN_MAX:
-        hits = [name for name, g in RULE_GUARDS.items() if any(k in low for k in g)]
+        hits = [name for name, g in _EFFECTIVE_GUARDS.items() if any(k in low for k in g)]
         info("gate", rule="tool", detail="超长跳过正则（%d 字符）keyword 初判=%s" % (len(blob), ",".join(hits)))
         return hits
     hits = []

@@ -166,6 +166,8 @@ def _write_turn_injects_atomic(path: str, snap: list) -> None:
         tmp = "%s.%s.tmp" % (path, uuid.uuid4().hex[:8])
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(snap, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, path)
     except OSError:
         swallow("note_turn_injected.save")

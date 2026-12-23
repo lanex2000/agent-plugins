@@ -121,6 +121,11 @@ function runtimeRequire() {
       continue;
     }
   }
+  try {
+    const fallbackReq = createRequire(import.meta.url);
+    fallbackReq.resolve("undici");
+    return fallbackReq;
+  } catch { /* fall through */ }
   throw new Error("google-proxy:没有找到带undici的dsh运行时根目录");
 }
 
@@ -299,6 +304,7 @@ export function apply(ctx, config = {}) {
       });
     }
   } catch (error) {
+    ctx?.logger?.error?.("google-proxy:载入失败(谷歌请求将退回直连,请检查代理配置)", error);
     console.error("google-proxy:载入失败(谷歌请求将退回直连,请检查代理配置)", error);
   }
 }

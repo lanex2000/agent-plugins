@@ -191,7 +191,7 @@ export function resolveTargetRole(options, userText) {
   for (const m of msgs) {
     if (!m || m.role !== 'system') continue
     const t = msgTextOf(m)
-    const match = t.match(/【本格职分】[^\n]*?\((head|assistant|maid[1-4]|support\d?)\)/)
+    const match = t.match(/【本格职分】[^\n]*?\((head|assistant|maid[1-4]|support\d?)(?:[｜|][^)]*)?\)/)
     if (match) return normalizeRoleSlug(match[1])
   }
   return 'head'
@@ -276,10 +276,10 @@ export function apply(ctx, config = {}) {
   }
 
   const offStream = registerStream(ctx, wrap)
-  if (typeof ctx?.effect === 'function' && typeof offStream === 'function') {
+  if (typeof ctx?.effect === 'function') {
     ctx.effect(() => () => {
       cacheByDir.clear()
-      offStream()
+      if (typeof offStream === 'function') offStream()
     }, 'dsh-maid-lore: llm/stream hook')
   }
   logger.info?.('[dsh-maid-lore] 已挂：llm/stream 末条真实 user 尾部按需注入 L2')

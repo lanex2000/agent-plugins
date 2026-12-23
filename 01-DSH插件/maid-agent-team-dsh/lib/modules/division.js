@@ -508,11 +508,13 @@ const TURN_AUTH = new Map();
 const MAX_TURN_AUTH_SESSIONS = 64;
 
 // 先剔除否定短语与非唤人用法，防止「别叫/不要叫/不叫/没让开团/暂缓开工/名叫」误判为授权
-const GRANT_NEG_RE = /(?:(?:先|暂)?(?:不要|不用|不必|无需|无须|不许|禁止|严禁|不能|不可|没让|未让|暂缓|取消|勿|别|不|没|未)[^\n，。！？、；,;]{0,4}(?:解锁写盘|解除待命|解除只读|准许动盘|可以动盘|开始写盘|准许写盘|放行写盘|解除锁|解开待命|上工令|开工|开团|进团|建团|组团|开.{0,2}票|补票|加一?格|点名|解锁|动盘|写盘|开干|动手|叫|拉|派))|(?:(?:名叫|叫做|叫作|叫什么|叫啥|叫哪|它叫|这叫|那叫|变量叫|函数叫|文件叫|方法叫|字段叫|插件叫|工具叫|模块叫))/g;
+const GRANT_NEG_RE = /(?:(?:先|暂)?(?:不要|不用|不必|无需|无须|不许|禁止|严禁|不能|不可|没让|未让|暂缓|取消|勿|别|不|没|未)[^\n，。！？、；,;]{0,4}(?:解锁写盘|解除待命|解除只读|准许动盘|可以动盘|开始写盘|准许写盘|放行写盘|解除锁|解开待命|上工令|开工|开团|进团|建团|组团|切(?:到|成)?(?:小组|女仆组|\bduo\b|\bteam\b)|开.{0,2}票|补票|加一?格|点名|解锁|动盘|写盘|开干|动手|叫|拉|派))|(?:(?:名叫|叫做|叫作|叫什么|叫啥|叫哪|它叫|这叫|那叫|变量叫|函数叫|文件叫|方法叫|字段叫|插件叫|工具叫|模块叫))/gi;
+const STANDBY_KEEP_RE = /(?:不要|别|勿|不能|不可|不许|禁止|严禁|没让|未让|先别|暂不)[^\n，。！？、；,;]{0,4}(?:解除|取消|结束|停止|退出)待命/;
+const STANDBY_NEG_RE = /(?:不要|别|不用|不必|无需|无须|取消|解除|结束|停止|退出)[^\n，。！？、；,;]{0,4}待命/g;
 const STANDBY_HOLD_RE = /(?:仅|先)?待命|不准.{0,6}(?:工作|干活|动盘|写盘|动手)|禁止.{0,6}(?:工作|干活|动盘|写盘)|(?:不要|别|勿).{0,4}(?:工作|干活|动盘|写盘|动手)/;
 // 2026-12-14: 删去过宽日常词「放开」「动手」(「权限放开有什么风险」「等会儿再动手」会误授L2写盘权),只留明确开工指令
 const WORK_GRANT_RE = /开工|上工令|解锁(?:写盘)?|解除待命|解除只读|准许动盘|可以动盘|开始写盘|准许写盘|放行写盘|解除锁|解开待命|开干|开始干活/;
-const SPAWN_GRANT_RE = /叫(?:呗|吧|人|女仆|助理|[一二两三四五\d]格|个)|(?:叫|拉)[^\s，。！？、；,;]{1,4}(?:来|过来|出来|上来|进来|进团|帮忙|待命)|把[^\s，。！？、；,;]{1,4}(?:叫|拉)(?:来|过来|出来|上来|进来|进团)|(?:多|再)叫|点名|开(?!.{0,2}(?:发|支|车|机)票).{0,2}票|补票|领票|派(?:格|个|下去|女仆|助理)|开团|进团|建团|组团|加一?格|拉(?:人|一格|个)/;
+const SPAWN_GRANT_RE = /叫(?:呗|吧|人|女仆|助理|[一二两三四五\d][格位名个]|个)|(?:叫|拉)(?:[A-Za-z0-9_-]{2,12}|[^\s，。！？、；,;]{1,4})(?:来|过来|出来|上来|进来|进团|帮忙|待命)|把(?:[A-Za-z0-9_-]{2,12}|[^\s，。！？、；,;]{1,4})(?:叫|拉)(?:来|过来|出来|上来|进来|进团)|(?:多|再)叫|点名|开(?!.{0,2}(?:发|支|车|机)票).{0,2}票|补票|领票|派(?:格|个|下去|女仆|助理)|开团|进团|建团|组团|切(?:到|成)?(?:小组|女仆组|\bduo\b|\bteam\b)|加一?格|拉(?:人|一格|个)/i;
 
 function normSid(sessionId) {
   return String(sessionId || 'global').trim() || 'global';
@@ -608,7 +610,7 @@ export function extractLastUserText(messages) {
 /** 判定用户原话的授权等级: 0=无授权, 1=进团待命/开票, 2=开工写盘(含1) */
 export function getGrantLevel(text) {
   const raw = stripInjectedTags(text);
-  const holdStandby = STANDBY_HOLD_RE.test(raw);
+  const holdStandby = STANDBY_KEEP_RE.test(raw) || STANDBY_HOLD_RE.test(raw.replace(STANDBY_NEG_RE, ' '));
   const cleaned = raw.replace(GRANT_NEG_RE, ' ').trim();
   if (!cleaned) return 0;
   if (!holdStandby && WORK_GRANT_RE.test(cleaned)) return 2;
@@ -658,6 +660,8 @@ export function noteStructuredGrant(sessionId, level = 1) {
   const st = getTurnAuth(sessionId);
   const lv = Math.max(0, Math.min(2, Number(level) || 0));
   if (lv > Number(st.grantLevel || 0)) st.grantLevel = lv;
+  // Gemini 4 Neon: 大人通过结构化提问卡明确点选同意后, 解除同回合早先 spawn 被拦遗留的自授锁
+  if (lv >= 1) st.blockedAtSeq = null;
   return { userTurnSeq: st.userTurnSeq, grantLevel: st.grantLevel };
 }
 

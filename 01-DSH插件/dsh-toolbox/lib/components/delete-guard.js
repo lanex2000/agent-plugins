@@ -1,7 +1,7 @@
 /**
  * 做什么:components/delete-guard.js —— 删除闸:直删命令与宿主删文件工具一律拦,要求走回收站(临时区放行)
  * 入口:NAME、inTemp、targetsOf、trackCdBase、decide、check、mount
- * 判据:node --check;node test/guards.cases.mjs 与 STRICT_MATRIX=1 node test/guard-matrix.cases.mjs(直删/包装器/.NET/robocopy/DeletePermanently/xargs/find -delete拦,回收站与临时区放行)
+ * 判据:node --check;node test/guards.cases.mjs 与 npm run check(直删/包装器/.NET/robocopy/DeletePermanently/xargs/find -delete拦,回收站与临时区放行)
  * 变更:2026-12-20(Gemini 4 Neon): 收敛现役实现——复用SHELL_TOOLS/REMOVE_TOOLS;支持cmd ^与PS反引号去混淆、壳包装器/iex及管道iex展开、.NET File/Directory::Delete与FileInfo/DirectoryInfo.Delete、robocopy /mir|/purge、VB DeletePermanently、-WhatIf仅豁免PS原生删除;run_code/code过extractRunCodeShellPayloads与stripCodeLiterals;排除Python del obj[...]与rd=赋值;支持环境变量与任意用户Temp临时区校验
  * ⚠ 踩过:不拦会静默直删;拦太死会挡住临时件清理,所以scratch与%TEMP%等临时区放行
  */

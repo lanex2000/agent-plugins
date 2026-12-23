@@ -171,6 +171,8 @@ class EngineMixin(BeatMixin):
             return False
         if getattr(self, "_boot_notice_fired", False):
             return False
+        if not getattr(self, "_umo_private", ""):
+            return False
         _now_dt = _now()
         _qlo, _qhi = QUIET_HOURS[0], QUIET_HOURS[1]
         _in_quiet = (_qlo <= _now_dt.hour < _qhi) if _qlo < _qhi else ((_now_dt.hour >= _qlo or _now_dt.hour < _qhi) if _qlo > _qhi else False)
@@ -226,6 +228,8 @@ class EngineMixin(BeatMixin):
                    "boot_attempt_n": int(st.get("boot_attempt_n") or 0)}
             if _done:
                 _kv["boot_run_id"] = _RUN_ID
+            else:
+                self._boot_notice_fired = False
             await self._run_db(self.save_fields, st, **_kv)
             return False
         self._boot_notice_fired = True

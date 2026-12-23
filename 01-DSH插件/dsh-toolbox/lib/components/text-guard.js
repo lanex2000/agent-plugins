@@ -76,7 +76,7 @@ function nodeBin() {
 export function verifySyntax(file) {
   const bin = nodeBin();
   if (!bin) return { ok: true, detail: 'no-node' };
-  const r = spawnSync(bin, ['--check', file], { encoding: 'utf8', timeout: 16000 });
+  const r = spawnSync(bin, ['--check', file], { encoding: 'utf8', timeout: 16000, windowsHide: true });
   if (r.status === 0) return { ok: true, detail: '' };
   const err = String((r.stderr || '').trim().split(String.fromCharCode(10)).slice(0, 3).join(' ')).slice(0, 200);
   return { ok: false, detail: err || ('exit ' + r.status) };
@@ -198,7 +198,7 @@ export function mount(ctx, config = {}) {
         const hit = classifyPath(target);
         if (hit) {
           // 归档目录写入接入一次性审批票逃生口(同rootCallId幂等)
-          if (hit.kind === 'archive' && gateGuard.consumeAskApproved(resolveSessionId(exec), 'archive', Date.now(), resolveRootCallId(exec))) {
+          if (hit.kind === 'archive' && gateGuard.consumeTicketForExec(exec, resolveSessionId(exec), 'archive', resolveRootCallId(exec))) {
             warnLog('ask-approved archive write｜' + target);
           } else if (!shouldWarnOnly(exec, 'scope', target)) {
             // 仅在 hit.kind === 'archive' 时附加归档审批提示

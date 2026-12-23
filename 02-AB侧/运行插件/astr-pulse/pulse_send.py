@@ -417,39 +417,45 @@ class SendMixin:
         _sent_day = at.strftime("%Y-%m-%d")
         _sent_win = _window(at.hour)
         _sent_slot = str(slot_of(at.hour))
-        _batch = _parse_proactive_batch(st.get("proactive_batch"), now=_now())
-        if _batch:
-            _batch.pop()
-        _prev_ts = _batch[-1][0] if _batch else ""
-        _prev_txt = _batch[-1][1] if _batch else ""
-        _roll = {
-            "last_msg_id": "",
-            "last_msg_at": "",
-            "last_msg_umo": "",
-            "last_proactive_text": _prev_txt,
-            "last_proactive_at": _prev_ts,
-            "last_proactive_replied": -1 if not _prev_txt else int(st.get("last_proactive_replied") or 0),
-            "proactive_batch": json.dumps(_batch, ensure_ascii=False),
-        }
-        if _sent_day == _day:
-            _roll["sent_count"] = max(0, int(st.get("sent_count") or 0) - 1)
-        try:
-            _q = self._quota(st)
-            if isinstance(_q, dict) and int(_q.get(_sent_win) or 0) > 0:
-                _q[_sent_win] = max(0, int(_q.get(_sent_win) or 0) - 1)
-                _slots = _q.get("slots")
-                if isinstance(_slots, dict) and int(_slots.get(_sent_slot) or 0) > 0:
-                    _slots[_sent_slot] = max(0, int(_slots.get(_sent_slot) or 0) - 1)
-                _roll["quota"] = json.dumps(_q, ensure_ascii=False)
-        except Exception as _eq:  # noqa: BLE001
-            exc("_recall_last.quota_rollback", _eq)
-
         def _commit_rollback():
+            # Gemini 4 Neon: 删除网络调用后再读最新快照计算回滚字段, 防止覆盖期间并发更新
+            _fresh = self._load() or st
+            _batch = _parse_proactive_batch(_fresh.get("proactive_batch"), now=_now())
+            if _batch:
+                _batch.pop()
+            _prev_ts = _batch[-1][0] if _batch else ""
+            _prev_txt = _batch[-1][1] if _batch else ""
+            _fresh_mid = str(_fresh.get("last_msg_id") or "")
+            _roll = {
+                "last_send": _prev_ts,
+                "last_proactive_text": _prev_txt,
+                "last_proactive_at": _prev_ts,
+                "last_proactive_replied": -1 if not _prev_txt else int(_fresh.get("last_proactive_replied") or 0),
+                "proactive_batch": json.dumps(_batch, ensure_ascii=False),
+            }
+            if not _fresh_mid or _fresh_mid == mid:
+                _roll.update(last_msg_id="", last_msg_at="", last_msg_umo="")
+            _cur_na = _parse(_fresh.get("next_allowed") or "")
+            _sent_dt = _parse(str(_fresh.get("last_msg_at") or st.get("last_msg_at") or ""))
+            if _cur_na is not None and _sent_dt is not None and (_cur_na - _sent_dt).total_seconds() <= 3.5 * 3600:
+                _roll["next_allowed"] = ""
+            if _sent_day == _day:
+                _roll["sent_count"] = max(0, int(_fresh.get("sent_count") or 0) - 1)
+            try:
+                _q = self._quota(_fresh)
+                if isinstance(_q, dict) and int(_q.get(_sent_win) or 0) > 0:
+                    _q[_sent_win] = max(0, int(_q.get(_sent_win) or 0) - 1)
+                    _slots = _q.get("slots")
+                    if isinstance(_slots, dict) and int(_slots.get(_sent_slot) or 0) > 0:
+                        _slots[_sent_slot] = max(0, int(_slots.get(_sent_slot) or 0) - 1)
+                    _roll["quota"] = json.dumps(_q, ensure_ascii=False)
+            except Exception as _eq:  # noqa: BLE001
+                exc("_recall_last.quota_rollback", _eq)
             _lmr = getattr(self, "_last_msg_reserved", None)
             _was_reserved = (not isinstance(_lmr, tuple)) or _lmr[0] != mid or bool(_lmr[1])
             if _was_reserved:
                 self._release_quota((_sent_day, _sent_win))
-            self.save_fields(st, **_roll)
+            self.save_fields(_fresh, **_roll)
 
         await self._run_db(_commit_rollback)
         return True, ""
@@ -557,9 +563,19 @@ class SendMixin:
                 _today1, _win = _now_day, _window()
             if not exempt:
                 _cd = random.uniform(*COOLDOWN_RANGE.get(_win, (1.0, 3.0)))
+                _new_na = (now_dt + timedelta(hours=_cd)).isoformat(timespec="seconds")
+
+                def _keep_later_na(cur, _cand=_new_na):
+                    _prev_na = str((cur or {}).get("next_allowed") or "")
+                    _prev_dt = _parse(_prev_na)
+                    _cand_dt = _parse(_cand)
+                    if _prev_dt is not None and _cand_dt is not None:
+                        return _prev_na if _prev_dt > _cand_dt else _cand
+                    return _prev_na if _prev_na > _cand else _cand
+
                 save_kw.update(
                     last_send=now_iso,
-                    next_allowed=(now_dt + timedelta(hours=_cd)).isoformat(timespec="seconds"),
+                    next_allowed=_keep_later_na,
                     last_reason=reason,
                 )
             _acct_day = _now_day

@@ -9,6 +9,7 @@
 # 被谁用:main(AstrPulse Mixin，await self._scan_reminder)
 from datetime import datetime, timedelta
 import json
+import re
 import uuid
 
 from .abnet import ahttp_post
@@ -101,12 +102,23 @@ def _parse_remind_json(raw_text: str, now: datetime):
     return due.replace(second=0, microsecond=0), rem_text
 
 
+_TIME_OR_DIGIT_RE = re.compile(
+    r"(?:\d|[零一二两三四五六七八九十百]+[点分秒时天周月年刻半]"
+    r"|今[天日早晚夜]|明[天日早晚夜]|后天|大后天|早上|上午|中午|下午|傍晚|晚上|夜里|凌晨|半夜"
+    r"|稍后|待会|等[会下]|一会儿?|过会儿?|回头|晚点|早点|周末|下周|下个?月"
+    r"|周[一二三四五六日天]|星期[一二三四五六日天]|礼拜[一二三四五六日天]"
+    r"|月底|月初|年底|年初|点钟|分钟|小时|下班|下课|放学|睡前|饭[前后]|出门前|开会前|到家|醒了?|起床)"
+)
+
+
 async def extract_reminder(text: str, now: datetime | None = None):
-    """异步调用 deepseek-chat 抽取提醒意图/时刻/事项；异常或无有效提醒均 fail-closed 返回 None"""
+    """异步调用 deepseek-chat 抽取提醒意图/时刻/事项；无时间/数字先本地跳过，异常或无有效提醒均 fail-closed 返回 None"""
     s = str(text or "").strip()
     if not s or s.startswith("/") or s in _NON_TEXT_PLACEHOLDERS:
         return None
-    api_key = (env_or_winreg("DEEPSEEK_API_KEY") or "").strip()
+    if not _TIME_OR_DIGIT_RE.search(s):
+        return None
+    api_key = (env_or_winreg("DEEPSEEK_API_KEY", "DS_API_KEY") or "").strip()
     if not api_key:
         warn("pulse_remind", why="missing DEEPSEEK_API_KEY")
         return None
@@ -202,16 +214,19 @@ class RemindMixin:
                         continue
                     if dt > now + timedelta(seconds=30):
                         continue
-                    eff_umo = str(umo or getattr(self, "_umo", "") or "").strip()
-                    if not eff_umo or _is_group_umo(eff_umo):
+                    eff_umo = str(umo or getattr(self, "_umo_private", "") or "").strip()
+                    if not eff_umo:
+                        # Gemini 4 Neon: 刚重启尚未拿到 _umo 时延后重试, 不永久压制有效提醒
+                        warn("reminder", action="defer", rid=rid, why="empty_umo_wait_private")
+                        continue
+                    if _is_group_umo(eff_umo):
                         c.execute(
                             "UPDATE pulse_reminders SET suppressed=1, suppressed_at=?, sending=0, "
                             "claimed_at='', claim_token='' WHERE id=? AND done=0 AND suppressed=0",
                             (now_iso, rid),
                         )
                         backoff.pop(int(rid), None)
-                        warn("reminder", action="suppress", rid=rid,
-                             why="empty_umo" if not eff_umo else "group_blocked")
+                        warn("reminder", action="suppress", rid=rid, why="group_blocked")
                         continue
                     rec = backoff.get(int(rid))
                     if rec and rec[1] > now:

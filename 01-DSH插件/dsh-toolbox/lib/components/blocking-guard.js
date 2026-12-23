@@ -77,10 +77,7 @@ function foregroundSleepMs(clean) {
     while ((m = pySleepRe.exec(seg))) {
       totalMs += Number(m[1]) * 1000;
     }
-    const jsTimerRe = /\bset(?:Timeout|Interval)\s*\([\s\S]{0,160}?,\s*(\d+)\s*\)/g;
-    while ((m = jsTimerRe.exec(seg))) {
-      totalMs += Number(m[1]);
-    }
+    totalMs += maxJsTimerDelayMs(seg);
     const winTimeoutRe = new RegExp(WIN_TIMEOUT_SOURCE, 'gi');
     while ((m = winTimeoutRe.exec(seg))) {
       const sec = Number(m[1] ?? m[2] ?? m[3] ?? m[4]);
@@ -133,6 +130,52 @@ function findMatchingParenEnd(t, startIdx) {
     i += 1;
   }
   return { end: i, closed: depth === 0 };
+}
+
+/** 按顶层逗号拆分参数列表(跳过嵌套括号/花括号/方括号与引号字面量) */
+function splitTopLevelArgs(s) {
+  const args = [];
+  let start = 0;
+  let paren = 0;
+  let brace = 0;
+  let bracket = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s[i];
+    if (c === '"' || c === "'" || c === '`') { i = skipQuotedLiteral(s, i) - 1; continue; }
+    if (c === '(') paren += 1;
+    else if (c === ')') paren = Math.max(0, paren - 1);
+    else if (c === '{') brace += 1;
+    else if (c === '}') brace = Math.max(0, brace - 1);
+    else if (c === '[') bracket += 1;
+    else if (c === ']') bracket = Math.max(0, bracket - 1);
+    else if (c === ',' && paren === 0 && brace === 0 && bracket === 0) {
+      args.push(s.slice(start, i));
+      start = i + 1;
+    }
+  }
+  args.push(s.slice(start));
+  return args;
+}
+
+/** 解析文本中所有 setTimeout/setInterval 的最大延时毫秒(支持长回调、多参、数字分隔符与尾随注释) */
+function maxJsTimerDelayMs(text) {
+  const re = /\bset(?:Timeout|Interval)\s*\(/g;
+  let maxMs = 0;
+  let m;
+  while ((m = re.exec(text))) {
+    const bodyStart = m.index + m[0].length;
+    const matched = findMatchingParenEnd(text, bodyStart);
+    const inner = matched.closed ? text.slice(bodyStart, matched.end - 1) : text.slice(bodyStart, bodyStart + 240);
+    const args = splitTopLevelArgs(inner);
+    if (args.length < 2) continue;
+    const delayArg = args[1]
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/[^\n]*/g, '')
+      .trim();
+    const dm = /^(\d[\d_]*)$/.exec(delayArg);
+    if (dm) maxMs = Math.max(maxMs, Number(dm[1].replace(/_/g, '')));
+  }
+  return maxMs;
 }
 
 /** 提取循环体(跳过引号字面量防字符串里的括号/花括号截断) */
@@ -262,10 +305,8 @@ function timedHit(t, isShell = true) {
   if (isShell && /(?:^|[;&|\n]\s*)wait\b/i.test(t)) {
     return { why: '裸wait阻塞等待' };
   }
-  const timerRe = /\bset(Timeout|Interval)\s*\([^,]{0,120},\s*(\d{3,})\s*\)/g;
-  while ((m = timerRe.exec(t))) {
-    if (Number(m[2]) >= LIMIT_MS) return { why: '定时器 ' + m[2] + '毫秒' };
-  }
+  const maxTimerMs = maxJsTimerDelayMs(t);
+  if (maxTimerMs >= LIMIT_MS) return { why: '定时器 ' + maxTimerMs + '毫秒' };
   if (isShell && /(?:^|[\s;&|])while\s+(?:true\b|:|\[\s*1\s*\]|\(\s*\$true\s*\))/i.test(t) && !isShortPollLoop(t)) {
     return { why: 'while true死循环等待' };
   }
@@ -280,6 +321,7 @@ function timedHit(t, isShell = true) {
 }
 
 function findHit(exec) {
+  if (!exec || typeof exec !== 'object') return null;
   const name = exec._tool;
   if (!SHELL_TOOLS.has(name)) return null;
   // 后台作业(run_in_background:true)本就非阻塞,豁免长等待闸,防按规走后台反被硬拦
@@ -308,12 +350,7 @@ function findHit(exec) {
   if (name === 'run_code' || name === 'code') {
     // run_code 内直写 setTimeout/setInterval(>=3s,含数字分隔符如 8_000)同样属于前台干睡;先剥离字符串字面量防误杀后台脚本串
     const codeOnly = stripCodeLiterals(clean);
-    let rcTimerMs = 0;
-    const rcTimerRe = /\bset(?:Timeout|Interval)\s*\([\s\S]{0,160}?,\s*(\d[\d_]*)\s*\)/g;
-    let rcm;
-    while ((rcm = rcTimerRe.exec(codeOnly))) {
-      rcTimerMs += Number(rcm[1].replace(/_/g, ''));
-    }
+    const rcTimerMs = maxJsTimerDelayMs(codeOnly);
     if (rcTimerMs >= 3000) {
       return { reason: '前台等待禁止(run_code内setTimeout>=3s), 禁止原地干睡等CI或后台结果', pollWait: true, sample: text.replace(/\s+/g, ' ').slice(0, 90) };
     }

@@ -49,7 +49,7 @@ if (guardErrors.length) {
   process.exit(1);
 }
 
-const gh = (args, payload) => execFileSync("gh", args, { input: payload ? JSON.stringify(payload) : undefined, encoding: "utf8" }).trim();
+const gh = (args, payload) => execFileSync("gh", args, { input: payload ? JSON.stringify(payload) : undefined, encoding: "utf8", timeout: 30000, windowsHide: true }).trim();
 const head = JSON.parse(gh(["api", "repos/" + repo + "/git/refs/heads/main"])).object.sha;
 const baseTree = JSON.parse(gh(["api", "repos/" + repo + "/git/commits/" + head])).tree.sha;
 

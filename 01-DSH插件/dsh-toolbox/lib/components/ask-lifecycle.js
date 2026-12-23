@@ -3,15 +3,22 @@
  * 入口:saveAskPartial、noteAskApproval、parseAskApproval、reset
  * 判据:node --check;test/guards.cases.mjs 与 test/gate-guard.cases.mjs 全绿
  * 变更:2026-12-17(Gemini 4 Neon): 自 lib/guards/index.js 拆出;maid_ask answer 白名单校验(命中 openedPanels 且跨轮)且禁信模型入参,缺真实 sid/turnId fail-closed(顶层 turn 对齐 division.getUserTurnSeq);中文否定词优先(含不开团/否/稍后/延后/defer 等)且多题任一拒绝即拒签;多 scope 审批逐票全签(含 archive 作用域)
- * ⚠ 踩过:ask_user_question 拒绝回答绝不可误发票;team 票仅由 maid_team 前缀签发;同轮或未登记面板的 maid_ask answer 严禁签票
+ * ⚠ 踩过:ask_user_question 拒绝回答绝不可误发票;team 票按 maid_team 前缀或题面关键词识别(否定词始终优先);同轮或未登记面板的 maid_ask answer 严禁签票
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DSH_SCRATCH } from "../../../_shared/core/dsh-paths.mjs";
 import { bjTimestamp } from "../../../_shared/core/obs-writer.mjs";
+import { AUQ_NO_RE, AUQ_YES_RE, AUQ_TEAM_Q_RE } from "../../../_shared/core/auq-match.mjs";
 import * as gateGuard from "./gate-guard.js";
 import { trimMap } from "./shared.js";
-import { getUserTurnSeq } from "../../../maid-agent-team-dsh/lib/modules/division.js";
+// Gemini 4 Neon: 顶层 await 可选加载 division.getUserTurnSeq, 既防脱离女仆插件崩溃又消除首轮异步竞态
+let _getUserTurnSeq = () => 0;
+try {
+  const _div = await import("../../../maid-agent-team-dsh/lib/modules/division.js");
+  if (typeof _div?.getUserTurnSeq === "function") _getUserTurnSeq = _div.getUserTurnSeq;
+} catch { /* 可吞: 独立运行 dsh-toolbox 时降级返回 0 */ }
+const getUserTurnSeq = (sid) => _getUserTurnSeq(sid);
 
 // === 状态表与轮次解析 ===
 const ASK_PARTIAL_DIR = () => process.env.DSH_ASK_PARTIAL_DIR || join(DSH_SCRATCH, "ask-partial");
@@ -41,8 +48,22 @@ const YES_WORD = "(?:y|yes|ok|approve|同意|开团|批准|确认)";
 const NO_WORD = "(?:n|no|deny|reject|d|defer|later|cancel|拒绝|不同意|取消|否|稍后|延后)";
 const YES_RE = new RegExp(`^${YES_WORD}(?:\\s*[\\/／,，]\\s*${YES_WORD})?$`, "i");
 const NO_RE = new RegExp(`^${NO_WORD}(?:\\s*[\\/／,，]\\s*${NO_WORD})?$`, "i");
-const CUSTOM_NO_RE = /(?:不同意|不要|不批准|不确认|不通过|没同意|未同意|不开团|别开团|不想开团|暂不开团|拒绝|取消|否决|延后|稍后|暂缓|先缓|再等等|\b(?:no|deny|reject|cancel|nope|defer|later)\b|^\s*否(?:\s|[，,。.;；]|$)|[，,。.;；]\s*否(?:\s|[，,。.;；]|$))/i;
-const CUSTOM_YES_RE = /(?:同意|开团|批准|确认|^\s*(?:yes|y|ok|approve)\s*$)/i;
+// 复用 _shared/core/auq-match.mjs 单一真源, 与 call-gate.js 共用同一套判定口径(否定词始终优先于肯定词)
+const CUSTOM_NO_RE = AUQ_NO_RE;
+const CUSTOM_YES_RE = AUQ_YES_RE;
+const TEAM_QUESTION_RE = AUQ_TEAM_Q_RE;
+const PERIOD_QUESTION_RE = /(?:全角句号|句号闸|保留句号|period)/i;
+const HASH_QUESTION_RE = /(?:哈希|校验和|md5|sha1|sha256|checksum|hash)/i;
+const ARCHIVE_QUESTION_RE = /(?:归档|历史档|archive)/i;
+const IRREVERSIBLE_QUESTION_RE = /(?:不可逆|强推|force\s*push|reset\s*--hard|删库|永久删除|irreversible)/i;
+const BLOCKING_QUESTION_RE = /(?:长等待|同步等|前台等待|sleep|timeout|blocking)/i;
+
+function extractOptionText(v) {
+  if (v == null) return "";
+  if (typeof v === "string" || typeof v === "number") return String(v);
+  if (typeof v === "object") return [v.value, v.label, v.text, v.answer, v.option].filter((x) => x != null && String(x).trim()).join(" ");
+  return "";
+}
 
 function classifyText(v, allowCustom = false) {
   const t = String(v || "").trim();
@@ -56,27 +77,57 @@ function classifyAnswerItem(a) {
   if (typeof a === "string") return classifyText(a, true);
   if (!a || typeof a !== "object") return "neutral";
   if ("selected" in a || "custom" in a) {
-    const sel = Array.isArray(a.selected) ? a.selected : [];
+    const rawSel = a.selected;
+    const sel = (Array.isArray(rawSel) ? rawSel : (rawSel != null ? [rawSel] : []))
+      .map(extractOptionText)
+      .filter(Boolean);
     const customCls = classifyText(a.custom, true);
-    if (customCls === "no" || sel.some((v) => classifyText(v, false) === "no")) return "no";
-    if (customCls === "yes" || sel.some((v) => classifyText(v, false) === "yes")) return "yes";
+    // 兼容宿主卡片描述性按钮文案(如「同意开团(叫1女仆)」): 仍保持否定词绝对优先
+    if (customCls === "no" || sel.some((v) => classifyText(v, true) === "no")) return "no";
+    if (customCls === "yes" || sel.some((v) => classifyText(v, true) === "yes")) return "yes";
     return "neutral";
   }
-  const s = a.verdict ?? (Array.isArray(a.choice) ? a.choice[0] : a.choice) ?? "";
+  const s = a.verdict ?? (Array.isArray(a.choice) ? a.choice.map(extractOptionText).join(" ") : extractOptionText(a.choice ?? a.answer ?? a.value ?? a.label ?? a.text));
   return classifyText(s, true);
 }
 
-/** 按题 id/dedupeKey 识别票据作用域 */
-function scopeOfKey(id) {
+/** 按题 id/dedupeKey 及关联题面识别票据作用域 */
+function scopeOfKey(id, questionObj = null) {
   const k = String(id || "").trim().toLowerCase();
-  if (k.startsWith("maid_team")) return "team";
-  if (/^(?:maid_)?irreversible(?:$|[_-])/.test(k)) return "irreversible";
-  if (/^(?:maid_)?blocking(?:$|[_-])/.test(k)) return "blocking";
-  if (/^(?:maid_)?hash(?:$|[_-])/.test(k)) return "hash";
-  if (/^(?:maid_)?period(?:$|[_-])/.test(k)) return "period";
-  // 支持 archive 归档写入审批作用域
-  if (/^(?:maid_)?archive(?:$|[_-])/.test(k)) return "archive";
+  const qid = String(questionObj?.id || "").trim().toLowerCase();
+  const keys = [k, qid].filter(Boolean);
+  for (const cand of keys) {
+    if (cand.startsWith("maid_team")) return "team";
+    if (/^(?:maid_)?irreversible(?:$|[_-])/.test(cand)) return "irreversible";
+    if (/^(?:maid_)?blocking(?:$|[_-])/.test(cand)) return "blocking";
+    if (/^(?:maid_)?hash(?:$|[_-])/.test(cand)) return "hash";
+    if (/^(?:maid_)?period(?:$|[_-])/.test(cand)) return "period";
+    if (/^(?:maid_)?archive(?:$|[_-])/.test(cand)) return "archive";
+  }
+  const metaText = [id, questionObj?.id, questionObj?.header, questionObj?.question, questionObj?.title]
+    .filter((x) => typeof x === "string" && x.trim())
+    .join(" ");
+  if (metaText) {
+    if (TEAM_QUESTION_RE.test(metaText)) return "team";
+    if (ARCHIVE_QUESTION_RE.test(metaText)) return "archive";
+    if (PERIOD_QUESTION_RE.test(metaText)) return "period";
+    if (HASH_QUESTION_RE.test(metaText)) return "hash";
+    if (IRREVERSIBLE_QUESTION_RE.test(metaText)) return "irreversible";
+    if (BLOCKING_QUESTION_RE.test(metaText)) return "blocking";
+  }
   return "gate";
+}
+
+function matchQuestionForAnswer(questions, key, idx, totalEntries) {
+  if (!Array.isArray(questions) || !questions.length) return null;
+  const k = String(key || "").trim();
+  if (k) {
+    const exact = questions.find((q) => q && (String(q.id || "").trim() === k || String(q.header || "").trim() === k || String(q.question || "").trim() === k || String(q.title || "").trim() === k));
+    if (exact) return exact;
+  }
+  if (questions.length === 1 && totalEntries === 1) return questions[0];
+  if (idx >= 0 && idx < questions.length) return questions[idx];
+  return null;
 }
 
 /** 判定 answers 是否明确同意:任一题明确拒绝即拒签,其余须至少一题同意 */
@@ -139,7 +190,7 @@ function logReject(detail, normExec, emit) {
 }
 
 /** 识别 maid_ask / ask_user_question 同意答复并签发对应作用域一次性票 */
-export function noteAskApproval(normExec, res, sid, savedPartial = null, emit = null) {
+export function noteAskApproval(normExec, res, sid, savedPartial = null, emit = null, onGrant = null) {
   const realSid = String(sid || "").trim();
   if (!realSid || realSid === "global") return;
   const notErrored = !(res && typeof res === "object" && res.isError === true);
@@ -181,14 +232,16 @@ export function noteAskApproval(normExec, res, sid, savedPartial = null, emit = 
       logReject("REJECT " + reason + " maid_ask self-answer sid=" + realSid + " panelId=" + (panelId || "-") + " turn=" + (curTurn || "-"), normExec, emit);
       return;
     }
-    openedPanels.delete(key);
-
     // 严禁回退信任模型入参 normExec.arguments: 仅依据宿主返回 payload 判定
     const structured = payload && typeof payload === "object" ? payload.approval : undefined;
     const approved = (structured && structured !== "none")
       ? structured === "approve"
       : (payload?.answers !== undefined && parseAskApproval(payload.answers));
-    if (!approved) return;
+    if (!approved) {
+      if (structured === "deny" || structured === "reject") openedPanels.delete(key);
+      return;
+    }
+    openedPanels.delete(key);
 
     const scopes = new Set();
     if (payload?.teamApproved === true) scopes.add("team");
@@ -207,24 +260,41 @@ export function noteAskApproval(normExec, res, sid, savedPartial = null, emit = 
     }
     // 不再见 team 就提前 return;一次审批涉及多个 scope(team/period/gate 等)时逐票全部签发
     if (scopes.size) {
-      for (const sc of scopes) gateGuard.markAskApproved?.(realSid, sc);
+      for (const sc of scopes) {
+        gateGuard.markAskApproved?.(realSid, sc);
+        onGrant?.(realSid, sc);
+      }
     } else {
       gateGuard.markAskApproved?.(realSid, "gate");
+      onGrant?.(realSid, "gate");
     }
     return;
   }
 
-  if (normExec._tool === "ask_user_question" && !savedPartial && payload?.answers) {
-    const entries = Array.isArray(payload.answers)
-      ? payload.answers.map((a) => [String(a?.id || ""), a])
-      : (typeof payload.answers === "object" ? Object.entries(payload.answers) : []);
+  const auqAnswers = payload?.answers ?? payload?.data?.answers ?? res?.data?.answers ?? res?.result?.answers ?? null;
+  if (normExec._tool === "ask_user_question" && !savedPartial && auqAnswers) {
+    const entries = Array.isArray(auqAnswers)
+      ? auqAnswers.map((a) => [String(a?.id || a?.question || a?.header || ""), a])
+      : (typeof auqAnswers === "object" ? Object.entries(auqAnswers) : []);
     if (!entries.length) return;
+    let rawQs = normExec.arguments?.questions;
+    if (typeof rawQs === "string") {
+      try { rawQs = JSON.parse(rawQs); } catch { rawQs = []; }
+    }
+    const questions = Array.isArray(rawQs) ? rawQs : [];
     const scopes = new Set();
-    for (const [k, v] of entries) {
+    for (let i = 0; i < entries.length; i += 1) {
+      const [k, v] = entries[i];
       const cls = classifyAnswerItem(v);
       if (cls === "no") return;
-      if (cls === "yes") scopes.add(scopeOfKey(k));
+      if (cls === "yes") {
+        const q = matchQuestionForAnswer(questions, k, i, entries.length);
+        scopes.add(scopeOfKey(k, q));
+      }
     }
-    for (const sc of scopes) gateGuard.markAskApproved?.(realSid, sc);
+    for (const sc of scopes) {
+      gateGuard.markAskApproved?.(realSid, sc);
+      onGrant?.(realSid, sc);
+    }
   }
 }

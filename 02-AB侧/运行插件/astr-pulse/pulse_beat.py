@@ -191,14 +191,17 @@ class BeatMixin:
             info("breaker", action="recovered", why="context_ok" if _why == "context_only_recovered" else "probe_ok")
             await self._run_db(self.save_fields, st, send_fail_n=0, send_pause_until="")
         drives = json.loads(st["drives"])
-        _prev_drives = dict(drives)
         if await self._beat_preempt(st, drives):
             return
         await self._boot_notice(st, drives)
 
         def _step_and_penalize():
-            _d1, _qh, _dth = self._step_drives(st, drives, update_stage=True)
-            _d2 = self._beat_penalize_ignored(st, _d1, _prev_drives, _dth)
+            _fresh = self._load()
+            if isinstance(_fresh, dict):
+                st.update(_fresh)
+            _base_d = json.loads(st["drives"]) if isinstance(_fresh, dict) and _fresh.get("drives") else drives
+            _d1, _qh, _dth = self._step_drives(st, _base_d, update_stage=True)
+            _d2 = self._beat_penalize_ignored(st, _d1, _base_d, _dth)
             return _d2, _qh, _dth
 
         # 关停期 _run_db 返回 None 时直接收拍
@@ -576,11 +579,15 @@ class BeatMixin:
                     info(f"[astr-pulse] 连发中止：已经在深夜（{reason}）")
                     break
                 _prompt = (
-                    f"你刚才主动发了一句：「{str(prev_text or '')[:80]}」，她还没回。"
-                    f"现在顺着同一股情绪({reason})补一句极短的跟进（6-18字），别重复刚才的话，别问「在吗」，只输出这一句。"
+                    f"你刚才主动发了一句：「{str(prev_text or '')[:80]}」，她还没回；"
+                    f"现在顺着同一股情绪({reason})补一句极短的跟进（6-18字），别重复刚才的话，别问「在吗」，只输出这一句"
                 )
                 _line, _err = await self._call_llm(SYSTEM_PROMPT, _prompt, max_tokens=60)
                 if not _line:
+                    break
+                _line = _scene_only_guard(_line, tier)
+                if not _line or self._max_similarity(_line, [str(prev_text or "")]) > 0.55:
+                    info(f"[astr-pulse] 连发第 {_i + 2} 条被净检/查重拦截（{reason}）")
                     break
                 _res = await self._send(
                     _line, reason, drives, is_burst=True, tier=tier, reason_src=reason_src,
