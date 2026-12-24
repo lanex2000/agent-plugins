@@ -9,7 +9,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DSH_SCRATCH } from "../../../_shared/core/dsh-paths.mjs";
 import { bjTimestamp } from "../../../_shared/core/obs-writer.mjs";
-import { AUQ_NO_RE, AUQ_YES_RE, AUQ_TEAM_YES_RE, AUQ_TEAM_Q_RE } from "../../../_shared/core/auq-match.mjs";
+import { AUQ_NO_RE, AUQ_YES_RE, AUQ_TEAM_YES_RE, AUQ_TEAM_Q_RE, AUQ_VIEW_ONLY_RE, AUQ_AUTONOMOUS_RE, classifyAuthMode } from "../../../_shared/core/auq-match.mjs";
 import * as gateGuard from "./gate-guard.js";
 import { trimMap } from "./shared.js";
 // Gemini 4 Neon: 顶层 await 可选加载 division.getUserTurnSeq, 既防脱离女仆插件崩溃又消除首轮异步竞态
@@ -57,6 +57,7 @@ const HASH_QUESTION_RE = /(?:哈希|校验和|md5|sha1|sha256|checksum|hash)/i;
 const ARCHIVE_QUESTION_RE = /(?:归档|历史档|archive)/i;
 const IRREVERSIBLE_QUESTION_RE = /(?:不可逆|强推|force\s*push|reset\s*--hard|删库|永久删除|irreversible)/i;
 const BLOCKING_QUESTION_RE = /(?:长等待|同步等|前台等待|sleep|timeout|blocking)/i;
+const AUTONOMOUS_QUESTION_RE = AUQ_AUTONOMOUS_RE;
 
 function extractOptionText(v) {
   if (v == null) return "";
@@ -68,9 +69,52 @@ function extractOptionText(v) {
 function classifyText(v, allowCustom = false, isTeam = false) {
   const t = String(v || "").trim();
   if (!t) return "neutral";
-  if (NO_RE.test(t) || CUSTOM_NO_RE.test(t)) return "no";
-  if (YES_RE.test(t) || (allowCustom && (CUSTOM_YES_RE.test(t) || (isTeam && AUQ_TEAM_YES_RE.test(t))))) return "yes";
+  if (NO_RE.test(t)) return "no";
+  const mode = classifyAuthMode(t);
+  if (mode === "deny") return "no";
+  // 纯审看/只读口令(如「现在看这个」「只看不改」)严禁误判为 yes 授权
+  if (mode === "view-only") return "neutral";
+  if (mode === "autonomous" || mode === "write-ok") return "yes";
+  if (YES_RE.test(t) || (allowCustom && isTeam && AUQ_TEAM_YES_RE.test(t))) return "yes";
   return "neutral";
+}
+
+function isViewOnlyAnswer(v) {
+  if (typeof v === "string") return classifyAuthMode(v) === "view-only";
+  if (!v || typeof v !== "object") return false;
+  const parts = [];
+  if (v.custom != null) parts.push(String(v.custom));
+  if (v.selected != null) {
+    const arr = Array.isArray(v.selected) ? v.selected : [v.selected];
+    for (const x of arr) parts.push(extractOptionText(x));
+  }
+  if (v.choice != null) {
+    const arr = Array.isArray(v.choice) ? v.choice : [v.choice];
+    for (const x of arr) parts.push(extractOptionText(x));
+  }
+  for (const k of ["verdict", "answer", "value", "label", "text"]) {
+    if (v[k] != null) parts.push(extractOptionText(v[k]));
+  }
+  return parts.some((p) => classifyAuthMode(p) === "view-only");
+}
+
+function isAutonomousAnswer(v) {
+  if (typeof v === "string") return classifyAuthMode(v) === "autonomous";
+  if (!v || typeof v !== "object") return false;
+  const parts = [];
+  if (v.custom != null) parts.push(String(v.custom));
+  if (v.selected != null) {
+    const arr = Array.isArray(v.selected) ? v.selected : [v.selected];
+    for (const x of arr) parts.push(extractOptionText(x));
+  }
+  if (v.choice != null) {
+    const arr = Array.isArray(v.choice) ? v.choice : [v.choice];
+    for (const x of arr) parts.push(extractOptionText(x));
+  }
+  for (const k of ["verdict", "answer", "value", "label", "text"]) {
+    if (v[k] != null) parts.push(extractOptionText(v[k]));
+  }
+  return parts.some((p) => classifyAuthMode(p) === "autonomous");
 }
 
 function classifyAnswerItem(a, isTeam = false) {
@@ -91,13 +135,14 @@ function classifyAnswerItem(a, isTeam = false) {
   return classifyText(s, true, isTeam);
 }
 
-/** 按题 id/dedupeKey 及关联题面识别票据作用域 */
+/** 按题 id/dedupeKey 及关联题面识别票据作用域(严禁仅凭自由题面关键词升级为 4h autonomous) */
 function scopeOfKey(id, questionObj = null) {
   const k = String(id || "").trim().toLowerCase();
   const qid = String(questionObj?.id || "").trim().toLowerCase();
   const keys = [k, qid].filter(Boolean);
   for (const cand of keys) {
     if (cand.startsWith("maid_team")) return "team";
+    if (/^(?:maid_)?autonomous(?:$|[_-])/.test(cand)) return "autonomous";
     if (/^(?:maid_)?irreversible(?:$|[_-])/.test(cand)) return "irreversible";
     if (/^(?:maid_)?blocking(?:$|[_-])/.test(cand)) return "blocking";
     if (/^(?:maid_)?hash(?:$|[_-])/.test(cand)) return "hash";
@@ -245,7 +290,17 @@ export function noteAskApproval(normExec, res, sid, savedPartial = null, emit = 
       ? structured === "approve"
       : (payload?.answers !== undefined && parseAskApproval(payload.answers, isTeamCard));
     if (!approved) {
-      if (structured === "deny" || structured === "reject") openedPanels.delete(key);
+      if (structured === "deny" || structured === "reject") {
+        openedPanels.delete(key);
+        gateGuard.clearAutonomous?.(realSid);
+      } else if (payload?.answers && typeof payload.answers === "object") {
+        const ansEntries = Array.isArray(payload.answers)
+          ? payload.answers.map((a) => [String(a?.id || ""), a])
+          : Object.entries(payload.answers);
+        if (ansEntries.some(([, v]) => classifyAnswerItem(v, isTeamCard) === "no" || isViewOnlyAnswer(v))) {
+          gateGuard.clearAutonomous?.(realSid);
+        }
+      }
       return;
     }
     openedPanels.delete(key);
@@ -262,6 +317,7 @@ export function noteAskApproval(normExec, res, sid, savedPartial = null, emit = 
       for (const [k, v] of ansEntries) {
         const sc = scopeOfKey(k);
         if (classifyAnswerItem(v, isTeamCard || sc === "team") === "yes" && k) scopes.add(sc);
+        if (isAutonomousAnswer(v)) scopes.add("autonomous");
       }
     } else {
       for (const qid of opened.questionIds) scopes.add(scopeOfKey(qid));
@@ -296,8 +352,17 @@ export function noteAskApproval(normExec, res, sid, savedPartial = null, emit = 
       const q = matchQuestionForAnswer(questions, k, i, entries.length);
       const sc = scopeOfKey(k, q);
       const cls = classifyAnswerItem(v, sc === "team");
-      if (cls === "no") return;
-      if (cls === "yes") scopes.add(sc);
+      if (cls === "no") {
+        gateGuard.clearAutonomous?.(realSid);
+        return;
+      }
+      if (isViewOnlyAnswer(v)) {
+        gateGuard.clearAutonomous?.(realSid);
+      }
+      if (cls === "yes") {
+        scopes.add(sc);
+        if (isAutonomousAnswer(v)) scopes.add("autonomous");
+      }
     }
     for (const sc of scopes) {
       gateGuard.markAskApproved?.(realSid, sc);

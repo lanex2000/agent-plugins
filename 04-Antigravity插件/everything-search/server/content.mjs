@@ -17,7 +17,7 @@ const MAX_BYTES_CAP = 8 << 20;
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 128;
 const DEFAULT_DEPTH = 8;
-const DEFAULT_TIME_BUDGET_MS = 6000;
+const DEFAULT_TIME_BUDGET_MS = 10000;
 const MAX_TIME_BUDGET_MS = 30000;
 const TEXT = 200;
 const PREVIEW_MAX = 160;
@@ -230,10 +230,10 @@ export function searchContent(args = {}) {
   const maxBytes = toNum(args.maxBytesPerFile, DEFAULT_MAX_BYTES, MAX_BYTES_CAP);
   const depthMax = toNum(args.depth, DEFAULT_DEPTH, 32);
   const limit = toNum(args.max, DEFAULT_LIMIT, MAX_LIMIT);
-  const maxMatchesPerFile = Math.min(limit, toNum(args.maxMatchesPerFile, DEFAULT_MAX_MATCHES_PER_FILE, MAX_MATCHES_PER_FILE_CAP));
+  const maxMatchesPerFile = toNum(args.maxMatchesPerFile, DEFAULT_MAX_MATCHES_PER_FILE, MAX_MATCHES_PER_FILE_CAP);
   const maxMatchesChars = toNum(args.maxMatchesChars, MAX_MATCHES_TOTAL_CHARS, MAX_MATCHES_TOTAL_CHARS_CAP);
   const offset = Math.max(0, Math.trunc(Number(args.offset) || 0));
-  // 时间预算(默认 6000ms),超时早停并标记 truncated:true
+  // 时间预算(默认 10000ms),超时早停并标记 truncated:true
   const timeBudgetMs = toNum(args.timeBudgetMs, DEFAULT_TIME_BUDGET_MS, MAX_TIME_BUDGET_MS);
   const deadline = Date.now() + timeBudgetMs;
 
@@ -339,8 +339,10 @@ export function searchContent(args = {}) {
   const page = files.slice(offset, offset + limit);
   const body = page.map((f) => f.path + (f.matches.length ? '\n' + f.matches.map((m) => '  ' + m.line + ': ' + m.text).join('\n') : '')).join('\n');
   const nextOffset = Math.min(offset + page.length, files.length);
-  const textTruncated = body.length > 8192;
-  const lines = textTruncated ? body.slice(0, 8192) + '\n……（截断）' : body;
+  // Gemini 4 Neon: 对齐 everything/index.js OUT_MAX=6000 防止拼外壳后触发 bmpt-preset 8192 无落盘腰斩, 并区分真实翻页与大文件跳过
+  const hasMorePages = nextOffset < files.length;
+  const textTruncated = body.length > 6000;
+  const lines = textTruncated ? body.slice(0, 6000) + '\n……（截断）' : body;
   return {
     ok: true,
     count: totalLines,
@@ -348,12 +350,16 @@ export function searchContent(args = {}) {
     lines,
     files: page,
     nextOffset,
-    truncated: truncated || textTruncated || nextOffset < files.length,
+    truncated: truncated || textTruncated || hasMorePages,
     note: timedOut
-      ? '已达内容检索时间预算(' + timeBudgetMs + 'ms)提前停止;可收窄path/ext/maxBytesPerFile'
+      ? (files.length > 0
+        ? '已达内容检索时间预算(' + timeBudgetMs + 'ms)提前停止(已扫' + scanned + '文件,保留' + files.length + '个命中文件/' + totalLines + '处匹配);可收窄path/ext/maxBytesPerFile或调大timeBudgetMs'
+        : '已达内容检索时间预算(' + timeBudgetMs + 'ms)提前停止(已扫' + scanned + '文件,暂未命中);可收窄path/ext/maxBytesPerFile或调大timeBudgetMs')
       : (textTruncated
-        ? '正文超过8192字符已截断;可收窄path/ext或降低单文件匹配数'
-        : ((truncated || nextOffset < files.length) ? '还有后续(用offset翻页)或已到扫描上限;可收窄path/ext/maxBytesPerFile' : '')),
+        ? '正文超过6000字符已截断;可收窄path/ext或降低单文件匹配数'
+        : (hasMorePages
+          ? '还有后续(用offset=' + nextOffset + '翻页);可收窄path/ext'
+          : (truncated ? '部分大文件或深层目录已达扫描上限;可收窄path/ext/maxBytesPerFile' : ''))),
     reason: '',
   };
 }

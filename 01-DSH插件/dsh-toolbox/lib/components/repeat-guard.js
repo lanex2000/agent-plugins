@@ -857,6 +857,13 @@ function checkTrackB(st, exec, name, turnId, now) {
 const NET_FUSE_WINDOW_MS = 3 * 60 * 1000;
 const NET_FAIL_ERR_RE = /Could not connect|Connection reset|Failed to connect|Connection was reset|timed out|after \d+ ms|TLS handshake timeout|unable to access|ECONNRESET|ECONNREFUSED|ETIMEDOUT|SSL_ERROR|schannel|Could not resolve host/i;
 const GH_LOCAL_ONLY_RE = /^\s*(?:[^\s;&|]*[\\/])?gh(?:\.exe)?\s+(?:--version|-v|--help|-h|help|completion|alias|config)\b/i;
+function extractNetHost(seg) {
+  const m = /https?:\/\/([^/\s:'"`?#]+)/i.exec(String(seg || ''));
+  if (m) return m[1].toLowerCase().slice(0, 80);
+  const ssh = /\bgit@([A-Za-z0-9.-]+):/i.exec(String(seg || ''));
+  if (ssh) return ssh[1].toLowerCase().slice(0, 80);
+  return '';
+}
 function netFuseKeys(exec) {
   const raw = String(exec?._cmd || exec?.arguments?.command || exec?.arguments?.code || '');
   if (!raw) return [];
@@ -865,14 +872,21 @@ function netFuseKeys(exec) {
   for (const seg of commandSegments(cleaned)) {
     const s = seg.trim().replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)+/, '').replace(/^(?:sudo|env|doas|nohup|command)\s+/i, '');
     if (!s) continue;
+    const host = extractNetHost(s);
     const gm = /^(?:[^\s;&|]*[\\/])?git(?:\.exe)?\s+(?:(?:-[A-Za-z](?:\s+\S+)?|--[a-zA-Z0-9-]+(?:=\S+)?)\s+)*(push|pull|fetch|clone)\b/i.exec(s);
-    if (gm) { keys.add('git ' + gm[1].toLowerCase()); continue; }
-    if (/^(?:[^\s;&|]*[\\/])?gh(?:\.exe)?(?:\s|$)/i.test(s) && !GH_LOCAL_ONLY_RE.test(s)) {
-      keys.add('gh');
+    if (gm) {
+      const sub = gm[1].toLowerCase();
+      keys.add(host ? ('git:' + sub + ':' + host) : ('git ' + sub));
+      continue;
+    }
+    const ghm = /^(?:[^\s;&|]*[\\/])?gh(?:\.exe)?(?:\s+([A-Za-z0-9_-]+))?(?:\s|$)/i.exec(s);
+    if (ghm && !GH_LOCAL_ONLY_RE.test(s)) {
+      const sub = ghm[1] ? ghm[1].toLowerCase() : '';
+      keys.add(host ? ('gh:' + host) : (sub ? ('gh:' + sub) : 'gh'));
       continue;
     }
     if (/^(?:[^\s;&|]*[\\/])?(?:curl|wget|Invoke-WebRequest|iwr|Invoke-RestMethod|irm)(?:\.exe)?(?:\s|$)/i.test(s)) {
-      keys.add('http-net');
+      keys.add(host ? ('http-net:' + host) : 'http-net');
     }
   }
   return [...keys];

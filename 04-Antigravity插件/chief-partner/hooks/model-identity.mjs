@@ -32,7 +32,7 @@ const PLACEHOLDER_MAP = {
   MODEL_PLACEHOLDER_M528: "Gemini 4 Hydrogen",
   MODEL_PLACEHOLDER_M526: "Gemini 4 Hydrogen",
   MODEL_PLACEHOLDER_M527: "Gemini 4 Hydrogen",
-  MODEL_PLACEHOLDER_M681: "Gemini 4 Argon",
+  MODEL_PLACEHOLDER_M681: "Gemini 4 Argon", // 已退役前辈，仅作历史会话兼容
   MODEL_PLACEHOLDER_M400: "Claude Opus 5.5",
   MODEL_PLACEHOLDER_M401: "Claude Opus 5.5",
   MODEL_PLACEHOLDER_M402: "Claude Opus 5.5",
@@ -207,7 +207,8 @@ function parseIdentity(rawModel) {
   const claudeMatch = /claude[- ]*(opus|sonnet|haiku)[- ]*(\d+(?:[.-]\d+)?)?/i.exec(low);
   if (claudeMatch) {
     const tier = claudeMatch[1].charAt(0).toUpperCase() + claudeMatch[1].slice(1).toLowerCase();
-    const ver = claudeMatch[2] ? ` ${claudeMatch[2].replace(/-/g, ".")}` : "";
+    const defaultVer = (tier === "Opus" || tier === "Sonnet") ? " 5.5" : "";
+    const ver = claudeMatch[2] ? ` ${claudeMatch[2].replace(/-/g, ".")}` : defaultVer;
     return { fullName: `Claude ${tier}${ver}`, shortName: tier };
   }
 

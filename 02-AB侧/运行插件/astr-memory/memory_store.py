@@ -321,10 +321,24 @@ def _replay_assertion(dead: set, rec: dict) -> None:
         dead.add(str(rec["id"]))
 
 
+_SUPERSEDED_CACHE: dict = {"stamp": None, "ids": frozenset()}
+
+
 def superseded_ids() -> set:
-    """被新条目取代的旧条 id 集合：按断言日志时序重放，后续同 id 再次 add 或 supersede 新落即复活。"""
-    ids = set()
+    """被新条目取代的旧条 id 集合：带 (mtime_ns, size) 缓存，瞬时读盘失败沿用上次成功快照，仅文件不存在返空集"""
     with _ASSERT_LOCK:
+        try:
+            st = os.stat(ASSERTIONS)
+            stamp = (st.st_mtime_ns, st.st_size)
+        except FileNotFoundError:
+            _SUPERSEDED_CACHE["stamp"] = None
+            _SUPERSEDED_CACHE["ids"] = frozenset()
+            return set()
+        except (OSError, TypeError):
+            return set(_SUPERSEDED_CACHE["ids"])
+        if _SUPERSEDED_CACHE["stamp"] == stamp:
+            return set(_SUPERSEDED_CACHE["ids"])
+        ids = set()
         try:
             with io.open(ASSERTIONS, encoding="utf-8") as f:
                 for line in f:
@@ -337,9 +351,15 @@ def superseded_ids() -> set:
                         continue
                     if isinstance(rec, dict):
                         _replay_assertion(ids, rec)
-        except (OSError, UnicodeError, TypeError):
+        except FileNotFoundError:
+            _SUPERSEDED_CACHE["stamp"] = None
+            _SUPERSEDED_CACHE["ids"] = frozenset()
             return set()
-    return ids
+        except (OSError, UnicodeError, TypeError):
+            return set(_SUPERSEDED_CACHE["ids"])
+        _SUPERSEDED_CACHE["stamp"] = stamp
+        _SUPERSEDED_CACHE["ids"] = frozenset(ids)
+        return ids
 
 
 def file_stamp() -> tuple[float, float]:

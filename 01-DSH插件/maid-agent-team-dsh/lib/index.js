@@ -163,7 +163,7 @@ export async function apply(ctx, config = {}) {
       const sid = sessionId ? String(sessionId) : null;
       const res = division.consumeSpawnTicket(DATA_ROOT, sid);
       if (!res.consumed) {
-        return { ok: false, consumed: false, why: '一次性拉人票已耗尽(剩余0张),严禁反复新起女仆;确需补格请先由大人点名并调maid_mode(confirm=true,slots=N)领票或置MAID_NEW_SLOT=1' };
+        return { ok: false, consumed: false, why: '一次性拉人票已耗尽(剩余0张),严禁反复新起女仆｜过闸方法：优先用 send_message 复用现有格；确需补格请先由大人点名并调 maid_mode({ mode: "team", confirm: true, slots: 1 }) 领票(或置 MAID_NEW_SLOT=1)' };
       }
       LOGGER.info('拉人票扣减:tool=' + toolName + ' sid=' + (sid || '-') + ' remaining=' + res.remaining + '/' + res.granted);
       return { ok: true, consumed: true, remaining: res.remaining };
@@ -395,7 +395,7 @@ export async function apply(ctx, config = {}) {
                 updatedAt: preCur.updatedAt || '',
                 reason: '',
                 spawnTickets: tk.remaining,
-                note: '领票或授权须同时给 mode(如 duo 或 team),不可仅传 slots/confirm;仅读当前状态请勿传 mode/standby/slots/confirm',
+                note: '领票或授权须同时给 mode(如 duo 或 team),不可仅传 slots/confirm｜过闸方法：查状态请无参调 maid_mode({})；领票请调 maid_mode({ mode: "duo", confirm: true, slots: 2 })',
               });
             }
             return Promise.resolve({
@@ -405,12 +405,12 @@ export async function apply(ctx, config = {}) {
               updatedAt: preCur.updatedAt || '',
               reason: preCur.reason || '',
               spawnTickets: tk.remaining,
-              note: division.MODES[preCur.mode].label + '：' + division.formatModeWho(preCur) + '（待命锁=' + (preCur.standby ? '开' : '关') + '，剩余拉人票 ' + tk.remaining + ' 张）',
+              note: division.MODES[preCur.mode].label + '：' + division.formatModeWho(preCur) + '（待命锁=' + (preCur.standby ? '开' : '关') + '，授权直通=' + (preCur.autoProceed ? '开' : '关') + '，剩余拉人票 ' + tk.remaining + ' 张）',
             });
           }
           if (want && want !== 'solo' && a.confirm !== true) {
             const tk = division.readSpawnTickets(DATA_ROOT, sid);
-            return Promise.resolve({ ok: false, mode: want, standby: preCur.standby, updatedAt: '', reason: '', spawnTickets: tk.remaining, note: '切到 ' + want + ' 须大人点名：带 confirm=true 才算授权，代码不替你开团' });
+            return Promise.resolve({ ok: false, mode: want, standby: preCur.standby, updatedAt: '', reason: '', spawnTickets: tk.remaining, note: '切到 ' + want + ' 须大人点名并带 confirm=true｜过闸方法：确认已获大人授权后调 maid_mode({ mode: "' + want + '", confirm: true })' });
           }
           try {
             // 无损切换待命锁:仅传 standby 或已在目标团队模式且未重发 slots 时,不动拉人票也不清空 usedSlugs
@@ -418,7 +418,7 @@ export async function apply(ctx, config = {}) {
             if (isStandbyOnly) {
               const st = division.setStandby(DATA_ROOT, a.standby, sid);
               const tk = division.readSpawnTickets(DATA_ROOT, sid);
-              LOGGER.info('maid_mode standby=' + String(st.standby) + ' mode=' + st.mode + ' keepSlots=' + tk.remaining);
+              LOGGER.info('maid_mode standby=' + String(st.standby) + ' autoProceed=' + String(st.autoProceed) + ' mode=' + st.mode + ' keepSlots=' + tk.remaining);
               emitPromptChange();
               return Promise.resolve({
                 ok: true,
@@ -427,7 +427,7 @@ export async function apply(ctx, config = {}) {
                 updatedAt: st.updatedAt || '',
                 reason: st.reason || '',
                 spawnTickets: tk.remaining,
-                note: (st.standby ? '已开启待命双端锁(standby=true,禁主格派活与写盘/git提交、禁子格一切工具)' : '已解锁开工(standby=false,可按写域派活与写盘)') + '(' + division.formatModeWho(st) + '；保留拉人票=' + tk.remaining + '张与已占名册)',
+                note: (st.standby ? '已开启待命双端锁(standby=true,禁主格派活与写盘/git提交、禁子格一切工具)' : '已解锁开工并继承授权直通(standby=false,autoProceed=' + String(st.autoProceed) + ',常规推进静默省字)') + '(' + division.formatModeWho(st) + '；保留拉人票=' + tk.remaining + '张与已占名册)',
               });
             }
             const wantSlots = want === 'solo'

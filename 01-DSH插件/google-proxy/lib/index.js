@@ -60,12 +60,37 @@ function extractUrl(input) {
   return "";
 }
 
-/** 仅按解析后的hostname精确匹配,防止查询参数或路径伪造 */
+/** 脱敏代理地址里的 user:pass@ 凭据,避免写入异常或日志 */
+function maskProxyUrl(raw) {
+  return String(raw ?? "").replace(/(:\/\/)([^/@\s]+)@/, "$1***@");
+}
+
+/** 轻量 NO_PROXY/no_proxy 匹配: 支持 *、精确主机、.suffix 与 domain 后缀 */
+function isNoProxyHost(hostname) {
+  const raw = String(process.env.NO_PROXY ?? process.env.no_proxy ?? "").trim();
+  if (!raw) return false;
+  const host = String(hostname || "").toLowerCase();
+  for (const part of raw.split(",")) {
+    const rule = part.trim().toLowerCase().replace(/:\d+$/, "");
+    if (!rule) continue;
+    if (rule === "*") return true;
+    const bare = rule.startsWith(".") ? rule.slice(1) : rule;
+    if (host === bare || host.endsWith("." + bare)) return true;
+  }
+  return false;
+}
+
+/** 仅按解析后的hostname精确匹配,且限制标准HTTPS端口并遵守NO_PROXY */
 function shouldProxy(url, hosts = PROXIED_HOSTS) {
   if (!url) return false;
   try {
     const u = new URL(url);
-    return u.protocol === "https:" && hosts.has(u.hostname.toLowerCase());
+    if (u.protocol !== "https:") return false;
+    if (u.port !== "" && u.port !== "443") return false;
+    const host = u.hostname.toLowerCase();
+    if (!hosts.has(host)) return false;
+    if (isNoProxyHost(host)) return false;
+    return true;
   } catch {
     return false;
   }
@@ -86,7 +111,7 @@ function resolveProxyUrl(configProxyUrl) {
   try {
     parsed = new URL(raw);
   } catch {
-    throw new Error(`google-proxy:无效代理地址 ${raw}`);
+    throw new Error(`google-proxy:无效代理地址 ${maskProxyUrl(raw)}`);
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(
@@ -303,8 +328,17 @@ export function apply(ctx, config = {}) {
         closeAgentQuietly(agent);
       });
     }
+    const safeProxy = maskProxyUrl(proxyUrl);
+    if (typeof ctx?.logger?.info === "function") {
+      ctx.logger.info(`google-proxy:已挂载(proxy=${safeProxy}, hosts=${hosts.size})`);
+    }
   } catch (error) {
-    ctx?.logger?.error?.("google-proxy:载入失败(谷歌请求将退回直连,请检查代理配置)", error);
-    console.error("google-proxy:载入失败(谷歌请求将退回直连,请检查代理配置)", error);
+    const safeMsg = maskProxyUrl(error?.message || error);
+    const errOut = error instanceof Error ? new Error(safeMsg) : safeMsg;
+    if (typeof ctx?.logger?.error === "function") {
+      ctx.logger.error("google-proxy:载入失败(谷歌请求将退回直连,请检查代理配置)", errOut);
+    } else {
+      console.error("google-proxy:载入失败(谷歌请求将退回直连,请检查代理配置)", errOut);
+    }
   }
 }

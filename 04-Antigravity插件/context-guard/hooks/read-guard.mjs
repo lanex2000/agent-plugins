@@ -18,11 +18,15 @@ import {
 
 // Tunable thresholds (env-overridable)
 // === 读文件阈值与二进制表 ===
-const MAX_FULL_READ_LINES = Number(process.env.CONTEXT_GUARD_MAX_LINES) || 400;
-const MAX_FULL_READ_BYTES = Number(process.env.CONTEXT_GUARD_MAX_BYTES) || 24 * 1024;
-const AUTO_SLICE_END = Number(process.env.CONTEXT_GUARD_SLICE_END) || 200;
-const MAX_SLICE_SPAN = Number(process.env.CONTEXT_GUARD_MAX_SLICE_SPAN) || 250;
-const DUP_GUARD_MIN_LINES = Number(process.env.CONTEXT_GUARD_DUP_MIN_LINES) || 150;
+function envPosInt(name, fallback) {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : fallback;
+}
+const MAX_FULL_READ_LINES = envPosInt("CONTEXT_GUARD_MAX_LINES", 400);
+const MAX_FULL_READ_BYTES = envPosInt("CONTEXT_GUARD_MAX_BYTES", 24 * 1024);
+const AUTO_SLICE_END = envPosInt("CONTEXT_GUARD_SLICE_END", 200);
+const MAX_SLICE_SPAN = envPosInt("CONTEXT_GUARD_MAX_SLICE_SPAN", 250);
+const DUP_GUARD_MIN_LINES = envPosInt("CONTEXT_GUARD_DUP_MIN_LINES", 150);
 const LONG_LINE_AVG_BYTES = 4096;
 const MAX_TRACKED_READS = 80;
 

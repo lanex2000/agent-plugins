@@ -81,17 +81,24 @@ function tailWithinBudget(text, budget) {
   return kept;
 }
 
+const _TRIMMING_FILES = new Set();
+
 // === JSONL持久化读写 ===
 export function appendJsonl(file, row) {
   try {
     if (!existsSync(dirname(file))) mkdirSync(dirname(file), { recursive: true });
-    try {
-      if (existsSync(file) && statSync(file).size > MAX_BYTES) {
-        const keep = tailWithinBudget(readFileSync(file, 'utf8'), KEEP_BYTES);
-        atomicWriteText(file, keep.join('\n') + '\n');
+    if (!_TRIMMING_FILES.has(file)) {
+      _TRIMMING_FILES.add(file);
+      try {
+        if (existsSync(file) && statSync(file).size > MAX_BYTES) {
+          const keep = tailWithinBudget(readFileSync(file, 'utf8'), KEEP_BYTES);
+          atomicWriteText(file, keep.join('\n') + '\n');
+        }
+      } catch {
+        // 可吞:裁剪失败不该挡住写入
+      } finally {
+        _TRIMMING_FILES.delete(file);
       }
-    } catch {
-      // 可吞:裁剪失败不该挡住写入
     }
     appendFileSync(file, JSON.stringify(row) + '\n', 'utf8');
     return true;

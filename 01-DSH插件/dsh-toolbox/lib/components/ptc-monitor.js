@@ -100,7 +100,7 @@ function hasLongJsSleepWithPoll(exec) {
   return false;
 }
 
-function notePollHint(tn, postSid, state, nowMs) {
+function notePollHint(tn, postSid, state, nowMs, rootKey = "") {
   const store = state?.pollHistory || FALLBACK_POLL_HISTORY;
   if (POLL_RESET_TOOLS.has(tn)) {
     store.delete(postSid);
@@ -109,10 +109,16 @@ function notePollHint(tn, postSid, state, nowMs) {
   if (!POLL_TOOLS.has(tn)) return null;
   const prev = store.get(postSid);
   const cutoff = nowMs - POLL_WINDOW_MS;
-  const recent = (Array.isArray(prev) ? prev : []).filter((t) => t >= cutoff);
-  recent.push(nowMs);
+  const recent = (Array.isArray(prev) ? prev : [])
+    .map((x) => (typeof x === "number" ? { ts: x, rootKey: "" } : x))
+    .filter((x) => x && x.ts >= cutoff);
+  // 同一 rootCallId 内 250ms 内的并发检查只计 1 次, 避免同轮并查多目标误报; 间隔>=1s 的串行轮询仍正常计次
+  const alreadyCountedSameRoot = Boolean(rootKey) && recent.some((x) => x.rootKey && x.rootKey === rootKey && Math.abs(nowMs - x.ts) < 250);
+  if (!alreadyCountedSameRoot) {
+    recent.push({ ts: nowMs, rootKey: rootKey || "" });
+  }
   store.set(postSid, recent);
-  if (recent.length >= 3) {
+  if (!alreadyCountedSameRoot && recent.length >= 3) {
     return "[poll-hint] 同会话 60s 内已连续 " + recent.length + " 次 " + tn + " 轮询且期间无派单或改卡;建议先等子格汇报或合并检查";
   }
   return null;
@@ -253,7 +259,7 @@ export function trackInnerPostExecute(exec, rootKey, ownHints, state) {
     if (SINGLE_SHOT_EXEMPT.has(innerTool)) state.rootInteractive.set(rootKey, 1);
   }
   // 内层 PTC 调用同步接入 [poll-hint] 与重置,写入 rootHintStash 随外层回传
-  const innerPollHint = notePollHint(innerTool, innerSid, state, typeof exec?._ts === "number" ? exec._ts : Date.now());
+  const innerPollHint = notePollHint(innerTool, innerSid, state, typeof exec?._ts === "number" ? exec._ts : Date.now(), rootKey);
   const stashed = innerPollHint ? [...ownHints, innerPollHint] : ownHints;
   if (stashed.length && rootKey) {
     const cur = state.rootHintStash.get(rootKey) || [];
@@ -373,7 +379,7 @@ export function runPostExecute(exec, result, downstream, { state, outCfg, rcCfg,
   const hints = [...(state.rootHintStash.get(rootKey) || []), ...ownHints];
   if (rootKey) state.rootHintStash.delete(rootKey);
   if (hints.length) trailingTexts.push(hints.join("\n"));
-  const pollHint = notePollHint(tn, postSid, state, typeof exec?._ts === "number" ? exec._ts : Date.now());
+  const pollHint = notePollHint(tn, postSid, state, typeof exec?._ts === "number" ? exec._ts : Date.now(), rootKey);
   if (pollHint) trailingTexts.push(pollHint);
   const ptcLine = finishRunCodePostExecute(exec, rootKey, postSid, state, scopedEmit);
   if (ptcLine) trailingTexts.push(ptcLine);

@@ -85,6 +85,11 @@ class AstrCorePlugin(Hygiene, Inject, OutputGuard, ToolGuard, MsgMerge, ChatArch
             await asyncio.to_thread(intimate_flush_sync, 2.0)
         except Exception as e:  # noqa: BLE001
             exc("AstrCorePlugin.terminate.intimate_flush_sync", e)
+        try:
+            from .abnet import close_http_session
+            await close_http_session()
+        except Exception as e:  # noqa: BLE001
+            exc("AstrCorePlugin.terminate.close_http_session", e)
 
     # === 消息接收与注入 ===
     @filter.event_message_type(EventMessageType.ALL, priority=10)

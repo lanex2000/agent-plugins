@@ -2,7 +2,7 @@
  * 做什么:components/output-guard.js —— 超长工具输出写时落盘截断护栏(保Prefix Cache不二次改写历史)
  * 入口:NAME、MARKER、LIMITS、isExemptTool、isCommandTool、truncateText、guardResult、cleanupSpills、startCleanupTimer
  * 判据:node --check;node test/output-guard.cases.mjs末行CASES PASS;红=超长未截/短输出误截/破代理对/改写豁免工具/清理误删
- * 变更:2026-12-20(Gemini 4 Neon) 收敛:写时单次截断<=6800字(低于tool-result-pruner 8192)+落盘+TTL/LRU双上限清理;行数截断增加2KB字节下限(MIN_LINE_TRUNC_BYTES=2048);兼容MCP content数组、多槽总长预算分摊HARD_CAP(非命令JSON<=64KB免截对齐预算)、结构化横幅(改指宿主read并兼容旧ops_read_file)与首行FULL_OUTPUT_OK;中段关键错误行最多摘录8行;导出LIMITS供post-execute复用
+ * 变更:2026-12-20(Gemini 4 Neon) 收敛:写时单次截断<=6800字(低于tool-result-pruner 8192)+落盘+TTL/LRU双上限清理;行数截断增加8KB字节下限(MIN_LINE_TRUNC_BYTES=8192);兼容MCP content数组、多槽总长预算分摊HARD_CAP(非命令JSON<=6800字免截对齐预算)、结构化横幅(改指宿主read并兼容旧ops_read_file)与首行FULL_OUTPUT_OK;中段关键错误行最多摘录8行;导出LIMITS供post-execute复用
  * ⚠ 踩过:只可在tools/execute返回瞬间写时截断,绝不在llm/stream改写历史;嵌套PTC须靠结构化横幅防二次截断
  */
 import { createHash } from "node:crypto";
@@ -24,13 +24,13 @@ const DEFAULT_MAX_BYTES = 20480;
 const CMD_MAX_BYTES = 16384;
 const MAX_CHARS = 7168;
 const MAX_LINES = 180;
-const MIN_LINE_TRUNC_BYTES = 4096;
+const MIN_LINE_TRUNC_BYTES = 8192;
 const HEAD_LINES = 60;
 const HEAD_MAX_CHARS = 3800;
 const TAIL_LINES = 35;
 const TAIL_MAX_CHARS = 2000;
 const HARD_CAP = 6800;
-const JSON_EXEMPT_MAX_CHARS = 65536;
+const JSON_EXEMPT_MAX_CHARS = 6800;
 
 // 供 tools/post-execute 复用同一套截断口径,避免两处阈值漂移
 export const LIMITS = { max: MAX_CHARS, head: HEAD_MAX_CHARS, tail: TAIL_MAX_CHARS, hardCap: HARD_CAP };
@@ -209,9 +209,104 @@ function exceedsThreshold(text, isCmd) {
   const bytes = Buffer.byteLength(text, "utf8");
   const chars = text.length;
   const lines = text.split("\n");
-  // MAX_LINES 增加 2KB 字节下限,防短输出(如 181 行 613B)被误截断
+  // MAX_LINES 增加 8KB 字节下限,防短输出或<8KB中文日志因超180行被误截断
   const over = bytes > maxBytes || chars > MAX_CHARS || (lines.length > MAX_LINES && bytes > MIN_LINE_TRUNC_BYTES);
   return { over, bytes, chars, lines };
+}
+
+// === 结构目录与按范围并取(先目录、后并取) ===
+const TOC_MD_HEADING_RE = /^(#{1,6})\s+(.+?)\s*#*\s*$/;
+const TOC_CODE_DEF_RE = /^(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function\*?\s+([A-Za-z_$][\w$]*)|class\s+([A-Za-z_$][\w$]*)|def\s+([A-Za-z_]\w*))\b/;
+const TOC_CONST_FN_RE = /^(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)/;
+
+/**
+ * 扫描长文/大代码生成轻量结构目录索引(章节/函数/类 + 起止行号 + 字数)
+ * @param {string} text
+ * @param {{ maxItems?: number }} [opts]
+ */
+export function buildStructureIndex(text, opts = {}) {
+  if (typeof text !== "string" || !text) return { totalLines: 0, totalChars: 0, items: [], formatted: "" };
+  const maxItems = Number.isFinite(opts.maxItems) && opts.maxItems > 0 ? Math.min(48, Math.trunc(opts.maxItems)) : 24;
+  const lines = text.split("\n").map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
+  const raw = [];
+  let fenceLen = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const fenceMatch = /^\s*(`{3,})/.exec(line);
+    if (fenceMatch) {
+      const len = fenceMatch[1].length;
+      if (fenceLen === 0) fenceLen = len;
+      else if (len >= fenceLen && /^\s*`{3,}\s*$/.test(line)) fenceLen = 0;
+      continue;
+    }
+    if (fenceLen > 0) continue;
+    const md = TOC_MD_HEADING_RE.exec(line);
+    if (md) {
+      raw.push({ line: i + 1, kind: "h" + md[1].length, title: md[2].trim().slice(0, 60) });
+      continue;
+    }
+    const trimmed = line.trim();
+    const def = TOC_CODE_DEF_RE.exec(trimmed);
+    if (def) {
+      const sym = def[1] || def[2] || def[3];
+      const kind = def[2] ? "class" : "fn";
+      raw.push({ line: i + 1, kind, title: sym });
+      continue;
+    }
+    const cfn = TOC_CONST_FN_RE.exec(trimmed);
+    if (cfn) {
+      raw.push({ line: i + 1, kind: "fn", title: cfn[1] });
+    }
+  }
+  const items = raw.slice(0, maxItems).map((it, idx) => {
+    const nextLine = idx + 1 < raw.length ? raw[idx + 1].line - 1 : lines.length;
+    const endLine = Math.max(it.line, nextLine);
+    let chars = 0;
+    for (let ln = it.line - 1; ln < endLine && ln < lines.length; ln += 1) chars += lines[ln].length + 1;
+    return { line: it.line, endLine, chars, kind: it.kind, title: it.title };
+  });
+  const formatted = items.length
+    ? "[结构目录 " + items.length + "/" + raw.length + " 项]\n"
+      + items.map((it) => `L${it.line}-L${it.endLine} (${it.chars}字) [${it.kind}] ${it.title}`).join("\n")
+    : "";
+  return { totalLines: lines.length, totalChars: lines.reduce((sum, l) => sum + l.length, 0) + Math.max(0, lines.length - 1), items, formatted };
+}
+
+/**
+ * 按行号范围一次并取多个非重叠切片(1-indexed, 闭区间)
+ * @param {string} text
+ * @param {Array<[number, number] | { start: number, end: number }>} ranges
+ */
+export function extractLineRanges(text, ranges = []) {
+  if (typeof text !== "string" || !text || !Array.isArray(ranges) || !ranges.length) return [];
+  const lines = text.split("\n").map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
+  const normalized = [];
+  for (const r of ranges) {
+    const s = Array.isArray(r) ? Number(r[0]) : Number(r?.start);
+    const e = Array.isArray(r) ? Number(r[1]) : Number(r?.end);
+    if (!Number.isFinite(s) || !Number.isFinite(e)) continue;
+    const lo = Math.min(Math.trunc(s), Math.trunc(e));
+    const hi = Math.max(Math.trunc(s), Math.trunc(e));
+    const start = Math.max(1, Math.min(lines.length, lo));
+    const end = Math.max(start, Math.min(lines.length, hi));
+    normalized.push({ start, end });
+  }
+  normalized.sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged = [];
+  for (const cur of normalized) {
+    const last = merged[merged.length - 1];
+    if (last && cur.start <= last.end + 1) {
+      last.end = Math.max(last.end, cur.end);
+    } else {
+      merged.push({ ...cur });
+    }
+  }
+  return merged.map((seg) => ({
+    start: seg.start,
+    end: seg.end,
+    lines: seg.end - seg.start + 1,
+    text: lines.slice(seg.start - 1, seg.end).join("\n"),
+  }));
 }
 
 /** 纯文本截断与落盘:保证返回总长<=cap(默认6800字),代理对安全且带结构化幂等哨兵 */
@@ -225,7 +320,7 @@ export function truncateText(text, meta = {}) {
   const check = exceedsThreshold(text, isCmd);
   if (!check.over && !(forceTrunc && text.length > cap)) return { changed: false, text };
   const validJson = isValidJsonString(text);
-  // 非命令工具中小 JSON 原样放行(<=64KB),超大 JSON(>64KB)或多块超出总预算时照常落盘截断防撑爆上下文
+  // 非命令工具小 JSON 原样放行(<=6800字),超预算(>6800字)或多块超出总预算时照常落盘截断防撑爆上下文
   if (!isCmd && validJson && text.length <= JSON_EXEMPT_MAX_CHARS && !meta.exceededBudget) return { changed: false, text };
 
   const ext = validJson ? "json" : "txt";
@@ -255,6 +350,14 @@ export function truncateText(text, meta = {}) {
       midErrBlock = '[中段关键错误行摘录]\n' + errHits.join('\n') + '\n---\n';
     }
   }
+  // 非 JSON 长文/大代码落盘时附带紧凑结构目录(先目录、后并取), 预算受控不突破 HARD_CAP
+  let tocBlock = '';
+  if (!validJson && spillPath && check.lines.length > HEAD_LINES + TAIL_LINES) {
+    const toc = buildStructureIndex(text, { maxItems: 16 });
+    if (toc.items.length >= 2) {
+      tocBlock = toc.formatted + '\n---\n';
+    }
+  }
 
   const preserveHeadTail = Boolean(meta.preserveHeadTail);
   const effectiveCap = Math.min(cap, text.length);
@@ -267,7 +370,10 @@ export function truncateText(text, meta = {}) {
   }
   const errBudget = midErrBlock ? Math.min(midErrBlock.length, Math.floor(avail * 0.35)) : 0;
   const usedErr = errBudget > 0 ? safeSliceHead(midErrBlock, errBudget) : '';
-  const bodyAvail = Math.max(0, avail - usedErr.length);
+  const remAfterErr = Math.max(0, avail - usedErr.length);
+  const tocBudget = tocBlock ? Math.min(tocBlock.length, Math.floor(remAfterErr * 0.2)) : 0;
+  const usedToc = tocBudget > 0 ? safeSliceHead(tocBlock, tocBudget) : '';
+  const bodyAvail = Math.max(0, remAfterErr - usedToc.length);
   if (head.length + tail.length > bodyAvail) {
     const hMax = Math.floor(bodyAvail * 0.65);
     const tMax = Math.max(0, bodyAvail - hMax);
@@ -275,9 +381,11 @@ export function truncateText(text, meta = {}) {
     tail = safeSliceTail(tail, tMax);
   }
   // 极窄预算(avail===0)保留完整极简标记保障幂等;error/stack绝不塌缩为SHORT_MARKER
-  const out = (avail > 0 || preserveHeadTail) ? (head + usedBanner + usedErr + tail) : SHORT_MARKER;
+  const out = (avail > 0 || preserveHeadTail) ? (head + usedBanner + usedErr + usedToc + tail) : SHORT_MARKER;
   const fixHint = spillPath
-    ? '用 read(file_path:"' + spillPath + '",offset:1,limit:200) 分片读落盘全文,或传 no_truncate:true 重跑'
+    ? (usedToc
+      ? '先看上方[结构目录], 再用 read(file_path:"' + spillPath + '",offset:起始行,limit:行数) 并发按需读取'
+      : '用 read(file_path:"' + spillPath + '",offset:1,limit:200) 分片读落盘全文,或传 no_truncate:true 重跑')
     : '缩小输出范围或传 no_truncate:true / 首行加 FULL_OUTPUT_OK 重跑';
   const finalText = preserveHeadTail
     ? out
@@ -426,8 +534,22 @@ export function guardResult(exec, res, opts = {}) {
         }
       }
       if (isPlainObject(res.data)) {
-        for (const sub of ["stdout", "stderr", "error", "stack"]) {
+        for (const sub of ["stdout", "stderr", "error", "stack", "text", "output", "result", "content"]) {
           if (typeof res.data[sub] === "string") entries.push({ kind: "data", sub, text: res.data[sub], preserveHeadTail: ERROR_SLOTS.has(sub) });
+        }
+      }
+      if (typeof res.value === "string") {
+        entries.push({ kind: "slot", slot: "value", text: res.value, preserveHeadTail: false });
+      } else if (isPlainObject(res.value)) {
+        for (const sub of ["text", "output", "result", "content", "stdout", "stderr", "error", "stack"]) {
+          if (typeof res.value[sub] === "string") entries.push({ kind: "valueObj", sub, text: res.value[sub], preserveHeadTail: ERROR_SLOTS.has(sub) });
+        }
+      }
+      if (typeof res.structuredContent === "string") {
+        entries.push({ kind: "slot", slot: "structuredContent", text: res.structuredContent, preserveHeadTail: false });
+      } else if (isPlainObject(res.structuredContent)) {
+        for (const sub of ["text", "output", "result", "content", "stdout", "stderr", "error", "stack"]) {
+          if (typeof res.structuredContent[sub] === "string") entries.push({ kind: "structuredObj", sub, text: res.structuredContent[sub], preserveHeadTail: ERROR_SLOTS.has(sub) });
         }
       }
       if (!entries.length) return res;
@@ -436,6 +558,8 @@ export function guardResult(exec, res, opts = {}) {
       const nextObj = { ...res };
       let nextContent = null;
       let nextData = null;
+      let nextValueObj = null;
+      let nextStructuredObj = null;
       for (let k = 0; k < entries.length; k += 1) {
         const e = entries[k];
         const r = truncateText(e.text, { ...meta, hardCap: budgets[k], forceTrunc: overTotal, exceededBudget: exceededBudget[k], preserveHeadTail: Boolean(e.preserveHeadTail) });
@@ -451,10 +575,18 @@ export function guardResult(exec, res, opts = {}) {
         } else if (e.kind === "data") {
           if (!nextData) nextData = { ...res.data };
           nextData[e.sub] = r.text;
+        } else if (e.kind === "valueObj") {
+          if (!nextValueObj) nextValueObj = { ...res.value };
+          nextValueObj[e.sub] = r.text;
+        } else if (e.kind === "structuredObj") {
+          if (!nextStructuredObj) nextStructuredObj = { ...res.structuredContent };
+          nextStructuredObj[e.sub] = r.text;
         }
       }
       if (nextContent) nextObj.content = nextContent;
       if (nextData) nextObj.data = nextData;
+      if (nextValueObj) nextObj.value = nextValueObj;
+      if (nextStructuredObj) nextObj.structuredContent = nextStructuredObj;
       return anyChanged && !warnOnly ? nextObj : res;
     }
 

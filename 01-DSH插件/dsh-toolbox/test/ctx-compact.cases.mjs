@@ -35,7 +35,7 @@ function makeToolTurn(idx, toolName, len = 1200) {
   ]
 }
 
-test('跨user回合清空上一回合thinking并保留当前回合thinking', () => {
+test('未推进hotThinkStart时跨user回合保留thinking防击穿KV缓存', () => {
   const msgs = [
     { role: 'user', content: '第一轮问题' },
     { role: 'assistant', reasoning_content: '旧思考', content: '旧回答' },
@@ -43,10 +43,9 @@ test('跨user回合清空上一回合thinking并保留当前回合thinking', () 
     { role: 'assistant', reasoning_content: '新思考', content: '新回答' },
   ]
   const r = compactHistory(msgs, { foldedBefore: 0, foldedAnchor: '', epochs: 0 })
-  assert.equal(r.thinkingStripped, 1)
-  assert.equal(r.next[1].reasoning_content, undefined)
+  assert.equal(r.thinkingStripped, 0)
+  assert.equal(r.next[1].reasoning_content, '旧思考')
   assert.equal(r.next[3].reasoning_content, '新思考')
-  assert.equal(msgs[1].reasoning_content, '旧思考')
 })
 
 test('空串与null及空数组与纯空白text块纯思考assistant消息剥离后补非空占位防400', () => {
@@ -59,8 +58,10 @@ test('空串与null及空数组与纯空白text块纯思考assistant消息剥离
     { role: 'assistant', content: [{ type: 'thinking', thinking: '带媒体不替换' }, { type: 'image', url: 'https://example.com/a.png' }] },
     { role: 'assistant', reasoning_content: '带tool_calls不补正文', content: '', tool_calls: [{ id: 'c1', function: { name: 'read', arguments: '{}' } }] },
     { role: 'user', content: '第二轮' },
+    { role: 'assistant', content: '', tool_calls: [{ id: 'c_tail', function: { name: 'read', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c_tail', name: 'read', content: 'ok' },
   ]
-  const r = compactHistory(msgs, { foldedBefore: 0, foldedAnchor: '', epochs: 0 })
+  const r = compactHistory(msgs, { foldedBefore: 9, foldedAnchor: 'tc:c_tail', epochs: 1 })
   assert.equal(r.next[1].content, '〔思考已折旧〕')
   assert.equal(r.next[2].content, '〔思考已折旧〕')
   assert.deepEqual(r.next[3].content, [{ type: 'text', text: '〔思考已折旧〕' }])
@@ -159,13 +160,13 @@ test('AI SDK非text对象型tool-result.output(json/error-text/content)折旧后
   assert.match(out3.value, /^\[ctx-compact已折旧\|工具:read\|/)
 })
 
-test('非有限配置校验与sessionKeyOf循环引用容错及跨回合清思考统计记账', () => {
+test('非有限配置校验与sessionKeyOf循环引用容错及未推进水位线保留thinking', () => {
   const rBadCfg = compactHistory(
     [{ role: 'user', content: 'u1' }, { role: 'assistant', reasoning_content: 'r1', content: 'a1' }, { role: 'user', content: 'u2' }],
     { foldedBefore: 0, foldedAnchor: '', epochs: 0 },
     { hotToolTurns: NaN, stepToolTurns: 'bad', foldMinChars: null, runCodeFoldMinChars: Infinity },
   )
-  assert.equal(rBadCfg.thinkingStripped, 1)
+  assert.equal(rBadCfg.thinkingStripped, 0)
 
   let handler = null
   const ctx = { on: (_ev, fn) => { handler = fn; return () => {} }, logger: {} }
@@ -179,8 +180,8 @@ test('非有限配置校验与sessionKeyOf循环引用容错及跨回合清思�
   ]
   handler({ messages: msgs }, () => null)
   assert.equal(mounted.stats.compactEpochs, 0)
-  assert.equal(mounted.stats.compactThinking, 1)
-  assert.equal(mounted.stats.compactSavedChars > 0, true)
+  assert.equal(mounted.stats.compactThinking, 0)
+  assert.equal(mounted.stats.compactSavedChars, 0)
 })
 
 test('豁免工具与短结果不折旧且不产生空content数组', () => {
@@ -215,7 +216,7 @@ test('dedupeMessages正序保留首次出现的system消息防打穿KV缓存', (
   assert.equal(msgs[2].content, 'sys-B')
 })
 
-test('跨user回合清思考按lastStrippedUserIdx去重记账防同回合重复累加', () => {
+test('未推进hotThinkStart时多轮对话均保留历史thinking防击穿KV缓存', () => {
   let handler = null
   const logs = []
   const ctx = { on: (_ev, fn) => { handler = fn; return () => {} }, logger: { info: (m) => logs.push(m) } }
@@ -227,21 +228,20 @@ test('跨user回合清思考按lastStrippedUserIdx去重记账防同回合重复
   ]
   const call1 = base.map((m) => ({ ...m }))
   handler({ sessionId: 's-dedupe-turn', messages: call1 }, () => null)
-  assert.equal(call1[1].reasoning_content, undefined)
-  assert.equal(mounted.stats.compactThinking, 1)
-  const savedAfter1 = mounted.stats.compactSavedChars
-  const logCountAfter1 = logs.length
+  assert.equal(call1[1].reasoning_content, '旧思考_abcde')
+  assert.equal(mounted.stats.compactThinking, 0)
 
   const call2 = [...base.map((m) => ({ ...m })), { role: 'assistant', content: '调工具' }]
   handler({ sessionId: 's-dedupe-turn', messages: call2 }, () => null)
-  assert.equal(call2[1].reasoning_content, undefined)
-  assert.equal(mounted.stats.compactThinking, 1)
-  assert.equal(mounted.stats.compactSavedChars, savedAfter1)
-  assert.equal(logs.length, logCountAfter1)
+  assert.equal(call2[1].reasoning_content, '旧思考_abcde')
+  assert.equal(mounted.stats.compactThinking, 0)
 
   const call3 = [...base.map((m) => ({ ...m })), { role: 'assistant', reasoning_content: '第二回合思考', content: '答复2' }, { role: 'user', content: '第三回合' }]
   handler({ sessionId: 's-dedupe-turn', messages: call3 }, () => null)
-  assert.equal(mounted.stats.compactThinking, 3)
+  assert.equal(call3[1].reasoning_content, '旧思考_abcde')
+  assert.equal(call3[3].reasoning_content, '第二回合思考')
+  assert.equal(mounted.stats.compactThinking, 0)
+  assert.equal(logs.some((m) => String(m).includes('跨回合清思考')), false)
 })
 
 test('热区外超长run_code折叠且热区首条run_code不被误折(兼容字符串与对象型入参)', () => {

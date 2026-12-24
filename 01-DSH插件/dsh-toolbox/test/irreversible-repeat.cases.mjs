@@ -37,8 +37,9 @@ gate.markAskApproved('irr-s1', 'irreversible');
 expect('IRR 持irreversible票首次放行', irr.check(cmd('DELETE FROM t', 'irr-s1')), false);
 expect('IRR 一次性票消费后二次仍拦', irr.check(cmd('DELETE FROM t', 'irr-s1')), true);
 gate.markAskApproved('irr-s2', 'gate');
-expect('IRR 兼容通用gate票一次性放行', irr.check(cmd('DROP TABLE msg', 'irr-s2')), false);
-expect('IRR 通用gate票核销后二次仍拦', irr.check(cmd('DROP TABLE msg', 'irr-s2')), true);
+expect('IRR 通用gate票不绕过irreversible', irr.check(cmd('DROP TABLE msg', 'irr-s2')), true);
+expect('IRR 只读检索接安全管道放行', irr.decide(cmd('rg "DELETE FROM" a.log | head -n 5')), false);
+expect('IRR 非SQL语境裸vacuum放行', irr.decide(cmd('echo cleanup vacuum cleaner')), false);
 
 expect('IRR run_code 普通fs.rmSync放行', irr.decide(nx({ name: 'run_code', arguments: { code: 'fs.rmSync("/tmp/a", { recursive: true })' } })), false);
 expect('IRR run_code 普通unlinkSync放行', irr.decide(nx({ name: 'run_code', arguments: { code: 'unlinkSync("a.txt")' } })), false);

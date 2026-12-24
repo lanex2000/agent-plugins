@@ -101,7 +101,11 @@ def weekly_tick(pulse):
     lines = build_weekly(umo=umo)
     text = weekly_text(lines)
     if not text:
-        _empty_retry_at.clear()
+        for _rk in [k for k, ts in _empty_retry_at.items() if (now_m - ts) >= _EMPTY_RETRY_COOLDOWN_S]:
+            _empty_retry_at.pop(_rk, None)
+        if len(_empty_retry_at) >= 64:
+            _oldest = min(_empty_retry_at, key=_empty_retry_at.get)
+            _empty_retry_at.pop(_oldest, None)
         _empty_retry_at[retry_key] = now_m
         return False
     _empty_retry_at.pop(retry_key, None)

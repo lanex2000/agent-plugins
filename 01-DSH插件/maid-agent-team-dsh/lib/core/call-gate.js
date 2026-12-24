@@ -6,6 +6,8 @@
  * ⚠ 踩过:钩子里的日志/审计失败可以吞,但不许反过来拦活;只有「工序闸·拦」与「待命只读锁」向外抛
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { existsSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { gateSection } from '../../../_shared/gate-modes.mjs';
 import { rosterForWindow } from '../persona/naming.js';
 import * as anchors from '../modules/anchors.js';
@@ -13,6 +15,8 @@ import * as gitx from '../modules/gitx.js';
 import * as division from '../modules/division.js';
 import { classifyWrite } from '../modules/write-scan.js';
 import { resolveSessionId, resolveParentSessionId } from '../../../_shared/core/session-id.mjs';
+import { getDshHome } from '../../../_shared/core/dsh-paths.mjs';
+import { load as loadFlow } from '../flow/store.js';
 import { SUBAGENT_TOOL_NAMES } from './tool-strip.js';
 
 // === 角色与命令正则 ===
@@ -71,11 +75,10 @@ function isAssistantAgent(exec, ctx = null) {
 
 // 复用 _shared/core/auq-match.mjs 单一真源, 与 ask-lifecycle.js 共用同一套判定口径
 import {
-  AUQ_NO_RE,
-  AUQ_YES_RE,
   AUQ_TEAM_Q_RE,
   AUQ_WORK_L2_RE,
   AUQ_HOLD_L1_RE,
+  classifyAuthMode,
 } from '../../../_shared/core/auq-match.mjs';
 
 function extractAuqOptionText(x) {
@@ -86,32 +89,44 @@ function extractAuqOptionText(x) {
 }
 
 const AUQ_WORK_NO_RE = /(?:先别|别|不要|不|没|未|暂不|暂缓|先不|禁止|严禁)[^\n，。！？、；,;]{0,4}(?:解锁(?:写盘)?|开工|解除待命|解除只读|开干|动盘|写盘)/i;
+const AUQ_GRANTED_KEYS_MAX = 256;
+const AUQ_CONTENT_DEDUPE_MS = 3000;
+const AUQ_GRANTED_KEYS = new Map();
 
-/** 宿主 ask_user_question(id 以 maid_team 开头或题面涉及开团/叫人)点选同意后同步授予本回合结构化授权 */
-function maybeGrantFromAskUserQuestion(toolName, res, sid, args = null) {
-  if (!/(?:^|[:/.])ask_user_question$/i.test(String(toolName || ''))) return;
-  if (!res || typeof res !== 'object' || res.isError === true) return;
-  const payload = res.value && typeof res.value === 'object' ? res.value : res;
-  const answers = payload?.answers ?? payload?.data?.answers ?? res?.data?.answers ?? res?.result?.answers;
-  if (!answers || typeof answers !== 'object') return;
+function recordAuqDedupeKey(key, now = Date.now()) {
+  if (!key) return true;
+  if (AUQ_GRANTED_KEYS.has(key)) {
+    if (key.startsWith('reqid:')) return false;
+    const prevTs = AUQ_GRANTED_KEYS.get(key);
+    if (typeof prevTs === 'number' && now - prevTs < AUQ_CONTENT_DEDUPE_MS) return false;
+    AUQ_GRANTED_KEYS.delete(key);
+  }
+  if (AUQ_GRANTED_KEYS.size >= AUQ_GRANTED_KEYS_MAX) {
+    const oldest = AUQ_GRANTED_KEYS.keys().next().value;
+    if (oldest !== undefined) AUQ_GRANTED_KEYS.delete(oldest);
+  }
+  AUQ_GRANTED_KEYS.set(key, now);
+  return true;
+}
+
+/** 统一从 AskUserQuestion 回答授予本回合结构化授权(以 classifyAuthMode 结构化判定为准) */
+function grantFromAuqAnswers(answers, questions, sid, opts = {}) {
+  if (!answers || typeof answers !== 'object' || !sid) return 0;
   const entries = Array.isArray(answers)
     ? answers.map((a) => [String(a?.id || a?.question || a?.header || ''), a])
     : Object.entries(answers);
-  let rawQs = args && typeof args === 'object' ? args.questions : null;
-  if (typeof rawQs === 'string') {
-    try { rawQs = JSON.parse(rawQs); } catch { rawQs = []; }
-  }
-  const questions = Array.isArray(rawQs) ? rawQs : [];
+  const qs = Array.isArray(questions) ? questions : [];
   let grantLevel = 0;
+  let lastMode = 'neutral';
   for (let i = 0; i < entries.length; i += 1) {
     const [k, v] = entries[i];
     const key = String(k || '').trim();
-    const q = questions.find((item) => item && (
+    const q = qs.find((item) => item && (
       String(item.id || '').trim() === key
       || String(item.header || '').trim() === key
       || String(item.question || '').trim() === key
       || String(item.title || '').trim() === key
-    )) || (questions.length === 1 && entries.length === 1 ? questions[0] : (i < questions.length ? questions[i] : null));
+    )) || (qs.length === 1 && entries.length === 1 ? qs[0] : (i < qs.length ? qs[i] : null));
     const metaText = [key, q?.id, q?.header, q?.question, q?.title].filter((x) => typeof x === 'string' && x.trim()).join(' ');
     const isTeamQ = key.toLowerCase().startsWith('maid_team')
       || String(q?.id || '').trim().toLowerCase().startsWith('maid_team')
@@ -123,17 +138,75 @@ function maybeGrantFromAskUserQuestion(toolName, res, sid, args = null) {
       ? v
       : (v && typeof v === 'object' ? [v.custom, ...selected, v.verdict, extractAuqOptionText(v.choice), v.answer, v.label, v.text].flat().filter(Boolean).join(' ') : '');
     const rawTrim = raw.trim();
-    if (AUQ_NO_RE.test(rawTrim) || AUQ_WORK_NO_RE.test(rawTrim)) return;
+    const authMode = classifyAuthMode(rawTrim);
+    lastMode = authMode;
+    // ① view-only 与 deny 绝不授 L1; ② 移除裸 AUQ_NO_RE 避免误杀「放手推进，不用再问」
+    if (authMode === 'deny' || authMode === 'view-only' || AUQ_WORK_NO_RE.test(rawTrim)) return 0;
     const rawHold = AUQ_HOLD_L1_RE.test(rawTrim);
-    const rawWork = AUQ_WORK_L2_RE.test(rawTrim);
-    if (AUQ_YES_RE.test(rawTrim) || (rawWork && !rawHold)) {
-      const metaHold = AUQ_HOLD_L1_RE.test(metaText);
-      const metaWork = AUQ_WORK_L2_RE.test(metaText);
-      const lv = rawHold ? 1 : (rawWork ? 2 : (!metaHold && metaWork ? 2 : 1));
+    const rawWork = AUQ_WORK_L2_RE.test(rawTrim) || authMode === 'autonomous';
+    // ③ 移除裸 AUQ_YES_RE 避免纯疑问句「同意吗？」误授 L1,统一认 classifyAuthMode
+    if (authMode === 'write-ok' || authMode === 'autonomous' || (rawWork && !rawHold)) {
+      // 仅认用户实际回答文本, 严禁靠题面关键词(metaText)把普通同意静默升权到 L2
+      const lv = rawHold ? 1 : (rawWork ? 2 : 1);
       if (lv > grantLevel) grantLevel = lv;
     }
   }
-  if (grantLevel > 0) division.noteStructuredGrant(sid, grantLevel);
+  if (grantLevel > 0) {
+    if (opts.dedupeKey && !recordAuqDedupeKey(opts.dedupeKey)) return 0;
+    division.noteStructuredGrant(sid, grantLevel);
+    const src = String(opts.source || 'tool');
+    if (typeof opts.safeNote === 'function') opts.safeNote(`工序闸｜grant｜auq-${src}｜lv=${grantLevel}｜mode=${lastMode}`);
+    opts.logger?.info?.(`[auq-grant] source=${src} sid=${String(sid).slice(0, 24)} lv=${grantLevel} mode=${lastMode}`);
+  }
+  return grantLevel;
+}
+
+/** 宿主 ask_user_question(id 以 maid_team 开头或题面涉及开团/叫人)点选同意后同步授予本回合结构化授权 */
+function maybeGrantFromAskUserQuestion(toolName, res, sid, args = null, obs = {}) {
+  if (!/(?:^|[:/.])ask_user_question$/i.test(String(toolName || ''))) return;
+  if (!res || typeof res !== 'object' || res.isError === true) return;
+  const payload = res.value && typeof res.value === 'object' ? res.value : res;
+  const answers = payload?.answers ?? payload?.data?.answers ?? res?.data?.answers ?? res?.result?.answers;
+  if (!answers || typeof answers !== 'object') return;
+  let rawQs = args && typeof args === 'object' ? args.questions : null;
+  if (typeof rawQs === 'string') {
+    try { rawQs = JSON.parse(rawQs); } catch { rawQs = []; }
+  }
+  const questions = Array.isArray(rawQs) ? rawQs : [];
+  const reqId = payload?.requestId ?? res?.requestId ?? args?.id ?? payload?.callId ?? res?.callId ?? '';
+  const dedupeKey = reqId ? `reqid:${sid}:${reqId}` : `content:${sid}:${JSON.stringify(answers).slice(0, 120)}`;
+  grantFromAuqAnswers(answers, questions, sid, { source: 'tool', dedupeKey, safeNote: obs.safeNote, logger: obs.logger });
+}
+
+const ACTIVE_FLOW_VERDICTS = new Set(['pending', 'in_review', 'changes_requested']);
+function hasActiveFlowTask() {
+  try {
+    const dir = process.env.MAID_FLOW_DIR || join(getDshHome(), 'flow');
+    if (!existsSync(dir)) return false;
+    const files = readdirSync(dir);
+    for (const f of files) {
+      if (!f.endsWith('.json') || f === 'current.json') continue;
+      const rec = loadFlow(f.slice(0, -5));
+      if (rec && ACTIVE_FLOW_VERDICTS.has(String(rec.verdict || ''))) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+const PURE_LOCAL_GIT_COMMIT_RE = new RegExp(
+  '^\\s*git(?:\\.exe)?' + GIT_GLOBAL_OPTS + '\\s+commit(?:\\s+[^;&|`$<>\\r\\n]*)?\\s*$',
+  'i'
+);
+function isPureLocalGitCommitCmd(cmd) {
+  const s = String(cmd || '').trim();
+  if (!s || /[\r\n]/.test(s)) return false;
+  if (/[;&|`<>]|\$\(/.test(s)) return false;
+  if (!PURE_LOCAL_GIT_COMMIT_RE.test(s)) return false;
+  const noQuotes = s.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""');
+  if (/\b(?:push|reset|clean|rebase|checkout)\b/i.test(noQuotes)) return false;
+  return true;
 }
 
 /** 识别女仆子格(非主格),供待命只读锁精准拦截(复用 resolveParentSessionId 并查 subagents.namesOf) */
@@ -256,12 +329,12 @@ export function mountCallGate(ctx, config, deps) {
           if (SUBAGENT_TOOL_RE.test(String(tn))) {
             safeNote(`工序闸｜block｜subagent-tool｜${tn}`);
             CALLS?.tool(tn, '拦下', 'subagent-tool ' + summarizeArgs(args));
-            throw new Error('[工序闸·拦] 永久禁开通用子代理工具(' + tn + ')，请走女仆团标准链路');
+            throw new Error('[工序闸·拦] 永久禁开通用子代理工具(' + tn + ')｜过闸方法：请走女仆团标准链路——先调 maid_mode 确认已开团且有余票，再用 spawn_teammate / team_task_create / send_message');
           }
           if (isSub && isSpawnCall) {
             safeNote(`工序闸｜block｜subagent-spawn｜${tn}`);
             CALLS?.tool(tn, '拦下', 'subagent-spawn ' + summarizeArgs(args));
-            throw new Error('[工序闸·拦] 严禁子格调用 spawn_teammate 拉人，拉人仅限女仆长主格执行');
+            throw new Error('[工序闸·拦] 严禁子格调用 spawn_teammate 拉人，拉人仅限女仆长主格执行｜过闸方法：请用 send_message 向女仆长汇报需支援工位，由女仆长在有余票时调用 spawn_teammate');
           }
 
           const writeLike = /edit|write|replace|apply|create|ask|review/i.test(tn);
@@ -275,7 +348,8 @@ export function mountCallGate(ctx, config, deps) {
             if (v.level === 'block') {
               const top = v.findings.find((f) => f.level === 'block');
               CALLS?.tool(tn, '拦下', `工序闸 ${top.rule} ${summarizeArgs(args)}`);
-              throw new Error(`[工序闸·拦] ${top.rule}：${top.why}｜命中片段：${top.sample}｜命令：${procedure.clipCommand(cmd)}`);
+              const fixHint = top.fix ? String(top.fix) : '移除命中片段或改用专用只读/文件工具后重试';
+              throw new Error(`[工序闸·拦] ${top.rule}：${top.why}｜命中片段：${top.sample}｜命令：${procedure.clipCommand(cmd)}｜过闸方法：${fixHint}`);
             }
           }
           const fpList = (Array.isArray(args.paths) && args.paths.length ? args.paths : [args.file_path ?? args.path ?? args.filePath])
@@ -315,7 +389,7 @@ export function mountCallGate(ctx, config, deps) {
             if ((shortTn === 'maid_review' || shortTn === 'maid_flow') && (rawVerdict === 'approved' || rawVerdict === 'approve')) {
               safeNote(`工序闸｜block｜assistant-final-approve｜${tn}`);
               CALLS?.tool(tn, '拦下', 'assistant-final-approve ' + summarizeArgs(args));
-              throw new Error('[工序闸·拦] 女仆助理仅做初验与退回(changes_requested),禁止代落最终 approved,终审裁决须由女仆长执行');
+              throw new Error('[工序闸·拦] 女仆助理仅做初验与退回(changes_requested),禁止代落最终 approved,终审裁决须由女仆长执行｜过闸方法：需退回时改传 verdict="changes_requested" 并附 文件:行号；初验通过时用 send_message 报女仆长由其调 maid_review({ task_id, verdict: "approved" })');
             }
             const isForbiddenWriteTool = shortTn === 'apply_patch'
               || shortTn === 'ops_batch'
@@ -326,19 +400,19 @@ export function mountCallGate(ctx, config, deps) {
             if (isSrcWrite) {
               safeNote(`工序闸｜block｜assistant-src-write｜${tn}`);
               CALLS?.tool(tn, '拦下', 'assistant-src-write ' + summarizeArgs(args));
-              throw new Error('[工序闸·拦] 女仆助理禁写源码或提交代码,请派女仆(maid1~4)在对应写域内修改');
+              throw new Error('[工序闸·拦] 女仆助理禁写源码或提交代码｜过闸方法：请用 team_task_create / send_message 派女仆(maid1~4)在对应写域内修改');
             }
             const trimmedCmd = String(cmd || '').trim();
             if (trimmedCmd && /(?:pwsh|bash|sh|exec|shell|command)/i.test(String(tn))) {
               if (ASSISTANT_CHAIN_CMD_RE.test(trimmedCmd)) {
                 safeNote(`工序闸｜block｜assistant-chain-cmd｜${tn}`);
                 CALLS?.tool(tn, '拦下', 'assistant-chain-cmd ' + summarizeArgs(args));
-                throw new Error('[工序闸·拦] 女仆助理禁执行多命令串联/管道/命令替换(含 ; & | 换行 反引号 $()),请拆为单条只读命令或交女仆执行');
+                throw new Error('[工序闸·拦] 女仆助理禁执行多命令串联/管道/命令替换(含 ; & | 换行 反引号 $())｜过闸方法：请拆为单条只读 git 命令，或用 send_message 交女仆(maid1~4)执行');
               }
               if (ASSISTANT_WRITE_REDIRECT_RE.test(trimmedCmd)) {
                 safeNote(`工序闸｜block｜assistant-write-redirect｜${tn}`);
                 CALLS?.tool(tn, '拦下', 'assistant-write-redirect ' + summarizeArgs(args));
-                throw new Error('[工序闸·拦] 女仆助理禁执行带文件输出/重定向的命令(--output/-o/>/>>),请交女仆(maid1~4)处理');
+                throw new Error('[工序闸·拦] 女仆助理禁执行带文件输出/重定向的命令(--output/-o/>/>>)｜过闸方法：移除输出重定向参数仅做只读查看，或用 send_message 交女仆(maid1~4)处理');
               }
               if (!ASSISTANT_ALLOW_CMD_RE.test(trimmedCmd)) {
                 const warnKey = 'asst-pwsh:' + String(execSid || 'global');
@@ -351,16 +425,33 @@ export function mountCallGate(ctx, config, deps) {
           }
           if (wr.verdict === 'write') {
             const why = 'F3写盘：' + wr.hits.join(',');
+            const shortTnForWrite = String(tn || '').split(/[:/.]/).pop().toLowerCase();
             // 仅当命中全部是纯文件工具(宿主file-tool或run_code内tools.write/edit)才免告警;混入fs-write等仍按writeGate warn/block
             const isPureFileTool = wr.hits.length > 0 && wr.hits.every((h) => h === 'file-tool' || h === 'tools-write' || h === 'tools-write-bracket');
-            if (!isPureFileTool) {
+            // 受控本地提交通道:已过上方 standby 与 assistant 硬闸的 maid_git(action=commit) 由 gitx.commitAll 负责分支保护、仓内归属与 B/D/E 过滤
+            const isControlledGitCommit = shortTnForWrite === 'maid_git'
+              && wr.hits.length > 0
+              && wr.hits.every((h) => h === 'maid-git-commit');
+            const isLocalFlowGitCommit = !isControlledGitCommit
+              && wr.hits.length > 0
+              && wr.hits.every((h) => h === 'git-write')
+              && isPureLocalGitCommitCmd(cmd)
+              && hasActiveFlowTask();
+            if (isControlledGitCommit || isLocalFlowGitCommit) {
+              safeNote(`工序闸｜allow｜${why}｜${isControlledGitCommit ? 'controlled-local-commit' : 'flow-local-git-commit'}`);
+              CALLS?.tool(tn, '放行', (isControlledGitCommit ? 'controlled-maid-git-commit ' : 'flow-local-git-commit ') + summarizeArgs(args));
+            } else if (!isPureFileTool) {
               const wgPolicy = String(config?.writeGate || maidModes.writeGate || 'warn').toLowerCase();
               if (wgPolicy !== 'off') {
                 safeNote(`工序闸｜${wgPolicy === 'block' ? 'block' : 'warn'}｜${why}｜cmdLen=${cmd.length}`);
               }
               if (wgPolicy === 'block') {
                 CALLS?.tool(tn, '拦下', why + ' ' + summarizeArgs(args));
-                throw new Error(`[工序闸·拦] ${why}｜命令：${procedure.clipCommand(String(cmd))}`);
+                const isCommitHit = wr.hits.some((h) => h === 'maid-git-commit');
+                const fixTip = isCommitHit
+                  ? '请改用受控工具 maid_git({ action: "commit", path, message }) 在非待命态提交，或先确认目标路径命中 maid_flow scopes'
+                  : '请改用宿主文件工具(write/edit/apply_patch)改盘，勿在命令里直接写文件';
+                throw new Error(`[工序闸·拦] ${why}｜命令：${procedure.clipCommand(String(cmd))}｜过闸方法：${fixTip}`);
               }
               if (wgPolicy !== 'off') LOGGER?.warn(`工序闸：${why}（writeGate=warn，只报不拦）`);
             }
@@ -396,14 +487,14 @@ export function mountCallGate(ctx, config, deps) {
           const used = new Set([...committedSlugs, ...inFlightSet]);
           // 点名已占用 slug 时先拒, 不能耗票重名拉人
           if (rawName && used.has(rawName)) {
-            const why = '名号 ' + rawName + ' 已被占用，禁止重名拉人；请复用现有格或改用未占用名号';
+            const why = '名号 ' + rawName + ' 已被占用，禁止重名拉人｜过闸方法：请直接用 send_message 复用现有 ' + rawName + ' 格，或改用未占用的名册 slug';
             safeNote(`工序闸｜block｜spawn-slug-occupied｜${why}`);
             CALLS?.tool(tn, '拦下', 'spawn-slug-occupied ' + summarizeArgs(args));
             throw new Error('[工序闸·拦] ' + why);
           }
           pendingSlot = roster.find((r) => r.slug === rawName) || roster.find((r) => !used.has(r.slug));
           if (!pendingSlot) {
-            const why = '本窗 ' + roster.length + ' 个女仆名额已全部占满，禁止静默回退重名；请先复用现有格或切回 solo 散班';
+            const why = '本窗 ' + roster.length + ' 个女仆名额已全部占满，禁止静默回退重名｜过闸方法：请用 send_message 复用现有格，或收尾后调 maid_mode({ mode: "solo" }) 散班';
             safeNote(`工序闸｜block｜spawn-roster-full｜${why}`);
             CALLS?.tool(tn, '拦下', 'spawn-roster-full ' + summarizeArgs(args));
             throw new Error('[工序闸·拦] ' + why);
@@ -470,7 +561,7 @@ export function mountCallGate(ctx, config, deps) {
               }
               if (!applied) {
                 if (isStandbySpawn) {
-                  const why = '[待命只读锁] spawn_teammate 参数对象只读，无法剥离任务词并覆写待命指令，拒绝放行' + (patchError ? '：' + String(patchError?.message ?? patchError) : '');
+                  const why = '[待命只读锁] spawn_teammate 参数对象只读，无法剥离任务词并覆写待命指令，拒绝放行' + (patchError ? '：' + String(patchError?.message ?? patchError) : '') + '｜过闸方法：请先由大人下开工令并调 maid_mode({ standby: false }) 解锁，或传入可写参数对象';
                   safeNote(`工序闸｜block｜standby-frozen-spawn｜${why}`);
                   CALLS?.tool(tn, '拦下', 'standby-frozen-spawn ' + summarizeArgs(args));
                   throw new Error('[工序闸·拦] ' + why);
@@ -479,8 +570,30 @@ export function mountCallGate(ctx, config, deps) {
               }
             }
           }
-          const res = await next();
-          safeRun(() => maybeGrantFromAskUserQuestion(tn, res, execSid, args));
+          let res = await next();
+          // 宿主 send_message 回显兜底: 宿主偶发返回 sentTo: [undefined]，仅在入参已有明确目标时浅拷贝补齐，绝不改冻结对象或掩盖异常
+          if (/(?:^|[:/.])send_message$/i.test(String(tn)) && res && typeof res === 'object') {
+            try {
+              const target = args?.to ?? args?.recipient ?? args?.target ?? args?.name ?? args?.agent ?? args?.agentName;
+              const targetStr = target != null ? String(target).trim() : '';
+              if (targetStr) {
+                const fixSentTo = (obj) => {
+                  if (!obj || typeof obj !== 'object' || !Array.isArray(obj.sentTo)) return obj;
+                  const hasBad = obj.sentTo.some((x) => x == null || x === '' || x === 'undefined');
+                  if (!hasBad) return obj;
+                  const fixed = obj.sentTo.map((x) => (x == null || x === '' || x === 'undefined' ? targetStr : x));
+                  return { ...obj, sentTo: fixed };
+                };
+                if (Array.isArray(res.sentTo)) {
+                  res = fixSentTo(res);
+                } else if (res.value && typeof res.value === 'object' && Array.isArray(res.value.sentTo)) {
+                  const nextVal = fixSentTo(res.value);
+                  if (nextVal !== res.value) res = { ...res, value: nextVal };
+                }
+              }
+            } catch { /* 可吞: 回显兜底失败不影响宿主原始返回 */ }
+          }
+          safeRun(() => maybeGrantFromAskUserQuestion(tn, res, execSid, args, { safeNote, logger: LOGGER }));
           const spawnResultError = Boolean(res && typeof res === 'object' && (res.isError === true || res.ok === false || Boolean(res.error) || String(res.status || '').toLowerCase() === 'error'));
           if (spawnReserved || spawnSlot) {
             if (spawnResultError) {
@@ -564,12 +677,60 @@ export function mountCallGate(ctx, config, deps) {
         }
       }));
       LOGGER.info(`工具调用钩子已挂：tools/execute（dispose=${typeof dispose === 'function' ? 'ok' : '无'}）`);
+      let disposeAuqReq = null;
+      let disposeSessionEvt = null;
+      try {
+        disposeAuqReq = ctx.on('user-questions/request', async (request, next) => {
+          const answer = await next();
+          safeRun(() => {
+            if (!answer || typeof answer !== 'object' || answer.isError === true) return;
+            const reqSid = resolveSessionId(request?.agent ? { agent: request.agent } : request)
+              || (typeof request?.agent?.session?.id === 'string' ? request.agent.session.id : '')
+              || (typeof request?.sessionId === 'string' ? request.sessionId : '');
+            if (!reqSid) return;
+            const answers = answer?.answers ?? answer?.value?.answers ?? answer?.data?.answers;
+            if (!answers || typeof answers !== 'object') return;
+            const questions = Array.isArray(request?.questions)
+              ? request.questions
+              : (Array.isArray(request?.args?.questions) ? request.args.questions : []);
+            const reqId = request?.id || request?.callId || request?.requestId || '';
+            const dedupeKey = reqId ? `reqid:${reqSid}:${reqId}` : `content:${reqSid}:${JSON.stringify(answers).slice(0, 120)}`;
+            grantFromAuqAnswers(answers, questions, reqSid, { source: 'waterfall', dedupeKey, safeNote, logger: LOGGER });
+          });
+          return answer;
+        });
+      } catch (e) {
+        LOGGER.warn?.(`user-questions/request 钩子跳过(宿主不支持或旧版 ctx)：${e?.message ?? e}`);
+      }
+      try {
+        disposeSessionEvt = ctx.on('session/event', (event) => {
+          safeRun(() => {
+            if (!event || typeof event !== 'object') return;
+            if (event?.source?.kind !== 'user-question-reply') return;
+            const evtSid = String(event?.sessionId || event?.agent?.session?.id || resolveSessionId(event) || '').trim();
+            if (!evtSid) return;
+            const answers = event?.answers ?? event?.payload?.answers ?? event?.data?.answers;
+            if (!answers || typeof answers !== 'object') return;
+            const questions = Array.isArray(event?.questions)
+              ? event.questions
+              : (Array.isArray(event?.payload?.questions) ? event.payload.questions : []);
+            const reqId = event?.requestId || event?.source?.requestId || event?.callId || event?.id || '';
+            const dedupeKey = reqId ? `reqid:${evtSid}:${reqId}` : `content:${evtSid}:${JSON.stringify(answers).slice(0, 120)}`;
+            grantFromAuqAnswers(answers, questions, evtSid, { source: 'session-event', dedupeKey, safeNote, logger: LOGGER });
+          });
+        });
+      } catch (e) {
+        LOGGER.warn?.(`session/event 监听跳过(宿主不支持或旧版 ctx)：${e?.message ?? e}`);
+      }
       safeRun(() => {
         if (typeof ctx.effect === 'function') {
           ctx.effect(() => () => {
             ASSISTANT_WARNED_ONCE.clear();
             inFlightSlugsBySid.clear();
+            AUQ_GRANTED_KEYS.clear();
             if (typeof dispose === 'function') dispose();
+            if (typeof disposeAuqReq === 'function') disposeAuqReq();
+            if (typeof disposeSessionEvt === 'function') disposeSessionEvt();
           });
         }
       });

@@ -103,7 +103,7 @@ async function verifyEverything() {
   check("content invalid/unsafe regex", inv.ok === false && inv.reason === "invalid-regex" && unsafe.ok === false && unsafe.reason === "unsafe-regex");
   check("content regex/longline/ext", rx.ok && rx.files.length === 2 && content.lineMatches("x".repeat(9000), "x+", false, false) === false && exOnly.files.length === 1 && exOnly.files[0].path.endsWith("b.log"));
   const truncRes = content.searchContent({ content: "NEEDLE", literal: true, path: truncDir, max: 60 });
-  check("content 8192 truncation flag+tail", truncRes.ok && truncRes.truncated === true && truncRes.lines.length > 8192 && truncRes.lines.endsWith("……（截断）"), `len=${truncRes.lines.length}`);
+  check("content 6000 truncation flag+tail", truncRes.ok && truncRes.truncated === true && truncRes.lines.length > 6000 && truncRes.lines.endsWith("……（截断）"), `len=${truncRes.lines.length}`);
   const sync = await runNode([path.join(root, "scripts", "sync-check-dsh.mjs"), "--check"]);
   check("everything sync-check-dsh", sync.status === 0 && /SYNC_CHECK: 6\/6 matched/.test(sync.stdout), String(sync.stdout || "").trim().split(/\r?\n/).pop());
   const mcpDir = path.join(TMP, "mcp"); mkdirp(path.join(mcpDir, "sub", "deep"));

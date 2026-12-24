@@ -1,6 +1,6 @@
 ---
 name: dev-workflow
-description: 本机开发流程SOP(**唯一真源**)——首屏＝轻重分流(T0/直通车/完整流程)/四条铁律/三态授权/路由；细则按册读(references三册：01写码与交付、02现役坐标与坑、lessons坑表；旧TUI史录已归档至docs/归档/dev-workflow-tui-archive/)，任何动代码/动文件的活开工前先读本首屏
+description: 本机开发流程SOP(**唯一真源**)——首屏＝轻重分流(T0/直通车/完整流程)/四条铁律/三态授权/路由；细则按册读(references三册：01写码与交付、02现役坐标与坑、lessons坑表；旧TUI史录已移出本仓)，任何动代码/动文件的活开工前先读本首屏
 ---
 # 开发流程SOP · v3(首屏)
 

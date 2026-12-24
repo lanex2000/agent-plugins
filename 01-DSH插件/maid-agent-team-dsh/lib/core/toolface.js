@@ -66,10 +66,10 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
     if (typeof ctx.tools?.register === 'function') {
       const offTeam = ctx.tools.register(defineTool({
         name: 'maid_team',
-        description: '团队只读辅助统一入口(不改盘):action=board 汇总 team_task_list 任务板(待办/在办/已完成/超时催办/悬空未结,staleMinutes 默认 24);action=split 跑分工四判据闸(块数>=2/每块改盘/串行更慢/写域不重叠,块>=3 或现役>=4 走 team 其余 duo,判据齐仍须大人点名)',
+        description: '团队只读辅助统一入口(不改盘):action=board 汇总 team_task_list 任务板(待办/在办/已完成/超时催办/悬空未结,staleMinutes 默认 24;宿主更新遇乐观锁冲突时先拉最新版本号再重试,空壳进度树可忽略);action=split 跑分工四判据闸(块数>=2/每块改盘/串行更慢/写域不重叠,块>=3 或现役>=4 走 team 其余 duo,判据齐仍须大人点名;开工前一次对齐验收粒度/返工机制/动笔边界,执行中同轮并发派审并合并记账)',
         parameters: {
           action: { type: 'string', required: true, description: 'board | split' },
-          tasks: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'board 用:team_task_list 返回的 tasks 原样传入' },
+          tasks: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'board 用:team_task_list 返回的 tasks 原样传入(宿主限制:调 team_task_update 前带最新版本号防乐观锁冲突)' },
           staleMinutes: { type: 'integer', description: 'board 用:停滞阈值(分钟),默认 24' },
           blocks: { type: 'integer', description: 'split 用:能切出的互不依赖的块数' },
           allWrite: { type: 'boolean', description: 'split 用:每块都要动手改盘吗' },
@@ -186,7 +186,6 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
               const st = ask.answerAsk(args.id, ans, undefined, turnOpts);
               if (st && st.newlyTeamApproved === true) {
                 const items = Array.isArray(st.items) ? st.items : [];
-                const metaText = [st.dedupeKey, ...items.flatMap((q) => [q?.id, q?.title])].filter(Boolean).join(' ');
                 const ansText = items.flatMap((q) => {
                   const a = st.answers?.[q?.id];
                   if (!a || a.skipped) return [];
@@ -194,9 +193,8 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
                 }).join(' ');
                 const rawHold = AUQ_HOLD_L1_RE.test(ansText);
                 const rawWork = AUQ_WORK_L2_RE.test(ansText);
-                const metaHold = AUQ_HOLD_L1_RE.test(metaText);
-                const metaWork = AUQ_WORK_L2_RE.test(metaText);
-                const grantLv = rawHold ? 1 : (rawWork ? 2 : (!metaHold && metaWork ? 2 : 1));
+                // 仅认用户实际回答文本, 严禁靠题面关键词(metaText)把普通同意静默升权到 L2
+                const grantLv = rawHold ? 1 : (rawWork ? 2 : 1);
                 division.noteStructuredGrant(sid, grantLv);
               }
               return askReply(true, action, st.id, ask.renderAsk(st), st);

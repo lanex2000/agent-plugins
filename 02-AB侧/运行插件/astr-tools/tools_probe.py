@@ -243,13 +243,19 @@ def event_probe(umo: str, minutes: int = PROBE_DEFAULT_MIN) -> str:
     minutes = safe_int(minutes, PROBE_DEFAULT_MIN, lo=1, hi=720, zero_as_default=True)
     db_path = archive_db_path()
     mtime_ns = _db_mtime_ns(db_path)
-    ck = ("probe", umo, minutes, mtime_ns)
+    now_dt = now_bj()
+    today_log = os.path.join(AB_PLUGIN_LOG_ROOT, "astr-core-%s.log" % now_dt.strftime("%Y-%m-%d"))
+    try:
+        log_mtime_ns = os.stat(today_log).st_mtime_ns
+    except OSError:
+        log_mtime_ns = 0
+    ck = ("probe", umo, minutes, mtime_ns, log_mtime_ns)
     if mtime_ns:
         cached = _PROBE_CACHE.get(ck)
         if cached is not None:
             return cached
     # 统一使用 UTC+8 now_bj() 对齐归档库 ts
-    since_ts = (now_bj() - timedelta(minutes=minutes)).strftime("%Y-%m-%d %H:%M:%S")
+    since_ts = (now_dt - timedelta(minutes=minutes)).strftime("%Y-%m-%d %H:%M:%S")
     try:
         con = _ro(db_path)
         try:

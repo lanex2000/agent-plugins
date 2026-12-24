@@ -39,8 +39,9 @@ def now_bj() -> datetime:
 
 
 def env_or_winreg(*names: str, ttl: float = 60.0) -> str:
-    """依次查进程环境变量与 Windows 注册表(HKCU/HKLM)，命中缓存 ttl 秒。"""
+    """依次查进程环境变量与 Windows 注册表(HKCU/HKLM)，命中缓存 ttl 秒(含负缓存且不短路后续候选名)"""
     now = time.time()
+    need_reg: list[str] = []
     for name in names:
         if not name:
             continue
@@ -49,27 +50,31 @@ def env_or_winreg(*names: str, ttl: float = 60.0) -> str:
             return v
         hit = _ENV_CACHE.get(name)
         if hit and now - hit[1] < ttl:
-            return hit[0]
-    if sys.platform == "win32":
+            if hit[0]:
+                return hit[0]
+            continue
+        need_reg.append(name)
+    if need_reg and sys.platform == "win32":
         try:
             import winreg
             hives = (
                 (winreg.HKEY_CURRENT_USER, r"Environment"),
                 (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
             )
-            for hive, sub in hives:
-                for name in names:
-                    if not name:
-                        continue
+            for name in need_reg:
+                found = ""
+                for hive, sub in hives:
                     try:
                         with winreg.OpenKey(hive, sub) as h:
                             val, _ = winreg.QueryValueEx(h, name)
                         if isinstance(val, str) and val.strip():
-                            s = val.strip()
-                            _ENV_CACHE[name] = (s, now)
-                            return s
+                            found = val.strip()
+                            break
                     except OSError:
                         continue
+                _ENV_CACHE[name] = (found, now)
+                if found:
+                    return found
         except Exception:
             # 可吞:非标准 Windows 环境无 winreg 时退回空串
             return ""
@@ -445,7 +450,11 @@ def _napcat_post(endpoint: str, payload=None, timeout=8, *,
         raw = r.read(max_bytes + 1)
     if len(raw) > max_bytes:
         raise ValueError("NapCat 响应体超过上限 %d 字节" % max_bytes)
-    return json.loads(raw.decode("utf-8", "replace"))
+    try:
+        return json.loads(raw.decode("utf-8", "replace"))
+    except ValueError as e:
+        detail = raw[:120].decode("utf-8", "replace")
+        raise RuntimeError("NapCat 非JSON响应: %s (%s)" % (detail, e)) from None
 
 
 def napcat_send(user_id, text, timeout=8, umo=""):
@@ -463,16 +472,37 @@ def napcat_send(user_id, text, timeout=8, umo=""):
         payload = _napcat_post("/send_private_msg", {"user_id": int(uid), "message": body_text},
                                timeout=timeout, token=tok)
     except Exception as e:
-        _log.error("napcat_send 失败 user_id=%s err=%s: %s", uid, type(e).__name__, e)
-        raise RuntimeError("napcat_send 失败：%s: %s" % (type(e).__name__, e))
-    if str(payload.get("status") or "").lower() != "ok" or int(payload.get("retcode") or 0) != 0:
-        _log.error("napcat_send 状态失败 user_id=%s payload=%r", uid, payload)
-        raise RuntimeError("napcat_send 状态失败：%r" % (payload,))
-    mid = (payload.get("data") or {}).get("message_id")
+        err_s = str(e)[:160]
+        _log.error("napcat_send 失败 user_id=%s err=%s: %s", uid, type(e).__name__, err_s)
+        raise RuntimeError("napcat_send 失败：%s: %s" % (type(e).__name__, err_s))
+    if not isinstance(payload, dict):
+        _log.error("napcat_send 响应异常 user_id=%s type=%s", uid, type(payload).__name__)
+        raise RuntimeError("napcat_send 响应格式异常：%s" % type(payload).__name__)
+    status_s = str(payload.get("status") or "").lower()
+    retcode = payload.get("retcode")
+    if retcode is None or isinstance(retcode, bool):
+        retcode_i = -1
+    else:
+        try:
+            retcode_i = int(retcode)
+        except (TypeError, ValueError):
+            retcode_i = -1
+    if status_s != "ok" or retcode_i != 0:
+        _log.error("napcat_send 状态失败 user_id=%s status=%s retcode=%s", uid, status_s[:32], retcode)
+        raise RuntimeError("napcat_send 状态失败：status=%s retcode=%s" % (status_s[:32], retcode))
+    data = payload.get("data")
+    mid = data.get("message_id") if isinstance(data, dict) else None
     if not mid:
-        _log.error("napcat_send 没拿到 message_id user_id=%s payload=%r", uid, payload)
-        raise RuntimeError("napcat_send 没拿到 message_id：%r" % (payload,))
-    mid_i = int(mid)
+        _log.error("napcat_send 没拿到 message_id user_id=%s keys=%s", uid, sorted(payload.keys())[:8])
+        raise RuntimeError("napcat_send 没拿到 message_id：status=%s retcode=%s" % (status_s[:32], retcode))
+    if isinstance(mid, bool):
+        _log.error("napcat_send message_id 类型非法 user_id=%s type=bool", uid)
+        raise RuntimeError("napcat_send message_id 类型非法：bool")
+    try:
+        mid_i = int(mid)
+    except (TypeError, ValueError):
+        _log.error("napcat_send message_id 解析失败 user_id=%s mid=%r", uid, mid)
+        raise RuntimeError("napcat_send message_id 非数字：%r" % (mid,)) from None
     box = _pack_box()
     with box._init_lock:
         box.last_napcat_sent = (mid_i, body_text)

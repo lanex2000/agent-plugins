@@ -101,10 +101,16 @@ expect('PG v8 chatlog归档txt豁免', pg.check(wr('logs/chatlog.txt', 'raw log'
 expect('PG v8 项目正文md仍严拦', Boolean(pg.check(wr('docs/guide.md', '项目正文' + P))), true);
 expect('PG v8 normPath消解..防私聊会话/../../README.md绕过', Boolean(pg.check(wr('docs/私聊会话/../../README.md', '穿越' + P))), true);
 
-// 9.v10 P1(Gemini 4 Neon): dsh-scratch/ 临时缓存目录豁免
-expect('PG v10 dsh-scratch目录md豁免', pg.check(wr('E:/Dev/Cache/dsh-scratch/tmp-note.md', '临时记录' + P)), null);
-expect('PG v10 dsh-scratch目录txt豁免', pg.check(wr('dsh-scratch/out.txt', '临时输出' + P)), null);
+// 9.v10/v7: 真实 dsh-scratch/ 临时缓存目录豁免, 假子串与..穿越严拦
+const { getDshScratch } = await import('../../_shared/core/dsh-paths.mjs');
+const realScratchDir = getDshScratch().replace(/\\/g, '/');
+expect('PG v10 dsh-scratch目录md豁免', pg.check(wr(realScratchDir + '/tmp-note.md', '临时记录' + P)), null);
+expect('PG v10 dsh-scratch目录txt豁免', pg.check(wr(realScratchDir + '/out.txt', '临时输出' + P)), null);
+expect('PG v7 假dsh-scratch子串仍严拦', Boolean(pg.check(wr('E:/Dev/Cache/dsh-scratch/tmp-note.md', '假临时' + P))), true);
 expect('PG v10 normPath消解..防dsh-scratch/../../README.md绕过', Boolean(pg.check(wr('dsh-scratch/../../README.md', '穿越' + P))), true);
+// v7: 未闭合围栏 fail-closed + 多反引号行内代码
+expect('PG v7 未闭合围栏不吞后续正文句号', Boolean(pg.check(wr('docs/open-fence.md', '```js\nconst a = 1;\n正文漏出' + P))), true);
+expect('PG v7 双反引号行内代码豁免', pg.check(wr('docs/ticks.md', '示例 ``a' + P + '`b`` 完成')), null);
 
 console.log(bad ? 'CASES FAIL bad=' + bad + '/' + total : 'CASES PASS total=' + total);
 process.exit(bad ? 1 : 0);

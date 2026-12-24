@@ -5,11 +5,11 @@
  * 变更:2026-12-20(Gemini 4 Neon) 收敛:覆盖write/edit/ops_batch/apply_patch与filePath,全路径统一resolve消解..;BACKUP正则收紧为.bak[.-]\d+[\w.-]*$避免误伤app.js.bak-notes.md;writeRoots()动态适配cwd与多盘符(c:/d:/e:及baseRoots提取盘符)并过滤DSH_WRITE_ROOTS空根;归档写入接入一次性archive审批票逃生口(同rootCallId幂等);allEntries按lockKey去重合并needSyntax/needCmd防同文件双操作自死锁;写日志改用bjTimestamp
  * ⚠ 踩过:批量脚本改注释把源码改坏过,写盘后必须验语法并回滚;两路并发写同文件须按归一路径串行加锁
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { getDshHome, getDshScratch } from '../../../_shared/core/dsh-paths.mjs';
-import { dirname, join } from 'node:path';
+import { dirname, join, normalize } from 'node:path';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 import { fileURLToPath } from 'node:url';
 import { bjTimestamp, resolveRootCallId } from '../../../_shared/core/obs-writer.mjs';
@@ -29,11 +29,75 @@ const ARCHIVE = [
 ];
 /** 备份副本一律不许写(含.bak.<时间戳>与带日期bak;收紧避免误伤 app.js.bak-notes.md) */
 const BACKUP = /\.(bak|backup|old|orig|rej|swp)$|\.bak[.-]\d+[\w.-]*$|(^|[\\/])副本/i;
+const SYS_TMP_KEY = (() => {
+  try { return String(tmpdir() || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase(); }
+  catch { return ''; }
+})();
 
 // === 路径提取与分类 ===
 /** 归一锁键:消除Windows斜杠与大小写差异 */
 function normLockKey(p) {
   return String(resolveAnyPath(p) || '').replace(/\\/g, '/').toLowerCase();
+}
+
+function normSlashLower(p) {
+  return String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+/** 沿路径向上解析最近已存在父目录的 realpath,防软链穿出临时目录边界 */
+function resolveRealWithParent(p) {
+  const start = normalize(String(p || ''));
+  if (!start) return '';
+  let cur = start;
+  const tail = [];
+  for (let i = 0; i < 64; i += 1) {
+    try {
+      const rp = realpathSync(cur);
+      return tail.length ? join(rp, ...tail.reverse()) : rp;
+    } catch {
+      const parent = dirname(cur);
+      if (!parent || parent === cur) break;
+      tail.push(cur.slice(parent.length).replace(/^[\\/]+/, ''));
+      cur = parent;
+    }
+  }
+  return start;
+}
+
+function scratchRootKeys() {
+  const raw = [];
+  try { raw.push(getDshScratch()); } catch { /* 可吞:无 scratch 配置时跳过 */ }
+  try { raw.push(tmpdir()); } catch { /* 可吞 */ }
+  if (SYS_TMP_KEY) raw.push(SYS_TMP_KEY);
+  try {
+    const localApp = process.env.LOCALAPPDATA || '';
+    if (localApp) raw.push(join(localApp, 'Temp'));
+  } catch { /* 可吞 */ }
+  if (process.platform !== 'win32') raw.push('/tmp', '/var/tmp');
+  const keys = new Set();
+  for (const r of raw) {
+    const k1 = normSlashLower(r);
+    if (k1) keys.add(k1);
+    const k2 = normSlashLower(resolveRealWithParent(r));
+    if (k2) keys.add(k2);
+  }
+  return [...keys];
+}
+
+function isUnderRootKey(candidate, roots) {
+  if (!candidate) return false;
+  return roots.some((rk) => candidate === rk || candidate.startsWith(rk + '/'));
+}
+
+/** 判定目标路径是否位于真实临时缓存/草稿目录(已消解 .. 穿越与软链) */
+export function isScratchWritePath(p) {
+  const s = resolveAnyPath(p);
+  if (!s) return false;
+  const low = normSlashLower(s);
+  if (/^(?:%(?:temp|tmp)%|\$env:(?:temp|tmp))(?:\/|$)/i.test(low)) return true;
+  const realLow = normSlashLower(resolveRealWithParent(s));
+  const roots = scratchRootKeys();
+  return isUnderRootKey(low, roots) && isUnderRootKey(realLow, roots);
 }
 
 /** 提取写盘工具涉及的全部目标路径(委托shared.extractWritePaths,保留resolve原大小写) */
@@ -46,16 +110,18 @@ export function targetOf(exec) {
   return targetsOf(exec)[0] || null;
 }
 
-/** H4:路径级拦截(归档只读/备份副本) */
+/** H4:路径级拦截(归档只读/备份副本); 临时缓存目录允许写草稿/导出摘要 */
 export function classifyPath(p) {
   const s = resolveAnyPath(p);
   if (!s) return null;
+  for (const re of ARCHIVE) if (re.test(s)) return { kind: 'archive', why: '归档目录只读' };
+  // 临时缓存目录(真实 dsh-scratch/tmpdir)放宽写草稿与导出摘要, 不做无谓备份误拦
+  if (isScratchWritePath(s)) return null;
   // 备份判定看文件名与独立名为「副本/备份」的目录段(如「副本管理」不拦)
   const base = s.split(/[\\/]/).pop() || '';
   const dirs = s.split(/[\\/]/).slice(0, -1);
   const dirMark = /(?:^|[^\u4e00-\u9fa5])(?:副本|备份)(?:$|[^\u4e00-\u9fa5])/;
   if (BACKUP.test(base) || dirs.some((d) => dirMark.test(d))) return { kind: 'backup', why: '不写备份副本[回退走git]' };
-  for (const re of ARCHIVE) if (re.test(s)) return { kind: 'archive', why: '归档目录只读' };
   return null;
 }
 
@@ -103,7 +169,7 @@ const DEV_SUBDIRS = [
   'dev\\文档',
 ];
 
-/** 构造允许写入的根目录列表:动态适配当前工作区与多盘符,过滤DSH_WRITE_ROOTS尾分号产生的空串并去尾斜杠 */
+/** 构造允许写入的根目录列表:仅从工作区/环境变量推导盘符,不硬编码 c:/d:/e: 全盘放开 */
 function writeRoots() {
   const envRoots = process.env.DSH_WRITE_ROOTS ? process.env.DSH_WRITE_ROOTS.split(';') : [];
   const cwd = process.cwd();
@@ -113,6 +179,7 @@ function writeRoots() {
   const baseRoots = [
     ...envRoots,
     cwd,
+    tmpdir(),
     home + '\\documents\\创作与档案',
     home + '\\documents\\女仆团-工作区',
     scratch,
@@ -120,7 +187,7 @@ function writeRoots() {
     home + '\\.dsh',
     home + '\\.astrbot',
   ];
-  const drives = new Set(['c:', 'd:', 'e:']);
+  const drives = new Set();
   for (const r of baseRoots) {
     const m = /^([A-Za-z]:)(?:[\\/]|$)/.exec(String(r || '').trim());
     if (m) drives.add(m[1].toLowerCase());
@@ -134,11 +201,12 @@ function writeRoots() {
     .filter(Boolean);
 }
 
-/** 判定目标路径是否在约定写入根目录下(严格目录边界,消解..后比对) */
+/** 判定目标路径是否在约定写入根目录下(严格目录边界,消解..后比对; 临时缓存目录直接放行) */
 export function isAllowedWritePath(target) {
   const resolved = resolveAnyPath(target);
   const low = String(resolved).replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
   if (!low) return false;
+  if (isScratchWritePath(resolved)) return true;
   return writeRoots().some((root) => low === root || low.startsWith(root + '\\'));
 }
 
@@ -201,9 +269,11 @@ export function mount(ctx, config = {}) {
           if (hit.kind === 'archive' && gateGuard.consumeTicketForExec(exec, resolveSessionId(exec), 'archive', resolveRootCallId(exec))) {
             warnLog('ask-approved archive write｜' + target);
           } else if (!shouldWarnOnly(exec, 'scope', target)) {
-            // 仅在 hit.kind === 'archive' 时附加归档审批提示
-            const archiveHint = hit.kind === 'archive' ? '；确需写入归档目录请先经提问工具获批' : '';
-            throw new Error('[text-guard]拒绝写入:' + hit.why + '｜' + target + archiveHint);
+            // 仅在 hit.kind === 'archive' 时附加归档审批提示; backup 提示改写临时目录或走 git
+            const nextHint = hit.kind === 'archive'
+              ? '；确需写入归档目录请先经提问工具获批(ask_user_question id:"archive_confirm")'
+              : '；草稿/摘要请写入 dsh-scratch 临时目录, 代码回退直接用 git';
+            throw new Error('[text-guard]拒绝写入:' + hit.why + '｜' + target + nextHint);
           } else {
             warnLog('would-block ' + hit.why + '｜' + target);
           }

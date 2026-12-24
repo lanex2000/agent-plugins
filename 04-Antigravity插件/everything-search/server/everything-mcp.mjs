@@ -15,10 +15,11 @@ const NUM_MAX = 128;
 const OUT_MAX = 8192;
 // 多目录逐目录翻页时单目录最多预取的条数(足够覆盖常见offset窗口;防极端offset无限拉取)
 const INTERNAL_MULTI_FETCH_MAX = 2048;
+const CONCURRENCY_LIMIT = 4;
 
 const TOOL_DEF = {
   name: 'everything_find',
-  description: '本机文件检索（Everything 索引，只读）：按名字/正则找文件、按内容词检索、看某目录里有什么、按修改时间或大小排序。并列词或多词合并用|一次查完；多目录传 paths:["dirA","dirB"]。内容检索必须给 path 或 paths。结果可翻页（offset/nextOffset）',
+  description: '本机文件检索（Everything 索引，只读）：按名字/正则找文件、按内容词检索、看某目录里有什么、按修改时间或大小排序；并列词或多词合并用|一次查完；多目录传 paths:["dirA","dirB"]；内容检索必须给 path 或 paths；结果可翻页（offset/nextOffset）',
   inputSchema: {
     type: 'object',
     additionalProperties: false,
@@ -72,6 +73,23 @@ function pathKey(p) {
   return s;
 }
 
+async function runWithConcurrency(items, limit, worker) {
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  let stopped = false;
+  const runOne = async () => {
+    while (!stopped) {
+      const idx = nextIdx++;
+      if (idx >= items.length) break;
+      const res = await worker(items[idx], idx, () => { stopped = true; });
+      results[idx] = res;
+    }
+  };
+  const workers = Array.from({ length: Math.min(limit, items.length) }, () => runOne());
+  await Promise.all(workers);
+  return results;
+}
+
 async function findBatch(safe) {
   const norm = normalizeQueries(safe.queries);
   if (!norm.ok) return { ok: false, count: 0, lines: '', files: [], batch: [], reason: norm.reason, note: norm.note };
@@ -87,22 +105,36 @@ async function findBatch(safe) {
   let succeeded = 0;
   let anySubTruncated = false;
   let budgetHit = false;
-  for (let i = 0; i < norm.queries.length; i += 1) {
-    const q = norm.queries[i];
+  let fatalAbort = null;
+  const slots = await runWithConcurrency(norm.queries, CONCURRENCY_LIMIT, async (q, _idx, stop) => {
     const remain = deadline - Date.now();
     if (remain <= 0) {
+      stop();
+      return { skipped: true, q };
+    }
+    const sub = await find({ ...safe, queries: undefined, query: q, content: undefined, offset: 0, max: limit, timeBudgetMs: Math.max(1, remain) });
+    if (sub && sub.ok === false && FATAL_BATCH_REASONS.has(sub?.reason)) {
+      stop();
+    }
+    return { skipped: false, q, sub };
+  });
+  for (let i = 0; i < norm.queries.length; i += 1) {
+    const q = norm.queries[i];
+    const slot = slots[i];
+    if (!slot || slot.skipped) {
       budgetHit = true;
       anySubTruncated = true;
       batch.push({ query: q, count: 0, truncated: true, error: `已达批量时间预算(${BATCH_TIME_BUDGET_MS}ms)跳过` });
       groupLines.push(`[${i + 1}/${norm.queries.length}] query=${JSON.stringify(q)} (跳过: 批量时间预算耗尽)`);
       continue;
     }
-    const sub = await find({ ...safe, queries: undefined, query: q, content: undefined, offset: 0, max: limit, timeBudgetMs: Math.max(1, remain) });
+    const sub = slot.sub;
     if (!sub || sub.ok === false) {
       const errNote = sub?.note || sub?.reason || 'failed';
       if (FATAL_BATCH_REASONS.has(sub?.reason)) {
         batch.push({ query: q, count: 0, truncated: false, error: errNote });
-        return { ...sub, ok: false, count: 0, lines: '', files: [], batch, note: errNote };
+        fatalAbort = { ...sub, ok: false, count: 0, lines: '', files: [], batch, note: errNote };
+        break;
       }
       if (!firstErr) firstErr = sub || { ok: false, reason: 'batch-failed', note: errNote };
       batch.push({ query: q, count: 0, truncated: false, error: errNote });
@@ -143,6 +175,7 @@ async function findBatch(safe) {
       groupLines.push(formatFileLine(item));
     }
   }
+  if (fatalAbort) return fatalAbort;
   if (succeeded === 0 && firstErr) {
     return { ...firstErr, ok: false, count: 0, lines: '', files: [], batch, reason: firstErr.reason || 'batch-failed', note: firstErr.note || '批量查询全部失败' };
   }
@@ -188,41 +221,52 @@ async function find(args) {
       const merged = [];
       const seenFile = new Set();
       const want = Math.min(INTERNAL_MULTI_FETCH_MAX, offset + limit);
-      for (const dir of paths) {
+      const dirResults = await runWithConcurrency(paths, CONCURRENCY_LIMIT, async (dir, _idx, stop) => {
         // 逐目录按 128 条分页预取到 offset+limit, 避免被 NUM_MAX=128 截断导致 offset>=128 断页
         const dirRows = [];
         let subOffset = 0;
+        let dirBudgetHit = false;
         while (dirRows.length < want) {
-          if (Date.now() >= deadline) { budgetHit = true; break; }
+          if (Date.now() >= deadline) { dirBudgetHit = true; stop(); break; }
           const chunk = Math.min(NUM_MAX, want - dirRows.length);
           const sub = buildArgs({ ...safe, path: dir, paths: undefined, offset: subOffset, max: chunk });
           const rawText = decode(await runEsWithRevive(es, sub.argv, deadline)).trim();
           if (!rawText) break;
           let parsed;
-          try { parsed = JSON.parse(rawText); } catch { return { ok: false, count: 0, lines: rawText.slice(0, OUT_MAX), note: 'es 输出不是 JSON，原文截一段', reason: 'es-bad-json' }; }
+          try { parsed = JSON.parse(rawText); } catch {
+            stop();
+            return { badJson: true, rawText };
+          }
           if (!Array.isArray(parsed) || parsed.length === 0) break;
           dirRows.push(...parsed);
           if (parsed.length < chunk) break;
           subOffset += parsed.length;
           if (subOffset >= INTERNAL_MULTI_FETCH_MAX) break;
         }
-        if (dirRows.length >= want) multiSubCapped = true;
-        for (const row of dirRows) {
+        return { badJson: false, dirRows, dirBudgetHit };
+      });
+      for (const dr of dirResults) {
+        if (!dr) { budgetHit = true; continue; }
+        if (dr.badJson) {
+          return { ok: false, count: 0, lines: dr.rawText.slice(0, OUT_MAX), note: 'es 输出不是 JSON，原文截一段', reason: 'es-bad-json' };
+        }
+        if (dr.dirBudgetHit) budgetHit = true;
+        if (dr.dirRows.length >= want) multiSubCapped = true;
+        for (const row of dr.dirRows) {
           const fn = String(row?.filename || '');
           const fnKey = fn ? pathKey(fn) : '';
           if (fnKey && seenFile.has(fnKey)) continue;
           if (fnKey) seenFile.add(fnKey);
           merged.push(row);
         }
-        if (budgetHit) break;
       }
       const sortMode = String(safe.sort || 'path').toLowerCase();
-      // 与单目录/DSH正本对齐: schema约定desc只作用于size/date;path排序在单/多目录都保持升序
-      const dirMul = (safe.desc === true && (sortMode === 'size' || sortMode === 'date')) ? -1 : 1;
+      // 与单目录 core.mjs:346 对齐: path/size/date 均支持 desc 倒序 (path-descending)
+      const dirMul = safe.desc === true ? -1 : 1;
       merged.sort((a, b) => {
         if (sortMode === 'size') return cmpNum(a?.size, b?.size) * dirMul;
         if (sortMode === 'date') return cmpNum(a?.date_modified, b?.date_modified) * dirMul;
-        return String(a?.filename || '').localeCompare(String(b?.filename || ''));
+        return String(a?.filename || '').localeCompare(String(b?.filename || '')) * dirMul;
       });
       const rendered = formatRows(merged.slice(offset, offset + limit), limit);
       count = rendered.count;

@@ -281,11 +281,13 @@ class ProviderDeepSeekTTS(TTSProvider):
             "Authorization": "Bearer " + self.api_key,
             "Content-Type": "application/json",
         }
-        timeout = aiohttp.ClientTimeout(total=self.timeout)
+        timeout = aiohttp.ClientTimeout(total=self.timeout, connect=min(5.0, self.timeout))
         _deadline = time.monotonic() + self.timeout
         audio = b""
         # 复用 abnet 引用计数共享连接池(无 acquire 时回退 get_http_session，独立运行时回落局部 ClientSession)
         _abnet = _get_abnet()
+        _get_sem = getattr(_abnet, "_get_semaphore", None) if _abnet is not None else None
+        _sem = _get_sem() if callable(_get_sem) else None
         _brk_chk = getattr(_abnet, "_breaker_check", None) if _abnet is not None else None
         _brk_ok = getattr(_abnet, "_breaker_note_ok", None) if _abnet is not None else None
         _brk_fail = getattr(_abnet, "_breaker_note_fail", None) if _abnet is not None else None
@@ -314,6 +316,8 @@ class ProviderDeepSeekTTS(TTSProvider):
         try:
             try:
                 async with contextlib.AsyncExitStack() as _stack:
+                    if _sem is not None:
+                        await _stack.enter_async_context(_sem)
                     session = (
                         _shared_sess
                         if _shared_sess is not None
@@ -325,7 +329,7 @@ class ProviderDeepSeekTTS(TTSProvider):
                             _note_fail()
                             _settled = True
                             raise asyncio.TimeoutError("DeepSeek TTS 总时间预算耗尽(%.1fs)" % self.timeout)
-                        _req_timeout = aiohttp.ClientTimeout(total=_remain)
+                        _req_timeout = aiohttp.ClientTimeout(total=_remain, connect=min(5.0, _remain))
                         try:
                             async with session.post(
                                 self.api_base + "/v1/tools/tts",
@@ -335,9 +339,8 @@ class ProviderDeepSeekTTS(TTSProvider):
                             ) as resp:
                                 if resp.status != 200:
                                     raw = await _read_bounded(resp.content, MAX_ERROR_BYTES)
-                                    detail = bytes(raw[:MAX_ERROR_BYTES]).decode("utf-8", "replace")
-                                    if len(raw) > MAX_ERROR_BYTES:
-                                        detail += "…（错误体已截断）"
+                                    detail = bytes(raw[:200]).decode("utf-8", "replace").replace("\n", " ")
+                                    logger.warning("astr-tts http_error status=%s detail=%s", resp.status, detail)
                                     if _attempt == 0 and (resp.status == 429 or resp.status >= 500):
                                         delay = 0.3
                                         if resp.status == 429:
@@ -353,8 +356,8 @@ class ProviderDeepSeekTTS(TTSProvider):
                                         if callable(_brk_ok):
                                             _brk_ok("deepseek_tts")
                                         _settled = True
-                                    raise RuntimeError("DeepSeek TTS 失败(%s) HTTP %s：%s"
-                                                     % (http_hint(resp.status), resp.status, detail))
+                                    raise RuntimeError("DeepSeek TTS 失败(%s) HTTP %s"
+                                                     % (http_hint(resp.status), resp.status))
                                 ctype = str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
                                 if ctype not in _WAV_TYPES:
                                     _note_fail()

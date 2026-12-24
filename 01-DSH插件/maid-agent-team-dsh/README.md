@@ -39,7 +39,7 @@
 
 本地零检查(禁一切语法/Lint/类型/干跑/单测),改完直接推仓走 CI;仅人设生成 `node scripts/gen-persona.mjs --write` 保留
 
-全量门禁由仓根 `.github/workflows/checks.yml`(`workflow_dispatch` 仅获大人批准后手动触发,禁自动触发或轮询 CI,`scope=dsh` 或 `all`)统一执行,覆盖 `guard-regression`、`node --check`、`dsh-toolbox` 检查与 12 套用例及本包以下校验与自检套件(不含依赖本机 `~/.dsh` 的 `check-tool-hook-order.mjs`):
+全量门禁由仓根 `.github/workflows/checks.yml`(`workflow_dispatch` 仅获大人批准后手动触发,禁自动触发或轮询 CI,`scope=dsh` 或 `all`)统一执行,覆盖 `guard-regression`、`node --check`、`dsh-toolbox` 检查与 11 套用例及本包以下校验与自检套件(不含依赖本机 `~/.dsh` 的 `check-tool-hook-order.mjs`):
 
 - 结构与契约:`check-surface.mjs`(`npm run check`)、`check-section-owners.mjs`、`check-chain-pointer.mjs`、`verify-sister-persona.mjs`(本地另留 `gen-persona.mjs --check` 与依赖 `~/.dsh` 的 `check-tool-hook-order.mjs`)
 - 业务自检:`ask-selftest.mjs`、`merged-tools-selftest.mjs`、`mode-gate-selftest.mjs`、`review-selftest.mjs`

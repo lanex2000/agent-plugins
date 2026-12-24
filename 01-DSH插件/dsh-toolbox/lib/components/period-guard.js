@@ -6,6 +6,7 @@
  * ⚠ 踩过:编辑老文档时上下文可能带历史句号,只判new_string相对old_string净新增才不会把正常修改卡死
  */
 import { posix } from 'node:path';
+import { getDshScratch } from '../../../_shared/core/dsh-paths.mjs';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 import * as gateGuard from './gate-guard.js';
 import { trimMap } from './shared.js';
@@ -20,12 +21,11 @@ export const BATCH_TOOLS = new Set(['ops_batch']);
 export const PATCH_TOOLS = new Set(['apply_patch']);
 
 const TARGET_EXT_RE = /\.(?:md|txt)$/i;
-// 含 dsh-scratch/ 临时缓存目录豁免
-const EXEMPT_PATH_RE = /(?:^|\/)(?:docs\/归档|01-创作|第三方|dsh-ops|dsh-scratch|test|spec)(?:\/|$)/i;
+// 仅豁免约定非正文目录(dsh-scratch 单独锚定真实根,避免子串误豁免)
+const EXEMPT_PATH_RE = /(?:^|\/)(?:docs\/归档|01-创作|第三方|dsh-ops|test|spec)(?:\/|$)/i;
 // 收紧归档名正则边界,防止 transcript-analysis.md 等分析文档被子串静默豁免
 const EXEMPT_CHAT_ARCHIVE_RE = /(?:^|\/)(?:(?:私聊会话|会话导出|聊天记录|对话导出)(?:[\/._-]|$)|(?:chat[-_]?log|chat[-_]?export|transcript)(?:s?)(?:\.(?:md|txt)|[-_]\d{4,}(?:\.(?:md|txt))?$|\/))/i;
 const URL_RE = /https?:\/\/[^\s)>"'`\]]+/gi;
-const INLINE_CODE_RE = /`[^`]*`/g;
 const PERIOD = '\u3002';
 
 // === 路径豁免与文本净化 ===
@@ -36,33 +36,69 @@ function normPath(p) {
   return drv ? drv[1] + posix.normalize(drv[2] || '/') : posix.normalize(s);
 }
 
-/** 路径豁免检查:放行非.md/.txt文件及归档/第三方/dsh-ops/test/spec目录 */
+function isUnderRealScratch(p) {
+  const norm = normPath(p).replace(/\/+$/, '').toLowerCase();
+  if (!norm) return false;
+  const scratchNorm = normPath(getDshScratch()).replace(/\/+$/, '').toLowerCase();
+  return Boolean(scratchNorm) && (norm === scratchNorm || norm.startsWith(scratchNorm + '/'));
+}
+
+/** 剥离单/多反引号行内代码段 */
+function stripInlineCode(line) {
+  const s = String(line || '');
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    if (s[i] !== '`') {
+      out += s[i];
+      i += 1;
+      continue;
+    }
+    let ticks = 0;
+    while (i + ticks < s.length && s[i + ticks] === '`') ticks += 1;
+    const closeIdx = s.indexOf('`'.repeat(ticks), i + ticks);
+    if (closeIdx === -1) {
+      out += s.slice(i, i + ticks);
+      i += ticks;
+    } else {
+      i = closeIdx + ticks;
+    }
+  }
+  return out;
+}
+
+/** 路径豁免检查:放行非.md/.txt文件及归档/第三方/dsh-ops/test/spec/真实dsh-scratch目录 */
 export function isExemptPath(filePath) {
   const p = normPath(filePath);
   if (!p) return true;
   if (!TARGET_EXT_RE.test(p)) return true;
+  if (isUnderRealScratch(p)) return true;
   return EXEMPT_PATH_RE.test(p) || EXEMPT_CHAT_ARCHIVE_RE.test(p);
 }
 
-/** 剥离围栏代码块、Markdown引用行、URL与行内代码,同时保留原始行号对应关系 */
+/** 剥离围栏代码块、Markdown引用行、URL与多反引号行内代码;未闭合围栏 fail-closed 不吞后续正文 */
 export function stripExemptLines(text) {
   const rawLines = String(text || '').replace(/\r\n/g, '\n').split('\n');
   const out = [];
   let fence = '';
   let fenceLen = 0;
-  for (const line of rawLines) {
+  let fenceStart = -1;
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const line = rawLines[i];
     const fm = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
     if (fm) {
       if (!fence) {
         if (fm[2].includes(fm[1])) {
-          out.push(line.replace(/(`{3,}|~{3,})[^`~]*?\1/g, '').replace(INLINE_CODE_RE, '').replace(URL_RE, ''));
+          out.push(stripInlineCode(line.replace(/(`{3,}|~{3,})[^`~]*?\1/g, '')).replace(URL_RE, ''));
           continue;
         }
         fence = fm[1][0];
         fenceLen = fm[1].length;
+        fenceStart = i;
       } else if (fm[1][0] === fence && fm[1].length >= fenceLen) {
         fence = '';
         fenceLen = 0;
+        fenceStart = -1;
       }
       out.push('');
       continue;
@@ -71,7 +107,14 @@ export function stripExemptLines(text) {
       out.push('');
       continue;
     }
-    out.push(line.replace(INLINE_CODE_RE, '').replace(URL_RE, ''));
+    out.push(stripInlineCode(line).replace(URL_RE, ''));
+  }
+  // 未闭合围栏 fail-closed: 从 fenceStart+1 起按普通正文重扫,避免未闭合围栏吞掉全文
+  if (fence && fenceStart >= 0) {
+    for (let i = fenceStart + 1; i < rawLines.length; i += 1) {
+      const line = rawLines[i];
+      out[i] = /^\s*>/.test(line) ? '' : stripInlineCode(line).replace(URL_RE, '');
+    }
   }
   return out;
 }
@@ -154,16 +197,28 @@ function checkApplyPatch(args) {
   const raw = String(args.patch ?? args.input ?? args.diff ?? args.content ?? '');
   if (!raw) return null;
   let curFile = '';
+  let curExempt = true;
   let inAdd = false;
   const addedByFile = new Map();
   const removedByFile = new Map();
   for (const line of raw.replace(/\r\n/g, '\n').split('\n')) {
-    if (/^\*\*\* (?:Delete File:|End Patch\b)/.test(line)) { curFile = ''; inAdd = false; continue; }
+    if (/^\*\*\* (?:Delete File:|End Patch\b)/.test(line)) { curFile = ''; curExempt = true; inAdd = false; continue; }
     const mMove = line.match(/^\*\*\* Move to:\s*(.+)$/);
-    if (mMove) { curFile = mMove[1].trim(); continue; }
+    if (mMove) {
+      const dstFile = mMove[1].trim();
+      curExempt = isExemptPath(curFile) && isExemptPath(dstFile);
+      curFile = dstFile;
+      inAdd = false;
+      continue;
+    }
     const mFile = line.match(/^(?:\*\*\* (?:Update|Add) File:\s*|\+\+\+ (?:b\/)?)(.+)$/);
-    if (mFile) { curFile = mFile[1].trim(); inAdd = line.startsWith('*** Add File:'); continue; }
-    if (!curFile || isExemptPath(curFile)) continue;
+    if (mFile) {
+      curFile = mFile[1].trim();
+      curExempt = isExemptPath(curFile);
+      inAdd = line.startsWith('*** Add File:');
+      continue;
+    }
+    if (!curFile || curExempt) continue;
     if (inAdd && !line.startsWith('***')) {
       if (!addedByFile.has(curFile)) addedByFile.set(curFile, []);
       addedByFile.get(curFile).push(line.startsWith('+') && !line.startsWith('+++') ? line.slice(1) : line);

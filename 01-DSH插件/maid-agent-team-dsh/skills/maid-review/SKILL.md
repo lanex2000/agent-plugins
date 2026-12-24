@@ -18,7 +18,7 @@ description: 任务级裁决(对应GitHub PR Review)——审什么、怎么写�
 1. 跑`maid_review(action=scope)`看改动卡：件数、命中作用域、越界清单
 2. 按档复核：本地严禁跑任何语法/Lint/单测/局部检查(严禁自动触发或轮询 `CI 检查`)；完整流程以大人批准手动触发的 CI 固定集读数为准
 3. 审六条：CI读数或「待 CI」状态｜越界为空｜diff逐条删除行去向已核(防修A抹B)｜被改函数或正则边界逻辑已人工复核｜同表阈值与调用方签名全扫｜正本回灌后工作树已clean
-4. 出裁决：`maid_review(action=verdict, verdict=approved|changes_requested, notes)`；`maid_flow`与`maid_review`均禁止写者自审(`writer !== reviewer`)，退回每条带`文件:行号`
+4. 出裁决：`maid_review(action=verdict, verdict=approved|changes_requested, notes)`；`maid_flow`与`maid_review`均禁止写者自审(`writer !== reviewer`)，退回每条带`文件:行号`；错别字/标点/明显语病和几字微调可由女仆长顺手预修省轮次，情节走向/人物口吻/大段增删必退回执笔女仆重改，后续审阅把关照走不省；多节任务**同轮并发派审 + 合并记账**，等待审阅减少无效 `list_agents` 密集轮询，遇审阅意见明显分歧须简短冒泡报大人
 
 ## 判据
 - `review-selftest.mjs`由 CI 校验，不在本地运行

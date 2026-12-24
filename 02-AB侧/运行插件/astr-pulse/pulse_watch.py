@@ -31,6 +31,8 @@ STATE_NAME = "offline.json"
 SCAN_CACHE_S = 20.0
 _SCAN_CACHE = {"at": 0.0, "key": None, "line": "", "want_at": ""}
 _STATE_CACHE = {"key": None, "rec": {}}
+_SEEN_UNPARSED_MAX = 32
+_SEEN_UNPARSED_LINES: set[str] = set()
 
 OFF_MARKS = ("账号状态变更为离线", "账号状态变为离线", "状态变更为离线", "账号已离线", "掉线重连", "正在快速登录")
 
@@ -141,6 +143,9 @@ def load_state() -> dict:
     sp = state_path()
     try:
         skey = _stat_key(sp)
+    except FileNotFoundError:
+        _STATE_CACHE.update({"key": None, "rec": {}})
+        return {}
     except OSError as e:
         _STATE_CACHE.update({"key": None, "rec": {}})
         note("watch.load_state", "state_unreadable", err=str(e)[:80])
@@ -159,7 +164,7 @@ def load_state() -> dict:
 
 
 def _refresh_state() -> dict:
-    """扫描日志并在变化时原子落盘，返回当前最新状态字典（单轮零双读）。"""
+    """扫描日志并在变化时原子落盘，返回当前最新状态字典（单轮零双读）"""
     key_parts = []
     for p in log_candidates():
         try:
@@ -188,9 +193,15 @@ def _refresh_state() -> dict:
     line_short = line[:200]
     prev_at = str(prev.get("last_offline_at") or "")
     if not want_at:
-        note("watch.time_parse", "offline_line_unparsed", line=line[:80])
+        if prev.get("line") != line_short and line_short not in _SEEN_UNPARSED_LINES:
+            note("watch.time_parse", "offline_line_unparsed", line=line[:80])
+            if len(_SEEN_UNPARSED_LINES) >= _SEEN_UNPARSED_MAX:
+                _SEEN_UNPARSED_LINES.clear()
+            _SEEN_UNPARSED_LINES.add(line_short)
         if prev_at:
             return prev
+    else:
+        _SEEN_UNPARSED_LINES.clear()
     if prev.get("line") == line_short and prev_at == want_at:
         return prev
     rec = {"last_offline_at": want_at, "line": line_short}
@@ -253,7 +264,7 @@ def refresh_and_hint(window_min: int = HINT_WINDOW_MIN) -> str:
 
 
 def _self_test() -> None:
-    global data_dir
+    global data_dir, log_candidates, note
     lines = ["11-25 03:26:30 [info] 接收 <- 私聊 x",
              "11-25 03:26:35 [info] 账号状态变更为离线",
              "11-25 03:26:40 [info] 登录成功"]
@@ -263,7 +274,11 @@ def _self_test() -> None:
     ev = parse_offline_time(got, now=datetime(2026, 11, 27, 12, 0, tzinfo=TZ))
     assert ev and ev.isoformat(timespec="seconds") == "2026-11-25T03:26:35+08:00", ev
     orig_data_dir = data_dir
+    orig_log_candidates = log_candidates
+    orig_note = note
     orig_cache = dict(_STATE_CACHE)
+    orig_scan_cache = dict(_SCAN_CACHE)
+    orig_unparsed = set(_SEEN_UNPARSED_LINES)
     with tempfile.TemporaryDirectory(prefix="pulse-watch-selftest-") as tmpdir:
         def data_dir() -> str:
             return tmpdir
@@ -284,13 +299,47 @@ def _self_test() -> None:
                 json.dump(old, fh, ensure_ascii=False)
             os.replace(tmp, sp)
             assert offline_hint() == "", "超窗口不该再提示"
+            # CASE4: prev_at 非空且新日志行无法解析时间戳时，A -> B -> A 交替各只告警一次并在正常解析后清空
+            log_p = os.path.join(tmpdir, "unparsed.log")
+            alerts = []
+
+            def log_candidates():
+                return [log_p]
+
+            def note(src, msg, **kw):
+                alerts.append((src, msg))
+                return True
+
+            _SEEN_UNPARSED_LINES.clear()
+            for sample in (
+                "BAD-TS-A [info] 账号状态变更为离线\n",
+                "BAD-TS-B [info] 账号状态变更为离线\n",
+                "BAD-TS-A [info] 账号状态变更为离线\n",
+            ):
+                with open(log_p, "w", encoding="utf-8") as fh:
+                    fh.write(sample)
+                _SCAN_CACHE.update({"at": 0.0, "key": None, "line": "", "want_at": ""})
+                _refresh_state()
+            assert len(alerts) == 2, f"未解析告警 A->B->A 未去重: {alerts}"
+            with open(log_p, "w", encoding="utf-8") as fh:
+                fh.write(got + "\n")
+            _SCAN_CACHE.update({"at": 0.0, "key": None, "line": "", "want_at": ""})
+            _refresh_state()
+            assert not _SEEN_UNPARSED_LINES, "正常解析后未清空 _SEEN_UNPARSED_LINES"
         finally:
             data_dir = orig_data_dir
+            log_candidates = orig_log_candidates
+            note = orig_note
+            _SEEN_UNPARSED_LINES.clear()
+            _SEEN_UNPARSED_LINES.update(orig_unparsed)
             _STATE_CACHE.clear()
             _STATE_CACHE.update(orig_cache)
+            _SCAN_CACHE.clear()
+            _SCAN_CACHE.update(orig_scan_cache)
     print("CASE1 命中离线行:", got)
     print("CASE2 状态往返 + 提示:", hint[:60], "...")
     print("CASE3 超窗口静默: OK")
+    print("CASE4 未解析告警 A->B->A 去重 + 复位: OK")
     print("ALL PASS")
 
 

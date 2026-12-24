@@ -326,7 +326,7 @@ export function buildArgs(args = {}) {
   const desc = args.desc === true;
   if (sort === 'date') out.push('-sort', desc ? 'date-modified-descending' : 'date-modified');
   else if (sort === 'size') out.push('-sort', desc ? 'size-descending' : 'size');
-  else out.push('-sort', 'path');
+  else out.push('-sort', desc ? 'path-descending' : 'path');
 
   if (mode === 'regex' && hasExt) {
     out.push('regex:' + q);
@@ -451,25 +451,54 @@ export function apply(ctx, config = {}) {
       let multiTotal = null;
       let multiSubCapped = false;
       let multiTimedOut = false;
+      let multiDirFailCount = 0;
       if (Array.isArray(paths) && paths.length > 1) {
         const merged = [];
         const seenFile = new Set();
         const subCap = Math.min(NUM_MAX, offset + limit);
-        // 多目录循环使用绝对截止时间 deadline 递减剩余预算,超时平滑截断返回部分结果
-        for (const dir of paths) {
-          if (Date.now() >= deadline) {
-            multiTimedOut = true;
-            break;
+        const dirConcurrency = (hasExplicitBudget && budgetMs <= 500) ? 1 : Math.min(4, paths.length);
+        const dirResults = new Array(paths.length);
+        const dirErrors = [];
+        let dirCursor = 0;
+        // 多目录受控并发执行(共享绝对截止时间 deadline), 单目录失败不连坐其余目录
+        const dirWorkers = Array.from({ length: dirConcurrency }, async () => {
+          while (true) {
+            const idx = dirCursor++;
+            if (idx >= paths.length) break;
+            const remRaw = deadline - Date.now();
+            if (remRaw < 50) {
+              multiTimedOut = true;
+              break;
+            }
+            const remMs = Math.max(1, remRaw);
+            try {
+              const sub = buildArgs({ ...safeArgs, path: paths[idx], paths: undefined, offset: 0, max: subCap });
+              const buf = await execEs(es, sub.argv, remMs);
+              const parsed = parseRows(decode(buf));
+              if (!parsed.ok) {
+                dirErrors.push({ path: paths[idx], reason: 'es-bad-json', raw: parsed.raw });
+                continue;
+              }
+              if (parsed.rows.length >= subCap) multiSubCapped = true;
+              dirResults[idx] = parsed.rows;
+            } catch (dirErr) {
+              dirErrors.push({ path: paths[idx], reason: RE_ES_IPC.test(String(dirErr?.message || dirErr)) ? 'es-ipc' : 'es-error', msg: String(dirErr?.message || dirErr) });
+            }
           }
-          const remMs = Math.max(100, deadline - Date.now());
-          const sub = buildArgs({ ...safeArgs, path: dir, paths: undefined, offset: 0, max: subCap });
-          const buf = await execEs(es, sub.argv, remMs);
-          const parsed = parseRows(decode(buf));
-          if (!parsed.ok) {
-            return { ok: false, count: 0, lines: parsed.raw, files: [], note: 'es输出不是JSON，原文截一段', reason: 'es-bad-json' };
+        });
+        await Promise.all(dirWorkers);
+        const okDirCount = dirResults.filter((r) => Array.isArray(r)).length;
+        if (okDirCount === 0 && dirErrors.length > 0) {
+          const firstDirErr = dirErrors[0];
+          if (firstDirErr.reason === 'es-bad-json') {
+            return { ok: false, count: 0, lines: firstDirErr.raw || '', files: [], note: 'es输出不是JSON，原文截一段', reason: 'es-bad-json' };
           }
-          if (parsed.rows.length >= subCap) multiSubCapped = true;
-          for (const row of parsed.rows) {
+          return { ok: false, count: 0, lines: '', files: [], note: firstDirErr.msg || '多目录查询全部失败', reason: firstDirErr.reason };
+        }
+        if (dirErrors.length > 0) multiDirFailCount = dirErrors.length;
+        for (const rows of dirResults) {
+          if (!Array.isArray(rows)) continue;
+          for (const row of rows) {
             const fn = dedupFileKey(row?.filename);
             if (fn && seenFile.has(fn)) continue;
             if (fn) seenFile.add(fn);
@@ -497,6 +526,10 @@ export function apply(ctx, config = {}) {
       const rawBody = lines.join('\n');
       const bodyTruncated = rawBody.length > OUT_MAX;
       const timeoutSuffix = multiTimedOut ? `｜已达时间预算(${budgetMs}ms)提前停止，返回部分目录结果` : '';
+      const partialFailSuffix = multiDirFailCount > 0 ? `｜${multiDirFailCount} 个目录查询失败已跳过` : '';
+      const cappedHint = count >= limit
+        ? `｜已到上限 ${limit} 条(上限 ${NUM_MAX})，可能还有更多（用 offset=${offset + limit} 分批翻页或收窄 query/ext/path）`
+        : (multiSubCapped ? `｜部分目录触顶 ${Math.min(NUM_MAX, offset + limit)} 条，建议缩小 path 或用 offset 分批` : '');
       // 单查模式 OUT_MAX=6000 正文截断联动 truncated: true
       const done = count
         ? {
@@ -504,7 +537,7 @@ export function apply(ctx, config = {}) {
             count,
             lines: bodyTruncated ? rawBody.slice(0, OUT_MAX) + '\n……（截断）' : rawBody,
             files,
-            note: (count >= limit ? `es=${es}｜已到上限 ${limit} 条，可能还有更多（收窄 query 或加更准的片段）` : `es=${es}`) + timeoutSuffix,
+            note: `es=${es}${cappedHint}${partialFailSuffix}${timeoutSuffix}`,
             total: multiTotal ?? count,
             truncated: bodyTruncated || multiTimedOut || (multiTotal !== null ? (offset + count < multiTotal || multiSubCapped) : (count >= limit)),
             nextOffset: count >= limit ? offset + limit : offset + count,
@@ -514,7 +547,7 @@ export function apply(ctx, config = {}) {
             count: 0,
             lines: '',
             files: [],
-            note: multiTimedOut ? `已达时间预算(${budgetMs}ms)提前停止，未找到` : '没找到',
+            note: (multiTimedOut ? `已达时间预算(${budgetMs}ms)提前停止，未找到` : '没找到') + partialFailSuffix,
             total: 0,
             truncated: multiTimedOut,
             nextOffset: 0,
@@ -549,36 +582,62 @@ export function apply(ctx, config = {}) {
     let batchTimedOut = false;
     let succeeded = 0;
     let firstErr = null;
+    let fatalSubRes = null;
+
+    // 批量 queries 受控并发执行(最多 4 路), 按原始索引顺序合并去重并输出 batch 统计
+    const results = new Array(norm.queries.length);
+    const concurrency = Math.min(4, norm.queries.length);
+    let cursor = 0;
+    const workers = Array.from({ length: concurrency }, async () => {
+      while (true) {
+        const i = cursor++;
+        if (i >= norm.queries.length || fatalSubRes) break;
+        const q = norm.queries[i];
+        const contentMatch = /^content:(.*)$/i.exec(q);
+        const isContentSub = Boolean(contentMatch) || isContentMode;
+        const remainingBatchMs = batchDeadline - Date.now();
+        if (remainingBatchMs <= 0) {
+          batchTimedOut = true;
+          anySubTruncated = true;
+          results[i] = { q, isContentSub, skipped: true };
+          continue;
+        }
+        let subRes;
+        if (contentMatch) {
+          const remainingMs = Math.max(1, batchDeadline - Date.now());
+          subRes = await customSearchContent({ ...safeArgs, queries: undefined, query: undefined, content: contentMatch[1].trim(), offset: 0, max: limit, timeBudgetMs: remainingMs });
+        } else if (isContentMode) {
+          const remainingMs = Math.max(1, batchDeadline - Date.now());
+          subRes = await customSearchContent({ ...safeArgs, queries: undefined, query: undefined, content: q, offset: 0, max: limit, timeBudgetMs: remainingMs });
+        } else {
+          const remainingMs = Math.max(1, batchDeadline - Date.now());
+          subRes = await runFilenameQuery({ ...safeArgs, queries: undefined, content: undefined, query: q, offset: 0, max: limit }, remainingMs);
+        }
+        if (!subRes.ok && FATAL_BATCH_REASONS.has(subRes.reason)) {
+          fatalSubRes = subRes;
+          break;
+        }
+        results[i] = { q, isContentSub, subRes };
+      }
+    });
+    await Promise.all(workers);
+
+    if (fatalSubRes) {
+      return { ...fatalSubRes, files: [], batch };
+    }
 
     for (let i = 0; i < norm.queries.length; i += 1) {
+      const slot = results[i];
       const q = norm.queries[i];
-      const contentMatch = /^content:(.*)$/i.exec(q);
-      const isContentSub = Boolean(contentMatch) || isContentMode;
-      const remainingBatchMs = batchDeadline - Date.now();
-      if (remainingBatchMs <= 0) {
+      if (!slot || slot.skipped) {
         batchTimedOut = true;
         anySubTruncated = true;
         batch.push({ query: q, count: 0, truncated: true, error: `已达批量时间预算(${batchBudgetMs}ms)跳过` });
         groupLines.push(`[${i + 1}/${norm.queries.length}] query=${JSON.stringify(q)} (跳过: 批量时间预算耗尽)`);
         continue;
       }
-
-      let subRes;
-      if (contentMatch) {
-        const remainingMs = Math.max(1, batchDeadline - Date.now());
-        subRes = await customSearchContent({ ...safeArgs, queries: undefined, query: undefined, content: contentMatch[1].trim(), offset: 0, max: limit, timeBudgetMs: remainingMs });
-      } else if (isContentMode) {
-        const remainingMs = Math.max(1, batchDeadline - Date.now());
-        subRes = await customSearchContent({ ...safeArgs, queries: undefined, query: undefined, content: q, offset: 0, max: limit, timeBudgetMs: remainingMs });
-      } else {
-        const remainingMs = Math.max(1, batchDeadline - Date.now());
-        subRes = await runFilenameQuery({ ...safeArgs, queries: undefined, content: undefined, query: q, offset: 0, max: limit }, remainingMs);
-      }
-
+      const { subRes, isContentSub } = slot;
       if (!subRes.ok) {
-        if (FATAL_BATCH_REASONS.has(subRes.reason)) {
-          return { ...subRes, files: [], batch };
-        }
         if (!firstErr) firstErr = subRes;
         batch.push({ query: q, count: 0, truncated: false, error: subRes.note || subRes.reason || 'failed' });
         groupLines.push(`[${i + 1}/${norm.queries.length}] query=${JSON.stringify(q)} (失败: ${subRes.note || subRes.reason})`);
@@ -638,7 +697,9 @@ export function apply(ctx, config = {}) {
     const textTruncated = rawBody.length > OUT_MAX;
     const lines = textTruncated ? rawBody.slice(0, OUT_MAX) + '\n……（截断）' : rawBody;
     const truncated = anySubTruncated || batchTimedOut || allDeduped.length > displayedFiles.length || textTruncated;
-    const budgetSuffix = batchTimedOut ? `（已达批量时间预算 ${batchBudgetMs}ms 提前停止）` : (truncated ? '（已达上限或部分截断）' : '');
+    const budgetSuffix = batchTimedOut
+      ? `（已达批量时间预算 ${batchBudgetMs}ms 提前停止）`
+      : (truncated ? `（已达上限 ${limit} 条或部分截断，建议拆批或收窄 query/ext/path）` : '');
     const note = displayedFiles.length
       ? `批量 ${norm.queries.length} 组查询，去重后 ${displayedFiles.length}/${allDeduped.length} 条${budgetSuffix}`
       : `批量 ${norm.queries.length} 组查询，均未命中${budgetSuffix}`;

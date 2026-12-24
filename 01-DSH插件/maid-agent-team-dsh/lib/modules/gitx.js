@@ -165,6 +165,25 @@ export function commitAll(path, message, opts = {}) {
     return { ok: false, error: '目标路径越出仓库范围，拒绝提交：' + path };
   }
   const pathSpec = rel && rel !== '.' ? ['--', rel] : [];
+  const porRaw = git(st.repo, ['status', '--porcelain', ...pathSpec]);
+  if (porRaw === null) return { ok: false, error: 'git status 失败' };
+  const candidateFiles = porRaw
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => line.slice(3).trim().replace(/^"(.*)"$/, '$1'))
+    .map((f) => (f.includes(' -> ') ? f.split(' -> ').pop().trim() : f))
+    .filter(Boolean);
+  const FORBIDDEN_COMMIT_RE = /(?:^|[\\/])(?:\.env(?:\.[^\\/]+)?|[^\\/]*\.(?:pem|key|p12|pfx)|id_rsa|id_ed25519|credentials\.json|secrets\.json)$/i;
+  const blockedFiles = candidateFiles.filter((f) => {
+    if (FORBIDDEN_COMMIT_RE.test(f)) return true;
+    const c = classifyPath(f);
+    return c.class === 'B' || c.class === 'D' || c.class === 'E';
+  });
+  if (blockedFiles.length > 0) {
+    const sample = blockedFiles.slice(0, 8).join(', ');
+    const more = blockedFiles.length > 8 ? ' 等共 ' + blockedFiles.length + ' 项' : '';
+    return { ok: false, error: '检测到 B/D/E 类或敏感凭据禁提文件，已拒绝自动暂存：' + sample + more };
+  }
   if (git(st.repo, ['add', '-A', ...pathSpec]) === null) return { ok: false, error: 'git add 失败' };
   const pendingRaw = git(st.repo, ['diff', '--cached', '--name-only', ...pathSpec]);
   if (pendingRaw === null) return { ok: false, error: 'git diff --cached 失败' };

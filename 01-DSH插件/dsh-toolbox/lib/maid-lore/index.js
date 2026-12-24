@@ -62,8 +62,8 @@ function findSection(sections, prefix) {
 }
 
 function readFileWithStat(filePath) {
-  const text = readFileSync(filePath, 'utf8')
   const st = statSync(filePath)
+  const text = readFileSync(filePath, 'utf8')
   return { mtimeMs: st.mtimeMs, text }
 }
 
@@ -179,12 +179,12 @@ function normalizeRoleSlug(raw) {
 /** 识别目标角色: 优先 user 显式点名 → system 消息【本格职分】 → 兜底 head */
 export function resolveTargetRole(options, userText) {
   const u = String(userText || '')
-  if (/(?:女仆助理|助理)/.test(u)) return 'assistant'
+  if (/女仆助理/.test(u)) return 'assistant'
   if (/女仆\s*1/.test(u)) return 'maid1'
   if (/女仆\s*2/.test(u)) return 'maid2'
   if (/女仆\s*3/.test(u)) return 'maid3'
   if (/女仆\s*4/.test(u)) return 'maid4'
-  if (/支援\s*[1-3]?/.test(u)) return 'support'
+  if (/(?:支援\s*[1-3]|支援女仆|支援位)/.test(u)) return 'support'
   if (/女仆长/.test(u)) return 'head'
 
   const msgs = Array.isArray(options?.messages) ? options.messages : []

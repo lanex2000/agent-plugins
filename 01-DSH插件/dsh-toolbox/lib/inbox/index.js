@@ -54,7 +54,11 @@ function isToolTransitionMessage(event, message) {
 function withTimeout(promise, ms, label) {
   let timer = null;
   const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(label + ' 超时(' + ms + 'ms)')), ms);
+    timer = setTimeout(() => {
+      const err = new Error(label + ' 超时(' + ms + 'ms)');
+      err.code = 'INBOX_TIMEOUT';
+      reject(err);
+    }, ms);
     if (timer && typeof timer.unref === 'function') timer.unref();
   });
   return Promise.race([promise, timeout]).finally(() => { if (timer) clearTimeout(timer); });
@@ -92,6 +96,18 @@ export function apply(ctx, config = {}) {
       seenSessions.delete(oldest);
     }
   }
+  const PENDING_TTL_MS = 10 * 60 * 1000;
+  function prunePendingQueue(q, now = Date.now()) {
+    let i = 0;
+    while (i < q.length) {
+      const it = q[i];
+      if (it && typeof it === 'object' && Number.isFinite(it.ts) && now - it.ts > PENDING_TTL_MS) {
+        q.splice(i, 1);
+      } else {
+        i += 1;
+      }
+    }
+  }
   function enqueuePendingRequest(sessionId, requestId, mode = 'queue', ts = Date.now()) {
     const sid = String(sessionId);
     let q = pendingRequestsBySession.get(sid);
@@ -99,6 +115,7 @@ export function apply(ctx, config = {}) {
       q = [];
       pendingRequestsBySession.set(sid, q);
     } else {
+      prunePendingQueue(q, ts);
       pendingRequestsBySession.delete(sid);
       pendingRequestsBySession.set(sid, q);
     }
@@ -126,6 +143,8 @@ export function apply(ctx, config = {}) {
     }
     const q = pendingRequestsBySession.get(sid);
     if (!q || q.length === 0) return null;
+    prunePendingQueue(q, replyTs);
+    if (q.length === 0) { pendingRequestsBySession.delete(sid); return null; }
     const idx = q.findIndex((it) => (typeof it === 'string' ? true : replyTs >= (it.ts - 50)));
     if (idx < 0) return null;
     const [hit] = q.splice(idx, 1);
@@ -281,7 +300,7 @@ export function apply(ctx, config = {}) {
     try {
       res = await pending;
     } catch (e) {
-      if (/超时|timeout/i.test(String(e?.message || e))) {
+      if (e?.code === 'INBOX_TIMEOUT') {
         setSentKey(key, { at: new Date().toISOString(), ts: Date.now(), key, sessionId, mode, requestId: request.requestId, timedOut: true });
       } else {
         removePendingRequest(sessionId, request.requestId);

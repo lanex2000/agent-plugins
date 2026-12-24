@@ -316,11 +316,14 @@ async def web_fetch(self, event: AstrMessageEvent, url: str,
     if len(u) > SEARCH_URL_MAX:
         return "错误：url 超过 %d 字符" % SEARCH_URL_MAX
     cap = safe_int(max_chars, CHARS_DEFAULT, lo=CHARS_MIN, hi=CHARS_MAX)
-    ck = ("fetch", u, cap)
+    ck = ("fetch", u)
     cached = _FETCH_CACHE.get(ck)
     if cached is not None:
-        info("tool", name="web_fetch", ok=1, cache="hit", chars=len(cached))
-        return cached
+        _ctitle, _ccontent = cached
+        proj = project_fetch_result(u, _ctitle, _ccontent, cap)
+        out = json.dumps(proj, ensure_ascii=False, separators=(",", ":"))
+        info("tool", name="web_fetch", ok=1, cache="hit", chars=len(out))
+        return out
     try:
         _blocked = await asyncio.wait_for(asyncio.to_thread(_host_blocked, u), timeout=3.0)
     except asyncio.TimeoutError:
@@ -337,8 +340,8 @@ async def web_fetch(self, event: AstrMessageEvent, url: str,
     content = (body or {}).get("content") or ""
     if not content.strip():
         return "页面无可提取正文（title=%s）" % (title.strip() or "空")
+    _FETCH_CACHE.set(ck, (title, content), ttl=300.0)
     proj = project_fetch_result(u, title, content, cap)
     out = json.dumps(proj, ensure_ascii=False, separators=(",", ":"))
-    _FETCH_CACHE.set(ck, out, ttl=300.0)
     info("tool", name="web_fetch", ok=1, chars=len(out))
     return out

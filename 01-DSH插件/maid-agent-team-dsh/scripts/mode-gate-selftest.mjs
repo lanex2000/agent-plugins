@@ -47,6 +47,8 @@ try {
 
   // 搭建真实 call-gate 桩(无宿主依赖)
   const execHooks = [];
+  const auqReqHooks = [];
+  const sessionEvtHooks = [];
   const warnLogs = [];
   const subagentsMock = {
     namesOf(agent) {
@@ -56,7 +58,12 @@ try {
   };
   const ctx = {
     get(k) { return k === 'subagents' ? subagentsMock : null; },
-    on(ev, fn) { if (ev === 'tools/execute') execHooks.push(fn); return () => {}; },
+    on(ev, fn) {
+      if (ev === 'tools/execute') execHooks.push(fn);
+      if (ev === 'user-questions/request') auqReqHooks.push(fn);
+      if (ev === 'session/event') sessionEvtHooks.push(fn);
+      return () => {};
+    },
     effect() {},
   };
   const sid = 'sess-p0-test';
@@ -584,7 +591,168 @@ try {
     assert.ok(execDesc.arguments.prompt.includes('[待命只读锁]'), 'prompt 仍应强制覆写待命报到指令');
   }
 
-  console.log('MODE GATE SELFTEST PASS', JSON.stringify({ cases: 21, soloStandbyBlocked: true, sameTurnBypassBlocked: true, negExcluded: true, suspectStandbyBlocked: true, v10Regressions: true, holisticRegressions: true, session4e7adaeaRegressions: true }));
+  // 用例 21(2026-12-23): 授权直通持久化、放手推进正则与否定排除、冒泡/协作边界/宿主限制注入、撞闸过闸提示及 send_message sentTo 兜底
+  {
+    const sidAuto = sid + '-autoproceed';
+    assert.equal(division.getGrantLevel('好，放手推进吧，不用中途问我'), 2, '明确「放手推进」应授 level 2');
+    assert.equal(division.getGrantLevel('大人说全权处理直接推进到底'), 2, '明确「全权处理/直接推进到底」应授 level 2');
+    assert.equal(division.getGrantLevel('先别放手推进，等我确认'), 0, '否定「先别放手推进」不得误授');
+    assert.equal(division.getGrantLevel('不要全权处理，先待命'), 0, '否定「不要全权处理」不得误授');
+
+    const stInit = division.writeMode(tempRoot, 'duo', 'init-auto', 'model', [], true, sidAuto);
+    assert.equal(stInit.autoProceed, false, '待命态 autoProceed 应为 false');
+    const stUnlocked = division.setStandby(tempRoot, false, sidAuto);
+    assert.equal(stUnlocked.autoProceed, true, '解锁开工后 autoProceed 应持久化为 true');
+    const stReadBack = division.readMode(tempRoot, sidAuto);
+    assert.equal(stReadBack.autoProceed, true, '跨读取/压缩后应稳稳继承 autoProceed=true');
+    const secAuto = division.renderSection(stReadBack);
+    assert.ok(secAuto.includes('autoProceed=true') && secAuto.includes('[授权直通与冒泡纪律]'), 'renderSection 应显式注入继承的授权直通');
+    assert.ok(secAuto.includes('卡顿偏久') && secAuto.includes('自动压缩对账') && secAuto.includes('审阅意见明显分歧'), '应包含三种破例冒泡条件');
+    assert.ok(secAuto.includes('错别字/标点/明显语病') && secAuto.includes('退回执笔女仆重改'), 'H0 应明确小修与大段退回边界');
+    assert.ok(secAuto.includes('锁旧节+派新节') && secAuto.includes('同轮并发派审+合并记账') && secAuto.includes('list_agents'), '应包含减负与并发派审防轮询提示');
+    assert.ok(secAuto.includes('[宿主底层限制]') && secAuto.includes('乐观锁') && secAuto.includes('空壳'), '应包含宿主底层限制避坑提示');
+
+    const stRelock = division.setStandby(tempRoot, true, sidAuto);
+    assert.equal(stRelock.autoProceed, false, '切回待命锁时 autoProceed 应归零');
+    const stSolo = division.writeMode(tempRoot, 'solo', 'back-solo', 'model', [], undefined, sidAuto);
+    assert.equal(stSolo.autoProceed, false, '切回 solo 时 autoProceed 应归零');
+
+    division.resetTurnAuth('gate-hint-sid');
+    const gHint1 = division.checkMaidModeGate({ curMode: 'solo', want: 'duo', hasStandbyArg: false, standby: undefined, sessionId: 'gate-hint-sid' });
+    assert.equal(gHint1.ok, false);
+    assert.ok(gHint1.note.includes('｜过闸方法：'), 'no-user-grant 撞闸提示应含可直接照用的过闸方法');
+    const gHint2 = division.checkMaidModeGate({ curMode: 'solo', want: 'duo', hasStandbyArg: true, standby: false, sessionId: 'gate-hint-sid' });
+    assert.equal(gHint2.ok, false);
+    assert.ok(gHint2.note.includes('｜过闸方法：') && gHint2.note.includes('standby: true'), 'solo-to-team-standby-false 应给出先 standby:true 的调用示例');
+
+    // send_message 宿主回显 sentTo: [undefined] 安全兜底
+    const execSendFrozen = Object.freeze({ ok: true, sentTo: [undefined] });
+    const sendResFixed = await execHooks[0]({
+      name: 'send_message',
+      toolName: 'send_message',
+      tool: { name: 'send_message' },
+      arguments: { to: 'maid1', message: '请开始第一节' },
+      agent: { session: { id: sidAuto } },
+    }, async () => execSendFrozen);
+    assert.deepEqual(sendResFixed.sentTo, ['maid1'], 'send_message 返回 sentTo:[undefined] 时应浅拷贝补齐入参目标');
+    assert.equal(execSendFrozen.sentTo[0], undefined, '不得原地篡改宿主冻结对象');
+    const sendResValid = await execHooks[0]({
+      name: 'send_message',
+      toolName: 'send_message',
+      tool: { name: 'send_message' },
+      arguments: { to: 'maid1', message: '请继续' },
+      agent: { session: { id: sidAuto } },
+    }, async () => ({ ok: true, sentTo: ['maid2'] }));
+    assert.deepEqual(sendResValid.sentTo, ['maid2'], '合法 sentTo 不得被覆盖');
+  }
+
+  // 用例 22(2026-12-23 v7.1): classifyAuthMode 三处 P0、user-questions/request waterfall 授权、session/event 晚回与 write-scan/本地 commit 规则
+  {
+    assert.equal(auqReqHooks.length, 1, '应挂载 user-questions/request waterfall 钩子');
+    assert.equal(sessionEvtHooks.length, 1, '应挂载 session/event 监听');
+
+    // ① view-only（「同意，但别改文件」）绝不授 L1
+    const sidV1 = sid + '-v71-viewonly';
+    division.resetTurnAuth(sidV1);
+    await auqReqHooks[0]({
+      id: 'req-viewonly-1',
+      agent: { session: { id: sidV1 } },
+      questions: [{ id: 'maid_team_confirm', header: '开团确认', question: '是否开团?' }],
+    }, async () => ({ answers: { maid_team_confirm: '同意，但别改文件' } }));
+    assert.equal(division.getUserGrantLevel(sidV1), 0, 'view-only 回答不得误授 L1');
+
+    // ② 「放手推进，不用再问」不被裸 AUQ_NO_RE 误杀,应授 L2
+    const sidV2 = sid + '-v71-auto';
+    division.resetTurnAuth(sidV2);
+    await auqReqHooks[0]({
+      id: 'req-auto-1',
+      agent: { session: { id: sidV2 } },
+      questions: [{ id: 'maid_team_confirm', header: '开团确认', question: '是否开团?' }],
+    }, async () => ({ answers: { maid_team_confirm: '放手推进，不用再问' } }));
+    assert.equal(division.getUserGrantLevel(sidV2), 2, '放手推进且不用再问应经 waterfall 授 L2');
+
+    // ③ 纯疑问句「同意吗？」不得误授 L1
+    const sidV3 = sid + '-v71-question';
+    division.resetTurnAuth(sidV3);
+    await auqReqHooks[0]({
+      id: 'req-question-1',
+      agent: { session: { id: sidV3 } },
+      questions: [{ id: 'maid_team_confirm', header: '开团确认', question: '是否开团?' }],
+    }, async () => ({ answers: { maid_team_confirm: '同意吗？' } }));
+    assert.equal(division.getUserGrantLevel(sidV3), 0, '纯疑问句「同意吗？」不得误授 L1');
+
+    // ④ session/event user-question-reply 晚回可授权
+    const sidV4 = sid + '-v71-late';
+    division.resetTurnAuth(sidV4);
+    sessionEvtHooks[0]({
+      source: { kind: 'user-question-reply', requestId: 'req-late-1' },
+      sessionId: sidV4,
+      questions: [{ id: 'maid_team_confirm', header: '开团确认', question: '是否开团?' }],
+      answers: { maid_team_confirm: '同意' },
+    });
+    assert.equal(division.getUserGrantLevel(sidV4), 1, 'session/event 晚回同意应授 L1');
+
+    // ⑤ write-scan: 只读 git fetch 放行, sqlite3/gh api PUT/curl -d/perl -i/find -delete/branch -D/tools['bash'] 判写
+    assert.equal(classifyWrite('bash', { command: 'git fetch origin main' }).verdict, 'read', '只读 git fetch 应判 read');
+    assert.equal(classifyWrite('bash', { command: 'git fetch --force origin main' }).verdict, 'write', 'git fetch --force 应判 write');
+    assert.equal(classifyWrite('bash', { command: 'gh api -X PUT /repos/a/b' }).verdict, 'write', 'gh api PUT 应判 write');
+    assert.equal(classifyWrite('bash', { command: 'gh pr create --title x' }).verdict, 'write', 'gh pr create 应判 write');
+    assert.equal(classifyWrite('bash', { command: 'curl -X POST https://example.com -d "{}"' }).verdict, 'write', 'curl POST 应判 write');
+    assert.equal(classifyWrite('bash', { command: 'perl -i -pe "s/a/b/" f.txt' }).verdict, 'write', 'perl -i 应判 write');
+    assert.equal(classifyWrite('bash', { command: 'find . -name "*.tmp" -delete' }).verdict, 'write', 'find -delete 应判 write');
+    assert.equal(classifyWrite('bash', { command: 'git branch -D old' }).verdict, 'write', 'git branch -D 应判 write');
+    assert.equal(classifyWrite('bash', { command: 'git update-ref HEAD abc' }).verdict, 'write', 'git update-ref 应判 write');
+    assert.equal(classifyWrite('pwsh', { command: 'Set-Item Env:FOO bar' }).verdict, 'write', 'Set-Item 应判 write');
+    assert.equal(classifyWrite('pwsh', { command: 'Invoke-RestMethod -Uri https://x -Method Put -Body "{}"' }).verdict, 'write', 'Invoke-RestMethod Put 应判 write');
+    assert.equal(classifyWrite('run_code', { code: "import sqlite3; sqlite3.connect('a.db')" }).verdict, 'write', 'sqlite3.connect 非只读应判 write');
+    assert.equal(classifyWrite('run_code', { code: "import os; os.system('ls')" }).verdict, 'write', 'os.system 应判 write');
+    assert.equal(classifyWrite('run_code', { code: "import subprocess; subprocess.run(['ls'])" }).verdict, 'write', 'subprocess.run 应判 write');
+    assert.equal(classifyWrite('run_code', { code: "p.unlink()" }).verdict, 'write', '.unlink() 应判 write');
+    assert.equal(classifyWrite('run_code', { code: "tools['bash']({ command: 'ls' })" }).verdict, 'write', "tools['bash'] 应判 write");
+    assert.equal(classifyWrite('run_code', { code: "tools['pwsh']({ command: 'ls' })" }).verdict, 'write', "tools['pwsh'] 应判 write");
+    assert.equal(classifyWrite('run_code', { code: "tools['terminal_send']({ text: 'ls' })" }).verdict, 'write', "tools['terminal_send'] 应判 write");
+    assert.equal(classifyWrite('run_code', { code: "tools.pwsh({ command: 'ls' })" }).verdict, 'write', 'tools.pwsh 点号调用应判 write');
+    assert.equal(classifyWrite('run_code', { code: "tools.bash({ command: 'ls' })" }).verdict, 'write', 'tools.bash 点号调用应判 write');
+
+    // ⑥ 无 reqId 的 content 回退键: 3000ms 短窗内去重, 短窗外同文案可再授
+    const sidV5 = sid + '-v71-dedupe-win';
+    const origDateNow = Date.now;
+    let fakeNow = origDateNow();
+    Date.now = () => fakeNow;
+    try {
+      division.resetTurnAuth(sidV5);
+      await auqReqHooks[0]({
+        agent: { session: { id: sidV5 } },
+        questions: [{ id: 'maid_team_confirm', header: '开团确认', question: '是否开团?' }],
+      }, async () => ({ answers: { maid_team_confirm: '同意' } }));
+      assert.equal(division.getUserGrantLevel(sidV5), 1, '首次无 reqId 审批卡应授 L1');
+
+      division.resetTurnAuth(sidV5);
+      fakeNow += 500;
+      await auqReqHooks[0]({
+        agent: { session: { id: sidV5 } },
+        questions: [{ id: 'maid_team_confirm', header: '开团确认', question: '是否开团?' }],
+      }, async () => ({ answers: { maid_team_confirm: '同意' } }));
+      assert.equal(division.getUserGrantLevel(sidV5), 0, '500ms 短窗内无 reqId 同文案应被去重');
+
+      division.resetTurnAuth(sidV5);
+      fakeNow += 3100;
+      await auqReqHooks[0]({
+        agent: { session: { id: sidV5 } },
+        questions: [{ id: 'maid_team_confirm', header: '开团确认', question: '是否开团?' }],
+      }, async () => ({ answers: { maid_team_confirm: '同意' } }));
+      assert.equal(division.getUserGrantLevel(sidV5), 1, '超过 3000ms 短窗后无 reqId 同文案应可再授 L1');
+    } finally {
+      Date.now = origDateNow;
+    }
+
+    // ⑦ 越权硬闸文案含不靠切 solo 躲闸提示
+    division.resetTurnAuth('gate-v71-solo-hint');
+    const gV71 = division.checkMaidModeGate({ curMode: 'solo', want: 'duo', hasStandbyArg: false, standby: undefined, sessionId: 'gate-v71-solo-hint' });
+    assert.ok(gV71.note.includes('待命锁期间不得靠切 solo 躲闸，散班须经大人同意'), '越权硬闸应提示待命锁期不得靠切 solo 躲闸');
+  }
+
+  console.log('MODE GATE SELFTEST PASS', JSON.stringify({ cases: 23, soloStandbyBlocked: true, sameTurnBypassBlocked: true, negExcluded: true, suspectStandbyBlocked: true, v10Regressions: true, holisticRegressions: true, session4e7adaeaRegressions: true, autoProceedAndHostFallback: true, v71Regressions: true }));
 } finally {
   division.resetTurnAuth();
   try { rmSync(tempRoot, { recursive: true, force: true }); } catch { /* 可吞:清理临时目录失败不影响测试结果 */ }

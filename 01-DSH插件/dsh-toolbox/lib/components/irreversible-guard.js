@@ -28,7 +28,7 @@ export const TASK_CARD_TEXT_TOOLS = new Set([
 /** 不可逆模式:命中即拦(仅守真事故:SQL删库、删库文件、清盘格式化) */
 const HARD = [
   [/\bDELETE\s+FROM\b/i, 'DELETE FROM 删行不可恢复'],
-  [/\bVACUUM\b/i, 'VACUUM 会把已删行彻底抹掉'],
+  [/(?:\bsqlite\w*\b|\.(?:db|sqlite3?|mdb)\b|sql)\s*[^\n;&|]*\bVACUUM\b|\bVACUUM\b\s*(?:;|INTO\b|main\b|temp\b)/i, 'VACUUM 会把已删行彻底抹掉'],
   [/\bDROP\s+(TABLE|DATABASE|INDEX|VIEW)\b/i, 'DROP 直接毁结构'],
   [/\bTRUNCATE\s+(TABLE\s+)?\w+/i, 'TRUNCATE 清表不可恢复'],
   [/(^|[;&|\n])\s*format(?:\.com|\.exe)?\s+[a-z]:/i, 'format 会清盘'],
@@ -76,8 +76,13 @@ function findHit(exec) {
   if (!body) return null;
   const cleaned = foldLineContinuations(stripDocHeredoc(stripComments(body)));
   const scan = stripSafeQuoted(cleaned);
-  // 跳过纯只读检索/打印命令(防误杀含 SQL 关键词的日志查询),拒放 $()/<()/>() 命令替换
-  if (/^\s*(?:rg|grep|git(?:\.exe)?\s+(?:log|grep|show|diff)|Write-Output)\b/i.test(scan) && !/[|;&`]|\$\(|[<>]\(/.test(scan)) return null;
+  // 跳过纯只读检索/打印命令(允许安全只读下游管道,防误杀含 SQL 关键词的日志查询),拒放 $()/<()/>()/; / &
+  const READONLY_HEAD_RE = /^\s*(?:rg|grep|git(?:\.exe)?\s+(?:log|grep|show|diff)|Write-Output)\b/i;
+  const SAFE_PIPE_SEG_RE = /^\s*(?:head|tail|wc|sort|uniq|Select-Object|Measure-Object)(?:\s|$)/i;
+  if (READONLY_HEAD_RE.test(scan) && !/[;&`]|\$\(|[<>]\(/.test(scan)) {
+    const segs = scan.split('|');
+    if (segs.length === 1 || segs.slice(1).every((seg) => SAFE_PIPE_SEG_RE.test(seg))) return null;
+  }
   for (const [re, why] of HARD) {
     if (re.test(scan)) return { reason: why, sample: scan.replace(/\s+/g, ' ').slice(0, 90) };
   }

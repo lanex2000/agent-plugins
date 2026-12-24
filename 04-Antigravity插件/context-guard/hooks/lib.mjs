@@ -142,7 +142,7 @@ function releaseLockFile(lockPath, token) {
   } catch { /* 锁已不存在或已被其他进程接管 */ }
 }
 
-/** 借出会话状态锁;必须在finally里调用返回的release。同进程已持有时只加计数不再嵌套加锁 */
+/** 借出会话状态锁;必须在finally里调用返回的release;同进程已持有时只加计数不再嵌套加锁 */
 export function acquireStateLock(conversationId) {
   const lockPath = getStatePath(conversationId) + ".lock";
   if (heldLocks.has(lockPath)) {

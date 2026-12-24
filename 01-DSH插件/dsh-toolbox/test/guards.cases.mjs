@@ -125,7 +125,7 @@ expect('TG ops_batch与filePath识别', Boolean(tg.targetOf({ name: 'ops_batch',
 expect('TG apply_patch识别', Boolean(tg.targetOf({ name: 'apply_patch', arguments: { filePath: 'E:\\Dev\\tools\\b.js' } })), true);
 expect('TG 绝对路径..穿越不放行', tg.isAllowedWritePath('E:\\Dev\\tools\\..\\..\\Windows\\a.js'), false);
 expect('TG 目录边界tools-evil不放行', tg.isAllowedWritePath('E:\\Dev\\tools-evil\\a.js'), false);
-expect('TG 合法根目录放行', tg.isAllowedWritePath('E:\\Dev\\tools\\a.js'), true);
+expect('TG 合法根目录放行', tg.isAllowedWritePath(process.cwd() + '/lib/a.js'), true);
 const prevRoots = process.env.DSH_WRITE_ROOTS;
 process.env.DSH_WRITE_ROOTS = 'E:\\Custom;';
 expect('TG DSH_WRITE_ROOTS尾分号不关边界检查', tg.isAllowedWritePath('E:\\Windows\\system32\\a.js'), false);
@@ -1103,7 +1103,7 @@ expect('BLK 前台sleep 10单独成句硬拦', blk.decide(cmd('sleep 10')), true
 
   // 4) call-gate 同步授予 L1/L2 且清除 spawn-blocked-same-turn 自授锁
   let cgFn = null;
-  const fakeCtx = { on: (_ev, fn) => { cgFn = fn; return () => {}; } };
+  const fakeCtx = { on: (ev, fn) => { if (ev === 'tools/execute') cgFn = fn; return () => {}; } };
   mountCallGate(fakeCtx, {}, {
     LOGGER: { info() {}, warn() {} },
     RECORDER: { note() {} },
@@ -1224,6 +1224,127 @@ expect('BLK 前台sleep 10单独成句硬拦', blk.decide(cmd('sleep 10')), true
   trackInnerPostExecute({ name: 'read', sessionId: sidSlice, _turn: 2, arguments: { file_path: filePath, offset: 1, limit: 200 } }, 'rk-s3', [], stSlice);
   const sameSliceRepeats = stSlice.rootPtcReadRepeats.get('rk-s3');
   expect('PTC 同文件同分片(1:200)重复读仍正常提示', Boolean(sameSliceRepeats && sameSliceRepeats.size > 0), true);
+}
+
+// 2026-12-23(小Neon-A): 三态授权 + 放手直通 + 临时目录放宽 + 撞闸一步指路 + 并发轮询归并
+{
+  const { classifyAuthMode } = await import('../../_shared/core/auq-match.mjs');
+  expect('AUTH 现在看这个判为view-only', classifyAuthMode('现在看这个') === 'view-only', true);
+  expect('AUTH 只看不改判为view-only', classifyAuthMode('只看不改') === 'view-only', true);
+  expect('AUTH 放手推进判为autonomous', classifyAuthMode('放手推进，不用再问') === 'autonomous', true);
+  expect('AUTH 不同意放手推进优先判为deny', classifyAuthMode('不同意放手推进') === 'deny', true);
+
+  const al = await import('../lib/components/ask-lifecycle.js');
+  expect('ASK 纯审看口令现在看这个不判为同意', al.parseAskApproval({ q1: '现在看这个' }), false);
+  expect('ASK 纯审看口令只看不改不判为同意', al.parseAskApproval({ q1: '只看不改' }), false);
+
+  const gg = await import('../lib/components/gate-guard.js');
+  const tgMod = await import('../lib/components/team-gate.js');
+  gg.resetCounters();
+  const autoSid = 'sid-auto-neon-a';
+  expect('AUTO 未标记时isAutonomous为false', gg.isAutonomous(autoSid), false);
+  gg.markAutonomous(autoSid, { note: '放手推进' });
+  expect('AUTO 标记后isAutonomous为true', gg.isAutonomous(autoSid), true);
+  // 非硬锁 heavy-gate 与 team-gate 在放手直通态下全程直通
+  expect('AUTO 放手直通放行heavy-gate', gg.check({ _tool: 'bash', _cmd: 'run-gates.mjs', _sessionId: autoSid, sessionId: autoSid, arguments: { command: 'node run-gates.mjs' } }) === null, true);
+  expect('AUTO 放手直通放行team-gate', tgMod.check({ _tool: 'maid_mode', _sessionId: autoSid, sessionId: autoSid, arguments: { mode: 'team' } }) === null, true);
+  // 硬锁红线在放手直通态下仍严拦并带单行无句号 fixHint
+  const hardHit = gg.check({ _tool: 'bash', _cmd: 'node --check a.js', _sessionId: autoSid, sessionId: autoSid, arguments: { command: 'node --check a.js' } });
+  expect('AUTO 硬锁local-check仍拦截并带无句号fixHint', Boolean(hardHit && hardHit.fixHint && !hardHit.fixHint.includes('。') && !hardHit.fixHint.includes('\n')), true);
+  gg.clearAutonomous(autoSid);
+  expect('AUTO clearAutonomous后恢复拦截', gg.isAutonomous(autoSid), false);
+  const leadBlock = gg.check({ _tool: 'bash', _cmd: 'run-gates.mjs', _sessionId: autoSid, sessionId: autoSid, arguments: { command: 'node run-gates.mjs' } });
+  expect('FIXHINT gate-guard heavy-gate拦截带无句号fixHint', Boolean(leadBlock && leadBlock.fixHint && !leadBlock.fixHint.includes('。') && !leadBlock.fixHint.includes('\n')), true);
+
+  // v7 回归: 否定/礼貌/疑问句 + autonomous 禁绕过 irreversible/archive + 真实 scratch 锚定
+  expect('AUTH 不放手推进判为deny', classifyAuthMode('不放手推进') === 'deny', true);
+  expect('AUTH 不准开团判为deny', classifyAuthMode('不准开团') === 'deny', true);
+  expect('AUTH dont proceed判为deny', classifyAuthMode("don't proceed") === 'deny', true);
+  expect('AUTH 不用问我判为autonomous', classifyAuthMode('不用问我') === 'autonomous', true);
+  expect('AUTH no problem go ahead判为write-ok', classifyAuthMode('no problem, go ahead') === 'write-ok', true);
+  expect('AUTH 现在看起来不错不误判view-only', classifyAuthMode('现在看起来不错') !== 'view-only', true);
+  expect('AUTH 纯疑问句不误判write-ok', classifyAuthMode('要开始吗？') === 'neutral', true);
+  gg.markAutonomous(autoSid, { note: 'v7' });
+  expect('AUTO autonomous严禁绕过irreversible', gg.hasRecentAsk(autoSid, 'irreversible'), false);
+  expect('AUTO autonomous严禁绕过archive', gg.hasRecentAsk(autoSid, 'archive'), false);
+  gg.clearAutonomous(autoSid);
+
+  // text-guard 临时目录锚定真实 scratch 与假子串拒放
+  const tgApi = await import('../lib/components/text-guard.js');
+  const { getDshScratch } = await import('../../_shared/core/dsh-paths.mjs');
+  const realScratchDraft = getDshScratch().replace(/\\/g, '/') + '/draft.bak';
+  expect('TG dsh-scratch目录识别为临时写盘', tgApi.isScratchWritePath(realScratchDraft), true);
+  expect('TG dsh-scratch内写草稿不触发backup误拦', tgApi.classifyPath(realScratchDraft) === null, true);
+  expect('TG 假dsh-scratch子串不放宽', tgApi.isScratchWritePath('/fake/dsh-scratch/draft.bak'), false);
+  expect('TG dsh-scratch/../05-历史存档仍被归档只读拦截', tgApi.classifyPath('E:/Dev/Cache/dsh-scratch/../05-历史存档/a.md')?.kind === 'archive', true);
+
+  // ptc-monitor 同轮并发(同 rootCallId)不误报 [poll-hint]
+  const { trackInnerPostExecute } = await import('../lib/components/ptc-monitor.js');
+  const { createGuardState } = await import('../lib/components/guard-state.js');
+  const stPoll = createGuardState();
+  const pollSid = 'ptc-parallel-poll';
+  const now = Date.now();
+  for (let i = 0; i < 4; i += 1) {
+    trackInnerPostExecute({ name: 'list_agents', sessionId: pollSid, _ts: now + i, arguments: {} }, 'rk-same-poll', [], stPoll);
+  }
+  expect('PTC 同rootCallId内并发list_agents不误报poll-hint',
+    (stPoll.rootHintStash.get('rk-same-poll') || []).some((h) => String(h).includes('[poll-hint]')),
+    false);
+  // v7.1: 二进制/非 UTF-8 read 报错短引导(不影响正常文本或非编码类错误)
+  let binExec = null;
+  let binPost = null;
+  let binDispose = null;
+  applyGuards(
+    {
+      on: (ev, fn) => {
+        if (ev === 'tools/execute') binExec = fn;
+        if (ev === 'tools/post-execute') binPost = fn;
+        return () => {};
+      },
+      effect: (fn) => { binDispose = fn(); },
+    },
+    { textGuard: { enabled: false }, outputGuard: { enabled: false }, readCache: { enabled: false } },
+  );
+  const binErrRes = { isError: true, content: [{ type: 'text', text: 'File contains binary or non-UTF-8 data' }] };
+  const binExecOut = await binExec({ name: 'read', sessionId: 'bin-read-s1', arguments: { file_path: '/tmp/a.bin' } }, async () => binErrRes);
+  const binHintHit = Boolean(binExecOut?.content?.some((b) => String(b?.text || '').includes('[read-hint]')));
+  expect('BINREAD v7.1 二进制read报错附带read-hint且无句号',
+    binHintHit && binExecOut.content.every((b) => !String(b?.text || '').includes('。')),
+    true);
+
+  const binEnvExec = { name: 'read', sessionId: 'bin-read-s2', arguments: { file_path: '/tmp/b.bin' } };
+  const binEnvRes = { isError: true, value: { error: 'contains binary data' } };
+  await binExec(binEnvExec, async () => binEnvRes);
+  const binEnvAfter = await binPost(
+    binEnvExec,
+    { content: [{ type: 'text', text: 'contains binary data' }] },
+    async () => ({ kind: 'accept', content: [{ type: 'text', text: 'contains binary data' }] }),
+  );
+  expect('BINREAD v7.1 信封型isError二进制read报错经pendingHints回填read-hint',
+    Boolean(binEnvAfter?.content?.some((b) => String(b?.text || '').includes('[read-hint]'))),
+    true);
+
+  const enoentRes = { isError: true, content: [{ type: 'text', text: 'ENOENT: no such file or directory' }] };
+  await binExec({ name: 'read', sessionId: 'bin-read-s3', arguments: { file_path: '/tmp/missing.txt' } }, async () => enoentRes);
+  const enoentAfter = await binPost(
+    { name: 'read', sessionId: 'bin-read-s3', arguments: { file_path: '/tmp/missing.txt' } },
+    enoentRes,
+    async () => ({ kind: 'accept', content: enoentRes.content }),
+  );
+  expect('BINREAD v7.1 非编码类read报错不误附read-hint',
+    Boolean(enoentAfter?.content?.some((b) => String(b?.text || '').includes('[read-hint]'))),
+    false);
+
+  const circRes = { isError: true, error: 'binary data' };
+  circRes.value = circRes;
+  let circOk = false;
+  try {
+    await binExec({ name: 'read', sessionId: 'bin-read-circ', arguments: { file_path: '/tmp/c.bin' } }, async () => circRes);
+    circOk = true;
+  } catch { circOk = false; }
+  expect('BINREAD v7.1 循环引用res.value不栈溢出崩溃', circOk, true);
+
+  if (typeof binDispose === 'function') binDispose();
 }
 
 console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);

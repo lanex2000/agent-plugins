@@ -236,8 +236,9 @@ class RemindMixin:
                                     "WHERE id=? AND done=0 AND sending=0 AND suppressed=0",
                                     (now_iso, token, rid))
                     if cur.rowcount:
-                        out.append((rid, text, str(umo or ""), token))
-                        break
+                        out.append((rid, text, eff_umo, token))
+                        if len(out) >= 3:
+                            break
                 return out
         except Exception:  # noqa: BLE001
             swallow("pulse_remind._due_reminders")

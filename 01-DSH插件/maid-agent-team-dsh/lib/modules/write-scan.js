@@ -16,10 +16,15 @@ const SHELL = [
   ['verb', /(?:^|[;&|\r\n])\s*(?:[A-Za-z_]\w*=\S+\s+)*(?:sudo\s+)?(rm|del|erase|rmdir|rd|mv|move|cp|copy|xcopy|robocopy|mkdir|touch|tee|truncate|ln|chmod|chown|attrib|icacls|unzip|ri|ni|sc(?:\.exe)?(?!\s+(?:query|queryex|qc|qdescription|qsidtype|qfailure|qtriggerinfo|enumdepend|getdisplayname|getkeyname)\b))\b/i],
   ['tar-extract', /\btar\b[^\n]*\s-x/],
   ['sed-inplace', /\bsed\b[^\n]*\s-i\b/],
-  ['ps-write', /\b(Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Move-Item|Copy-Item|Rename-Item|Set-ItemProperty|Clear-Content|Expand-Archive)\b/i],
+  ['perl-inplace', /\bperl\b[^\n]*\s-i\b/],
+  ['find-delete', /\bfind\b[^\n]*\s-delete\b/],
+  ['ps-write', /\b(Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Move-Item|Copy-Item|Rename-Item|Set-Item|Set-ItemProperty|Clear-Content|Expand-Archive)\b/i],
+  ['ps-rest-write', /\b(?:Invoke-RestMethod|Invoke-WebRequest)\b(?=[^\n]*(?:\s-Method\s+(?:Put|Post|Patch|Delete)\b|\s-Body\b))/i],
+  ['gh-write', /\bgh\s+(?:api\b(?=[^\n]*(?:\s(?:-X|--method)(?:=|\s+)(?:PUT|POST|PATCH|DELETE)\b|\s(?:-f|-F|--field|--raw-field|--input)\b))|(?:issue|pr|release)\s+create\b)/i],
+  ['curl-write', /\bcurl(?:\.exe)?\b(?=[^\n]*(?:\s(?:-X|--request)(?:=|\s+)(?:PUT|POST|PATCH|DELETE)\b|\s(?:-d|--data(?:-[a-z]+)?|-F|--form)\b))/i],
   ['dotnet-io-write', /\[(?:System\.)?IO\.File\]::(?:Write\w*|Append\w*|Delete|Move|Copy|Create)\b/i],
-  // 跳过 -C/-c/--git-dir(含空格形式)等全局选项; tag -l 与 stash list 为只读不算写
-  ['git-write', /\bgit(?:\.exe)?\b(?:\s+(?:-[Cc]\s+\S+|--git-dir(?:=|\s+)\S+|--work-tree=\S+|--no-pager|--paginate|--bare))*\s+(?:add|commit|rm|mv|restore|reset|clean|apply|merge|rebase|cherry-pick|revert|push|pull|fetch|clone|init|switch|checkout|gc|prune|stash(?!\s+(?:list|show)\b)|tag(?!\s+(?:-l|--list)\b))\b/i],
+  // 跳过 -C/-c/--git-dir(含空格形式)等全局选项; 只读 git fetch(无 -f/--force)、tag -l 与 stash list 不算写
+  ['git-write', /\bgit(?:\.exe)?\b(?:\s+(?:-[Cc]\s+\S+|--git-dir(?:=|\s+)\S+|--work-tree=\S+|--no-pager|--paginate|--bare))*\s+(?:add|commit|rm|mv|restore|reset|clean|apply|merge|rebase|cherry-pick|revert|push|pull|fetch(?=[^\n]*\s(?:-f|--force)\b)|clone|init|switch|checkout|gc|prune|update-ref|branch\s+(?:-[dD]|--delete)|stash(?!\s+(?:list|show)\b)|tag(?!\s+(?:-l|--list)\b))\b/i],
   ['dd-write', /\bdd\s+if=/],
 ];
 const CODE = [
@@ -28,13 +33,13 @@ const CODE = [
   ['fs-promise-write', /\b(?:fs\.promises|fsp)\.(writeFile|appendFile|mkdir|rm|rmdir|unlink|rename|copyFile|cp|truncate|chmod|chown|symlink|link|open)\s*\(/],
   ['fs-promises-fn', /['"](?:node:)?fs\/promises['"][\s\S]{0,2000}?\b(?:writeFile|appendFile|mkdir|rm|rmdir|unlink|rename|copyFile|cp|truncate|chmod|chown|symlink|link|open)\b/],
   ['open-write', /\bopenSync\s*\([^)]*['"][wa]/],
-  ['python-write', /\b(open\s*\([^)]*['"][wax]|write_text|write_bytes|json\.dump|pickle\.dump|shutil\.(copy|move|rmtree)|os\.(remove|unlink|rename|mkdir|makedirs|rmdir))\b/],
+  ['python-write', /\b(open\s*\([^)]*['"][wax]|write_text|write_bytes|json\.dump|pickle\.dump|shutil\.(copy|move|rmtree)|os\.(remove|unlink|rename|mkdir|makedirs|rmdir|system)|subprocess\.(?:run|Popen|call|check_call|check_output)\s*\(|sqlite3\.connect\s*\((?![^)]*mode=ro))|\.commit\s*\(|\.unlink\s*\(/],
   ['db-write', /\b(INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|CREATE\s+TABLE|DROP\s+TABLE|ALTER\s+TABLE)\b/i],
   ['sqlite-api', /\b\w+\.(run|exec)\s*\(\s*['"]\s*(INSERT|UPDATE|DELETE|CREATE|DROP|ALTER)/i],
   // 覆盖 ops_write_file/ops_edit_file/ops_remove/apply_patch
   ['tools-write', /\btools\.(write|edit|ops_write_file|ops_edit_file|ops_replace|ops_remove|ops_batch|apply_patch)\s*\(/],
-  ['tools-terminal', /\btools\.(terminal_send|terminal_open)\s*\(/],
-  ['tools-write-bracket', /\btools\[['"](write|edit|ops_write_file|ops_edit_file|ops_replace|ops_remove|ops_batch|apply_patch)['"]\]\s*\(/],
+  ['tools-terminal', /\btools\.(terminal_send|terminal_open|pwsh|bash)\s*\(/],
+  ['tools-write-bracket', /\btools\[['"](write|edit|ops_write_file|ops_edit_file|ops_replace|ops_remove|ops_batch|apply_patch|pwsh|bash|terminal_send)['"]\]\s*\(/],
 ];
 const CMD_FIELD = /\bcommand\s*:\s*([\s\S]{0,4000}?)(?=,\s*\w+\s*:|\}\s*\)|$)/g;
 const EXEC_CALL = /\b(execSync|exec|spawnSync|spawn|execFile|execFileSync)\s*\(\s*(['"`])([\s\S]{0,2000}?)\2/g;

@@ -38,7 +38,6 @@ const CACHE = new Map();
 export const FATAL_BATCH_REASONS = new Set(['es-missing', 'es-ipc', 'es-circuit-open', 'path-required', 'path-missing']);
 
 let lastLaunchAt = 0;
-let launchInFlight = false;
 let lastLaunchOk = false;
 let consecutiveFailures = 0;
 let breakerOpenUntil = 0;
@@ -55,7 +54,7 @@ export function cacheSet(key, r) {
 }
 
 // === ES进程调用与熔断 ===
-/** 找es.exe:config.esPath → env DSH_EVERYTHING_ES → 常见位置。找不到回空串。 */
+/** 找es.exe:config.esPath → env DSH_EVERYTHING_ES → 常见位置,找不到回空串 */
 export function esPath(config = {}) {
   const fromConfig = typeof config.esPath === 'string' ? config.esPath.trim() : '';
   // 显式指定即权威:给了但不存在就直说(es-missing)，别偷偷回落到候选
@@ -68,7 +67,7 @@ export function esPath(config = {}) {
   return '';
 }
 
-/** 跑一次es:参数走数组不过shell；支持动态剩余预算 timeoutMs；返回stdout Buffer。 */
+/** 跑一次es:参数走数组不过shell；支持动态剩余预算 timeoutMs；返回stdout Buffer */
 function runEs(es, args, timeoutMs = TIMEOUT_MS) {
   const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : TIMEOUT_MS;
   return new Promise((resolve, reject) => {
@@ -98,7 +97,7 @@ function runEs(es, args, timeoutMs = TIMEOUT_MS) {
   });
 }
 
-/** 无则自拉:起一个用户会话实例，detached不阻塞。返回是否尝试过。 */
+/** 无则自拉:起一个用户会话实例，detached不阻塞;返回是否尝试过 */
 function launchEverything() {
   for (const exe of EVERYTHING_CANDIDATES) {
     if (!existsSync(exe)) continue;
@@ -112,19 +111,13 @@ function launchEverything() {
   return false;
 }
 
-/** 2000ms 并发互斥自拉，避免并发请求重复拉起多个 Everything.exe 实例 */
+/** 2000ms 冷却节流自拉，避免并发请求重复拉起多个 Everything.exe 实例 */
 function launchEverythingOnce() {
   const now = Date.now();
-  if (launchInFlight) return true;
   if (now - lastLaunchAt < LAUNCH_COOLDOWN_MS) return lastLaunchOk;
-  launchInFlight = true;
   lastLaunchAt = now;
-  try {
-    lastLaunchOk = launchEverything();
-    return lastLaunchOk;
-  } finally {
-    launchInFlight = false;
-  }
+  lastLaunchOk = launchEverything();
+  return lastLaunchOk;
 }
 
 function recordEsSuccess() {
@@ -141,7 +134,7 @@ function recordEsFailure(err) {
   }
 }
 
-/** 跑es；带8s熔断器、2000ms自拉互斥与deadline剩余预算透传；若报IPC连不上，自拉一次再重试。 */
+/** 跑es；带8s熔断器、2000ms自拉冷却与deadline剩余预算透传；若报IPC连不上，自拉一次再重试 */
 export async function runEsWithRevive(es, argv, deadline) {
   if (breakerOpenUntil > Date.now()) {
     throw new Error('Everything IPC/超时连续失败，熔断冷却中（8s）');
@@ -186,7 +179,7 @@ export async function runEsWithRevive(es, argv, deadline) {
   }
 }
 
-/** UTF-8 优先，出现替换符就按GBK再解一次(es的文件名常是ANSI/GBK)。 */
+/** UTF-8 优先，出现替换符就按GBK再解一次(es的文件名常是ANSI/GBK) */
 // === 编码解码与格式化 ===
 function utf8OrGbk(buf) {
   try {
@@ -200,7 +193,7 @@ function utf8OrGbk(buf) {
   }
 }
 
-/** Buffer → 字符串:先认BOM(UTF-16LE/BE、UTF-8)，再UTF-8，最后GBK。 */
+/** Buffer → 字符串:先认BOM(UTF-16LE/BE、UTF-8)，再UTF-8，最后GBK */
 export function decode(buf) {
   if (typeof buf === 'string') return buf.replace(/^\uFEFF/, '');
   const b = buf || Buffer.alloc(0);
@@ -221,7 +214,7 @@ export function decode(buf) {
   return utf8OrGbk(b);
 }
 
-/** FILETIME(1601 起 100ns) → 'YYYY-MM-DD HH:mm'。 */
+/** FILETIME(1601 起 100ns) → 'YYYY-MM-DD HH:mm' */
 function filetimeToText(v) {
   if (v === undefined || v === null || v === '') return '';
   try {
@@ -331,7 +324,7 @@ export function buildArgs(args = {}) {
     }
     return p;
   };
-  const dirKey = (d) => (/^\\\\[^\\]/.test(d) || /^[A-Z]:/.test(d)) ? d.toLowerCase() : d;
+  const dirKey = (d) => { const s = String(d || '').replace(/\\/g, '/').replace(/^([a-z]:\/.+?)\/+$/i, '$1').replace(/^(\/.+?)\/+$/, '$1'); return (/^\/\/[^/]/.test(s) || /^[a-z]:/i.test(s)) ? s.toLowerCase() : s; };
   const dirList = [];
   const seenDir = new Set();
   if (Array.isArray(args.paths)) {
@@ -350,7 +343,7 @@ export function buildArgs(args = {}) {
   const desc = args.desc === true;
   if (sort === 'date') out.push('-sort', desc ? 'date-modified-descending' : 'date-modified');
   else if (sort === 'size') out.push('-sort', desc ? 'size-descending' : 'size');
-  else out.push('-sort', 'path');
+  else out.push('-sort', desc ? 'path-descending' : 'path');
 
   if (mode === 'regex' && hasExt) {
     out.push('regex:' + q);

@@ -265,15 +265,17 @@ function normNameSetIndex(val) {
 }
 
 function defaultModeState() {
-  return { mode: 'solo', standby: false, updatedAt: null, reason: '', by: '', usedSlugs: [], nameSetIndex: null };
+  return { mode: 'solo', standby: false, autoProceed: false, updatedAt: null, reason: '', by: '', usedSlugs: [], nameSetIndex: null };
 }
 
 function normModeEntry(j) {
   if (!j || typeof j !== 'object' || !MODE_NAMES.includes(j.mode)) return null;
   const standby = j.mode === 'solo' ? false : (j.standby !== false);
+  const autoProceed = j.mode !== 'solo' && !standby && j.autoProceed === true;
   return {
     mode: j.mode,
     standby,
+    autoProceed,
     updatedAt: j.updatedAt || null,
     reason: j.reason || '',
     by: j.by || '',
@@ -282,9 +284,26 @@ function normModeEntry(j) {
   };
 }
 
+const CORRUPT_MODE_FLAG = Symbol('corruptMode');
+
+function failClosedModeState(reason = '') {
+  return {
+    mode: 'duo',
+    standby: true,
+    autoProceed: false,
+    updatedAt: null,
+    reason: reason || 'division.json 损坏或不可读，已退回只读待命锁(fail-closed)',
+    by: 'system',
+    usedSlugs: [],
+    nameSetIndex: null,
+    corrupt: true,
+  };
+}
+
 function readModeStoreRaw(dataRoot) {
+  const fp = join(dataRoot, STATE_DIR, STATE_FILE);
   try {
-    const raw = readFileSync(join(dataRoot, STATE_DIR, STATE_FILE), 'utf8');
+    const raw = readFileSync(fp, 'utf8');
     const j = JSON.parse(raw);
     if (j && typeof j === 'object' && j.sessions && typeof j.sessions === 'object') {
       const sessions = Object.create(null);
@@ -296,11 +315,23 @@ function readModeStoreRaw(dataRoot) {
     }
     // 兼容旧版单文件扁平格式: 仅归入 global 桶，避免真实会话误继承旧全局锁
     const legacy = normModeEntry(j);
-    const out = Object.create(null);
-    if (legacy) out[MODE_DEFAULT_BUCKET] = legacy;
-    return out;
-  } catch { /* 可吞：没状态文件 = 空表 */ }
-  return Object.create(null);
+    if (legacy) {
+      const out = Object.create(null);
+      out[MODE_DEFAULT_BUCKET] = legacy;
+      return out;
+    }
+    console.warn?.('[maid-division] division.json 结构非法，退回只读待命锁(fail-closed): ' + fp);
+    const bad = Object.create(null);
+    bad[CORRUPT_MODE_FLAG] = 'division.json 结构非法';
+    return bad;
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return Object.create(null);
+    const msg = String((e && e.message) || e);
+    console.warn?.('[maid-division] division.json 损坏或不可读，退回只读待命锁(fail-closed): ' + fp + '｜' + msg);
+    const bad = Object.create(null);
+    bad[CORRUPT_MODE_FLAG] = 'division.json 损坏或不可读: ' + msg;
+    return bad;
+  }
 }
 
 function pruneModeSessions(sessions) {
@@ -313,6 +344,7 @@ function pruneModeSessions(sessions) {
 export function readMode(dataRoot, sessionId = null) {
   const key = modeBucketKey(sessionId);
   const sessions = readModeStoreRaw(dataRoot);
+  if (sessions[CORRUPT_MODE_FLAG]) return failClosedModeState(sessions[CORRUPT_MODE_FLAG]);
   return (Object.hasOwn(sessions, key) ? sessions[key] : null) || defaultModeState();
 }
 
@@ -333,6 +365,9 @@ function patchModeState(dataRoot, patch = {}, sessionId = null) {
     const standby = mode === 'solo'
       ? false
       : (typeof patch.standby === 'boolean' ? patch.standby : cur.standby);
+    const autoProceed = (mode === 'solo' || standby)
+      ? false
+      : (typeof patch.autoProceed === 'boolean' ? patch.autoProceed : (cur.standby === true && standby === false ? true : Boolean(cur.autoProceed)));
     let nameSetIndex = 'nameSetIndex' in patch ? normNameSetIndex(patch.nameSetIndex) : curNameSetIndex;
     if (patch.ensureNameSet === true && nameSetIndex === null) {
       nameSetIndex = normNameSetIndex(assignName({ sessionId }).setIndex);
@@ -340,6 +375,7 @@ function patchModeState(dataRoot, patch = {}, sessionId = null) {
     const nextEntry = {
       mode,
       standby,
+      autoProceed,
       updatedAt: patch.preserveUpdatedAt === true ? cur.updatedAt : ('updatedAt' in patch ? patch.updatedAt : new Date().toISOString()),
       reason: 'reason' in patch ? String(patch.reason || '') : cur.reason,
       by: 'by' in patch ? String(patch.by || '') : cur.by,
@@ -506,10 +542,12 @@ export function renderSection(state) {
   const isStandby = isTeam && state.standby === true;
   return [
     '【女仆·分工模式】现行=`' + state.mode + '`(' + m.label + '):' + who + ';' + m.rule,
-    isTeam ? '· 硬规则H0(长不执行):女仆长不做执行性改盘(写码/改配置/跑构建/批量替换/删文件);执行落女仆,长只做规划、派单、验收、汇报' : '',
+    isTeam ? '· 硬规则H0(长不执行):女仆长不做大段写码/改配置/跑构建/批量替换/删文件;错别字/标点/明显语病和几字微调允许顺手预修省轮次,涉及情节走向/人物口吻/大段增删须退回执笔女仆重改,后续审阅把关流程照走不省' : '',
     isStandby ? '· [待命只读锁] standby=true(待命/分工期):物理禁主格派活与写盘/git提交、禁子格一切读写/执行工具,仅做纸面分工并报「人齐待命」;等大人下开工令并由女仆长调 `maid_mode({ standby: false })` 解锁后再派活' : '',
-    (isTeam && !isStandby) ? '· [执行态禁早退] 子格吐纯文本即刻休眠;收到派单后把单内能修的项按范围改完并核 git diff(本地零检查,标「待 CI」)再汇报,严禁每改一点就写「下一步…」停步交权;女仆长见一次骂一次;派单限读取预算(基线1+终验1,中间只定点读/diff,禁「从头精读到末行」),多格共享基线与变更单,细则见 maid-brief' : '',
+    (isTeam && !isStandby) ? '· [执行态禁早退] 子格吐纯文本即刻休眠;收到派单后把单内能修的项按范围改完并核 git diff(本地零检查,标「待 CI」)再汇报,严禁每改一点就写「下一步…」停步交权;女仆长见一次骂一次;派单限读取预算(基线1+终验1,中间只定点读/diff,禁「从头精读到末行」),多格共享基线与变更单,采用「锁旧节+派新节」减负、同轮并发派审+合并记账,等待审阅避免密集 `list_agents` 轮询,细则见 maid-brief' : '',
+    isTeam ? '· [授权直通与冒泡纪律] ' + (state.autoProceed ? '当前已继承授权直通(autoProceed=true):' : '') + '一旦大人明确拍板放手推进，本轮任务全程直通到底、不再因常规动作中途停步反复问人；常规推进尽量静默省字，仅三情况破例简短冒泡报一声：①卡顿偏久 ②刚完成自动压缩对账 ③审阅意见明显分歧' : '',
     isTeam ? '· [压缩后防倒带] 若刚经历自动压缩或续聊，**先核对实时 `maid_mode({})`、任务板(`team_task_list`)与进度树**再动作；压缩摘要可能滞后，严禁仅凭旧摘要重派/回滚/覆盖已完成项' : '',
+    isTeam ? '· [宿主底层限制] 若见进度树空壳残留或空重复树直接忽略；`team_task_update` 遇乐观锁版本冲突时先调 `team_task_list` 取最新版本号再重试，不硬改宿主行为' : '',
     '· 叫人三判据(**同时**成立才叫):①可切互不依赖的块 ②每块都改盘 ③单人串行明显更慢;全体≤6,**同文件禁双写**,缺验收标准不派',
     '· 三级链路:长定计划与终审→助理进门钉3行口径(范围上限/明确不动区/完工判据)→女仆执行报账→助理出门初验打回或关悬空子卡(**不代落最终 `approved`**);女仆长紧急纠偏可直插点名叫停女仆',
     '· 桌面分工:`spawn_teammate`由长调(固定4工位`maid1~4`,duo=长1+助理1+女仆1默认2票);`team_task_create`/`send_message`可由助理执行;任务板为唯一进度真源;助理禁写源码/禁重`pwsh`/禁高频轮询且不对用户开口',
@@ -524,12 +562,12 @@ const TURN_AUTH = new Map();
 const MAX_TURN_AUTH_SESSIONS = 64;
 
 // 先剔除否定短语与非唤人用法，防止「别叫/不要叫/不叫/没让开团/暂缓开工/名叫」误判为授权
-const GRANT_NEG_RE = /(?:(?:先|暂)?(?:不要|不用|不必|无需|无须|不许|禁止|严禁|不能|不可|没让|未让|暂缓|取消|勿|别|不|没|未)[^\n，。！？、；,;]{0,4}(?:解锁写盘|解除待命|解除只读|准许动盘|可以动盘|开始写盘|准许写盘|放行写盘|解除锁|解开待命|上工令|开工|开团|进团|建团|组团|切(?:到|成)?(?:小组|女仆组|\bduo\b|\bteam\b)|开.{0,2}票|补票|加一?格|点名|解锁|动盘|写盘|开干|动手|叫|拉|派))|(?:(?:名叫|叫做|叫作|叫什么|叫啥|叫哪|它叫|这叫|那叫|变量叫|函数叫|文件叫|方法叫|字段叫|插件叫|工具叫|模块叫))/gi;
+const GRANT_NEG_RE = /(?:(?:先|暂)?(?:不要|不用|不必|无需|无须|不许|禁止|严禁|不能|不可|没让|未让|暂缓|取消|勿|别|不|没|未)[^\n，。！？、；,;]{0,4}(?:解锁写盘|解除待命|解除只读|准许动盘|可以动盘|开始写盘|准许写盘|放行写盘|解除锁|解开待命|上工令|开工|开团|进团|建团|组团|放手(?:推进|去做|干|办)?|全权(?:推进|处理|负责)?|直接推进|全程直通|一口气(?:做完|推到底)|直接做完|切(?:到|成)?(?:小组|女仆组|\bduo\b|\bteam\b)|开.{0,2}票|补票|加一?格|点名|解锁|动盘|写盘|开干|动手|叫|拉|派))|(?:(?:名叫|叫做|叫作|叫什么|叫啥|叫哪|它叫|这叫|那叫|变量叫|函数叫|文件叫|方法叫|字段叫|插件叫|工具叫|模块叫))/gi;
 const STANDBY_KEEP_RE = /(?:不要|别|勿|不能|不可|不许|禁止|严禁|没让|未让|先别|暂不)[^\n，。！？、；,;]{0,4}(?:解除|取消|结束|停止|退出)待命/;
 const STANDBY_NEG_RE = /(?:不要|别|不用|不必|无需|无须|取消|解除|结束|停止|退出)[^\n，。！？、；,;]{0,4}待命/g;
 const STANDBY_HOLD_RE = /(?:仅|先)?待命|不准.{0,6}(?:工作|干活|动盘|写盘|动手)|禁止.{0,6}(?:工作|干活|动盘|写盘)|(?:不要|别|勿).{0,4}(?:工作|干活|动盘|写盘|动手)/;
 // 2026-12-14: 删去过宽日常词「放开」「动手」(「权限放开有什么风险」「等会儿再动手」会误授L2写盘权),只留明确开工指令
-const WORK_GRANT_RE = /开工|上工令|解锁(?:写盘)?|解除待命|解除只读|准许动盘|可以动盘|开始写盘|准许写盘|放行写盘|解除锁|解开待命|开干|开始干活/;
+const WORK_GRANT_RE = /开工|上工令|解锁(?:写盘)?|解除待命|解除只读|准许动盘|可以动盘|开始写盘|准许写盘|放行写盘|解除锁|解开待命|开干|开始干活|放手(?:推进|去做|干|办)|全权(?:推进|处理|负责)|直接推进(?:到底)?|全程直通|一口气(?:做完|推到底)|直接做完/;
 const SPAWN_GRANT_RE = /叫(?:呗|吧|人|女仆|助理|[一二两三四五\d][格位名个]|个)|(?:叫|拉)(?:[A-Za-z0-9_-]{2,12}|[^\s，。！？、；,;]{1,4})(?:来|过来|出来|上来|进来|进团|帮忙|待命)|把(?:[A-Za-z0-9_-]{2,12}|[^\s，。！？、；,;]{1,4})(?:叫|拉)(?:来|过来|出来|上来|进来|进团)|(?:多|再)叫|点名|开(?!.{0,2}(?:发|支|车|机)票).{0,2}票|补票|领票|派(?:格|个|下去|女仆|助理)|开团|进团|建团|组团|切(?:到|成)?(?:小组|女仆组|\bduo\b|\bteam\b)|加一?格|拉(?:人|一格|个)/i;
 
 function normSid(sessionId) {
@@ -723,7 +761,7 @@ export function checkMaidModeGate({ curMode, want, hasStandbyArg, standby, sessi
       return {
         ok: false,
         code: 'spawn-blocked-same-turn',
-        note: '[越权硬闸] ' + lock.reason + ',禁止同回合自助开团、补票或解锁写盘;请先向大人汇报并等待新指令',
+        note: '[越权硬闸] ' + lock.reason + ',禁止同回合自助开团、补票或解锁写盘｜过闸方法：先向大人简短汇报被拦原因并停步，等大人新消息后再调 maid_mode（待命锁期间不得靠切 solo 躲闸，散班须经大人同意）',
       };
     }
   }
@@ -731,7 +769,7 @@ export function checkMaidModeGate({ curMode, want, hasStandbyArg, standby, sessi
     return {
       ok: false,
       code: 'solo-to-team-standby-false',
-      note: '[越权硬闸] 首次从 solo 切入 ' + normWant + ' 必须先以 standby=true(只读待命) 进团,禁止同次传 standby=false;人齐待命后等大人明确下开工令再调 maid_mode({ standby: false }) 解锁',
+      note: '[越权硬闸] 首次从 solo 切入 ' + normWant + ' 必须先以 standby=true(只读待命) 进团,禁止同次传 standby=false｜过闸方法：仅调 maid_mode({ mode: "' + normWant + '", confirm: true, standby: true }) 进团待命（待命锁期间不得靠切 solo 躲闸，散班须经大人同意）',
     };
   }
   if (requiredLevel > 0) {
@@ -743,13 +781,13 @@ export function checkMaidModeGate({ curMode, want, hasStandbyArg, standby, sessi
         return {
           ok: false,
           code: 'no-work-grant',
-          note: '[越权硬闸] 本回合大人仅授权进团待命(level 1),未下「开工/解锁/解除待命/开干」令(level 2)' + seenTip + ',禁止解除待命只读锁;先把方案报给大人,等大人一句话',
+          note: '[越权硬闸] 本回合大人仅授权进团待命(level 1),未下「开工/解锁/解除待命/开干/放手推进」令(level 2)' + seenTip + ',禁止解除待命只读锁｜过闸方法：先调 ask_user_question(id 以 maid_team 开头) 请大人点选「解锁并开工」（待命锁期间不得靠切 solo 躲闸，散班须经大人同意）',
         };
       }
       return {
         ok: false,
         code: 'no-user-grant',
-        note: '[越权硬闸] 本回合大人原话里没有「点名/叫/开票/开工/解锁」一类授权词且未通过结构化审批卡' + seenTip + ',禁止自助开团、补票或解锁写盘;优先用 ask_user_question(id 以 maid_team 开头) 请大人点选确认',
+        note: '[越权硬闸] 本回合大人原话里没有「点名/叫/开票/开工/解锁/放手推进」一类授权词且未通过结构化审批卡' + seenTip + ',禁止自助开团、补票或解锁写盘｜过闸方法：先调 ask_user_question(id 以 maid_team 开头) 请大人点选确认（待命锁期间不得靠切 solo 躲闸，散班须经大人同意）',
       };
     }
   }

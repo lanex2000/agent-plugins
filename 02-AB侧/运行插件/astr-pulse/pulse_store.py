@@ -708,7 +708,8 @@ class StoreMixin:
         try:
             with self._conn() as c:
                 rows = c.execute(
-                    "SELECT text FROM pulse_log WHERE kind LIKE 'sent%' ORDER BY id DESC LIMIT ?",
+                    "SELECT text FROM pulse_log WHERE kind LIKE 'sent%' "
+                    "AND kind NOT IN ('sent:reminder', 'sent:boot_notice') ORDER BY id DESC LIMIT ?",
                     (int(n),),
                 ).fetchall()
             return [re.sub(r"^\[[^\]]*\]\s*", "", r[0]) for r in rows if r[0]]
@@ -717,10 +718,11 @@ class StoreMixin:
             return []
 
     def _mark_proactive_replied_log(self, last_proactive_at, reply_min):
-        """把最近一条 sent* 日志的 meta 补写 replied=1 与 reply_min。"""
+        """把最近一条 sent* 日志(排除提醒/开机通知)的 meta 补写 replied=1 与 reply_min"""
         with self._conn(immediate=True) as c:
             row = c.execute(
                 "SELECT id, meta FROM pulse_log WHERE kind LIKE 'sent%' "
+                "AND kind NOT IN ('sent:reminder', 'sent:boot_notice') "
                 "AND ts <= ? ORDER BY id DESC LIMIT 1",
                 (last_proactive_at,),
             ).fetchone()

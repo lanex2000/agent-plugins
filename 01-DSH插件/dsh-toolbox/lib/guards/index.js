@@ -282,6 +282,37 @@ function toolResultFailed(res) {
   return Boolean(res.value && typeof res.value === "object" && (res.value.ok === false || res.value.isError === true));
 }
 
+const BINARY_READ_ERR_RE = /(?:binary|utf-?8|encoding|null\s*byte|二进制)/i;
+const BINARY_READ_HINT = "[read-hint] 二进制/非UTF-8文件勿重复read, 改用 python/node 按字节只读探查";
+
+function extractErrorText(val, seen = new WeakSet()) {
+  if (!val) return "";
+  if (typeof val === "string") return val;
+  if (val instanceof Error) return String(val.message || val);
+  if (typeof val !== "object") return "";
+  if (seen.has(val)) return "";
+  seen.add(val);
+  const parts = [];
+  for (const k of ["error", "message", "text"]) {
+    if (typeof val[k] === "string") parts.push(val[k]);
+  }
+  if (Array.isArray(val.content)) {
+    for (const b of val.content) {
+      if (b && typeof b.text === "string") parts.push(b.text);
+    }
+  }
+  if (val.value && typeof val.value === "object") {
+    parts.push(extractErrorText(val.value, seen));
+  }
+  return parts.join("\n");
+}
+
+function isBinaryReadError(tool, errOrRes) {
+  if (!READ_TOOLS.has(tool)) return false;
+  const txt = extractErrorText(errOrRes);
+  return Boolean(txt && BINARY_READ_ERR_RE.test(txt));
+}
+
 export function normalizeExec(exec) {
   const raw = exec && typeof exec === "object" ? exec : {};
   const args = raw.arguments && typeof raw.arguments === "object" ? raw.arguments : {};
@@ -548,10 +579,18 @@ export function apply(ctx, config = {}) {
         wrapped.askPartialPath = saved.file;
         throw wrapped;
       }
+      if (isBinaryReadError(normExec._tool, err) && !String(err?.message || err).includes("[read-hint]")) {
+        const wrapped = new Error(String(err?.message || err) + "\n" + BINARY_READ_HINT);
+        wrapped.cause = err;
+        throw wrapped;
+      }
       throw err;
     }
     if (toolResultFailed(res)) {
       refundConsumedTickets();
+      if (isBinaryReadError(normExec._tool, res)) {
+        warnHints.push(BINARY_READ_HINT);
+      }
     }
 
     const isInnerCall = exec?.parent !== undefined && exec?.parent !== null;

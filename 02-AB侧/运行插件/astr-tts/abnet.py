@@ -533,7 +533,7 @@ async def _ahttp_request(
                         delay = base_delay
                     await asyncio.sleep(delay)
                     continue
-                if 500 <= status < 600 or (status == 429 and is_probe and retry_read):
+                if 500 <= status < 600 or (status == 429 and is_probe):
                     _breaker_note_fail(breaker_key)
                     settled = True
                 return status, raw, resp_headers
@@ -658,7 +658,11 @@ async def anapcat_post(
         raise RuntimeError("NapCat HTTP %d: %s" % (status, detail))
     if not body:
         return None
-    parsed = json.loads(body.decode("utf-8", "replace"))
+    try:
+        parsed = json.loads(body.decode("utf-8", "replace"))
+    except ValueError as e:
+        detail = body[:120].decode("utf-8", "replace")
+        raise RuntimeError("NapCat HTTP %d 非JSON响应: %s (%s)" % (status, detail, e)) from None
     return parsed if isinstance(parsed, dict) else {"data": parsed}
 
 

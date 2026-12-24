@@ -246,7 +246,8 @@ async def find_files(self, event: AstrMessageEvent, query: str, path: str = "",
         return "检索超时，换个更具体的词再试"
     except Exception as e:  # noqa: BLE001
         exc("find_files", e)
-        return f"检索失败：{type(e).__name__}: {e}"
+        msg = re.sub(r"(?i)(api[_-]?key|token|secret|password)\s*[=:]\s*\S+", r"\1=***", str(e))
+        return f"检索失败：{type(e).__name__}: {msg[:200]}"
 
     text = (out or "").strip()
     if not text:

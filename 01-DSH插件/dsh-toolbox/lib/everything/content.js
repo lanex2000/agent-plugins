@@ -233,7 +233,7 @@ export function searchContent(args = {}) {
   const maxMatchesPerFile = toNum(args.maxMatchesPerFile, DEFAULT_MAX_MATCHES_PER_FILE, MAX_MATCHES_PER_FILE_CAP);
   const maxMatchesChars = toNum(args.maxMatchesChars, MAX_MATCHES_TOTAL_CHARS, MAX_MATCHES_TOTAL_CHARS_CAP);
   const offset = Math.max(0, Math.trunc(Number(args.offset) || 0));
-  // 时间预算(默认 6000ms),超时早停并标记 truncated:true
+  // 时间预算(默认 10000ms),超时早停并标记 truncated:true
   const timeBudgetMs = toNum(args.timeBudgetMs, DEFAULT_TIME_BUDGET_MS, MAX_TIME_BUDGET_MS);
   const deadline = Date.now() + timeBudgetMs;
 

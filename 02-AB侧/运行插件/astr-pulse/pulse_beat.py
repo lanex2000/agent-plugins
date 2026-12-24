@@ -585,7 +585,7 @@ class BeatMixin:
                 _line, _err = await self._call_llm(SYSTEM_PROMPT, _prompt, max_tokens=60)
                 if not _line:
                     break
-                _line = _scene_only_guard(_line, tier)
+                _line, _ = _scene_only_guard(_line, tier)
                 if not _line or self._max_similarity(_line, [str(prev_text or "")]) > 0.55:
                     info(f"[astr-pulse] 连发第 {_i + 2} 条被净检/查重拦截（{reason}）")
                     break

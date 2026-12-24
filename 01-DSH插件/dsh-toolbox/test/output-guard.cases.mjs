@@ -79,8 +79,11 @@ try {
   expect("EXEMPT skill豁免", og.guardResult({ name: "skill" }, bigLines, { spillRoot }) === bigLines);
   expect("EXEMPT dsh_find豁免", og.guardResult({ name: "dsh_find" }, bigLines, { spillRoot }) === bigLines);
   expect("CMD cmd与exec识别为命令工具", og.isCommandTool("cmd") && og.isCommandTool("exec"));
+  const smallJson = JSON.stringify({ items: Array.from({ length: 40 }, (_, i) => ({ id: i, v: "a".repeat(25) })) });
+  expect("EXEMPT 非命令工具<=6800合法JSON豁免", og.guardResult({ name: "web_fetch" }, smallJson, { spillRoot }) === smallJson);
   const bigJson = JSON.stringify({ items: Array.from({ length: 400 }, (_, i) => ({ id: i, v: "a".repeat(25) })) });
-  expect("EXEMPT 非命令工具合法JSON豁免", og.guardResult({ name: "web_fetch" }, bigJson, { spillRoot }) === bigJson);
+  const bigJsonOut = og.guardResult({ name: "web_fetch" }, bigJson, { spillRoot });
+  expect("CAP 非命令工具>6800单槽JSON按预算截断落盘", bigJsonOut.includes(og.MARKER) && bigJsonOut.length <= 6800);
   const cmdJson = og.guardResult({ name: "run_code" }, bigJson, { spillRoot });
   expect("CMD 命令工具超长JSON落盘.json并截断", cmdJson.includes(og.MARKER) && /\.json\s*\|/.test(cmdJson));
 
@@ -223,6 +226,41 @@ try {
   const cjkOverOut = og.guardResult({ name: "run_code", arguments: {} }, cjkOver, { spillRoot });
   expect("CJK 超字符上限中文run_code输出仍正常截断落盘",
     typeof cjkOverOut === "string" && cjkOverOut.includes("完整输出已落盘") && cjkOverOut.length < cjkOver.length, true);
+
+  // 2026-12-23(小Neon-A): 长文/大代码「先目录、后并取」结构索引与范围合并回归
+  const docLines = [
+    "# 第一章 概览",
+    ...Array.from({ length: 80 }, (_, i) => `概览正文第 ${i + 1} 行内容用于测试长文结构目录提取`),
+    "## 第二章 实现细节",
+    "export function alphaHandler(x) {",
+    "  return x + 1;",
+    "}",
+    ...Array.from({ length: 80 }, (_, i) => `细节正文第 ${i + 1} 行内容用于触发输出截断与目录附带`),
+    "export class BetaRunner {",
+    "  run() { return true; }",
+    "}",
+    ...Array.from({ length: 60 }, (_, i) => `尾部正文第 ${i + 1} 行`),
+  ].join("\n");
+  const toc = og.buildStructureIndex(docLines);
+  expect("TOC buildStructureIndex 提取章节/函数/类",
+    toc.items.length === 4 && toc.items[0].kind === "h1" && toc.items[2].title === "alphaHandler" && toc.items[3].kind === "class",
+    true);
+  const sliced = og.extractLineRanges(docLines, [[1, 3], [2, 5], [82, 85]]);
+  expect("TOC extractLineRanges 合并重叠区间并精确切片",
+    sliced.length === 2 && sliced[0].start === 1 && sliced[0].end === 5 && sliced[1].start === 82 && sliced[1].end === 85,
+    true);
+  const tocTrunc = og.truncateText(docLines, { tool: "run_code", spillRoot });
+  expect("TOC 截断落盘附带结构目录且总长<=6800且fixHint无句号",
+    tocTrunc.changed && tocTrunc.text.includes("[结构目录") && tocTrunc.text.length <= 6800 && !tocTrunc.fixHint.includes("。"),
+    true);
+
+  // v7.1: ~6KB / 200 行中文日志不因 >180 行被误截(MIN_LINE_TRUNC_BYTES=8192)
+  const cjkLog200 = Array.from({ length: 200 }, (_, i) => `日志行${String(i + 1).padStart(3, "0")} 记录任务状态正常`).join("\n");
+  const cjkLog200Bytes = Buffer.byteLength(cjkLog200, "utf8");
+  const cjkLog200Out = og.guardResult({ name: "run_code", arguments: {} }, cjkLog200, { spillRoot });
+  expect("CJK v7.1 ~6KB/200行中文日志不误截",
+    cjkLog200Bytes > 4096 && cjkLog200Bytes < 8192 && cjkLog200Out === cjkLog200,
+    true);
 
   if (typeof effectDispose === "function") effectDispose();
   expect("INTEGRATION ctx.effect卸载清除监听", handler === null && postHandler === null);

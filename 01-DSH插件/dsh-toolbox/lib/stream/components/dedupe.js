@@ -17,6 +17,7 @@ import { installStreamHook, registerStream } from '../stream-hook.js'
 import { getDshHome } from '../../../../_shared/core/dsh-paths.mjs'
 import { makeJsonlWriter } from '../../../../_shared/core/obs-writer.mjs'
 import { resolveSessionId } from '../../../../_shared/core/session-id.mjs'
+import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 
 // === 常量与豁免表配置 ===
@@ -296,10 +297,11 @@ function toolAnchorOf(msg) {
   if (!msg || typeof msg !== 'object') return ''
   const ids = toolIdsOf(msg)
   if (ids.length > 0) return 'tc:' + ids[0]
-  const head = typeof msg.content === 'string'
-    ? msg.content.slice(0, 64)
-    : (() => { try { return JSON.stringify(msg.content).slice(0, 64) } catch { return '' } })()
-  return 'fp:' + String(msg.role || '') + ':' + String(msg.name || '') + ':' + head
+  const raw = typeof msg.content === 'string'
+    ? msg.content
+    : (() => { try { return JSON.stringify(msg.content) ?? '' } catch { return '' } })()
+  const digest = createHash('sha1').update(raw).digest('hex').slice(0, 8)
+  return 'fp:' + String(msg.role || '') + ':' + String(msg.name || '') + ':' + raw.length + ':' + digest + ':' + raw.slice(0, 64)
 }
 
 function findAnchorIndex(messages, anchor, hintIdx = -1) {
@@ -407,10 +409,21 @@ function stripThinkingFromAssistant(msg) {
   return { changed, savedChars, msg: changed ? next : msg }
 }
 
-function foldToolPayload(val, toolName, minChars) {
+function foldErrorPlaceholder(toolName, rawText, origLen) {
+  const label = toolName || 'tool'
+  const text = String(rawText ?? '')
+  const MAX_ERR_EXCERPT = 360
+  let excerpt = text
+  if (text.length > MAX_ERR_EXCERPT) {
+    excerpt = text.slice(0, 220) + '\n…\n' + text.slice(-120)
+  }
+  return `[ctx-compact已折旧|工具:${label}|原长:${origLen}字|错误摘录]\n${excerpt}`
+}
+
+function foldToolPayload(val, toolName, minChars, isError = false) {
   if (typeof val === 'string') {
     if (val.length <= minChars || val.startsWith('[ctx-compact已折旧|')) return { changed: false, savedChars: 0, value: val }
-    const ph = foldPlaceholder(toolName, val.length)
+    const ph = isError ? foldErrorPlaceholder(toolName, val, val.length) : foldPlaceholder(toolName, val.length)
     return { changed: true, savedChars: Math.max(0, val.length - ph.length), value: ph }
   }
   // 数组形态(如Anthropic/MCP的tool_result.content块数组)折后保留块结构,不压成裸字符串
@@ -420,36 +433,40 @@ function foldToolPayload(val, toolName, minChars) {
     }
     const rawLen = estimateTextLen(val)
     if (rawLen <= minChars) return { changed: false, savedChars: 0, value: val }
-    const ph = foldPlaceholder(toolName, rawLen)
+    const rawText = isError ? (() => { try { return val.map((x) => (typeof x?.text === 'string' ? x.text : JSON.stringify(x))).join('\n') } catch { return '' } })() : ''
+    const ph = isError ? foldErrorPlaceholder(toolName, rawText, rawLen) : foldPlaceholder(toolName, rawLen)
     return { changed: true, savedChars: Math.max(0, rawLen - ph.length), value: [{ type: 'text', text: ph }] }
   }
   // 单块 { type: 'text', text: '...' } 保留 .text 结构而非改写为 .value
   if (val && typeof val === 'object' && val.type === 'text' && typeof val.text === 'string' && !('value' in val)) {
     if (val.text.length <= minChars || val.text.startsWith('[ctx-compact已折旧|')) return { changed: false, savedChars: 0, value: val }
-    const ph = foldPlaceholder(toolName, val.text.length)
+    const ph = isError ? foldErrorPlaceholder(toolName, val.text, val.text.length) : foldPlaceholder(toolName, val.text.length)
     return { changed: true, savedChars: Math.max(0, val.text.length - ph.length), value: { ...val, text: ph } }
   }
   if (val && typeof val === 'object' && typeof val.type === 'string' && 'value' in val && AI_SDK_OUTPUT_TYPES.test(val.type)) {
+    const isErrType = isError || val.type === 'error-text' || val.type === 'error-json'
     // AI SDK对象型tool-result.output(text/json/error-text/content等)折旧后保留对象形态,不再压成裸字符串
     if ((val.type === 'text' || val.type === 'error-text') && typeof val.value === 'string') {
       if (val.value.length <= minChars || val.value.startsWith('[ctx-compact已折旧|')) return { changed: false, savedChars: 0, value: val }
-      const ph = foldPlaceholder(toolName, val.value.length)
+      const ph = isErrType ? foldErrorPlaceholder(toolName, val.value, val.value.length) : foldPlaceholder(toolName, val.value.length)
       return { changed: true, savedChars: Math.max(0, val.value.length - ph.length), value: { ...val, value: ph } }
     }
     if (typeof val.value === 'string' && val.value.startsWith('[ctx-compact已折旧|')) return { changed: false, savedChars: 0, value: val }
     const rawLen = estimateTextLen(val)
     if (rawLen <= minChars) return { changed: false, savedChars: 0, value: val }
-    const ph = foldPlaceholder(toolName, rawLen)
+    const rawText = isErrType ? (() => { try { return typeof val.value === 'string' ? val.value : JSON.stringify(val.value) } catch { return '' } })() : ''
+    const ph = isErrType ? foldErrorPlaceholder(toolName, rawText, rawLen) : foldPlaceholder(toolName, rawLen)
     return {
       changed: true,
       savedChars: Math.max(0, rawLen - ph.length),
-      value: { type: (val.type === 'error-text' || val.type === 'error-json') ? 'error-text' : 'text', value: ph },
+      value: { type: isErrType ? 'error-text' : 'text', value: ph },
     }
   }
   if (val && typeof val === 'object') {
     const rawLen = estimateTextLen(val)
     if (rawLen <= minChars) return { changed: false, savedChars: 0, value: val }
-    const ph = foldPlaceholder(toolName, rawLen)
+    const rawText = isError ? (() => { try { return JSON.stringify(val) } catch { return '' } })() : ''
+    const ph = isError ? foldErrorPlaceholder(toolName, rawText, rawLen) : foldPlaceholder(toolName, rawLen)
     return { changed: true, savedChars: Math.max(0, rawLen - ph.length), value: ph }
   }
   return { changed: false, savedChars: 0, value: val }
@@ -459,10 +476,11 @@ function foldToolMessage(msg, nameMap, minChars) {
   let changed = false
   let savedChars = 0
   const fallbackName = msg.name || nameMap.get(String(msg.tool_call_id || '')) || ''
+  const msgIsError = Boolean(msg.isError || msg.is_error)
 
   if (typeof msg.content === 'string') {
     if (isCompactExemptTool(fallbackName)) return { changed: false, savedChars: 0, msg }
-    const r = foldToolPayload(msg.content, fallbackName, minChars)
+    const r = foldToolPayload(msg.content, fallbackName, minChars, msgIsError)
     if (!r.changed) return { changed: false, savedChars: 0, msg }
     return { changed: true, savedChars: r.savedChars, msg: { ...msg, content: r.value } }
   }
@@ -478,7 +496,8 @@ function foldToolMessage(msg, nameMap, minChars) {
       if (isCompactExemptTool(tName)) { nextContent.push(b); continue }
       const field = 'output' in b ? 'output' : ('result' in b ? 'result' : ('content' in b ? 'content' : null))
       if (!field) { nextContent.push(b); continue }
-      const r = foldToolPayload(b[field], tName, minChars)
+      const blkIsError = msgIsError || Boolean(b.isError || b.is_error)
+      const r = foldToolPayload(b[field], tName, minChars, blkIsError)
       if (!r.changed) { nextContent.push(b); continue }
       changed = true
       savedChars += r.savedChars
@@ -656,7 +675,13 @@ export function compactHistory(messages, state = { foldedBefore: 0, foldedAnchor
 
   // 推进水位线(只在越过stepToolTurns时整块跳步,平时保持前缀冻结)
   if (toolIdxs.length > hot) {
-    const candidate = toolIdxs[toolIdxs.length - hot]
+    let candidate = toolIdxs[toolIdxs.length - hot]
+    // 对齐同一 assistant 并行批次边界,避免把同批 tool_result 切开半折旧
+    const grpAstIdx = pairedAssistantIndex(messages, candidate)
+    if (grpAstIdx >= 0) {
+      const firstInBatch = toolIdxs.find((idx) => idx > grpAstIdx)
+      if (firstInBatch !== undefined) candidate = firstInBatch
+    }
     let uncompacted = 0
     for (const idx of toolIdxs) {
       if (idx >= state.foldedBefore && idx < candidate) uncompacted += 1
@@ -672,7 +697,8 @@ export function compactHistory(messages, state = { foldedBefore: 0, foldedAnchor
 
   const cut = state.foldedBefore
   const hotThinkStart = cut > 0 ? pairedAssistantIndex(messages, cut) : 0
-  const thinkCut = Math.max(hotThinkStart, lastUserIdx)
+  // 严格随 hotThinkStart 阶梯推进,不再每轮新 user 消息剥离上一轮 thinking 击穿 KV Prefix Cache
+  const thinkCut = hotThinkStart
   if (thinkCut <= 0 && cut <= 0) return stats
 
   const nameMap = cut > 0 ? buildToolNameMap(messages) : new Map()

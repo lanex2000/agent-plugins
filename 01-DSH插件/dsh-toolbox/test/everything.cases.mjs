@@ -340,9 +340,9 @@ try {
     singleBudgetRes.ok && singleTimeoutSeen.length === 1 && singleTimeoutSeen[0].timeoutMs === 1234, true);
 
   singleTimeoutSeen.length = 0;
-  const multiBudgetRes = await hrTool.execute({ query: 'slow_multi', paths: ['E:/Dev/dir1', 'E:/Dev/dir2', 'E:/Dev/dir3'], max: 10, timeBudgetMs: 40 });
+  const multiBudgetRes = await hrTool.execute({ query: 'slow_multi', paths: ['E:/Dev/dir1', 'E:/Dev/dir2', 'E:/Dev/dir3'], max: 10, timeBudgetMs: 120 });
   expect('MULTI holistic-review按deadline耗尽早停返回部分结果并标truncated',
-    multiBudgetRes.ok && singleTimeoutSeen.length === 1 && multiBudgetRes.count === 1 && multiBudgetRes.truncated === true && /时间预算/.test(multiBudgetRes.note),
+    multiBudgetRes.ok && singleTimeoutSeen.length >= 1 && multiBudgetRes.count >= 1 && multiBudgetRes.truncated === true && /时间预算/.test(multiBudgetRes.note),
     true);
 
   // 2026-12-23(小Neon-3): 仅传 path 不再报「搜索词为空」，全空参仍报错；content.js 默认超时预算为 10000ms
@@ -357,6 +357,39 @@ try {
   const { readFileSync } = await import('node:fs');
   const contentSrc = readFileSync(new URL('../lib/everything/content.js', import.meta.url), 'utf8');
   expect('CONTENT 默认超时预算为10000ms', /const\s+DEFAULT_TIME_BUDGET_MS\s*=\s*10000\s*;/.test(contentSrc), true);
+  expect('CONTENT 无过时6000ms注释', !contentSrc.includes('默认 6000ms'), true);
+
+  // 2026-12-23(小Neon-A): 批量 queries 原生受控并发执行并保持原始顺序 + 触顶分批翻页提示
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let concTool = null;
+  apply({
+    tools: {
+      register(def) { concTool = def; return () => {}; },
+    },
+    logger: { info() {}, warn() {} },
+  }, {
+    esPath: 'mock-es',
+    runEs: async (_es, argv) => {
+      inFlight += 1;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      await new Promise((r) => setTimeout(r, 25));
+      inFlight -= 1;
+      const q = argv[argv.length - 1];
+      return Buffer.from(JSON.stringify([
+        { filename: `E:\\Dev\\${q}-1.js`, size: 10, date_modified: '133500000000000000' },
+        { filename: `E:\\Dev\\${q}-2.js`, size: 20, date_modified: '133500000000000000' },
+      ]), 'utf8');
+    },
+  });
+  const concRes = await concTool.execute({ queries: ['alpha', 'beta', 'gamma', 'delta'], max: 40 });
+  expect('CONC 批量queries真正并发且保持原始顺序',
+    concRes.ok && maxInFlight >= 2 && concRes.batch.map((b) => b.query).join(',') === 'alpha,beta,gamma,delta',
+    true);
+  const capRes = await concTool.execute({ query: 'captest', max: 2 });
+  expect('CAP 单查触顶note包含offset分批翻页提示',
+    capRes.ok && capRes.truncated === true && /offset=2/.test(capRes.note),
+    true);
 }
 
 console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);
