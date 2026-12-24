@@ -711,13 +711,11 @@ export function resetTurnAuth(sessionId = null) {
 }
 
 /** P0 越权物理硬闸判定(单一真源,供 lib/index.js 与离线自检共用) */
-export function checkMaidModeGate({ curMode, curStandby, want, hasStandbyArg, standby, sessionId }) {
+export function checkMaidModeGate({ curMode, want, hasStandbyArg, standby, sessionId }) {
   const normWant = String(want || '').trim().toLowerCase();
   const wantsUnlock = Boolean(hasStandbyArg) && standby === false;
   const wantsTeam = Boolean(normWant && normWant !== 'solo');
-  // 2026-12-24:待命锁在非 solo 模式下有效时,切 solo 会隐式清锁,必须与显式解锁同级授权,禁作绕闸后门
-  const wantsSoloOut = normWant === 'solo' && String(curMode || 'solo') !== 'solo' && curStandby === true;
-  const requiredLevel = (wantsUnlock || wantsSoloOut) ? 2 : (wantsTeam ? 1 : 0);
+  const requiredLevel = wantsUnlock ? 2 : (wantsTeam ? 1 : 0);
 
   if (requiredLevel > 0) {
     const lock = isSelfGrantLocked(sessionId);
