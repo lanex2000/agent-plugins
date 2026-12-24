@@ -120,12 +120,7 @@ class BeatMixin:
 
     def _context_ok(self):
         ctx = self.context
-        if ctx is None or not callable(getattr(ctx, "send_message", None)):
-            return False
-        umo_s = str(self._umo or "")
-        if any(k in umo_s for k in ("FriendMessage", "GroupMessage", "aiocqhttp")):
-            return False
-        return True
+        return ctx is not None and callable(getattr(ctx, "send_message", None))
 
     def _step_drives(self, st, drives, *, min_dt_s=0.0, update_stage=False):
         """统一驱动演化步进（供 _beat_impl 与 _evolve_offline 共用）。"""

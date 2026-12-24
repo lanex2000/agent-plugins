@@ -331,43 +331,18 @@ def _napcat_not_ready(why):
 class SendMixin:
     # === 通道发送与撤回 ===
     async def _send_via_napcat(self, text, umo=""):
-        """NapCat 异步直发（经 abnet.anapcat_post，写操作 retry_read=False；保留 CancelledError 传播）。"""
+        """兼容旧调用名：主动消息改走 AstrBot context.send_message，确保进入会话记录。"""
         _umo_s = str(umo or self._umo or "")
         _parts = _umo_s.split(":")
         _kind = _parts[1] if len(_parts) >= 3 else ""
         if "group" in _kind.lower() or "temp" in _kind.lower():
-            return None, "group_umo（主动消息只走私聊；交给 context 回落）"
-        uid = _umo_s.rsplit(":", 1)[-1]
-        if not uid.isdigit():
-            return None, "umo_not_numeric"
+            return None, "not_ready:group_umo（主动消息只走私聊）"
+        ctx = getattr(self, "context", None)
+        if ctx is None or not callable(getattr(ctx, "send_message", None)):
+            return None, "not_ready:context_unavailable"
         try:
             body_text = outgoing_text(str(text), umo_kind="friend", umo=_umo_s)
-            payload = await anapcat_post(
-                "/send_private_msg",
-                {"user_id": int(uid), "message": body_text},
-                timeout=8.0,
-                retry_read=False,
-            )
-            if not isinstance(payload, dict):
-                raise RuntimeError("napcat_send 响应异常：%r" % (payload,))
-            _rc = payload.get("retcode")
-            if _rc is not None:
-                _rc_i = int(_rc)
-                if _rc_i != 0:
-                    raise RuntimeError("napcat_send 状态失败(retcode=%d)：%r" % (_rc_i, payload))
-            if str(payload.get("status") or "").lower() != "ok":
-                raise RuntimeError("napcat_send 响应状态不明：%r" % (payload,))
-            raw_mid = (payload.get("data") or {}).get("message_id")
-            if not raw_mid:
-                raise RuntimeError("napcat_send 没拿到 message_id：%r" % (payload,))
-            mid = int(raw_mid)
-            box = _abshared._pack_box()
-            with box._init_lock:
-                box.last_napcat_sent = (mid, body_text)
-                _abshared._put_bounded(
-                    "last_napcat_sent_map", str(mid), body_text,
-                    _abshared._NAPCAT_SENT_MAX, box=box, locked=True,
-                )
+            await ctx.send_message(_umo_s, MessageChain([Plain(body_text)]))
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
@@ -378,8 +353,9 @@ class SendMixin:
             if _okind == "not_ready":
                 return None, "not_ready:" + _why
             _fkind = _napcat_failure_kind(e)
-            return None, ("unknown:" + _why) if _fkind == SEND_UNKNOWN else _why
-        return int(mid), ""
+            return None, ("unknown:" + _why) if _fkind == SEND_UNKNOWN else ("not_ready:" + _why)
+        self._last_sent_text = body_text
+        return None, ""
 
     def _umo_kind(self, umo=""):
         _parts = str(umo or self._umo or "").split(":")
@@ -704,14 +680,18 @@ class SendMixin:
                 _in_flight = "napcat"
                 _mid, _why = await self._send_via_napcat(text, target_umo)
                 _in_flight = ""
-                if _mid is not None:
+                if _mid is not None or _why == "":
                     _sent_ok = True
                     _msg_id = _mid
-                    _actual = last_napcat_sent_text(_mid)
-                    if _actual:
-                        text = _actual
+                    _via_context = _mid is None
+                    if _mid is not None:
+                        _actual = last_napcat_sent_text(_mid)
+                        if _actual:
+                            text = _actual
+                    if getattr(self, "_last_sent_text", ""):
+                        text = self._last_sent_text
                     self._last_sent_text = text
-                    info("send", via="napcat", mid=_mid, umo=target_umo, chars=len(text))
+                    info("send", via=("context" if _mid is None else "napcat"), mid=_mid, umo=target_umo, chars=len(text))
                 elif _napcat_suppress(_why):
                     info("skip", reason="outgoing_suppress", gate="outgoing_text", why=_why, umo=target_umo)
                     def _on_nap_sup():
