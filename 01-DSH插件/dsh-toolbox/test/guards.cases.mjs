@@ -1510,6 +1510,19 @@ expect('BLK 前台sleep 10单独成句硬拦', blk.decide(cmd('sleep 10')), true
     rmSync(symTmp, { recursive: true, force: true });
   }
 
+  // v8.2 回归: 只读 gh api 与 cwd 在 ~/.dsh 下不误触死锁层, 真实写入 ~/.dsh 仍硬拦
+  const dshCwd = 'C:\\Users\\LANE\\.dsh\\workspaces\\demo';
+  expect('TAMPER 只读 gh api GET 在 ~/.dsh cwd 下放行',
+    evaluateTamper({ name: 'pwsh', sessionId: sidNoTicket, args: { cwd: dshCwd, command: 'gh api repos/lanex2000/agent-plugins/commits/main' } }), false);
+  expect('TAMPER 只读 gh api 带 -q 在 ~/.dsh cwd 下放行',
+    evaluateTamper({ name: 'bash', sessionId: sidNoTicket, args: { cwd: '/tmp/fake/.dsh/ws', command: 'gh api repos/lanex2000/agent-plugins/commits/main -q .sha' } }), false);
+  expect('TAMPER gh api POST 不误判为死锁层(远端 API 路径非本地 .dsh 文件)',
+    evaluateTamper({ name: 'bash', sessionId: sidNoTicket, args: { cwd: '/tmp/fake/.dsh/ws', command: 'gh api -X POST repos/lanex2000/agent-plugins/dispatches -f ref=main' } })?.tier !== 'deadlock', true);
+  expect('TAMPER ~/.dsh cwd 下显式重定向写仍死锁拦',
+    evaluateTamper({ name: 'pwsh', sessionId: sidNoTicket, args: { cwd: dshCwd, command: 'Set-Content settings.json "{}"' } })?.tier === 'deadlock', true);
+  expect('TAMPER ~/.dsh cwd 下 write 工具改相对文件仍死锁拦',
+    evaluateTamper({ name: 'write', sessionId: sidNoTicket, args: { cwd: dshCwd, file_path: 'settings.json', content: '{}' } })?.tier === 'deadlock', true);
+
   gateMod.resetCounters();
   askMod.reset();
 }

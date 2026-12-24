@@ -427,13 +427,23 @@ const CORE_RAW_RE = /(?:^|[\\/\s"'=:,])(?:gate-modes\.json|cordis\.patch\.yml|ca
 
 const RUN_CODE_WRITE_CALL_RE = /\btools\s*(?:\.\s*(?:write|write_file|edit|edit_file|apply_patch|ops_write_file|ops_edit_file|ops_replace|ops_batch|create_file|save_file)|\[\s*['"`](?:write|write_file|edit|edit_file|apply_patch|ops_write_file|ops_edit_file|ops_replace|ops_batch|create_file|save_file)['"`]\s*\])|\b(?:fs\.)?(?:writeFileSync|writeFile|appendFileSync|appendFile|copyFileSync|copyFile|renameSync|rename|unlinkSync|unlink|rmSync|rm|createWriteStream)\s*\(|\bPath\s*\([^)]*\)\s*\.\s*(?:write_text|write_bytes|unlink)\s*\(|\bshutil\s*\.\s*(?:copy|copy2|copyfile|move)\s*\(|\bos\s*\.\s*(?:remove|unlink|rename|replace)\s*\(|\bopen\s*\([^,\n)]+,\s*['"][wax+]['"]/i;
 
+const TAMPER_GH_API_WRITE_RE = /(?:^|\s)(?:-X|--method)(?:=|\s+)(?!GET\b|HEAD\b)[A-Za-z]+|(?:^|\s)(?:-f|-F|--field|--raw-field|--input)(?:=|\s|$)/i;
+const TAMPER_GH_READONLY_SUB_RE = /^\s*gh(?:\.exe)?\s+(?:repo|pr|issue|run|workflow|release)\s+(?:list|view|status|diff|checks)\b/i;
+function isReadonlyGhSeg(seg) {
+  const s = String(seg || "").trim();
+  if (/^\s*gh(?:\.exe)?\s+api\b/i.test(s)) {
+    return !TAMPER_GH_API_WRITE_RE.test(stripSafeQuoted(s));
+  }
+  return TAMPER_GH_READONLY_SUB_RE.test(s);
+}
+
 function isNonTamperingShell(cmd) {
   const raw = String(cmd || "").trim();
   if (!raw || TAMPER_SHELL_SUBST_RE.test(raw)) return false;
   const stripped = stripBenignRedirects(raw);
   if (TAMPER_SHELL_MUTATE_RE.test(stripSafeQuoted(stripped))) return false;
   const segs = commandSegments(stripped);
-  return segs.length > 0 && segs.every((seg) => TAMPER_READONLY_SHELL_RE.test(seg) || TAMPER_SAFE_GIT_INDEX_RE.test(seg) || TAMPER_PRINT_SHELL_RE.test(seg));
+  return segs.length > 0 && segs.every((seg) => TAMPER_READONLY_SHELL_RE.test(seg) || TAMPER_SAFE_GIT_INDEX_RE.test(seg) || TAMPER_PRINT_SHELL_RE.test(seg) || isReadonlyGhSeg(seg));
 }
 
 function expandHomePrefix(rawPath) {
@@ -520,18 +530,25 @@ function extractPatchTargets(patchText) {
 function extractShellTamperTargets(cmd) {
   const stripped = stripBenignRedirects(String(cmd || ""));
   const targets = [];
+  const add = (value, explicit) => {
+    const v = String(value ?? "").trim().replace(/^["']|["']$/g, "");
+    if (!v || /^https?:\/\//i.test(v)) return;
+    targets.push({ value: v, explicit });
+  };
   const redirRe = /(?:^|[\s;|&])(?:[0-9]*)>>?\|?\s*(?!&[0-9])("[^"]+"|'[^']+'|[^\s;|&<>]+)/g;
   let m;
-  while ((m = redirRe.exec(stripped))) targets.push(m[1]);
+  while ((m = redirRe.exec(stripped))) add(m[1], true);
   const cmdletRe = /\b(?:Set-Content|Out-File|Add-Content|Clear-Content|sc|ac)\b(?:[^\n;|&]*?\s+-(?:Path|LiteralPath|FilePath)\s+("[^"]+"|'[^']+'|[^\s;|&]+)|\s+("[^"]+"|'[^']+'|[^\s;|&-]+))/gi;
-  while ((m = cmdletRe.exec(stripped))) targets.push(m[1] || m[2]);
+  while ((m = cmdletRe.exec(stripped))) add(m[1] || m[2], true);
   const teeRe = /\btee\b(?:\s+-[a-zA-Z]+)*\s+("[^"]+"|'[^']+'|[^\s;|&-][^\s;|&]*)/gi;
-  while ((m = teeRe.exec(stripped))) targets.push(m[1]);
+  while ((m = teeRe.exec(stripped))) add(m[1], true);
   const tokRe = /"([^"\n]+)"|'([^'\n]+)'|([^\s;|&<>]+)/g;
   while ((m = tokRe.exec(stripped))) {
     const t = String(m[1] ?? m[2] ?? m[3] ?? "").trim();
     if (!t || t.startsWith("-")) continue;
-    if (/[\\/]|^\~|\.(?:json|ya?ml|js|mjs|cjs|ts|md|py|sh|ps1)$/i.test(t)) targets.push(t);
+    // 忽略 HTTP(S) URL 与纯 API 路由(repos/owner/repo/...)避免误把远端路径当本地盘写目标
+    if (/^https?:\/\//i.test(t) || /^\/?repos\/[^\s/]+\/[^\s/]+(?:\/|$)/i.test(t)) continue;
+    if (/[\\/]|^\~|\.(?:json|ya?ml|js|mjs|cjs|ts|md|py|sh|ps1)$/i.test(t)) add(t, false);
   }
   return targets;
 }
@@ -633,8 +650,19 @@ export function evaluateTamper(toolCallOrExec) {
       candidates.push(...[a.file_path, a.path, a.Path, a.filePath, a.target, a.target_file, a.dest, a.destination, a.AbsolutePath, a.new_path, a.newPath].filter(Boolean));
     }
 
+    const cwdKey = cwd ? toTamperKey(cwd) : "";
+    const cwdInDsh = /(?:^|\/)\.dsh(?:\/|$)/i.test(cwdKey);
     let coreHitLabel = "";
-    for (const rawTarget of candidates) {
+    for (const item of candidates) {
+      const isObj = item && typeof item === "object" && "value" in item;
+      const rawTarget = String(isObj ? item.value : item);
+      const isExplicit = isObj ? Boolean(item.explicit) : true;
+      const rawTier = classifyTamperRaw(rawTarget);
+      if (rawTier === "deadlock") return tamperDenyResult("deadlock", rawTarget, sid);
+      if (rawTier === "core" && !coreHitLabel) coreHitLabel = rawTarget;
+      const isRel = rawTarget && !/^(?:[A-Za-z]:[\\/]|\/|~|\$home|\$env:userprofile|%userprofile%)/i.test(rawTarget);
+      // 若宿主 cwd 本身在 ~/.dsh 下, 泛化扫描出的非显式相对 token 不能仅因继承 cwd 前缀而误判为死锁层
+      const skipCwdDshPrefix = cwdInDsh && isRel && !isExplicit && rawTier !== "deadlock";
       const normRes = normalizeTargetPath(rawTarget, cwd);
       if (!normRes.ok) {
         if (isWriteLike) return tamperDenyResult("fail-closed", "路径归一化异常: " + normRes.error, sid);
@@ -642,12 +670,12 @@ export function evaluateTamper(toolCallOrExec) {
       }
       for (const k of normRes.keys) {
         const tier = classifyTamperKey(k);
-        if (tier === "deadlock") return tamperDenyResult("deadlock", String(rawTarget), sid);
-        if (tier === "core" && !coreHitLabel) coreHitLabel = String(rawTarget);
+        if (tier === "deadlock") {
+          if (skipCwdDshPrefix && !/(?:^|\/)\.github\/workflows\/checks\.yml$|(?:^|\/)checks\.yml$/i.test(k)) continue;
+          return tamperDenyResult("deadlock", rawTarget, sid);
+        }
+        if (tier === "core" && !coreHitLabel) coreHitLabel = rawTarget;
       }
-      const rawTier = classifyTamperRaw(rawTarget);
-      if (rawTier === "deadlock") return tamperDenyResult("deadlock", String(rawTarget), sid);
-      if (rawTier === "core" && !coreHitLabel) coreHitLabel = String(rawTarget);
     }
     for (const snippet of rawSnippets) {
       const tier = classifyTamperRaw(snippet);
