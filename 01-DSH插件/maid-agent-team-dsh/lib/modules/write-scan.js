@@ -4,6 +4,7 @@
  * 判据:node --check；rm/mkdir/fs.write 判 write,ls/echo "rm" 判 read,脚本执行(含 script_path)判 suspect；红＝node --check 失败或导出契约不符
  * 变更:2026-11-28(Gemini 4 Neon) 补 bash/pwsh_local/terminal_send 与 ops_*；2026-12-12(Gemini 4 Neon) 工具名取末段,补 maid_git/git.exe/node -e/heredoc 与 fs/promises 写规则
  *      2026-12-14 codeHits 先剥 JS 注释/静态字面量(保留模板插值)并移交纯 file-tool 判定给 call-gate；2026-12-17(Gemini 4 Neon) 补 execFile/spawn 数组参数与回调版 fs 规则
+ *      2026-12-24 去掉 gh api/curl/Invoke-WebRequest 等网络写规则:它们不是本地写盘,曾把只读 GraphQL -f 查询和云端同步误判成 F3 写盘
  * ⚠ 踩过:(暂无)
  */
 
@@ -19,9 +20,6 @@ const SHELL = [
   ['perl-inplace', /\bperl\b[^\n]*\s-i\b/],
   ['find-delete', /\bfind\b[^\n]*\s-delete\b/],
   ['ps-write', /\b(Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Move-Item|Copy-Item|Rename-Item|Set-Item|Set-ItemProperty|Clear-Content|Expand-Archive)\b/i],
-  ['ps-rest-write', /\b(?:Invoke-RestMethod|Invoke-WebRequest)\b(?=[^\n]*(?:\s-Method\s+(?:Put|Post|Patch|Delete)\b|\s-Body\b))/i],
-  ['gh-write', /\bgh\s+(?:api\b(?=[^\n]*(?:\s(?:-X|--method)(?:=|\s+)(?:PUT|POST|PATCH|DELETE)\b|\s(?:-f|-F|--field|--raw-field|--input)\b))|(?:issue|pr|release)\s+create\b)/i],
-  ['curl-write', /\bcurl(?:\.exe)?\b(?=[^\n]*(?:\s(?:-X|--request)(?:=|\s+)(?:PUT|POST|PATCH|DELETE)\b|\s(?:-d|--data(?:-[a-z]+)?|-F|--form)\b))/i],
   ['dotnet-io-write', /\[(?:System\.)?IO\.File\]::(?:Write\w*|Append\w*|Delete|Move|Copy|Create)\b/i],
   // 跳过 -C/-c/--git-dir(含空格形式)等全局选项; 只读 git fetch(无 -f/--force)、tag -l 与 stash list 不算写
   ['git-write', /\bgit(?:\.exe)?\b(?:\s+(?:-[Cc]\s+\S+|--git-dir(?:=|\s+)\S+|--work-tree=\S+|--no-pager|--paginate|--bare))*\s+(?:add|commit|rm|mv|restore|reset|clean|apply|merge|rebase|cherry-pick|revert|push|pull|fetch(?=[^\n]*\s(?:-f|--force)\b)|clone|init|switch|checkout|gc|prune|update-ref|branch\s+(?:-[dD]|--delete)|stash(?!\s+(?:list|show)\b)|tag(?!\s+(?:-l|--list)\b))\b/i],
