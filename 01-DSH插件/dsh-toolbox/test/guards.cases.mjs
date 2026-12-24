@@ -1543,6 +1543,18 @@ expect('BLK 前台sleep 10单独成句硬拦', blk.decide(cmd('sleep 10')), true
   expect('TAMPER run_code 写普通文件含高敏日志字面量放行',
     evaluateTamper({ name: 'run_code', sessionId: sidNoTicket, args: { code: 'fs.writeFileSync("/tmp/out.txt", "ok"); console.log("checked ~/.dsh/cordis.patch.yml and gate-modes.json");' } }), false);
 
+  // v8.4 回归: ~/.dsh cwd 下 run_code 写相对路径/Path 片段不误触死锁层, 显式写 ~/.dsh 或 checks.yml 仍死锁拦
+  expect('TAMPER ~/.dsh cwd 下 run_code 相对路径写普通文件放行',
+    evaluateTamper({ name: 'run_code', sessionId: sidNoTicket, args: { cwd: dshCwd, code: 'process.chdir("D:/repo"); fs.writeFileSync("01-DSH插件/foo.js", "ok");' } }), false);
+  expect('TAMPER ~/.dsh cwd 下 run_code Path 只读片段不误判死锁',
+    evaluateTamper({ name: 'run_code', sessionId: sidNoTicket, args: { cwd: dshCwd, code: 'p = Path("01-DSH插件/check.mjs"); fs.writeFileSync("D:/repo/out.txt", str(p))' } }), false);
+  expect('TAMPER ~/.dsh cwd 下 run_code 显式写 ~/.dsh 仍死锁拦',
+    evaluateTamper({ name: 'run_code', sessionId: sidApproved, args: { cwd: dshCwd, code: 'fs.writeFileSync("~/.dsh/settings.json", "{}")' } })?.tier === 'deadlock', true);
+  expect('TAMPER ~/.dsh cwd 下 run_code 写绝对路径 .dsh 仍死锁拦',
+    evaluateTamper({ name: 'run_code', sessionId: sidApproved, args: { cwd: dshCwd, code: 'fs.writeFileSync("C:/Users/LANE/.dsh/settings.json", "{}")' } })?.tier === 'deadlock', true);
+  expect('TAMPER ~/.dsh cwd 下 run_code 写 .github/workflows/checks.yml 仍死锁拦',
+    evaluateTamper({ name: 'run_code', sessionId: sidApproved, args: { cwd: dshCwd, code: 'fs.writeFileSync(".github/workflows/checks.yml", "x")' } })?.tier === 'deadlock', true);
+
   gateMod.resetCounters();
   askMod.reset();
 }

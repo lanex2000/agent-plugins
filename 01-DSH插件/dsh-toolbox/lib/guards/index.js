@@ -569,7 +569,7 @@ function extractShellTamperTargets(cmd) {
   return targets;
 }
 
-const RUN_CODE_WRITE_FIRST_ARG_RE = /(?:\b(?:fs\.)?(?:writeFileSync|writeFile|appendFileSync|appendFile|copyFileSync|copyFile|renameSync|rename|unlinkSync|unlink|rmSync|rm|createWriteStream)|\bPath|\bshutil\s*\.\s*(?:copy|copy2|copyfile|move)|\bos\s*\.\s*(?:remove|unlink|rename|replace)|\bopen)\s*\(\s*(?:['"`])([^'"`\n]+)(?:['"`])/gi;
+const RUN_CODE_WRITE_FIRST_ARG_RE = /(?:\b(?:fs\.)?(?:writeFileSync|writeFile|appendFileSync|appendFile|copyFileSync|copyFile|renameSync|rename|unlinkSync|unlink|rmSync|rm|createWriteStream)|\bshutil\s*\.\s*(?:copy|copy2|copyfile|move)|\bos\s*\.\s*(?:remove|unlink|rename|replace)|\bopen)\s*\(\s*(?:['"`])([^'"`\n]+)(?:['"`])|\bPath\s*\(\s*(?:['"`])([^'"`\n]+)(?:['"`])\s*\)\s*\.\s*(?:write_text|write_bytes|unlink|rename|replace)\b/gi;
 const RUN_CODE_TOOL_WRITE_PATH_RE = /\btools\s*(?:\.\s*(?:write|write_file|edit|edit_file|apply_patch|ops_write_file|ops_edit_file|ops_replace|ops_batch|create_file|save_file)|\[\s*['"`](?:write|write_file|edit|edit_file|apply_patch|ops_write_file|ops_edit_file|ops_replace|ops_batch|create_file|save_file)['"`]\s*\])\s*\(\s*\{[\s\S]{0,240}?\b(?:file_path|path|Path|filePath|target|target_file|dest|destination|AbsolutePath)\s*:\s*['"`]([^'"`\n]+)['"`]/gi;
 
 function extractRunCodeWritePaths(cleanCode) {
@@ -578,13 +578,13 @@ function extractRunCodeWritePaths(cleanCode) {
   let m;
   RUN_CODE_WRITE_FIRST_ARG_RE.lastIndex = 0;
   while ((m = RUN_CODE_WRITE_FIRST_ARG_RE.exec(src))) {
-    const v = String(m[1] || "").trim();
-    if (v) out.push({ value: v, explicit: true });
+    const v = String(m[1] || m[2] || "").trim();
+    if (v) out.push({ value: v, explicit: false });
   }
   RUN_CODE_TOOL_WRITE_PATH_RE.lastIndex = 0;
   while ((m = RUN_CODE_TOOL_WRITE_PATH_RE.exec(src))) {
     const v = String(m[1] || "").trim();
-    if (v) out.push({ value: v, explicit: true });
+    if (v) out.push({ value: v, explicit: false });
   }
   return out;
 }
