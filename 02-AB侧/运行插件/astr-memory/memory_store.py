@@ -189,14 +189,15 @@ _WARNED_BAD_USAGE: set[str] = set()
 
 
 def _trim_usage_if_needed() -> None:
-    """usage.jsonl 超过体积阈值时截断，优先保留当日 extract 记录与尾部 _USAGE_KEEP_LINES 行。"""
+    """usage.jsonl 超过滞回体积阈值时截断，优先保留当日 extract 记录与尾部 _USAGE_KEEP_LINES 行"""
     try:
-        if os.path.getsize(USAGE) <= _USAGE_MAX_BYTES:
+        if os.path.getsize(USAGE) <= int(_USAGE_MAX_BYTES * 1.2):
             return
         with io.open(USAGE, encoding="utf-8") as f:
             lines = f.readlines()
         today = now_bj().strftime("%Y-%m-%d")
-        valid = []
+        today_items: list[tuple[str, int]] = []
+        other_items: list[tuple[str, int]] = []
         for ln in lines:
             s = ln.strip()
             if not s:
@@ -207,23 +208,33 @@ def _trim_usage_if_needed() -> None:
                     is_today_extract = (
                         rec.get("event") == "extract" and str(rec.get("ts", ""))[:10] == today
                     )
-                    valid.append((s + "\n", is_today_extract))
+                    line_str = s + "\n"
+                    line_bytes = len(line_str.encode("utf-8", "replace"))
+                    if is_today_extract:
+                        today_items.append((line_str, line_bytes))
+                    else:
+                        other_items.append((line_str, line_bytes))
             except (ValueError, TypeError):
                 continue
-        today_lines = [x for x, pri in valid if pri]
-        other_lines = [x for x, pri in valid if not pri]
-        keep_other_max = max(0, _USAGE_KEEP_LINES - len(today_lines))
-        other_tail = other_lines[-keep_other_max:] if keep_other_max > 0 else []
+        # today_lines 单独超限时也保留尾部上限，防止反复重写死循环
+        if len(today_items) > _USAGE_KEEP_LINES:
+            today_items = today_items[-_USAGE_KEEP_LINES:]
+        today_bytes = sum(b for _, b in today_items)
+        while len(today_items) > 1 and today_bytes > _USAGE_MAX_BYTES:
+            drop = max(1, len(today_items) // 4)
+            dropped = today_items[:drop]
+            today_items = today_items[drop:]
+            today_bytes -= sum(b for _, b in dropped)
+        keep_other_max = max(0, _USAGE_KEEP_LINES - len(today_items))
+        other_tail = other_items[-keep_other_max:] if keep_other_max > 0 else []
+        other_bytes = sum(b for _, b in other_tail)
         # 优先保留当日 extract；仅当非当日记录存在时先裁非当日记录
-        while (
-            other_tail
-            and sum(len(x.encode("utf-8", "replace")) for x in today_lines)
-            + sum(len(x.encode("utf-8", "replace")) for x in other_tail)
-            > _USAGE_MAX_BYTES
-        ):
+        while other_tail and (today_bytes + other_bytes) > _USAGE_MAX_BYTES:
             drop = max(1, len(other_tail) // 4)
+            dropped = other_tail[:drop]
             other_tail = other_tail[drop:]
-        kept = other_tail + today_lines
+            other_bytes -= sum(b for _, b in dropped)
+        kept = [x for x, _ in other_tail] + [x for x, _ in today_items]
         _atomic_write(USAGE, "".join(kept))
     except (OSError, UnicodeError, TypeError) as e:
         exc("_trim_usage", e)
@@ -362,17 +373,19 @@ def superseded_ids() -> set:
         return ids
 
 
-def file_stamp() -> tuple[float, float]:
-    """返回 (mem_mtime, assertions_mtime) 双版本戳，确保复活仅写侧车时缓存立即失效。"""
+def file_stamp() -> tuple[tuple[int, int], tuple[int, int]]:
+    """返回 ((mem_mtime_ns, mem_size), (assertions_mtime_ns, assertions_size)) 双版本戳，与 superseded_ids 对齐精度"""
     try:
-        mem_mtime = os.path.getmtime(MEM)
+        st_mem = os.stat(MEM)
+        mem_stamp = (st_mem.st_mtime_ns, st_mem.st_size)
     except OSError:
-        mem_mtime = 0.0
+        mem_stamp = (0, 0)
     try:
-        assertions_mtime = os.path.getmtime(ASSERTIONS)
+        st_as = os.stat(ASSERTIONS)
+        assertions_stamp = (st_as.st_mtime_ns, st_as.st_size)
     except OSError:
-        assertions_mtime = 0.0
-    return (mem_mtime, assertions_mtime)
+        assertions_stamp = (0, 0)
+    return (mem_stamp, assertions_stamp)
 
 
 def _entries(text):
@@ -667,12 +680,13 @@ def _append_assertions(recs: list) -> None:
 
 
 def _compact_assertions(live_ids: set) -> tuple[int, int]:
-    """压缩 assertions.jsonl：仅保留仍存活条目的最新一条断言，清除归档旧条与冗余历史。"""
+    """压缩 assertions.jsonl：仅保留仍存活条目的最新一条断言，清除归档旧条与冗余历史"""
     with _ASSERT_LOCK:
         try:
             with io.open(ASSERTIONS, encoding="utf-8") as f:
                 raw_lines = [ln.strip() for ln in f if ln.strip()]
-        except (OSError, UnicodeError, TypeError):
+        except (OSError, UnicodeError, TypeError) as e:
+            exc("_compact_assertions", e)
             return 0, 0
         latest = {}
         order = []
@@ -698,6 +712,8 @@ def _compact_assertions(live_ids: set) -> tuple[int, int]:
         kept_lines = [json.dumps(latest[rid], ensure_ascii=False) + "\n" for rid in order]
         if len(kept_lines) != len(raw_lines):
             _atomic_write(ASSERTIONS, "".join(kept_lines))
+            _SUPERSEDED_CACHE["stamp"] = None
+            _SUPERSEDED_CACHE["ids"] = frozenset()
         return len(raw_lines), len(kept_lines)
 
 
@@ -821,13 +837,22 @@ def commit_facts(
 
 
 def _atomic_write(path: str, body: str) -> None:
-    """先写同目录唯一临时件再 os.replace，避免半份落盘。"""
+    """先写同目录唯一临时件、flush+fsync 后 os.replace（含 PermissionError 短退避），避免半份落盘"""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     tmp = "%s.%d.%d.%s.tmp" % (path, os.getpid(), threading.get_ident(), secrets.token_hex(4))
     try:
         with io.open(tmp, "w", encoding="utf-8") as f:
             f.write(body)
-        os.replace(tmp, path)
+            f.flush()
+            os.fsync(f.fileno())
+        for _delay in (0.01, 0.02, 0.04, None):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if _delay is None:
+                    raise
+                time.sleep(_delay)
     except Exception:
         with contextlib.suppress(OSError):
             if os.path.exists(tmp):

@@ -12,6 +12,7 @@ import {
   openSync,
   readFileSync,
   readSync,
+  realpathSync,
   renameSync,
   statSync,
   unlinkSync,
@@ -19,7 +20,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { StringDecoder } from "node:string_decoder";
-import { join, normalize } from "node:path";
+import { join, resolve } from "node:path";
 
 // === 输入读取与状态路径 ===
 export function readStdinJson() {
@@ -81,7 +82,7 @@ const waitCell = new Int32Array(new SharedArrayBuffer(4));
 // === 文件锁与原子写入 ===
 function waitSync(ms) { Atomics.wait(waitCell, 0, 0, ms); }
 
-function renameWithRetry(from, to) {
+export function renameWithRetry(from, to) {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       renameSync(from, to);
@@ -187,7 +188,13 @@ export function saveState(conversationId, state) {
 // === 路径归一与压缩计数 ===
 export function normalizeFilePath(p) {
   if (!p) return "";
-  const norm = normalize(String(p));
+  const abs = resolve(String(p));
+  let norm = abs;
+  try {
+    norm = realpathSync.native(abs);
+  } catch {
+    norm = abs;
+  }
   return process.platform === "win32" ? norm.toLowerCase() : norm;
 }
 
@@ -227,8 +234,19 @@ function applyTranscriptIncrement(tx, transcriptPath) {
           const len = Math.min(CHUNK, st.size - pos);
           const n = readSync(fd, buf, 0, len, pos);
           if (n <= 0) break;
-          pos += n;
-          carry += decoder.write(buf.subarray(0, n));
+          let validLen = n;
+          if (pos + n >= st.size) {
+            let cont = 0;
+            while (cont < 3 && cont < validLen && (buf[validLen - 1 - cont] & 0xc0) === 0x80) cont += 1;
+            if (validLen - 1 - cont >= 0) {
+              const lead = buf[validLen - 1 - cont];
+              const need = (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 1;
+              if (need > 1 && cont + 1 < need) validLen -= (cont + 1);
+            }
+          }
+          if (validLen <= 0) break;
+          pos += validLen;
+          carry += decoder.write(buf.subarray(0, validLen));
           const lines = carry.split("\n");
           carry = lines.pop() || "";
           for (const rawLine of lines) {
@@ -237,8 +255,8 @@ function applyTranscriptIncrement(tx, transcriptPath) {
             try { if (JSON.parse(line)?.type === "CHECKPOINT") count += 1; } catch { /* ignore malformed line */ }
           }
           if (carry.length > MAX_TX_CARRY_CHARS) carry = carry.slice(-MAX_TX_CARRY_CHARS);
+          if (validLen < n) break;
         }
-        carry += decoder.end();
         tx.txSize = pos;
         tx.txCarry = clampTxCarry(carry);
       } finally {

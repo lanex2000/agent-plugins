@@ -12,7 +12,7 @@ import { searchContent } from './content.mjs';
 
 // === 常量与MCP工具定义 ===
 const NUM_MAX = 128;
-const OUT_MAX = 8192;
+const OUT_MAX = 6000;
 // 多目录逐目录翻页时单目录最多预取的条数(足够覆盖常见offset窗口;防极端offset无限拉取)
 const INTERNAL_MULTI_FETCH_MAX = 2048;
 const CONCURRENCY_LIMIT = 4;
@@ -91,6 +91,9 @@ async function runWithConcurrency(items, limit, worker) {
 }
 
 async function findBatch(safe) {
+  if (String(safe.content || '').trim()) {
+    return { ok: false, count: 0, lines: '', files: [], batch: [], reason: 'invalid-args', note: 'queries 批量模式不支持同时传顶层 content；请把 content:<词> 放入 queries 数组，或移除 queries 走单条内容检索' };
+  }
   const norm = normalizeQueries(safe.queries);
   if (!norm.ok) return { ok: false, count: 0, lines: '', files: [], batch: [], reason: norm.reason, note: norm.note };
   const rawMax = Number(safe.max ?? 20);
@@ -323,7 +326,12 @@ async function handle(req) {
   if (method === 'tools/list') { send({ jsonrpc: '2.0', id, result: { tools: [TOOL_DEF] } }); return; }
   if (method === 'tools/call') {
     if (params?.name !== 'everything_find') { send({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Unknown tool: ' + String(params?.name) } }); return; }
-    const res = await find(params?.arguments || {});
+    const toolArgs = params?.arguments;
+    if (toolArgs !== undefined && (toolArgs === null || typeof toolArgs !== 'object' || Array.isArray(toolArgs))) {
+      send({ jsonrpc: '2.0', id, error: { code: -32602, message: 'Invalid params: arguments must be a plain object' } });
+      return;
+    }
+    const res = await find(toolArgs || {});
     send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(res) }], isError: Boolean(res && res.ok === false) } });
     return;
   }
@@ -331,4 +339,31 @@ async function handle(req) {
 }
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on('line', (line) => { const s = line.trim(); if (!s) return; let req; try { req = JSON.parse(s); } catch { return; } handle(req).catch((e) => { if (req && req.id !== undefined) send({ jsonrpc: '2.0', id: req.id, error: { code: -32603, message: String(e?.message || e) } }); }); });
+let inFlight = 0;
+let stdinClosed = false;
+rl.on('line', (line) => {
+  const s = line.trim();
+  if (!s) return;
+  let req;
+  try {
+    req = JSON.parse(s);
+  } catch {
+    send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+    return;
+  }
+  if (!req || typeof req !== 'object' || Array.isArray(req)) {
+    send({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } });
+    return;
+  }
+  inFlight += 1;
+  handle(req).catch((e) => {
+    if (req.id !== undefined) send({ jsonrpc: '2.0', id: req.id, error: { code: -32603, message: String(e?.message || e) } });
+  }).finally(() => {
+    inFlight -= 1;
+    if (stdinClosed && inFlight === 0) process.exit(0);
+  });
+});
+rl.on('close', () => {
+  stdinClosed = true;
+  if (inFlight === 0) process.exit(0);
+});

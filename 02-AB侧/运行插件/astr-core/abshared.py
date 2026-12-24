@@ -160,6 +160,19 @@ def _ensure_turn_injects_loaded(box):
     return reg
 
 
+def replace_retry(src: str, dst: str, retries: int = 3, delay: float = 0.05) -> None:
+    """Windows 下 os.replace 偶发 PermissionError 时短退避重试"""
+    n = max(1, int(retries))
+    for i in range(n):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if i + 1 >= n:
+                raise
+            time.sleep(float(delay) * (i + 1))
+
+
 def _write_turn_injects_atomic(path: str, snap: list) -> None:
     if not path:
         return
@@ -173,7 +186,7 @@ def _write_turn_injects_atomic(path: str, snap: list) -> None:
             json.dump(snap, f, ensure_ascii=False)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        replace_retry(tmp, path)
     except OSError:
         swallow("note_turn_injected.save")
         if tmp and os.path.exists(tmp):
@@ -325,12 +338,25 @@ def bigrams(s):
 
 
 SWALLOWED = {}      # where -> 次数(可吞点的统一记账表，进程内有效)
+_SWALLOWED_MAX = 256
 
 
 def swallow(where):
     """可吞异常的统一记账点：累加计数 + 记一条 DEBUG。"""
+    if where not in SWALLOWED and len(SWALLOWED) >= _SWALLOWED_MAX:
+        _oldest = next(iter(SWALLOWED))
+        SWALLOWED.pop(_oldest, None)
     SWALLOWED[where] = SWALLOWED.get(where, 0) + 1
     logging.getLogger("abshared").debug("swallow %s #%d", where, SWALLOWED[where])
+
+
+def clear_swallowed(prefix=""):
+    """清理 SWALLOWED 记账表：空前缀全清，否则按前缀清理"""
+    if not prefix:
+        SWALLOWED.clear()
+        return
+    for _k in [k for k in SWALLOWED if str(k).startswith(prefix)]:
+        SWALLOWED.pop(_k, None)
 
 
 # ── NapCat 直发(仅标准库，不依赖各插件 const)─────────────────────────
@@ -602,11 +628,11 @@ def archive_direct(umo, role, text, receipt="", src="ab-shared") -> str:
     with lock:
         try:
             con = sqlite3.connect(db, timeout=5)
-            try:
-                con.execute("pragma journal_mode=wal")
-            except sqlite3.DatabaseError as e:
-                _log.debug("archive_direct wal_unavailable %s", type(e).__name__)
             if key not in ready:
+                try:
+                    con.execute("pragma journal_mode=wal")
+                except sqlite3.DatabaseError as e:
+                    _log.debug("archive_direct wal_unavailable %s", type(e).__name__)
                 con.executescript(_ARCHIVE_DDL)
                 cols = {row[1] for row in con.execute("pragma table_info(messages)").fetchall()}
                 if "receipt_id" not in cols:

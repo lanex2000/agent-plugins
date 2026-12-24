@@ -36,12 +36,13 @@ const CODE = [
   ['python-write', /\b(open\s*\([^)]*['"][wax]|write_text|write_bytes|json\.dump|pickle\.dump|shutil\.(copy|move|rmtree)|os\.(remove|unlink|rename|mkdir|makedirs|rmdir|system)|subprocess\.(?:run|Popen|call|check_call|check_output)\s*\(|sqlite3\.connect\s*\((?![^)]*mode=ro))|\.commit\s*\(|\.unlink\s*\(/],
   ['db-write', /\b(INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|CREATE\s+TABLE|DROP\s+TABLE|ALTER\s+TABLE)\b/i],
   ['sqlite-api', /\b\w+\.(run|exec)\s*\(\s*['"]\s*(INSERT|UPDATE|DELETE|CREATE|DROP|ALTER)/i],
-  // 覆盖 ops_write_file/ops_edit_file/ops_remove/apply_patch
+  // 覆盖 ops_write_file/ops_edit_file/ops_remove/apply_patch; tools.pwsh/bash 由 CMD_FIELD 拆壳后按实际命令判写,不无条件拦只读命令
   ['tools-write', /\btools\.(write|edit|ops_write_file|ops_edit_file|ops_replace|ops_remove|ops_batch|apply_patch)\s*\(/],
-  ['tools-terminal', /\btools\.(terminal_send|terminal_open|pwsh|bash)\s*\(/],
-  ['tools-write-bracket', /\btools\[['"](write|edit|ops_write_file|ops_edit_file|ops_replace|ops_remove|ops_batch|apply_patch|pwsh|bash|terminal_send)['"]\]\s*\(/],
+  ['tools-terminal', /\btools\.(terminal_send|terminal_open)\s*\(/],
+  ['tools-terminal-bracket', /\btools\[['"](terminal_send|terminal_open)['"]\]\s*\(/],
+  ['tools-write-bracket', /\btools\[['"](write|edit|ops_write_file|ops_edit_file|ops_replace|ops_remove|ops_batch|apply_patch)['"]\]\s*\(/],
 ];
-const CMD_FIELD = /\bcommand\s*:\s*([\s\S]{0,4000}?)(?=,\s*\w+\s*:|\}\s*\)|$)/g;
+const CMD_FIELD = /\b(?:command|cmd|script)\s*:\s*([\s\S]{0,4000}?)(?=,\s*\w+\s*:|\}\s*\)|$)/g;
 const EXEC_CALL = /\b(execSync|exec|spawnSync|spawn|execFile|execFileSync)\s*\(\s*(['"`])([\s\S]{0,2000}?)\2/g;
 const EXEC_ARRAY_CALL = /\b(?:spawnSync|spawn|execFile|execFileSync)\s*\(\s*(['"`])([^'"`\r\n]{1,200})\1\s*,\s*\[([\s\S]{0,2000}?)\]/g;
 // 忽略 2>$null/2>Nul 等空设备重定向误报(大小写不敏感且限词尾边界)
@@ -205,7 +206,19 @@ function stripJsCodeNoise(code) {
 }
 
 /** 依赖引号内文本的规则(模式串/import说明符/SQL/括号取属性名)对去注释文本判;其余标识符类规则对剥净文本判 */
-const STRING_DEPENDENT = new Set(['fs-promises-fn', 'open-write', 'python-write', 'db-write', 'sqlite-api', 'tools-write-bracket']);
+const STRING_DEPENDENT = new Set(['fs-promises-fn', 'open-write', 'python-write', 'db-write', 'sqlite-api', 'tools-write-bracket', 'tools-terminal-bracket']);
+
+/** 剥离 JS 字符串字面量外层引号(含拼接段),让 shellHits 能真实扫描 command:'...' 内命令 */
+function unwrapCmdExpr(expr) {
+  const s = String(expr ?? '').trim();
+  if (s.length >= 2 && (s[0] === "'" || s[0] === '"' || s[0] === '`') && s[s.length - 1] === s[0]) {
+    return s.slice(1, -1).replace(/\\([nrt'"`\\])/g, (_, c) => (c === 'n' ? '\n' : c === 'r' ? '\r' : c === 't' ? '\t' : c));
+  }
+  // 拼接表达式如 'rm -rf ' + p: 提取各字符串字面量片段拼合扫描
+  const parts = [];
+  for (const sm of s.matchAll(/(['"`])((?:\\.|(?!\1)[^\\])*)\1/g)) parts.push(sm[2]);
+  return parts.length ? parts.join(' ') : s;
+}
 
 function codeHits(code) {
   const { bare, noComments } = stripJsCodeNoise(code);
@@ -215,7 +228,7 @@ function codeHits(code) {
     if (!re.test(hay)) continue;
     out.push(name);
   }
-  for (const m of noComments.matchAll(CMD_FIELD)) if (shellHits(m[1]).length) out.push('cmd-string');
+  for (const m of noComments.matchAll(CMD_FIELD)) if (shellHits(unwrapCmdExpr(m[1])).length) out.push('cmd-string');
   for (const m of noComments.matchAll(EXEC_CALL)) if (shellHits(m[3]).length) out.push('exec-string');
   for (const m of noComments.matchAll(EXEC_ARRAY_CALL)) {
     const bin = m[2];

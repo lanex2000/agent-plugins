@@ -28,6 +28,7 @@ from .core_intimate import (
     consume_abandoned as intimate_consume_abandoned,
     flush_sync as intimate_flush_sync,
     phase as intimate_phase,
+    stop_sync as intimate_stop_sync,
 )
 from .core_intent import classify_and_apply as classify_intent
 from .core_merge import MsgMerge
@@ -85,6 +86,10 @@ class AstrCorePlugin(Hygiene, Inject, OutputGuard, ToolGuard, MsgMerge, ChatArch
             await asyncio.to_thread(intimate_flush_sync, 2.0)
         except Exception as e:  # noqa: BLE001
             exc("AstrCorePlugin.terminate.intimate_flush_sync", e)
+        try:
+            await asyncio.to_thread(intimate_stop_sync, 2.0)
+        except Exception as e:  # noqa: BLE001
+            exc("AstrCorePlugin.terminate.intimate_stop_sync", e)
         try:
             from .abnet import close_http_session
             await close_http_session()

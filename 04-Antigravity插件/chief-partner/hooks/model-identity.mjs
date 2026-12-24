@@ -8,7 +8,7 @@
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { StringDecoder } from "node:string_decoder";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // === 常量与人设占位映射 ===
@@ -62,7 +62,11 @@ function shouldLoadL2(lastUserInput) {
 }
 
 function readPersonaDoc(shortName, fileName) {
-  const fp = join(PERSONAS_DIR, shortName, fileName);
+  if (typeof shortName !== "string" || !/^[A-Za-z][A-Za-z0-9_-]*$/.test(shortName)) return "";
+  if (typeof fileName !== "string" || !/^[A-Za-z][A-Za-z0-9_.-]*$/.test(fileName)) return "";
+  const baseDir = resolve(PERSONAS_DIR);
+  const fp = resolve(baseDir, shortName, fileName);
+  if (fp !== baseDir && !fp.startsWith(baseDir + sep)) return "";
   if (!existsSync(fp)) return "";
   try {
     return readFileSync(fp, "utf8").trim();
@@ -133,16 +137,26 @@ function inspectTranscript(prev, transcriptPath) {
       while (pos < st.size) {
         const n = readSync(fd, buf, 0, Math.min(CHUNK, st.size - pos), pos);
         if (n <= 0) break;
-        pos += n;
-        carry += decoder.write(buf.subarray(0, n));
+        let validLen = n;
+        if (pos + n >= st.size) {
+          let cont = 0;
+          while (cont < 3 && cont < validLen && (buf[validLen - 1 - cont] & 0xc0) === 0x80) cont += 1;
+          if (validLen - 1 - cont >= 0) {
+            const lead = buf[validLen - 1 - cont];
+            const need = (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 1;
+            if (need > 1 && cont + 1 < need) validLen -= (cont + 1);
+          }
+        }
+        if (validLen <= 0) break;
+        pos += validLen;
+        carry += decoder.write(buf.subarray(0, validLen));
         const lines = carry.split("\n");
         carry = lines.pop() || "";
         for (const line of lines) handleLine(line);
         if (carry.length > MAX_TX_CARRY_CHARS) carry = carry.slice(-MAX_TX_CARRY_CHARS);
+        if (validLen < n) break;
       }
-      carry += decoder.end();
       if (carry) {
-        // 末尾无换行的完整模型行仅tentative更新返回值/txModel;txCarry保留原样,下次追加续接不会丢前缀也不会重复计compactions
         const ln = carry.endsWith("\r") ? carry.slice(0, -1) : carry;
         const m = extractModelFromLine(ln);
         if (m) info.model = m;
@@ -182,9 +196,9 @@ function parseIdentity(rawModel) {
     const claudeTier = /^(?:claude\s*)?(opus|sonnet|haiku)\b/i.exec(code);
     if (claudeTier) {
       const tier = claudeTier[1].charAt(0).toUpperCase() + claudeTier[1].slice(1).toLowerCase();
-      const vm = /(\d+(?:\.\d+)?)/.exec(code);
+      const vm = /(\d+(?:[.-]\d+)?)/.exec(code);
       const defaultVer = (tier === "Opus" || tier === "Sonnet") ? " 5.5" : "";
-      return { fullName: `Claude ${tier}${vm ? ` ${vm[1]}` : defaultVer}`, shortName: tier };
+      return { fullName: `Claude ${tier}${vm ? ` ${vm[1].replace(/-/g, ".")}` : defaultVer}`, shortName: tier };
     }
     const gCode = /(neon|carbon|hydrogen|helium|argon)\b/i.exec(code);
     if (gCode) {
@@ -192,7 +206,7 @@ function parseIdentity(rawModel) {
       return { fullName: `Gemini 4 ${cap}`, shortName: cap };
     }
     const cap = code.charAt(0).toUpperCase() + code.slice(1);
-    return { fullName: `Gemini 4 ${cap}`, shortName: cap };
+    return { fullName: cap, shortName: cap };
   }
 
   const low = raw.toLowerCase();
@@ -204,11 +218,12 @@ function parseIdentity(rawModel) {
     return { fullName: `Gemini${ver} ${code}`, shortName: code };
   }
 
-  const claudeMatch = /claude[- ]*(opus|sonnet|haiku)[- ]*(\d+(?:[.-]\d+)?)?/i.exec(low);
+  const claudeMatch = /claude[- ]*(?:(\d+(?:[.-]\d+)?)[- ]*)?(opus|sonnet|haiku)(?:[- ]*(\d+(?:[.-]\d+)?))?/i.exec(low);
   if (claudeMatch) {
-    const tier = claudeMatch[1].charAt(0).toUpperCase() + claudeMatch[1].slice(1).toLowerCase();
+    const tier = claudeMatch[2].charAt(0).toUpperCase() + claudeMatch[2].slice(1).toLowerCase();
     const defaultVer = (tier === "Opus" || tier === "Sonnet") ? " 5.5" : "";
-    const ver = claudeMatch[2] ? ` ${claudeMatch[2].replace(/-/g, ".")}` : defaultVer;
+    const rawVer = claudeMatch[1] || claudeMatch[3] || "";
+    const ver = rawVer ? ` ${rawVer.replace(/-/g, ".")}` : defaultVer;
     return { fullName: `Claude ${tier}${ver}`, shortName: tier };
   }
 
@@ -399,6 +414,7 @@ function main() {
   try {
     const stdinText = readFileSync(0, "utf8");
     const payload = stdinText.trim() ? JSON.parse(stdinText) : {};
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return "{}";
     const cid = String(payload.conversationId || "").trim();
     if (!cid) return "{}";
     const fp = stateFile();
@@ -408,12 +424,20 @@ function main() {
       const st = loadState(fp, locked);
       const prev = normalizeEntry(st[cid]);
       const prevCompactions = prev.compactions;
+      const prevTxSnap = JSON.stringify([prev.txPath, prev.txSize, prev.txMtimeMs, prev.txCarry, prev.txModel, prev.compactions]);
       // 增量偏移持久化在会话条目的 tx* 字段, transcript 未变时 0 字节读直接复用 txModel/compactions
       const tx = inspectTranscript(prev, payload.transcriptPath);
+      const txChanged = JSON.stringify([prev.txPath, prev.txSize, prev.txMtimeMs, prev.txCarry, prev.txModel, prev.compactions]) !== prevTxSnap;
       let rawModel = String(payload.modelName || "").trim();
       if (!rawModel || rawModel.toLowerCase() === "auto") rawModel = tx.model;
       const ident = parseIdentity(rawModel);
-      if (!ident) return "{}";
+      if (!ident) {
+        if (locked && txChanged) {
+          touchSession(st, cid, { ...prev });
+          saveState(fp, st);
+        }
+        return "{}";
+      }
       const modelChanged = prev.model !== ident.fullName || prev.ver !== PROFILE_VERSION;
       const compacted = prev.model === ident.fullName && tx.compactions > prevCompactions;
       const needL1 = modelChanged || compacted;
@@ -422,7 +446,7 @@ function main() {
       const invProvided = invRaw !== undefined && invRaw !== null && invRaw !== "";
       const invNum = invProvided ? Number(invRaw) : null;
       const l2PhaseAllowed = !invProvided || invNum === 0 || needL1;
-      const wantL2 = l2PhaseAllowed && shouldLoadL2(payload.lastUserInput);
+      const wantL2 = ident.shortName !== "Argon" && l2PhaseAllowed && shouldLoadL2(payload.lastUserInput);
       const sceneDoc = (!prev.l2 || needL1) && wantL2 ? readPersonaDoc(ident.shortName, "scene.md") : "";
       const injectL2Now = Boolean(sceneDoc);
       const entry = {

@@ -61,7 +61,7 @@ function isLikelyBinary(filePath) {
     }
     return false;
   } catch {
-    return true;
+    return false;
   } finally {
     if (fd >= 0) {
       try {
@@ -140,9 +140,15 @@ function toPosInt(v) {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
 }
 
-function isValidByteOffset(v) {
-  if (typeof v === "number") return Number.isFinite(v) && v >= 0;
-  if (typeof v === "string") return /^\d+$/.test(v);
+function isContinuationOffset(v) {
+  if (typeof v === "number") return Number.isFinite(v) && v > 0;
+  if (typeof v === "string") return /^[1-9]\d*$/.test(v.trim());
+  return false;
+}
+
+function isZeroOffset(v) {
+  if (typeof v === "number") return v === 0;
+  if (typeof v === "string") return /^0+$/.test(v.trim());
   return false;
 }
 
@@ -156,8 +162,8 @@ function main() {
     return out({ decision: "allow" });
   }
 
-  // Do not interfere with byte-offset chunk reads(含从ByteOffset:0起读) or non-text media/binaries
-  if (isValidByteOffset(args.ByteOffset)) {
+  // 仅正整数续读分块(>0)放行, ByteOffset:0 / ContentOffset:0 仍须经过护栏
+  if (isContinuationOffset(args.ByteOffset) || isContinuationOffset(args.ContentOffset)) {
     return out({ decision: "allow" });
   }
   if (isLikelyBinary(filePath)) {
@@ -191,8 +197,11 @@ function main() {
   }
 
   const isOversizedFile = info.lines > MAX_FULL_READ_LINES || info.size > MAX_FULL_READ_BYTES;
-  // 单行超长文本(如压缩JSON)按行切片无意义:拒绝行号整读并引导ByteOffset分块或命令行提取
+  // 单行超长文本(如压缩JSON)按行切片无意义:仅带 ByteOffset/ContentOffset=0 分块首读时放行,否则拒绝行号整读并引导分块
   if (isOversizedFile && (info.singleLongLine || info.lines <= 1)) {
+    if (isZeroOffset(args.ByteOffset) || isZeroOffset(args.ContentOffset)) {
+      return out({ decision: "allow" });
+    }
     return out({
       decision: "deny",
       reason: `[Context Guard] 该文件为单行超长文本（约 ${Math.round(info.size / 1024)}KB，无法按行号切成有意义的小段），请改用 ByteOffset 从 0 起分块读取，或先用命令行/检索提取所需片段`,
@@ -225,6 +234,7 @@ function main() {
   const spanLines = Math.max(1, effEnd - effStart + 1);
 
   const release = acquireStateLock(convId);
+  if (!release.acquired) return out(overwrite ? { decision: "allow", overwrite } : { decision: "allow" });
   try {
     const state = loadState(convId);
     const prevCompactions = state.compactions;

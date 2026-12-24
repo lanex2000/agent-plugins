@@ -6,7 +6,7 @@
  * ⚠ 踩过:钩子里的日志/审计失败可以吞,但不许反过来拦活;只有「工序闸·拦」与「待命只读锁」向外抛
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { gateSection } from '../../../_shared/gate-modes.mjs';
 import { rosterForWindow } from '../persona/naming.js';
@@ -179,17 +179,50 @@ function maybeGrantFromAskUserQuestion(toolName, res, sid, args = null, obs = {}
 }
 
 const ACTIVE_FLOW_VERDICTS = new Set(['pending', 'in_review', 'changes_requested']);
+const ACTIVE_FLOW_CACHE_TTL_MS = 600;
+const _activeFlowCache = { dir: '', sig: '', checkedAt: 0, value: false };
 function hasActiveFlowTask() {
   try {
     const dir = process.env.MAID_FLOW_DIR || join(getDshHome(), 'flow');
-    if (!existsSync(dir)) return false;
-    const files = readdirSync(dir);
-    for (const f of files) {
-      if (!f.endsWith('.json') || f === 'current.json') continue;
-      const rec = loadFlow(f.slice(0, -5));
-      if (rec && ACTIVE_FLOW_VERDICTS.has(String(rec.verdict || ''))) return true;
+    if (!existsSync(dir)) {
+      _activeFlowCache.dir = dir;
+      _activeFlowCache.sig = '';
+      _activeFlowCache.checkedAt = Date.now();
+      _activeFlowCache.value = false;
+      return false;
     }
-    return false;
+    const now = Date.now();
+    const files = readdirSync(dir).filter((f) => f.endsWith('.json') && f !== 'current.json').sort();
+    const sigParts = [String(statSync(dir).mtimeMs)];
+    for (const f of files) {
+      try {
+        const st = statSync(join(dir, f));
+        sigParts.push(`${f}:${st.mtimeMs}:${st.size}`);
+      } catch {
+        sigParts.push(`${f}:missing`);
+      }
+    }
+    const sig = sigParts.join('|');
+    if (
+      _activeFlowCache.dir === dir
+      && _activeFlowCache.sig === sig
+      && (now - _activeFlowCache.checkedAt) < ACTIVE_FLOW_CACHE_TTL_MS
+    ) {
+      return _activeFlowCache.value;
+    }
+    let active = false;
+    for (const f of files) {
+      const rec = loadFlow(f.slice(0, -5));
+      if (rec && ACTIVE_FLOW_VERDICTS.has(String(rec.verdict || ''))) {
+        active = true;
+        break;
+      }
+    }
+    _activeFlowCache.dir = dir;
+    _activeFlowCache.sig = sig;
+    _activeFlowCache.checkedAt = now;
+    _activeFlowCache.value = active;
+    return active;
   } catch {
     return false;
   }

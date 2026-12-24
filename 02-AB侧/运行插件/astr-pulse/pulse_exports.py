@@ -8,6 +8,7 @@
 # 不许做:不写库、不发消息、不改 st
 import json
 import os
+import time
 import uuid
 
 from .abshared import now_bj, swallow
@@ -28,6 +29,14 @@ def register_sink(fn):
     return True
 
 
+def unregister_sink(fn):
+    """注销已注册的出口回调；存在并移除时返回 True"""
+    if fn in _SINKS:
+        _SINKS.remove(fn)
+        return True
+    return False
+
+
 # === 事件分发出口 ===
 def emit(kind, payload, path):
     """把一份载荷写到 path（临时件再 os.replace）并叫一遍回调；返回写下的载荷"""
@@ -41,7 +50,14 @@ def emit(kind, payload, path):
             json.dump(out, fp, ensure_ascii=False)
             fp.flush()
             os.fsync(fp.fileno())
-        os.replace(tmp, path)
+        for attempt in range(4):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt >= 3:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
     except Exception:
         if os.path.exists(tmp):
             try:

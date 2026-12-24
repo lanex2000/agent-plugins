@@ -507,7 +507,7 @@ function foldToolMessage(msg, nameMap, minChars) {
     // 混合 user 消息中的正文 text 块原样保留，仅对 role==='tool' 的 text 块折旧
     if (!isMixedUser && b.type === 'text' && typeof b.text === 'string') {
       if (isCompactExemptTool(fallbackName)) { nextContent.push(b); continue }
-      const r = foldToolPayload(b.text, fallbackName, minChars)
+      const r = foldToolPayload(b.text, fallbackName, minChars, msgIsError)
       if (!r.changed) { nextContent.push(b); continue }
       changed = true
       savedChars += r.savedChars
@@ -649,19 +649,6 @@ export function compactHistory(messages, state = { foldedBefore: 0, foldedAnchor
   const foldMinChars = cfgNum(cfg.foldMinChars, DEFAULT_COMPACT.foldMinChars, 100)
   const runCodeMinChars = cfgNum(cfg.runCodeFoldMinChars, DEFAULT_COMPACT.runCodeFoldMinChars, 200)
 
-  // 优先用锚点反查当前下标(防宿主滑动前裁造成裸下标错位)
-  if (state.foldedAnchor) {
-    const anchored = findAnchorIndex(messages, state.foldedAnchor, state.foldedBefore)
-    if (anchored >= 0) {
-      state.foldedBefore = anchored
-    } else {
-      state.foldedBefore = 0
-      state.foldedAnchor = ''
-    }
-  } else if (state.foldedBefore > messages.length) {
-    state.foldedBefore = 0
-  }
-
   let lastUserIdx = -1
   let lastUserFp = ''
   const toolIdxs = []
@@ -673,22 +660,44 @@ export function compactHistory(messages, state = { foldedBefore: 0, foldedAnchor
   stats.lastUserIdx = lastUserIdx
   stats.lastUserFp = lastUserFp
 
-  // 推进水位线(只在越过stepToolTurns时整块跳步,平时保持前缀冻结)
+  // 计算安全热窗边界(保留最近 hot 条 tool_result,并对齐同一 assistant 并行批次起点)
+  let safeCandidate = 0
   if (toolIdxs.length > hot) {
-    let candidate = toolIdxs[toolIdxs.length - hot]
-    // 对齐同一 assistant 并行批次边界,避免把同批 tool_result 切开半折旧
-    const grpAstIdx = pairedAssistantIndex(messages, candidate)
+    safeCandidate = toolIdxs[toolIdxs.length - hot]
+    const grpAstIdx = pairedAssistantIndex(messages, safeCandidate)
     if (grpAstIdx >= 0) {
       const firstInBatch = toolIdxs.find((idx) => idx > grpAstIdx)
-      if (firstInBatch !== undefined) candidate = firstInBatch
+      if (firstInBatch !== undefined) safeCandidate = firstInBatch
     }
+  }
+
+  // 优先用锚点反查当前下标(防宿主滑动前裁造成裸下标错位)
+  if (state.foldedAnchor) {
+    const anchored = findAnchorIndex(messages, state.foldedAnchor, state.foldedBefore)
+    if (anchored >= 0) {
+      state.foldedBefore = anchored
+    } else if (safeCandidate > 0) {
+      // 锚点因前裁丢失时按安全热窗边界重锚,绝不复用过期裸下标吞掉热窗结果
+      state.foldedBefore = safeCandidate
+      state.foldedAnchor = toolAnchorOf(messages[safeCandidate])
+    } else {
+      state.foldedBefore = 0
+      state.foldedAnchor = ''
+    }
+  } else if (state.foldedBefore > messages.length) {
+    state.foldedBefore = safeCandidate
+    state.foldedAnchor = safeCandidate > 0 ? toolAnchorOf(messages[safeCandidate]) : ''
+  }
+
+  // 推进水位线(只在越过stepToolTurns时整块跳步,平时保持前缀冻结)
+  if (toolIdxs.length > hot && safeCandidate > state.foldedBefore) {
     let uncompacted = 0
     for (const idx of toolIdxs) {
-      if (idx >= state.foldedBefore && idx < candidate) uncompacted += 1
+      if (idx >= state.foldedBefore && idx < safeCandidate) uncompacted += 1
     }
-    if (uncompacted >= step && candidate > state.foldedBefore) {
-      state.foldedBefore = candidate
-      state.foldedAnchor = toolAnchorOf(messages[candidate])
+    if (uncompacted >= step) {
+      state.foldedBefore = safeCandidate
+      state.foldedAnchor = toolAnchorOf(messages[safeCandidate])
       state.epochs = (state.epochs || 0) + 1
       stats.epochAdvanced = true
     }

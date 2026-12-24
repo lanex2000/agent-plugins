@@ -56,7 +56,16 @@ function stripShellComments(src) {
       i += 1;
       continue;
     }
-    if (ch === BACKTICK) { if (i + 1 < s.length) { out += s[i + 1]; i += 2; } else { i += 1; } continue; }
+    if (ch === BACKTICK) {
+      if (i + 1 < s.length && (s[i + 1] === '"' || s[i + 1] === "'" || s[i + 1] === "#" || s[i + 1] === "<")) {
+        out += ch + s[i + 1];
+        i += 2;
+      } else {
+        out += ch;
+        i += 1;
+      }
+      continue;
+    }
     if (ch === '"' || ch === "'") { q = ch; out += ch; i += 1; continue; }
     if (ch === "<" && s[i + 1] === "#") {
       const end = s.indexOf("#>", i + 2);
@@ -75,16 +84,18 @@ function stripShellComments(src) {
   return out;
 }
 
-/** 引号感知分词:按未加引号的 && || ; | & 换行 切段;剥token外层成对引号但保留参数值 */
-function lexShellSegments(src) {
+/** 引号感知分词:外层按 ; && || & 换行 切分为独立管道,内层按单 | 切段;剥token外层成对引号但保留参数值 */
+function lexShellPipelines(src) {
   const s = String(src || "");
-  const segments = [];
+  const pipelines = [];
+  let pipe = [];
   let tokens = [];
   let cur = "";
   let inToken = false;
   let q = "";
   const endToken = () => { if (inToken) { if (cur !== "") tokens.push(cur); cur = ""; inToken = false; } };
-  const endSegment = () => { endToken(); if (tokens.length) segments.push(tokens); tokens = []; };
+  const endSegment = () => { endToken(); if (tokens.length) pipe.push(tokens); tokens = []; };
+  const endPipeline = () => { endSegment(); if (pipe.length) pipelines.push(pipe); pipe = []; };
   let i = 0;
   while (i < s.length) {
     const ch = s[i];
@@ -109,8 +120,13 @@ function lexShellSegments(src) {
     if (ch === BACKTICK) { if (i + 1 < s.length) { cur += s[i + 1]; inToken = true; i += 2; } else { i += 1; } continue; }
     if (ch === '"' || ch === "'") { q = ch; inToken = true; i += 1; continue; }
     if (ch === " " || ch === "\t") { endToken(); i += 1; continue; }
-    if (ch === "\n" || ch === "\r" || ch === ";" || ch === "|" || ch === "&") {
+    if (ch === "|" && s[i + 1] !== "|") {
       endSegment();
+      i += 1;
+      continue;
+    }
+    if (ch === "\n" || ch === "\r" || ch === ";" || ch === "|" || ch === "&") {
+      endPipeline();
       if ((ch === "|" || ch === "&") && s[i + 1] === ch) i += 2; else i += 1;
       continue;
     }
@@ -118,8 +134,8 @@ function lexShellSegments(src) {
     inToken = true;
     i += 1;
   }
-  endSegment();
-  return segments;
+  endPipeline();
+  return pipelines;
 }
 
 /** 读取一个 $() 命令替换的配对内容(支持嵌套与引号);返回 null 表示未闭合 */
@@ -271,9 +287,16 @@ function normalizeSegmentTokens(rawTokens) {
       tokens[0] = rest;
     }
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) { tokens.shift(); continue; }
-    if (/^(?:sudo|doas|env|command|no[h]up|time)$/i.test(basenameToken(tokens[0]))) {
+    if (/^(?:sudo|doas|env|command|no[h]up|time|xargs|timeout|nice|stdbuf|setsid|start)$/i.test(basenameToken(tokens[0]))) {
+      const wrap = basenameToken(tokens[0]).replace(/\.(?:exe|cmd|bat)$/, "");
       tokens.shift();
-      while (tokens.length && /^-\S+$/.test(tokens[0])) tokens.shift();
+      while (tokens.length && /^-\S+$/.test(tokens[0])) {
+        const flag = tokens.shift();
+        if (wrap === "nice" && flag === "-n" && tokens.length) tokens.shift();
+        if (wrap === "xargs" && /^-[InPLdE]$/.test(flag) && tokens.length) tokens.shift();
+        if (wrap === "timeout" && /^-[ks]$/.test(flag) && tokens.length) tokens.shift();
+      }
+      if (wrap === "timeout" && tokens.length && /^\d+(?:\.\d+)?[smhd]?$/i.test(tokens[0])) tokens.shift();
       continue;
     }
     break;
@@ -453,26 +476,104 @@ function checkLocalTestBlock(bare, tokens, inThreeRepos, cwd = "") {
   return null;
 }
 
+const GIT_DANGEROUS_CFG_RE = /^core\.(?:sshcommand|pager|hookspath|editor|fsmonitor)$/i;
+const DELETE_CMD_RE = /^(?:rm|rmdir|rd|del|erase|remove-item|ri)$/i;
+const MOVE_CMD_RE = /^(?:mv|move|move-item|mi)$/i;
+const DOTGIT_TOKEN_RE = /(?:^|[\\/])\.git(?:[\\/]|$)/i;
+
+function extractWrapperPayloads(rawTokens) {
+  const payloads = [];
+  let i = 0;
+  while (i < rawTokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(rawTokens[i])) i += 1;
+  const cmd = basenameToken(rawTokens[i] || "").replace(/\.(?:exe|cmd|bat)$/, "");
+  if (cmd === "env") {
+    for (let j = i + 1; j < rawTokens.length; j += 1) {
+      const t = String(rawTokens[j]);
+      if (t === "-S" || t === "--split-string") {
+        const body = String(rawTokens[j + 1] || "").trim();
+        if (body) payloads.push(body);
+        j += 1;
+      } else if (t.startsWith("--split-string=")) {
+        const body = t.slice("--split-string=".length).trim();
+        if (body) payloads.push(body);
+      } else if (/^-S.+$/.test(t)) {
+        const body = t.slice(2).trim();
+        if (body) payloads.push(body);
+      }
+    }
+  } else if (cmd === "rg" || cmd === "ripgrep") {
+    for (let j = i + 1; j < rawTokens.length; j += 1) {
+      const t = String(rawTokens[j]);
+      if (t === "--pre") {
+        const body = String(rawTokens[j + 1] || "").trim();
+        if (body) payloads.push(body);
+        j += 1;
+      } else if (t.startsWith("--pre=")) {
+        const body = t.slice("--pre=".length).trim();
+        if (body) payloads.push(body);
+      }
+    }
+  }
+  return payloads;
+}
+
+function checkGitConfigKv(kv, depth, cwd) {
+  const eq = kv.indexOf("=");
+  const key = (eq >= 0 ? kv.slice(0, eq) : kv).trim();
+  const val = eq >= 0 ? kv.slice(eq + 1) : "";
+  if (/^alias\./i.test(key) && val.trimStart().startsWith("!")) {
+    const aliasCmd = val.trimStart().slice(1).trim();
+    if (aliasCmd) {
+      if (depth >= MAX_SHELL_DEPTH) return { action: "ask", reason: "[Safety Guard] 嵌套 shell 超过深度上限（8 层），需大人确认后放行" };
+      const inner = checkCommand(aliasCmd, depth + 1, cwd);
+      if (inner) return inner;
+    }
+    return { action: "ask", reason: `[Safety Guard] 检测到 git -c ${key}=!... 外部命令别名，需大人确认后放行` };
+  }
+  if (GIT_DANGEROUS_CFG_RE.test(key)) {
+    return { action: "ask", reason: `[Safety Guard] 检测到高危 git 配置项（${key}），需大人确认后放行` };
+  }
+  return null;
+}
+
 /** 返回 {action:'deny'|'ask', reason} 或 null */
 function checkCommand(rawCmd, depth, cwd = "") {
   const cleaned = stripShellComments(rawCmd);
-  const segments = lexShellSegments(cleaned);
+  const pipelines = lexShellPipelines(cleaned);
   const inThreeRepos = THREE_REPO_RE.test(cleaned) || THREE_REPO_RE.test(String(cwd || ""));
   let sawAsk = null;
-  const subs = [...extractCommandSubstitutions(cleaned), ...extractBacktickSubstitutions(rawCmd)];
+  const subs = [...extractCommandSubstitutions(cleaned), ...extractBacktickSubstitutions(cleaned)];
   for (const inner of subs) {
     if (depth >= MAX_SHELL_DEPTH) return { action: "ask", reason: "[Safety Guard] 嵌套 shell 超过深度上限（8 层），需大人确认后放行" };
     const sub = checkCommand(inner, depth + 1, cwd);
     if (sub?.action === "deny") return sub;
     if (sub?.action === "ask" && !sawAsk) sawAsk = sub;
   }
-  for (const rawTokens of segments) {
+  for (const pipeline of pipelines) {
+    const hasPipe = pipeline.length > 1;
+    let sawDotGitUpstream = false;
+    for (const rawTokens of pipeline) {
+    const rawHasDotGit = rawTokens.some((t) => DOTGIT_TOKEN_RE.test(String(t).replace(/["']/g, "")));
+    // 提取 env -S / rg --pre 载荷并递归复查
+    const wrapperPayloads = extractWrapperPayloads(rawTokens);
+    for (const body of wrapperPayloads) {
+      if (depth >= MAX_SHELL_DEPTH) return { action: "ask", reason: "[Safety Guard] 嵌套 shell 超过深度上限（8 层），需大人确认后放行" };
+      const inner = checkCommand(body, depth + 1, cwd);
+      if (inner?.action === "deny") return inner;
+      if (inner?.action === "ask" && !sawAsk) sawAsk = inner;
+    }
     const tokens = normalizeSegmentTokens(rawTokens);
-    if (!tokens.length) continue;
+    if (!tokens.length) {
+      if (hasPipe && rawHasDotGit) sawDotGitUpstream = true;
+      continue;
+    }
     const exe = basenameToken(tokens[0]);
     // 剥离 .exe/.cmd/.bat 后缀，防止 npm.cmd / node.bat 等绕过
     const bare = exe.replace(/\.(?:exe|cmd|bat)$/, "");
-    if (PRINT_COMMANDS.has(bare)) continue;
+    if (PRINT_COMMANDS.has(bare)) {
+      if (hasPipe && rawHasDotGit) sawDotGitUpstream = true;
+      continue;
+    }
     if (bare === "iex" || bare === "invoke-expression") {
       const body = tokens.slice(1).join(" ").trim();
       if (body && depth < MAX_SHELL_DEPTH) {
@@ -480,11 +581,13 @@ function checkCommand(rawCmd, depth, cwd = "") {
         if (inner?.action === "deny") return inner;
       }
       if (!sawAsk) sawAsk = { action: "ask", reason: "[Safety Guard] 检测到 Invoke-Expression / iex 动态执行，需大人确认后放行" };
+      if (hasPipe && rawHasDotGit) sawDotGitUpstream = true;
       continue;
     }
     const unwrapped = unwrapShellCommand(bare, tokens);
     if (unwrapped?.ask) {
       if (!sawAsk) sawAsk = { action: "ask", reason: unwrapped.ask };
+      if (hasPipe && rawHasDotGit) sawDotGitUpstream = true;
       continue;
     }
     if (unwrapped?.nested) {
@@ -493,6 +596,7 @@ function checkCommand(rawCmd, depth, cwd = "") {
       const inner = checkCommand(unwrapped.nested, depth + 1, cwd);
       if (inner?.action === "deny") return inner;
       if (inner?.action === "ask" && !sawAsk) sawAsk = inner;
+      if (hasPipe && rawHasDotGit) sawDotGitUpstream = true;
       continue;
     }
     const testBlock = checkLocalTestBlock(bare, tokens, inThreeRepos, cwd);
@@ -501,12 +605,32 @@ function checkCommand(rawCmd, depth, cwd = "") {
       let i = 1;
       while (i < tokens.length) {
         const t = tokens[i];
-        if (!t.startsWith("-")) break;
-        if (/^(?:-C|-c|--git-dir|--work-tree|--namespace|--super-prefix|--config-env|--exec-path)$/i.test(t)) i += 2;
-        else i += 1;
+        if (!t.startsWith("-") || t === "--") break;
+        if (t === "-c" || t === "--config-env") {
+          const cfgRes = checkGitConfigKv(String(tokens[i + 1] || ""), depth, cwd);
+          if (cfgRes?.action === "deny") return cfgRes;
+          if (cfgRes?.action === "ask" && !sawAsk) sawAsk = cfgRes;
+          i += 2;
+        } else if (t.startsWith("--config-env=")) {
+          const cfgRes = checkGitConfigKv(t.slice("--config-env=".length), depth, cwd);
+          if (cfgRes?.action === "deny") return cfgRes;
+          if (cfgRes?.action === "ask" && !sawAsk) sawAsk = cfgRes;
+          i += 1;
+        } else if (/^-c.+=/.test(t)) {
+          const cfgRes = checkGitConfigKv(t.slice(2), depth, cwd);
+          if (cfgRes?.action === "deny") return cfgRes;
+          if (cfgRes?.action === "ask" && !sawAsk) sawAsk = cfgRes;
+          i += 1;
+        } else if (/^(?:-C|--git-dir|--work-tree|--namespace|--super-prefix|--exec-path)$/i.test(t)) {
+          i += 2;
+        } else {
+          i += 1;
+        }
       }
       const sub = String(tokens[i] || "").toLowerCase();
-      const args = tokens.slice(i + 1);
+      const rawArgs = tokens.slice(i + 1);
+      const ddIdx = rawArgs.indexOf("--");
+      const args = ddIdx >= 0 ? rawArgs.slice(0, ddIdx) : rawArgs;
       if (sub === "push") {
         const force = args.some((a) => a === "--force" || a.startsWith("--force-with-lease") || isShortFlagWith(a, "f", false) || (a.startsWith("+") && a.length > 1));
         if (force) return { action: "deny", reason: "[Safety Guard] 检测到强制 git push（--force/-f/+ref），禁止覆盖远端历史" };
@@ -523,13 +647,22 @@ function checkCommand(rawCmd, depth, cwd = "") {
         const force = args.some((a) => a === "--force" || isShortFlagWith(a, "f", false));
         if (forceDelete || (del && force)) return { action: "deny", reason: "[Safety Guard] 检测到git branch -D / --delete --force，会强制删除分支" };
       }
+      if (hasPipe && rawHasDotGit) sawDotGitUpstream = true;
       continue;
     }
-    if (/^(?:rm|rmdir|rd|del|erase|remove-item|ri)$/i.test(bare)) {
+    if (DELETE_CMD_RE.test(bare)) {
       const targets = tokens.slice(1).map((t) => t.replace(/^-[A-Za-z]+:/, "").replace(/["']/g, "").replace(/[\\/]+$/, ""));
-      if (targets.some((t) => /(?:^|[\\/])\.git(?:[\\/]|$)/i.test(t))) {
+      if (targets.some((t) => DOTGIT_TOKEN_RE.test(t)) || sawDotGitUpstream) {
         return { action: "deny", reason: "[Safety Guard] 检测到删除 .git 目录或内部文件，请整体移动弃仓并留记录" };
       }
+    }
+    if (MOVE_CMD_RE.test(bare)) {
+      const targets = tokens.slice(1).map((t) => t.replace(/^-[A-Za-z]+:/, "").replace(/["']/g, "").replace(/[\\/]+$/, ""));
+      if (targets.some((t) => DOTGIT_TOKEN_RE.test(t))) {
+        if (!sawAsk) sawAsk = { action: "ask", reason: "[Safety Guard] 检测到移动 .git 目录或内部文件，需大人确认后放行" };
+      }
+    }
+    if (hasPipe && rawHasDotGit) sawDotGitUpstream = true;
     }
   }
   return sawAsk;

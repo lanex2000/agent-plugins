@@ -17,7 +17,7 @@ const SIBLING_DSH_ROOT = join(HERE, "..", "..", "..", "01-DSH插件", "dsh-toolb
 const DSH_ROOT = process.env.DSH_EVERYTHING_ROOT || (existsSync(SIBLING_DSH_ROOT) ? SIBLING_DSH_ROOT : WIN_DSH_ROOT);
 const DSH_CONTENT = process.env.DSH_EVERYTHING_CONTENT || join(DSH_ROOT, "content.js");
 const DSH_INDEX = process.env.DSH_EVERYTHING_INDEX || join(DSH_ROOT, "index.js");
-const KEY_FUNCTIONS = ["buildArgs", "decode", "parseRows", "formatRows", "normalizeQueries"];
+const KEY_FUNCTIONS = ["runEs", "buildArgs", "decode", "parseRows", "formatRows", "normalizeQueries"];
 
 // === 文本归一与函数提取 ===
 function normalizeNewlines(s) {
@@ -28,16 +28,58 @@ function stripLeadingHeader(s) {
   return normalizeNewlines(s).replace(/^\s*\/\*\*[\s\S]*?\*\/\s*/, "").trim();
 }
 
+function extractConstValue(source, name) {
+  const re = new RegExp("^(?:export\\s+)?const\\s+" + name + "\\s*=\\s*([^;\\n]+);", "m");
+  const m = re.exec(normalizeNewlines(source));
+  return m ? m[1].trim() : null;
+}
+
 function extractTopFunction(source, name) {
-  const lines = normalizeNewlines(source).split("\n");
-  const startRe = new RegExp("^(?:export\\s+)?(?:async\\s+)?function\\s+" + name + "\\s*\\(");
-  const start = lines.findIndex((l) => startRe.test(l));
-  if (start < 0) return null;
-  let end = start;
-  while (end < lines.length && lines[end].trimEnd() !== "}") end += 1;
-  if (end >= lines.length) return null;
-  const out = lines.slice(start, end + 1).join("\n");
-  return out.replace(/^export\s+/, "").trim();
+  const text = normalizeNewlines(source);
+  const startRe = new RegExp("^(?:export\\s+)?(?:async\\s+)?function\\s+" + name + "\\s*\\(", "m");
+  const match = startRe.exec(text);
+  if (!match) return null;
+  const start = match.index;
+  let i = start;
+  let depth = 0;
+  let sawOpen = false;
+  let quote = "";
+  let inLineComment = false;
+  let inBlockComment = false;
+  while (i < text.length) {
+    const ch = text[i];
+    const next = text[i + 1] || "";
+    if (inLineComment) {
+      if (ch === "\n") inLineComment = false;
+      i += 1;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === "*" && next === "/") { inBlockComment = false; i += 2; continue; }
+      i += 1;
+      continue;
+    }
+    if (quote) {
+      if (ch === "\\") { i += 2; continue; }
+      if (ch === quote) quote = "";
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "/") { inLineComment = true; i += 2; continue; }
+    if (ch === "/" && next === "*") { inBlockComment = true; i += 2; continue; }
+    if (ch === "'" || ch === '"' || ch === "`") { quote = ch; i += 1; continue; }
+    if (ch === "{") {
+      depth += 1;
+      sawOpen = true;
+    } else if (ch === "}" && sawOpen) {
+      depth -= 1;
+      if (depth === 0) {
+        return text.slice(start, i + 1).replace(/^export\s+/, "").trim();
+      }
+    }
+    i += 1;
+  }
+  return null;
 }
 
 function firstDiff(a, b) {
@@ -71,6 +113,13 @@ function main() {
   }
   const ourCore = readFileSync(ourCorePath, "utf8");
   const dshIndex = readFileSync(DSH_INDEX, "utf8");
+  const ourOutMax = extractConstValue(ourCore, "OUT_MAX");
+  const dshOutMax = extractConstValue(dshIndex, "OUT_MAX");
+  if (ourOutMax !== null && ourOutMax === dshOutMax) {
+    checks.push(`PASS core.mjs OUT_MAX == DSH (${ourOutMax})`);
+  } else {
+    failures.push(`FAIL core.mjs OUT_MAX drifted: ours=${JSON.stringify(ourOutMax)} dsh=${JSON.stringify(dshOutMax)}`);
+  }
   for (const name of KEY_FUNCTIONS) {
     const a = extractTopFunction(ourCore, name);
     const b = extractTopFunction(dshIndex, name);

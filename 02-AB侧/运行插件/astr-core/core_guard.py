@@ -865,10 +865,15 @@ class OutputGuard:
             if match_key is None:
                 _tname = self._tool_name(tool)
                 _sid = _sess_key(event)
+                _seen_entries = {}
                 for _k, _v in reversed(list(_PENDING.items())):
                     if isinstance(_v, dict) and _v.get("sid") == _sid and _v.get("name") == _tname:
-                        match_key = _k
-                        break
+                        _seen_entries.setdefault(id(_v), _k)
+                if len(_seen_entries) == 1:
+                    match_key = next(iter(_seen_entries.values()))
+                elif len(_seen_entries) > 1:
+                    warn("guard", where="tool_respond", reason="ambiguous_pending",
+                         name=_tname, count=len(_seen_entries))
             if match_key is not None:
                 pending = _PENDING.pop(match_key, None)
         if pending is not None:

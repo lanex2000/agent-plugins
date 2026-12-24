@@ -66,7 +66,18 @@ def do_write(root):
                 print('  %-12s %-16s SKIP 已相同' % (d, name))
                 continue
             os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copyfile(src, dst)
+            fd, tmp_path = tempfile.mkstemp(prefix='.' + name + '.', suffix='.tmp', dir=os.path.dirname(dst))
+            try:
+                with os.fdopen(fd, 'wb') as wf:
+                    with open(src, 'rb') as rf:
+                        shutil.copyfileobj(rf, wf)
+                    wf.flush()
+                shutil.copymode(src, tmp_path)
+                os.replace(tmp_path, dst)
+            except Exception:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+                raise
             print('  %-12s %-16s COPIED -> %s' % (d, name, sha256_of(dst)[:16]))
     return do_check(root) if bad == 0 else 1
 
@@ -81,9 +92,11 @@ def do_selftest():
         p = os.path.join(tmp, d)
         os.makedirs(p, exist_ok=True)
         for name in SHARED:
-            open(os.path.join(p, name), 'wb').write(good)
+            with open(os.path.join(p, name), 'wb') as fp:
+                fp.write(good)
     # 造一对不等：让 astr-pulse 的 abshared 独一份
-    open(os.path.join(tmp, 'astr-pulse', 'abshared.py'), 'wb').write(b'# shared\nVALUE = 2\n')
+    with open(os.path.join(tmp, 'astr-pulse', 'abshared.py'), 'wb') as fp:
+        fp.write(b'# shared\nVALUE = 2\n')
     red = do_check(tmp)
     fixed = do_write(tmp)
     after = do_check(tmp)
@@ -101,9 +114,10 @@ def do_selftest():
 def main(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument('--root', default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    ap.add_argument('--check', action='store_true')
-    ap.add_argument('--write', action='store_true')
-    ap.add_argument('--selftest', action='store_true')
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument('--check', action='store_true')
+    g.add_argument('--write', action='store_true')
+    g.add_argument('--selftest', action='store_true')
     a = ap.parse_args(argv)
     if a.selftest:
         return do_selftest()

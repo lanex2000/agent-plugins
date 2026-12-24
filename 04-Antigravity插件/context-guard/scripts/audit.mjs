@@ -17,10 +17,16 @@ function getArg(flag, fallback) {
   return i >= 0 && i + 1 < args.length ? args[i + 1] : fallback;
 }
 
-const WINDOW = Number(getArg("--window", process.env.CONTEXT_GUARD_WINDOW || "512000")) || 512000;
-const TOP = Number(getArg("--top", "10")) || 10;
+function posIntArg(flag, fallback, rawOverride) {
+  const raw = rawOverride !== undefined ? rawOverride : getArg(flag, String(fallback));
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : fallback;
+}
+
+const WINDOW = posIntArg("--window", 512000, args.includes("--window") ? undefined : process.env.CONTEXT_GUARD_WINDOW);
+const TOP = posIntArg("--top", 10);
 const TARGET_ID = getArg("--id", "");
-const BIG_BLOCK = Number(getArg("--big", "12000")) || 12000;
+const BIG_BLOCK = posIntArg("--big", 12000);
 const BRAIN_DIR = getArg("--brain", join(homedir(), ".gemini", "antigravity", "brain"));
 
 /** 统一 Windows 路径分隔符(\->/)、压缩重复斜杠、盘符路径整体小写,防同文件两种写法被当不同路径 */
@@ -86,7 +92,7 @@ function analyzeSession(convId, dirPath) {
             const a = tc?.args || tc?.arguments || {};
             const p = normalizeAuditPath(a.Path || a.AbsolutePath || a.path || "");
             if (!p) continue;
-            const isFull = a.StartLine == null && a.EndLine == null && a.ByteOffset == null;
+            const isFull = a.StartLine == null && a.EndLine == null && a.ByteOffset == null && a.ContentOffset == null;
             const prev = readCounts.get(p) || { fullSeen: false };
             // 仅当此前已有整读、当前又是整读才计DupFullRead;先局部切片再整读不算重复整读
             if (isFull) {
@@ -137,7 +143,11 @@ function main() {
       let mtime = 0;
       for (const name of ["transcript_full.jsonl", "transcript.jsonl"]) {
         const p = join(logsDir, name);
-        if (existsSync(p)) mtime = Math.max(mtime, statSync(p).mtimeMs);
+        try {
+          if (existsSync(p)) mtime = Math.max(mtime, statSync(p).mtimeMs);
+        } catch {
+          // 忽略并发消失或不可读的日志
+        }
       }
       return { id: d.name, path: full, mtime };
     })

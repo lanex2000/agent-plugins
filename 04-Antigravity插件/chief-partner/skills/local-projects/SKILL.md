@@ -12,13 +12,13 @@ description: LANE 本机核心工程资产速查卡（DSH 插件正本、AB 插�
 | 体系 | 正本仓（直接在此改） | 分支 | 云端汇总仓 |
 | --- | --- | --- | --- |
 | **DSH 插件** | `E:\Dev\DSH-Plugins` | `main` | `lanex2000/agent-plugins` (`01-DSH插件/`) |
-| **AB 插件（AstrBot）** | `C:\Users\demo\.astrbot\data\plugins` | `main` | `lanex2000/agent-plugins` (`02-AB侧/`) |
+| **AB 插件（AstrBot）** | `%USERPROFILE%\.astrbot\data\plugins` | `main` | `lanex2000/agent-plugins` (`02-AB侧/`) |
 
 - **DSH 日志根**：`E:\Dev\DSH-Plugins\_logs`（含 `maid-agent-team-dsh\logs\`、`dsh-guards.log`、`obs-YYYYMMDD.jsonl`、`budget-YYYYMMDD.jsonl`）
-- **DSH Desktop 实跑真源**：`D:\DeepSeek Harness\resources\app.asar`（`DeepSeek Harness.exe` 的 Electron `asarIntegrity=0`）；`C:\Users\demo\.dsh\profiles\node_modules\@deepseek-ai\*` 只是指向 `E:\Dev\Node\Mise\...` CLI 版的软链，改它对 Desktop 无效
-- **DSH 会话存储**：`C:\Users\demo\.dsh\sessions\`（多帧拼接 `.jsonl.zstd`，严禁用单帧 `zstdDecompressSync` 整写覆盖以免丢后续帧）与 `C:\Users\demo\.dsh\storages\workspace.json`
+- **DSH Desktop 实跑真源**：`D:\DeepSeek Harness\resources\app.asar`（`DeepSeek Harness.exe` 的 Electron `asarIntegrity=0`）；`%USERPROFILE%\.dsh\profiles\node_modules\@deepseek-ai\*` 只是指向 `E:\Dev\Node\Mise\...` CLI 版的软链，改它对 Desktop 无效
+- **DSH 会话存储**：`%USERPROFILE%\.dsh\sessions\`（多帧拼接 `.jsonl.zstd`，严禁用单帧 `zstdDecompressSync` 整写覆盖以免丢后续帧）与 `%USERPROFILE%\.dsh\storages\workspace.json`
 - **DSH 临时落盘根**：`E:\Dev\Cache\dsh-scratch`（`output-guard` 落盘目录 `tool-outputs\<YYYYMMDD>\`）
-- **AstrBot 日志根**：`C:\Users\demo\.astrbot\data\logs\`（主日志 `astrbot_debug.log`、插件日志 `plugins\astr-*-YYYY-MM-DD.log`）
+- **AstrBot 日志根**：`%USERPROFILE%\.astrbot\data\logs\`（主日志 `astrbot_debug.log`、插件日志 `plugins\astr-*-YYYY-MM-DD.log`）
 
 ## 二、绝对禁碰红线
 
@@ -34,7 +34,7 @@ description: LANE 本机核心工程资产速查卡（DSH 插件正本、AB 插�
 - **云端唯一工作流**：`lanex2000/agent-plugins` 根 `.github/workflows/checks.yml` 仅通过 `workflow_dispatch` 手动触发(`scope`：`all`/`dsh`/`ab`/`agy`)——推送本身不触发 CI，必须获用户明确批准后手动触发且严禁轮询 CI
 - **CI 覆盖清单**：
   - `guard-regression`：禁入库 `05-DSH会话导出/`、`*.zstd`/`*.db`/`*.sqlite*` 与本机用户名路径残留
-  - `dsh`：`node --check`、`dsh-toolbox/check.mjs` 与 11 套 `test/*.cases.mjs`、`maid-agent-team-dsh` 8 项脚本(`check-surface`/`check-section-owners`/`check-chain-pointer`/`verify-sister-persona`/`ask-selftest`/`merged-tools-selftest`/`mode-gate-selftest`/`review-selftest`)
+  - `dsh`：`node --check`、`dsh-toolbox/check.mjs` 与 `dsh-toolbox/test/*.cases.mjs`（注：`maid-agent-team-dsh` 8 项脚本当前未接入 `.github/workflows/checks.yml`）
   - `ab`：`python3 -m compileall -q '02-AB侧'`
   - `agy`：`node 04-Antigravity插件/verify-agy-plugins.mjs`
 - **本地不留测试件**：`dsh-toolbox/test/*.cases.mjs` 与 `*selftest*.mjs` 只留云端仓，本地不要新建或恢复
@@ -48,13 +48,17 @@ description: LANE 本机核心工程资产速查卡（DSH 插件正本、AB 插�
 - 临时探针/抓取物一律落 `E:\Dev\Cache\dsh-scratch\`，不写进两仓
 
 ## 五、AB 脱离重启防呆（对齐 `maid-ab-restart`）
-- **严禁挂工具壳直启**：Antigravity 工具壳结束时会按进程树/Job Object 回收普通子进程；停旧拉新前如不确定宿主是否允许脱离，先拉起轻量探针验证命令返回后仍存活
+- **严禁挂工具壳直启**：Antigravity 工具壳结束时会按进程树/Job Object 回收普通子进程；默认实路径 `<ASTRBOT_DIR>` 为 `D:\AstrBot`（以环境变量为准）；停旧拉新前如不确定宿主是否允许脱离，先拉起轻量探针验证命令返回后仍存活：
+  ```powershell
+  $si = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly
+  Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'powershell -NoProfile -Command Start-Sleep -Seconds 5'; CurrentDirectory = 'D:\AstrBot'; ProcessStartupInformation = $si }
+  ```
 - **脱离隐窗拉起优先级**：
-  1. **优先**：用 `explorer.exe` 拉起桌面 `AstrBot-WebUI.lnk`（无黑窗且天然脱离工具壳进程树）：`explorer.exe "<DESKTOP>\AstrBot-WebUI.lnk"`
+  1. **优先**：杀旧前先用 `Test-Path "$env:USERPROFILE\Desktop\AstrBot-WebUI.lnk"` 校验快捷方式存在，再用 `explorer.exe` 拉起桌面快捷方式（无黑窗且天然脱离工具壳进程树）：`explorer.exe "$env:USERPROFILE\Desktop\AstrBot-WebUI.lnk"`
   2. **无桌面/兜底**：停旧进程后只做**一次** WMI 脱离拉起，必须带 `ShowWindow = 0` 隐窗防弹 CMD 黑框，并显式传 `CurrentDirectory`：
      ```powershell
      $si = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly
-     Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'cmd.exe /c "<ASTRBOT_DIR>\.run-backend.cmd"'; CurrentDirectory = '<ASTRBOT_DIR>'; ProcessStartupInformation = $si }
+     Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'cmd.exe /c "D:\AstrBot\.run-backend.cmd"'; CurrentDirectory = 'D:\AstrBot'; ProcessStartupInformation = $si }
      ```
 - **跨端排障顺序**：常驻服务在无崩溃日志情况下突然消失时，先查反重力/DSH 最近会话是否动过相关进程，再翻本端日志
 - **跨调用就绪校验（禁只报「刚拉起 2 秒」PID）**：拉起命令结束后，必须通过**独立工具调用**核验四项全绿：① `127.0.0.1:6199`（WS）监听就绪；② `http://127.0.0.1:6185/` 返回 200；③ `astrbot_debug.log` 出现新的 `AstrBot started.`；④ 后端仅 1 个常驻进程（任一失败必须明报「未起来」，严禁口头宣告完成）

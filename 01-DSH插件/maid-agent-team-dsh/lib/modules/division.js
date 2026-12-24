@@ -353,6 +353,9 @@ function patchModeState(dataRoot, patch = {}, sessionId = null) {
   return withLock(modeLockKey(dataRoot), () => {
     const key = modeBucketKey(sessionId);
     const sessions = readModeStoreRaw(dataRoot);
+    if (sessions[CORRUPT_MODE_FLAG]) {
+      throw new Error('division.json 损坏或不可读，已拒绝覆写以保护现场：' + String(sessions[CORRUPT_MODE_FLAG]));
+    }
     const cur = sessions[key] || defaultModeState();
     const curNameSetIndex = normNameSetIndex(cur.nameSetIndex);
     if (patch.ensureNameSet === true && patch.noopIfNameSetExists === true && curNameSetIndex !== null) {

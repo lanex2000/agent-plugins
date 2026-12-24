@@ -327,10 +327,15 @@ function evaluateCache({ sessionId, tool, exec, result, blocks, config = {}, all
     resolvedSpecs.push({ ...specs[i], revision: rev, isFull });
   }
 
-  const itemMatches = resolvedSpecs.map((sp) => {
+  const escaped = new Array(resolvedSpecs.length).fill(false);
+  const itemMatches = resolvedSpecs.map((sp, idx) => {
     if (escapeOk || !sp.revision) return null;
     const prevHits = bucket.hitCounts.get(sp.key) || 0;
-    if (prevHits >= escapeHits) return null;
+    if (prevHits >= escapeHits) {
+      const m = findMatchingEntry(bucket, st.turn, sp, hotWindow);
+      if (m) escaped[idx] = true;
+      return null;
+    }
     return findMatchingEntry(bucket, st.turn, sp, hotWindow);
   });
 
@@ -359,13 +364,17 @@ function evaluateCache({ sessionId, tool, exec, result, blocks, config = {}, all
         }
       },
       commitAllMiss() {
-        for (const sp of resolvedSpecs) recordMiss(bucket, st.turn, sp);
+        for (let i = 0; i < resolvedSpecs.length; i += 1) {
+          recordMiss(bucket, st.turn, resolvedSpecs[i]);
+        }
       },
     };
   }
 
-  // 放行全文:记录/刷新各区间缓存并归零连续短路计数
-  for (const sp of resolvedSpecs) recordMiss(bucket, st.turn, sp);
+  // 放行全文并归零 hitCounts(含逃生放行后重置循环)
+  for (let i = 0; i < resolvedSpecs.length; i += 1) {
+    recordMiss(bucket, st.turn, resolvedSpecs[i]);
+  }
   return { hit: false, partialHit: false, tn, resolvedSpecs, itemHits: resolvedSpecs.map(() => false) };
 }
 
@@ -429,15 +438,26 @@ export function noteTopCall(sessionId) {
   return st.turn;
 }
 
-/** 写盘后失效对应路径(无明确路径时全会话兜底失效) */
+/** 写盘后按路径精确失效;无法静态提取路径时全会话兜底失效防脏读 */
 export function invalidateWrite(sessionId, exec) {
   const name = exec?._tool || toolName(exec);
   if (!WRITE_INVALIDATE_TOOLS.has(name)) return 0;
   const sid = String(sessionId || 'global');
   const st = SESSIONS.get(sid);
   if (!st) return 0;
+  const base = String(exec?.arguments?.cwd || exec?.arguments?.workdir || exec?.cwd || '');
   const paths = extractWritePaths(exec);
-  const pathSet = paths.length ? new Set(paths) : null;
+  let pathSet = null;
+  if (paths.length) {
+    pathSet = new Set();
+    for (const raw of paths) {
+      const { norm } = normPathKey(raw, base);
+      if (norm) pathSet.add(norm);
+      const lex = resolveAnyPath(raw, base);
+      if (lex) pathSet.add(lex.replace(/\\/g, '/').toLowerCase());
+    }
+    if (pathSet.size === 0) pathSet = null;
+  }
   let removed = 0;
   for (const bucket of [st.buckets.top, st.buckets.inner]) {
     if (bucket.entries.size === 0 && bucket.hitCounts.size === 0) continue;

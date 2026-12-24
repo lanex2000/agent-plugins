@@ -5,21 +5,22 @@
  * 契约:Antigravity PostToolUse stdin不含原始输出,stdout只允许{}或{overwriteResult:string};不虚构内容,不空白覆盖
  * 变更:2026-12-14架构升级新建;2026-12-17 P1:落盘改copyFileSync+renameSync,超2MB仅读头尾64KB生成预览,加48h惰性清理
  */
+import { createHash } from "node:crypto";
 import {
   closeSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
   readSync,
-  renameSync,
   statSync,
   unlinkSync,
 } from "node:fs";
 import { join } from "node:path";
-import { readStdinJson } from "./lib.mjs";
+import { readStdinJson, renameWithRetry } from "./lib.mjs";
 
 // === 截断常量与输出辅助 ===
 const DEFAULT_MAX = 10240;
@@ -103,16 +104,42 @@ function readHeadTail(filePath, size) {
   }
 }
 
+const PRUNE_MAX_FILES = 500;
+const PRUNE_MAX_BYTES = 200 * 1024 * 1024;
+const PRUNE_TARGET_RATIO = 0.8;
+
 function pruneOldSpills(spillDir, keepPath) {
   try {
     const cutoff = Date.now() - PRUNE_AGE_MS;
+    const kept = [];
+    let totalBytes = 0;
     for (const name of readdirSync(spillDir)) {
       const full = join(spillDir, name);
       if (full === keepPath) continue;
       try {
-        const st = statSync(full);
-        if (st.isFile() && st.mtimeMs < cutoff) unlinkSync(full);
+        const st = lstatSync(full);
+        if (!st.isFile()) continue;
+        if (st.mtimeMs < cutoff) {
+          unlinkSync(full);
+          continue;
+        }
+        totalBytes += st.size;
+        kept.push({ full, size: st.size, mtimeMs: st.mtimeMs });
       } catch { /* ignore */ }
+    }
+    if (kept.length > PRUNE_MAX_FILES || totalBytes > PRUNE_MAX_BYTES) {
+      const targetFiles = Math.floor(PRUNE_MAX_FILES * PRUNE_TARGET_RATIO);
+      const targetBytes = Math.floor(PRUNE_MAX_BYTES * PRUNE_TARGET_RATIO);
+      kept.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      let remFiles = kept.length;
+      for (const item of kept) {
+        if (remFiles <= targetFiles && totalBytes <= targetBytes) break;
+        try {
+          unlinkSync(item.full);
+          remFiles -= 1;
+          totalBytes -= item.size;
+        } catch { /* ignore */ }
+      }
     }
   } catch { /* ignore */ }
 }
@@ -125,7 +152,9 @@ function main() {
   const stepIdx = typeof rawStep === "number" ? rawStep : (/^\d+$/.test(String(rawStep ?? "")) ? Number(rawStep) : NaN);
   if (!artifactDir || !Number.isInteger(stepIdx) || stepIdx < 0) return out({});
   const convRaw = String(payload?.conversationId || "default");
-  const convSafe = convRaw.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 8) || "default";
+  const convPrefix = convRaw.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 8) || "default";
+  const convHash = createHash("sha256").update(convRaw).digest("hex").slice(0, 8);
+  const convSafe = `${convPrefix}-${convHash}`;
   // 优先(且按契约仅)从Antigravity落盘的步骤输出文件读原文;读不到一律fail-open
   const outputPath = join(artifactDir, ".system_generated", "steps", String(stepIdx), "output.txt");
   let bytes = 0;
@@ -183,7 +212,7 @@ function main() {
   try {
     mkdirSync(spillDir, { recursive: true });
     copyFileSync(outputPath, tmpPath);
-    renameSync(tmpPath, spillPath);
+    renameWithRetry(tmpPath, spillPath);
   } catch {
     try { unlinkSync(tmpPath); } catch { /* 临时件可能尚未写出 */ }
     return out({}); // fail-open:落盘失败宁可不动原结果

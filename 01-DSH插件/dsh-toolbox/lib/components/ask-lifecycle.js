@@ -358,6 +358,7 @@ export function noteAskApproval(normExec, res, sid, savedPartial = null, emit = 
       }
       if (isViewOnlyAnswer(v)) {
         gateGuard.clearAutonomous?.(realSid);
+        continue;
       }
       if (cls === "yes") {
         scopes.add(sc);

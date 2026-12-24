@@ -40,23 +40,24 @@ def _cleanup(root, today):
     global _last_cleanup_day
     if _last_cleanup_day == today:
         return
-    _last_cleanup_day = today
     try:
-        cutoff = time.time() - KEEP_DAYS * 86400
-        for fn in os.listdir(root):
-            # LOG_ROOT 是五件共用的，只清自己命名空间下的日志
-            if not fn.startswith(_plugin_name() + '-') or not fn.endswith(('.log', '.log.1')):
-                continue
-            p = os.path.join(root, fn)
-            try:
-                if os.path.isfile(p) and os.path.getmtime(p) < cutoff:
-                    os.remove(p)
-            except OSError:
-                # 可吞:删单个过期日志失败不影响写日志；此处不能再打日志(会递归回 _cleanup)
-                continue
+        names = os.listdir(root)
     except OSError:
         # 可吞:列目录失败(不存在/无权限)不影响写日志；此处不能再打日志(递归风险)
         return
+    _last_cleanup_day = today
+    cutoff = time.time() - KEEP_DAYS * 86400
+    for fn in names:
+        # LOG_ROOT 是五件共用的，只清自己命名空间下的日志
+        if not fn.startswith(_plugin_name() + '-') or not fn.endswith(('.log', '.log.1')):
+            continue
+        p = os.path.join(root, fn)
+        try:
+            if os.path.isfile(p) and os.path.getmtime(p) < cutoff:
+                os.remove(p)
+        except OSError:
+            # 可吞:删单个过期日志失败不影响写日志；此处不能再打日志(会递归回 _cleanup)
+            continue
 
 
 # === 写入与级别封装 ===
@@ -70,7 +71,14 @@ def _write(line):
             _cleanup(root, day)
             p = os.path.join(root, _plugin_name() + '-' + day + '.log')
             if os.path.exists(p) and os.path.getsize(p) > MAX_BYTES:
-                os.replace(p, p + '.1')
+                for _i in range(3):
+                    try:
+                        os.replace(p, p + '.1')
+                        break
+                    except PermissionError:
+                        if _i < 2:
+                            time.sleep(0.05 * (_i + 1))
+                        # 仍被占用则降级继续追加原文件，避免丢日志
             with open(p, 'a', encoding='utf-8') as fh:
                 fh.write(line + '\n')
         except OSError as e:

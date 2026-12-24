@@ -9,6 +9,7 @@ from .abshared import now_bj
 from .pluginlog import info, warn
 
 _SEEN = {}
+_LAST_PRUNE_DAY = ""
 
 
 def _today():
@@ -17,7 +18,12 @@ def _today():
 
 def note(key, event, level="warn", **kv):
     """同一 key 每天至多写一行；返回是否写出"""
+    global _LAST_PRUNE_DAY
     day = _today()
+    if day != _LAST_PRUNE_DAY or len(_SEEN) >= 256:
+        for k in [k for k, v in _SEEN.items() if not v or v[0] != day]:
+            _SEEN.pop(k, None)
+        _LAST_PRUNE_DAY = day
     slot = _SEEN.get(key)
     if slot and slot[0] == day:
         _SEEN[key] = (day, slot[1] + 1)

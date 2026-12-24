@@ -1,6 +1,6 @@
 # scripts/sync-persona-db.py —— 将 人格/*.md 安全回灌 data_v4.db 的 personas 表
-# 做什么:支持 --personas 或自动扫 *.md 更新 system_prompt 与 updated_at；支持 --dry-run；人格目录按 显式参数 > 环境变量 > 私有正本 > 公开镜像兜底 解析，全缺时优雅退出 0
-# 判据:--dry-run 只打印 old_len->new_len 末行 DRY_RUN_OK 不落盘；缺 人格/ 打印提示返 0；缺库/缺指定 md 返 2
+# 做什么:支持 --personas 或自动扫 *.md 更新 system_prompt 与 updated_at；支持 --dry-run；人格目录按 显式参数 > 环境变量 > 私有正本 > 公开镜像兜底 解析，全缺时报错退出 1
+# 判据:--dry-run 只打印 old_len->new_len 末行 DRY_RUN_OK 不落盘；缺 人格/ 打印 PERSONA_DIR_NOT_FOUND 返 1；缺库/缺指定 md 返 2
 # 踩过:显式 --persona-dir 传空串视为未指定，回落到默认查找链；环境变量一旦设置即覆写默认链，不静默改读别的目录
 # 依赖:仅标准库
 import argparse
@@ -53,8 +53,8 @@ def main():
     a.persona_dir = _resolve_persona_dir(a.persona_dir)
 
     if not os.path.isdir(a.persona_dir):
-        print("PERSONA_DIR_NOT_FOUND (未找到可用的人格目录，已跳过):", a.persona_dir)
-        return 0
+        print("PERSONA_DIR_NOT_FOUND (未找到可用的人格目录):", a.persona_dir)
+        return 1
 
     raw_pids = [x.strip() for x in a.personas.split(",") if x.strip()]
     if raw_pids:
@@ -91,6 +91,7 @@ def main():
         con = sqlite3.connect(db_path, timeout=5.0)
         try:
             missing = []
+            updates = []
             for pid, prompt in targets.items():
                 row = con.execute("select length(system_prompt) from personas where persona_id=?", (pid,)).fetchone()
                 old_len = row[0] if row else None
@@ -98,12 +99,26 @@ def main():
                 if row is None:
                     missing.append(pid)
                     continue
-                if not a.dry_run:
-                    con.execute("update personas set system_prompt=?, updated_at=? where persona_id=?", (prompt, now_s, pid))
+                updates.append((prompt, now_s, pid))
             if missing:
                 print("PERSONA_NOT_FOUND:", ",".join(missing))
                 return 2
             if not a.dry_run:
+                bak_ts = datetime.now(BJ_TZ).strftime("%Y%m%d_%H%M%S")
+                bak_path = f"{db_path}.{bak_ts}.bak"
+                bak_con = sqlite3.connect(bak_path, timeout=5.0)
+                try:
+                    con.backup(bak_con)
+                except Exception:
+                    bak_con.close()
+                    if os.path.exists(bak_path):
+                        os.unlink(bak_path)
+                    raise
+                else:
+                    bak_con.close()
+                print("BACKUP_OK:", bak_path)
+                for params in updates:
+                    con.execute("update personas set system_prompt=?, updated_at=? where persona_id=?", params)
                 con.commit()
                 print("SYNC_OK")
             else:

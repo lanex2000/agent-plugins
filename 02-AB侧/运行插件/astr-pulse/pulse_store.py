@@ -321,6 +321,11 @@ class StoreMixin:
             c.execute("""CREATE TABLE IF NOT EXISTS pulse_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, drives TEXT, mood TEXT
             )""")
+            try:
+                c.execute("CREATE INDEX IF NOT EXISTS idx_pulse_log_ts ON pulse_log(ts)")
+                c.execute("CREATE INDEX IF NOT EXISTS idx_pulse_history_ts ON pulse_history(ts)")
+            except sqlite3.DatabaseError:
+                swallow("pulse_store._init_db_raw.idx_ts")
             row = c.execute("SELECT id FROM pulse_state WHERE id=1").fetchone()
             if not row:
                 c.execute(
@@ -551,6 +556,7 @@ class StoreMixin:
             rec = {"ts": _now().isoformat(timespec="seconds"),
                    "peaks": {k: round(v, 1) for k, v in drives.items()},
                    "overdrive": risen}
+            os.makedirs(DATA_DIR, exist_ok=True)
             with io.open(spot, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
             if getattr(self, "_last_peaks_day", "") != day_compact:
@@ -727,7 +733,12 @@ class StoreMixin:
                 (last_proactive_at,),
             ).fetchone()
             if row:
-                meta = json.loads(row[1] or "{}")
+                try:
+                    meta = json.loads(row[1] or "{}")
+                except (TypeError, ValueError):
+                    meta = {}
+                if not isinstance(meta, dict):
+                    meta = {}
                 meta.update({"replied": 1, "reply_min": reply_min})
                 c.execute(
                     "UPDATE pulse_log SET meta=? WHERE id=?",
@@ -737,6 +748,28 @@ class StoreMixin:
         return False
 
     # === 历史日志与记忆写入 ===
+    def _prune_expired(self, c):
+        """按日低频清理 90 天前已终态记录，防止 SQLite 无限膨胀"""
+        now_dt = _now()
+        today = now_dt.strftime("%Y-%m-%d")
+        if getattr(self, "_last_prune_day", "") == today:
+            return
+        self._last_prune_day = today
+        cut_dt = now_dt - timedelta(days=90)
+        cut_iso = cut_dt.isoformat(timespec="seconds")
+        cut_day = cut_dt.strftime("%Y-%m-%d")
+        c.execute(
+            "DELETE FROM pulse_unknown WHERE (resolution IS NOT NULL AND resolution <> '') "
+            "AND COALESCE(NULLIF(resolved_at, ''), created_at) < ?",
+            (cut_iso,),
+        )
+        c.execute("DELETE FROM pulse_quota_days WHERE day < ?", (cut_day,))
+        c.execute(
+            "DELETE FROM pulse_reminders WHERE (done=1 OR suppressed=1) "
+            "AND COALESCE(NULLIF(suppressed_at, ''), NULLIF(claimed_at, ''), due) < ?",
+            (cut_iso,),
+        )
+
     def _record(self, drives, mood=""):
         try:
             _last = getattr(self, "_last_snap_at", None)
@@ -750,6 +783,7 @@ class StoreMixin:
                 c.execute("DELETE FROM pulse_history WHERE ts < ?", (cut,))
                 c.execute("DELETE FROM pulse_history WHERE id <= (SELECT MAX(id) - ? FROM pulse_history)",
                           (HIST_ROWS_MAX,))
+                self._prune_expired(c)
         except Exception as e:  # noqa: BLE001
             exc("_record", e)
 

@@ -214,6 +214,16 @@ class RemindMixin:
                         continue
                     if dt > now + timedelta(seconds=30):
                         continue
+                    if (now - dt) > timedelta(hours=6):
+                        c.execute(
+                            "UPDATE pulse_reminders SET suppressed=1, suppressed_at=?, sending=0, "
+                            "claimed_at='', claim_token='' WHERE id=? AND done=0 AND suppressed=0",
+                            (now_iso, rid),
+                        )
+                        backoff.pop(int(rid), None)
+                        warn("reminder", action="suppress", rid=rid,
+                             why="expired_stale", due=str(due or "")[:40])
+                        continue
                     eff_umo = str(umo or getattr(self, "_umo_private", "") or "").strip()
                     if not eff_umo:
                         # Gemini 4 Neon: 刚重启尚未拿到 _umo 时延后重试, 不永久压制有效提醒
@@ -237,7 +247,7 @@ class RemindMixin:
                                     (now_iso, token, rid))
                     if cur.rowcount:
                         out.append((rid, text, eff_umo, token))
-                        if len(out) >= 3:
+                        if len(out) >= 1:
                             break
                 return out
         except Exception:  # noqa: BLE001

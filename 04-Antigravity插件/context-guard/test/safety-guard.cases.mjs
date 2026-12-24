@@ -85,6 +85,17 @@ const commandCases = [
   ["allow-non-script-gate-arg", "allow", "node my-tool.mjs verify-agy-plugins.mjs"],
   ["allow-external-repo-cases", "allow", "node E:/Dev/other-app/foo.cases.mjs"],
   ["block-workspacePath-cwd-npm-check", "deny", "npm run check", { workspacePath: "E:/Dev/dsh-ab-plugins" }],
+  // 2026-12-23 Fix Team #9: rg --pre、git -c、xargs 与管道删 .git 回归用例
+  ["bypass-rg-pre-reset", "deny", "rg --pre \"sh -c '" + G + " " + RS + " " + HD + "'\" foo"],
+  ["bypass-rg-pre-eq-rm-git", "deny", "rg --pre='r" + "m -rf " + DOTGIT + "' foo"],
+  ["bypass-git-c-alias-bang-reset", "deny", G + " -c \"alias.boom=!" + G + " " + RS + " " + HD + "\" boom"],
+  ["bypass-git-c-core-sshcommand", "ask", G + " -c core.sshCommand=evil status"],
+  ["bypass-git-c-core-fsmonitor", "ask", G + " -c core.fsmonitor=evil status"],
+  ["bypass-xargs-rm-git", "deny", "xargs -0 r" + "m -rf " + DOTGIT],
+  ["bypass-pipe-dotgit-xargs-rm", "deny", "find . -name " + DOTGIT + " | xargs r" + "m -rf"],
+  ["bypass-mv-dotgit-ask", "ask", "mv " + DOTGIT + " " + DOTGIT + ".bak"],
+  ["allow-git-push-double-dash-force", "ask", G + " " + PS + " origin -- --force"],
+  ["allow-pipe-dotgit-then-and-rm-tmp", "allow", "ls " + DOTGIT + " | wc -l && r" + "m -f tmp.log"],
 ];
 const pathCases = [
   ["write_file", "E:/Dev/DSH-Plugins/dsh-ops/lib/x.js", "deny"],
@@ -99,6 +110,7 @@ const pathCases = [
 function runGuard(toolCall, extraPayload = {}) {
   const r = spawnSync(process.execPath, [GUARD], { input: JSON.stringify({ ...extraPayload, toolCall }), encoding: "utf8", windowsHide: true, timeout: 5000 });
   if (r.error) return { decision: "ERROR", reason: String(r.error.message || r.error) };
+  if (r.status !== 0) return { decision: "EXIT_" + String(r.status), reason: String(r.stderr || r.stdout || "").slice(0, 200) };
   try {
     const rows = String(r.stdout || "").trim().split(/\r?\n/).filter(Boolean);
     return JSON.parse(rows[rows.length - 1]);

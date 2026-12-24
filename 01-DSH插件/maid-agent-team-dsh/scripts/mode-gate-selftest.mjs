@@ -708,11 +708,13 @@ try {
     assert.equal(classifyWrite('run_code', { code: "import os; os.system('ls')" }).verdict, 'write', 'os.system 应判 write');
     assert.equal(classifyWrite('run_code', { code: "import subprocess; subprocess.run(['ls'])" }).verdict, 'write', 'subprocess.run 应判 write');
     assert.equal(classifyWrite('run_code', { code: "p.unlink()" }).verdict, 'write', '.unlink() 应判 write');
-    assert.equal(classifyWrite('run_code', { code: "tools['bash']({ command: 'ls' })" }).verdict, 'write', "tools['bash'] 应判 write");
-    assert.equal(classifyWrite('run_code', { code: "tools['pwsh']({ command: 'ls' })" }).verdict, 'write', "tools['pwsh'] 应判 write");
+    assert.equal(classifyWrite('run_code', { code: "tools['bash']({ command: 'ls' })" }).verdict, 'read', "tools['bash'] 只读命令应判 read");
+    assert.equal(classifyWrite('run_code', { code: "tools['pwsh']({ command: 'Get-Date' })" }).verdict, 'read', "tools['pwsh'] 只读命令应判 read");
+    assert.equal(classifyWrite('run_code', { code: "tools.pwsh({ command: 'Get-Date' })" }).verdict, 'read', 'tools.pwsh 只读命令应判 read');
+    assert.equal(classifyWrite('run_code', { code: "tools.bash({ command: 'git status' })" }).verdict, 'read', 'tools.bash 只读命令应判 read');
+    assert.equal(classifyWrite('run_code', { code: "tools['bash']({ command: 'rm -rf tmp' })" }).verdict, 'write', "tools['bash'] 写盘命令应判 write");
+    assert.equal(classifyWrite('run_code', { code: "tools.pwsh({ command: 'rm -rf tmp' })" }).verdict, 'write', 'tools.pwsh 写盘命令应判 write');
     assert.equal(classifyWrite('run_code', { code: "tools['terminal_send']({ text: 'ls' })" }).verdict, 'write', "tools['terminal_send'] 应判 write");
-    assert.equal(classifyWrite('run_code', { code: "tools.pwsh({ command: 'ls' })" }).verdict, 'write', 'tools.pwsh 点号调用应判 write');
-    assert.equal(classifyWrite('run_code', { code: "tools.bash({ command: 'ls' })" }).verdict, 'write', 'tools.bash 点号调用应判 write');
 
     // ⑥ 无 reqId 的 content 回退键: 3000ms 短窗内去重, 短窗外同文案可再授
     const sidV5 = sid + '-v71-dedupe-win';

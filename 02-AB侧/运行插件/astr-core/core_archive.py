@@ -26,11 +26,12 @@ import uuid
 
 from astrbot.api.event import AstrMessageEvent
 
-from .abshared import _archive_state, archive_db_path, now_bj
+from .abshared import _archive_state, archive_db_path, now_bj, replace_retry
 from .core_const import ARCHIVE_DIR, _ARCH_DDL
 from .pluginlog import exc, warn
 
 _ARCH_READY_PATHS: set[str] = set()
+_ARCH_READY_MAX = 64
 _ARCH_CONNS: dict[str, sqlite3.Connection] = {}
 _ARCH_CONN_KEYS: dict[int, str] = {}
 # 代际计数器替代布尔 _ARCH_CLOSING，防热重载交叠时旧 close 踩坏新代际状态
@@ -90,6 +91,8 @@ def _arch_close_all() -> None:
                 con.close()
         _ARCH_CONNS.clear()
         _ARCH_CONN_KEYS.clear()
+        _ARCH_READY_PATHS.clear()
+        _ARCH_SCHEMA.clear()
 
 
 def _arch_connect():
@@ -119,8 +122,14 @@ def _arch_connect():
             with contextlib.suppress(Exception):
                 con.close()
             raise
+        if len(_ARCH_SCHEMA) >= _ARCH_READY_MAX and key not in _ARCH_SCHEMA:
+            _oldest = next(iter(_ARCH_SCHEMA))
+            _ARCH_SCHEMA.pop(_oldest, None)
+            _ARCH_READY_PATHS.discard(_oldest)
         _ARCH_SCHEMA[key] = has_receipt
         if has_receipt:
+            if len(_ARCH_READY_PATHS) >= _ARCH_READY_MAX and key not in _ARCH_READY_PATHS:
+                _ARCH_READY_PATHS.pop()
             _ARCH_READY_PATHS.add(key)
         elif not _ARCH_WARNED["degrade"]:
             _ARCH_WARNED["degrade"] = True
@@ -226,7 +235,7 @@ def _arch_media_save(url: str, fname: str) -> str:
             try:
                 with open(tmp, "wb") as f:
                     f.write(data)
-                os.replace(tmp, p)
+                replace_retry(tmp, p)
             except OSError:
                 if os.path.exists(tmp):
                     with contextlib.suppress(OSError):

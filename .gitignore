@@ -24,3 +24,7 @@ inbox-token
 dist/
 build/
 .vscode/
+*.zstd
+*.tmp
+*.lock
+**/state/

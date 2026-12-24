@@ -55,6 +55,18 @@ _CACHE_TTL = {
 }
 
 
+def _is_onebot_ok(res) -> bool:
+    """严格校验 OneBot v11 返回: dict、status==ok、retcode 为非 bool 整数 0"""
+    if not isinstance(res, dict):
+        return False
+    if str(res.get("status") or "").lower() != "ok":
+        return False
+    rc = res.get("retcode")
+    if isinstance(rc, bool) or not isinstance(rc, int):
+        return False
+    return rc == 0
+
+
 # === 响应投影与精简 ===
 def _extract_msg_text(m: dict) -> str:
     """从 OneBot 消息对象提取单行预览正文（上限 80 字）。"""
@@ -421,7 +433,8 @@ async def recall_messages(self, event: AstrMessageEvent,
         exc("recall_messages.pull", e, kind=kind)
         return "撤回失败：拉不到消息历史（%s）" % e
 
-    msgs = (r.get("data") or {}).get("messages", []) or []
+    _rdata = r.get("data") if isinstance(r, dict) else None
+    msgs = (_rdata.get("messages") if isinstance(_rdata, dict) else None) or []
     now = int(time.time())
     cmd_mid = _cmd_mid(event)
     cmd_idx = None
@@ -601,25 +614,30 @@ async def recall_messages(self, event: AstrMessageEvent,
         age, mid = item[0], item[1]
         last = ""
         for attempt in range(SEND_RETRY_MAX):
+            if time.monotonic() - t0 > DEL_BUDGET:
+                last = last or "budget_exceeded"
+                break
             try:
                 res = await acall("/delete_msg", {"message_id": int(mid)}, timeout=DEL_TIMEOUT, retry_read=False)
-                if str(res.get("status") or "").lower() == "ok" and int(res.get("retcode") or 0) == 0:
+                if _is_onebot_ok(res):
                     return (mid, age, True, "", attempt)
-                last = str(res.get("message") or res.get("err") or "status!=ok")[:60]
+                last = str(res.get("message") or res.get("err") or "status!=ok")[:60] if isinstance(res, dict) else "non-dict"
             except Exception as e:
                 # 可吞:错误已记进 last，随返回值交给调用方
                 last = "%s: %s" % (type(e).__name__, str(e)[:50])
             if attempt < SEND_RETRY_MAX - 1:
+                if time.monotonic() - t0 + SEND_RETRY_SLEEP > DEL_BUDGET:
+                    break
                 await asyncio.sleep(SEND_RETRY_SLEEP)
         return (mid, age, False, last, SEND_RETRY_MAX)
 
-    t0 = time.time()
+    t0 = time.monotonic()
     results = []
     for k in range(0, len(todo), BATCH):
         got = await asyncio.gather(*[_one(it)
                                      for it in todo[k:k + BATCH]])
         results.extend(got)
-        if time.time() - t0 > DEL_BUDGET and k + BATCH < len(todo):
+        if time.monotonic() - t0 > DEL_BUDGET and k + BATCH < len(todo):
             break
 
     _text_by_mid = {str(_x[1]): str(_x[2] or "") for _x in todo}
@@ -640,10 +658,10 @@ async def recall_messages(self, event: AstrMessageEvent,
     retried = sum(1 for x in results if x[2] and x[4] > 0)
     detail = "；".join("id=%s 龄%ss 重试2次仍失败：%s" % (x[0], x[1], x[3]) for x in bad)[:300]
     info("tool", name="recall_messages", ok=0 if (bad or unrun) else 1,
-         ms=int((time.time() - t0) * 1000), err=detail[:120])
+         ms=int((time.monotonic() - t0) * 1000), err=detail[:120])
     msg = ("撤回完成：成功 %d 条（其中 %d 条靠重试补上），失败 %d 条"
            "／本次执行 %d 条（预算未执行 %d 条），记账跳过 %d 条，超窗跳过 %d 条，非本人 %d 条，耗时 %.1fs"
-           % (ok_n, retried, len(bad), len(results), len(unrun), _dup_n, expired, not_mine, time.time() - t0))
+           % (ok_n, retried, len(bad), len(results), len(unrun), _dup_n, expired, not_mine, time.monotonic() - t0))
     shown = "、".join("id=%s(龄%ss)" % (x[1], x[0]) for x in todo[:8])
     msg += "\n本次目标：" + shown + ("…" if len(todo) > 8 else "")
     if unrun:
@@ -762,11 +780,11 @@ async def onebot_action(self, event: AstrMessageEvent,
         try:
             _body_txt = outgoing_text(payload.get("message"), umo_kind="friend", umo=umo)
             _resp = await anapcat_send("private", _priv_uid, _body_txt, timeout=8.0)
-            if (not isinstance(_resp, dict) or str(_resp.get("status") or "").lower() != "ok"
-                    or int(_resp.get("retcode") or 0) != 0):
+            if not _is_onebot_ok(_resp):
                 raise RuntimeError("状态失败：%r" % (_resp,))
-            _mid_raw = (_resp.get("data") or {}).get("message_id")
-            if not _mid_raw:
+            _rdata = _resp.get("data")
+            _mid_raw = _rdata.get("message_id") if isinstance(_rdata, dict) else None
+            if _mid_raw is None or isinstance(_mid_raw, bool) or not str(_mid_raw).strip():
                 raise RuntimeError("没拿到 message_id：%r" % (_resp,))
             _mid = int(_mid_raw)
         except Exception as e:
@@ -797,20 +815,15 @@ async def onebot_action(self, event: AstrMessageEvent,
                  err="%s:%s" % (type(e).__name__, str(e)[:80]))
             return "调用失败：%s（%s: %s）" % (act, type(e).__name__, e)
     _ms = int((time.perf_counter() - t0) * 1000)
-    if isinstance(res, dict):
-        try:
-            _rc = int(res.get("retcode") or 0)
-        except (TypeError, ValueError):
-            _rc = -1
-        _ok = str(res.get("status") or "").lower() == "ok" and _rc == 0
-    else:
-        _ok = False
+    _ok = _is_onebot_ok(res)
     if _ok:
         info("tool", name="onebot_action", ok=1, ms=_ms, err="")
         if act in _WRITE_ACTS:
             _invalidate_session_cache(umo)
         if act in _SEND_ACTS:
-            _mid = (res.get("data") or {}).get("message_id")
+            _rdata = res.get("data")
+            _mid_raw = _rdata.get("message_id") if isinstance(_rdata, dict) else None
+            _mid = int(_mid_raw) if (isinstance(_mid_raw, int) and not isinstance(_mid_raw, bool)) else _mid_raw
             # archive_direct 放线程池执行，避免阻塞事件循环
             await asyncio.to_thread(
                 _archive_tool_send, umo, _guarded_text or _visible_text(payload), _mid,

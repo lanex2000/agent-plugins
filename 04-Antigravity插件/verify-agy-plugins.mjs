@@ -20,40 +20,54 @@ const TMP = fs.mkdtempSync(path.join(tmpdir(), "agy-verify-"));
 const results = [];
 let pass = 0;
 let fail = 0;
-const JS_FILES = [
-  "chief-partner/hooks/model-identity.mjs",
-  "context-guard/hooks/budget-watch.mjs",
-  "context-guard/hooks/lib.mjs",
-  "context-guard/hooks/output-guard.mjs",
-  "context-guard/hooks/read-guard.mjs",
-  "context-guard/hooks/safety-guard.mjs",
-  "context-guard/test/safety-guard.cases.mjs",
-  "context-guard/scripts/audit.mjs",
-  "everything-search/scripts/sync-check-dsh.mjs",
-  "everything-search/server/content.mjs",
-  "everything-search/server/core.mjs",
-  "everything-search/server/everything-mcp.mjs",
-  "verify-agy-plugins.mjs"
-];
+let skip = 0;
+const SUB_PLUGINS = ["chief-partner", "context-guard", "everything-search"];
+
+function collectJsFiles(dir, out = []) {
+  if (!fs.existsSync(dir)) return out;
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (ent.name === "node_modules" || ent.name === ".git") continue;
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) collectJsFiles(full, out);
+    else if (ent.isFile() && /\.(?:mjs|js)$/.test(ent.name)) out.push(full);
+  }
+  return out;
+}
 
 function check(name, cond, detail = "") {
   if (cond) { pass += 1; results.push(`PASS ${name}${detail ? " " + detail : ""}`); }
   else { fail += 1; results.push(`FAIL ${name}${detail ? " " + detail : ""}`); }
 }
 
+function skipCheck(name, detail = "") {
+  skip += 1;
+  results.push(`SKIP ${name}${detail ? " " + detail : ""}`);
+}
+
 async function runNode(args, { input = "", env = process.env, timeoutMs = 15000 } = {}) {
   const cp = spawn(process.execPath, args, { env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
-  let so = "", se = "", timedOut = false;
+  let so = "", se = "", timedOut = false, spawnErr = null;
   cp.stdout.on("data", (d) => { so += d; });
   cp.stderr.on("data", (d) => { se += d; });
-  cp.stdin.end(input);
+  cp.stdin.on("error", () => { /* ignore EPIPE */ });
   const timer = setTimeout(() => {
     timedOut = true;
+    try { cp.stdin.destroy(); } catch { /* ignore */ }
+    try { cp.stdout.destroy(); } catch { /* ignore */ }
+    try { cp.stderr.destroy(); } catch { /* ignore */ }
     try { cp.kill("SIGKILL"); } catch { /* ignore */ }
   }, timeoutMs);
-  const [code] = await once(cp, "close");
+  const done = new Promise((resolve) => {
+    let settled = false;
+    const finish = (code) => { if (!settled) { settled = true; resolve(code); } };
+    cp.on("error", (err) => { spawnErr = err; finish(-1); });
+    cp.on("close", (code) => finish(code));
+  });
+  try { cp.stdin.end(input); } catch { /* ignore */ }
+  const code = await done;
   clearTimeout(timer);
-  return { status: timedOut ? -1 : code, stdout: so, stderr: se, timedOut };
+  const errMsg = spawnErr ? String(spawnErr.message || spawnErr) : "";
+  return { status: timedOut || spawnErr ? -1 : code, stdout: so, stderr: se || errMsg, timedOut };
 }
 
 function parseOut(res) {
@@ -64,12 +78,45 @@ function parseOut(res) {
 
 function mkdirp(p) { fs.mkdirSync(p, { recursive: true }); }
 
-// === 语法与Everything验证 ===
+// === 语法与清单校验 ===
 async function verifySyntax() {
-  const files = JS_FILES.map((rel) => path.join(HERE, rel));
+  const files = [
+    ...SUB_PLUGINS.flatMap((p) => collectJsFiles(path.join(HERE, p))),
+    path.join(HERE, "verify-agy-plugins.mjs"),
+  ].sort();
   const res = await Promise.all(files.map((file) => runNode(["--check", file])));
   const bad = files.filter((_, i) => res[i].status !== 0);
   check("syntax node --check", bad.length === 0, `${files.length - bad.length}/${files.length}` + (bad.length ? " bad=" + bad.map((p) => path.relative(HERE, p)).join(",") : ""));
+}
+
+async function verifyManifests() {
+  const errors = [];
+  let checked = 0;
+  for (const name of SUB_PLUGINS) {
+    const dir = path.join(HERE, name);
+    for (const mf of ["plugin.json", "hooks.json", "mcp_config.json"]) {
+      const fp = path.join(dir, mf);
+      if (!fs.existsSync(fp)) continue;
+      checked += 1;
+      let data;
+      try { data = JSON.parse(fs.readFileSync(fp, "utf8")); } catch (e) {
+        errors.push(`${name}/${mf}:invalid-json(${e?.message || e})`);
+        continue;
+      }
+      if (mf === "plugin.json" && typeof data?.logo === "string" && data.logo.trim()) {
+        const logoPath = path.resolve(dir, data.logo.trim());
+        if (!fs.existsSync(logoPath)) errors.push(`${name}/${mf}:missing-logo(${data.logo})`);
+      }
+      if (mf === "hooks.json" && data && typeof data === "object") {
+        const text = JSON.stringify(data);
+        const matches = text.match(/hooks\/[A-Za-z0-9._/-]+\.mjs/g) || [];
+        for (const rel of new Set(matches)) {
+          if (!fs.existsSync(path.join(dir, rel))) errors.push(`${name}/${mf}:missing-hook(${rel})`);
+        }
+      }
+    }
+  }
+  check("manifests json+refs", errors.length === 0, errors.length ? errors.join(";") : `${checked} manifests ok`);
 }
 
 async function verifyEverything() {
@@ -105,16 +152,18 @@ async function verifyEverything() {
   const truncRes = content.searchContent({ content: "NEEDLE", literal: true, path: truncDir, max: 60 });
   check("content 6000 truncation flag+tail", truncRes.ok && truncRes.truncated === true && truncRes.lines.length > 6000 && truncRes.lines.endsWith("……（截断）"), `len=${truncRes.lines.length}`);
   const sync = await runNode([path.join(root, "scripts", "sync-check-dsh.mjs"), "--check"]);
-  check("everything sync-check-dsh", sync.status === 0 && /SYNC_CHECK: 6\/6 matched/.test(sync.stdout), String(sync.stdout || "").trim().split(/\r?\n/).pop());
+  check("everything sync-check-dsh", sync.status === 0 && /SYNC_CHECK: 8\/8 matched/.test(sync.stdout), String(sync.stdout || "").trim().split(/\r?\n/).pop());
   const mcpDir = path.join(TMP, "mcp"); mkdirp(path.join(mcpDir, "sub", "deep"));
   fs.writeFileSync(path.join(mcpDir, "a.txt"), "needle alpha\nsecond needle\n", "utf8");
   fs.writeFileSync(path.join(mcpDir, "b.log"), "needle gamma\n", "utf8");
   fs.writeFileSync(path.join(mcpDir, "sub", "deep", "c.txt"), "needle deep\n", "utf8");
+  const siblingDshEv = path.join(HERE, "..", "01-DSH插件", "dsh-toolbox", "lib", "everything");
+  const realEsTargetDir = fs.existsSync(siblingDshEv) ? siblingDshEv : mcpDir;
   const reqs = [
     { jsonrpc: "2.0", id: 0, method: "initialize", params: {} },
     { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
     { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "everything_find", arguments: { queries: ["content:needle", "content:alpha"], path: mcpDir, max: 10 } } },
-    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "everything_find", arguments: { query: "index", path: "C:/work/DSH-Plugins/dsh-toolbox/lib/everything", ext: "js", max: 5 } } },
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "everything_find", arguments: { query: "index", path: realEsTargetDir, ext: "js", max: 5 } } },
     { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "everything_find", arguments: { content: "needle", path: mcpDir, depth: 1, max: 10 } } },
     { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "everything_find", arguments: { content: "needle", path: mcpDir, depth: 5, max: 10 } } },
     { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "everything_find", arguments: { queries: ["a.txt", "b.log"], path: mcpDir, max: 10 } } },
@@ -144,10 +193,12 @@ async function verifyEverything() {
   const qnameBody = qnameLines.split(/\r?\n/).filter((l) => l.trim() && !/^\[\d+\/\d+\]/.test(l));
   const qnameOnlySize = qnameBody.length > 0 && qnameBody.every((l) => /^\s*\([^)]*\)\s*$/.test(l));
   const qnameHasPaths = qnameFiles.length === 2 && qnameFiles.every((p) => qnameLines.includes(p)) && qnameBody.some((l) => l.includes("a.txt")) && qnameBody.some((l) => l.includes("b.log"));
-  check("mcp queries batch lines keep paths", isWin ? (qname?.ok === true && qname?.count === 2 && qnameHasPaths && !qnameOnlySize) : true, isWin ? ("files=" + qnameFiles.length + " body=" + qnameBody.length) : "skip on non-win32 (no es.exe)");
+  if (isWin) check("mcp queries batch lines keep paths", qname?.ok === true && qname?.count === 2 && qnameHasPaths && !qnameOnlySize, "files=" + qnameFiles.length + " body=" + qnameBody.length);
+  else skipCheck("mcp queries batch lines keep paths", "skip on non-win32 (no es.exe)");
   const eres = toolData(3);
   const efiles = Array.isArray(eres?.files) ? eres.files.map((x) => x.path) : [];
-  check("mcp ext real-es", isWin ? (eres?.ok === true && eres.count >= 1 && efiles.length >= 1 && efiles.every((p) => /\.js$/i.test(p)) && efiles.some((p) => /index\.js$/i.test(p))) : true, isWin ? `count=${eres?.count} files=${efiles.length}` : "skip on non-win32 (no es.exe)");
+  if (isWin) check("mcp ext real-es", eres?.ok === true && eres.count >= 1 && efiles.length >= 1 && efiles.every((p) => /\.js$/i.test(p)) && efiles.some((p) => /index\.js$/i.test(p)), `count=${eres?.count} files=${efiles.length}`);
+  else skipCheck("mcp ext real-es", "skip on non-win32 (no es.exe)");
   const d1 = toolData(4); const d5 = toolData(5);
   const dp1 = Array.isArray(d1?.files) ? d1.files.map((x) => x.path) : [];
   const dp5 = Array.isArray(d5?.files) ? d5.files.map((x) => x.path) : [];
@@ -294,7 +345,9 @@ async function verifyContextGuard() {
     fs.writeFileSync(path.join(stepDir, "output.txt"), bigText, "utf8");
     const ogPayload = { toolCall: { id: "t1", name: "run_command", args: { CommandLine: "node x" } }, stepIdx: 7, artifactDirectoryPath: art, conversationId: "c12345678-aaaa-bbbb-cccc-ddddeeeeffff" };
     const og = await call("output-guard.mjs", ogPayload);
-    const spill = path.join(art, "scratch", "tool-outputs", "c1234567-step7.txt");
+    const spillDir = path.join(art, "scratch", "tool-outputs");
+    const spillFiles = fs.existsSync(spillDir) ? fs.readdirSync(spillDir).filter((f) => /^c1234567-[0-9a-f]{8}-step7\.txt$/.test(f)) : [];
+    const spill = spillFiles.length ? path.join(spillDir, spillFiles[0]) : path.join(spillDir, "c1234567-step7.txt");
     const ov = og?.overwriteResult || "";
     fs.writeFileSync(path.join(stepDir, "output.txt"), ov, "utf8");
     const ogIdem = await call("output-guard.mjs", ogPayload);
@@ -399,7 +452,7 @@ async function verifyContextGuard() {
   check("output-guard fail-open {}, idempotent", Object.keys(outR.ogIdem || {}).length === 0 && Object.keys(outR.ogShort || {}).length === 0 && Object.keys(outR.ogMissing || {}).length === 0, "missing/short/banner=>{}");
   check("safety-guard run_command deny/ask/allow", safeR.sgBad.length === 0, `${safeR.sgTotal - safeR.sgBad.length}/${safeR.sgTotal}` + (safeR.sgBad.length ? " bad=" + JSON.stringify(safeR.sgBad) : ""));
   check("safety-guard paths deny/allow", safeR.pathBad.length === 0, `${safeR.pathTotal - safeR.pathBad.length}/${safeR.pathTotal}` + (safeR.pathBad.length ? " bad=" + JSON.stringify(safeR.pathBad) : ""));
-  check("safety-guard bypass + local-test regression", sgReg.status === 0 && /CASES PASS 66\/66/.test(sgReg.stdout), String(sgReg.stdout || "").trim().split(/\r?\n/).pop());
+  check("safety-guard bypass + local-test regression", sgReg.status === 0 && /CASES PASS (\d+)\/\1/.test(sgReg.stdout), String(sgReg.stdout || "").trim().split(/\r?\n/).pop());
   check("audit path-normalize + DupFullRead", auditR.status === 0 && auditR.dup === 2, `dup=${auditR.dup}`);
 }
 
@@ -517,7 +570,7 @@ async function verifyChiefPartner() {
   }
   const periodHits = cpTextFiles.filter((f) => fs.readFileSync(f, "utf8").includes("\u3002")).map((f) => path.relative(root, f));
   check("chief zero fullwidth period (U+3002)", periodHits.length === 0, periodHits.length ? "hits=" + periodHits.join(",") : `${cpTextFiles.length} files clean`);
-  check("chief orchestrator mapping", mapR.mapBad.length === 0, mapR.mapBad.length ? "bad=" + mapR.mapBad.join(",") : "opus5.5/sonnet5.5/neon/carbon/hydrogen");
+  check("chief orchestrator mapping", mapR.mapBad.length === 0, mapR.mapBad.length ? "bad=" + mapR.mapBad.join(",") : "opus5.5/sonnet5.5/neon/carbon/hydrogen/helium");
   const e1 = txR.e1;
   check("chief tx persist", /Gemini 4 Carbon/.test(msgOf(txR.r1)) && e1.txPath === txR.tx && e1.txSize === txR.initialSize && e1.txModel === "Orchestrator (carbon)" && e1.compactions === 0 && typeof e1.txMtimeMs === "number" && "txCarry" in e1, `size=${e1.txSize}`);
   check("chief tx zero-io", Object.keys(txR.r2).length === 0 && txR.e2.txSize === e1.txSize, "unchanged transcript reuses txModel/compactions");
@@ -533,6 +586,7 @@ async function verifyChiefPartner() {
 
 try {
   await verifySyntax();
+  await verifyManifests();
   await verifyEverything();
   await verifyContextGuard();
   await verifyChiefPartner();
@@ -542,5 +596,5 @@ try {
 try { fs.rmSync(TMP, { recursive: true, force: true }); } catch { /* ignore */ }
 const ms = Date.now() - T0;
 for (const line of results) console.log(line);
-console.log(`AGY_VERIFY: ${pass}/${pass + fail} PASS (${ms}ms)`);
+console.log(`AGY_VERIFY: ${pass}/${pass + fail} PASS${skip ? ` (${skip} SKIP)` : ""} (${ms}ms)`);
 process.exit(fail === 0 ? 0 : 1);

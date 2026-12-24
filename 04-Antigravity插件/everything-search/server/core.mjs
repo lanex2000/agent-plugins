@@ -31,7 +31,7 @@ const TIMEOUT_MS = 8000;
 const LAUNCH_COOLDOWN_MS = 2000;
 const BREAKER_THRESHOLD = 3;
 const BREAKER_COOLDOWN_MS = 8000;
-const OUT_MAX = 8192;
+const OUT_MAX = 6000;
 const CACHE_TTL = 3000;
 const CACHE = new Map();
 // 包含 es-circuit-open，使熔断冷却中时批量查询立即中止
@@ -69,9 +69,11 @@ export function esPath(config = {}) {
 
 /** 跑一次es:参数走数组不过shell；支持动态剩余预算 timeoutMs；返回stdout Buffer */
 function runEs(es, args, timeoutMs = TIMEOUT_MS) {
-  const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : TIMEOUT_MS;
+  const effTimeout = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+    ? Math.max(100, Math.min(TIMEOUT_MS, Math.trunc(Number(timeoutMs))))
+    : TIMEOUT_MS;
   return new Promise((resolve, reject) => {
-    execFile(es, args, { timeout: effectiveTimeout, windowsHide: true, maxBuffer: 8 * 1024 * 1024, encoding: 'buffer' },
+    execFile(es, args, { timeout: effTimeout, windowsHide: true, maxBuffer: 8 * 1024 * 1024, encoding: 'buffer' },
       (err, stdout, stderr) => {
         const errText = stderr ? String(decode(stderr)).trim() : '';
         const outEmpty = !stdout || stdout.length === 0;
@@ -90,6 +92,8 @@ function runEs(es, args, timeoutMs = TIMEOUT_MS) {
           }
           // es在无结果时退出码可能非 0，stdout为空即视为空结果
           if (outEmpty) { resolve(''); return; }
+          reject(new Error(err.message || ('es exit ' + String(err.code ?? 'error'))));
+          return;
         }
         if (outEmpty && errText) { reject(new Error(errText)); return; }
         resolve(stdout);

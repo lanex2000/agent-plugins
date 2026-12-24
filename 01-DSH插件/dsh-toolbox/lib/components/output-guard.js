@@ -317,9 +317,9 @@ export function truncateText(text, meta = {}) {
   const forceTrunc = Boolean(meta.forceTrunc);
   if (typeof text !== "string" || !text) return { changed: false, text };
   if (text === SHORT_MARKER || text.includes("\n" + SHORT_MARKER + "\n") || MARKER_BANNER_RE.test(text) || FULL_OK_LINE_RE.test(text)) return { changed: false, text };
-  const check = exceedsThreshold(text, isCmd);
+  const check = meta.check || exceedsThreshold(text, isCmd);
   if (!check.over && !(forceTrunc && text.length > cap)) return { changed: false, text };
-  const validJson = isValidJsonString(text);
+  const validJson = typeof meta.isJson === "boolean" ? meta.isJson : isValidJsonString(text);
   // 非命令工具小 JSON 原样放行(<=6800字),超预算(>6800字)或多块超出总预算时照常落盘截断防撑爆上下文
   if (!isCmd && validJson && text.length <= JSON_EXEMPT_MAX_CHARS && !meta.exceededBudget) return { changed: false, text };
 
@@ -407,14 +407,21 @@ function allocateBudgets(entries, isCmd) {
   const overTotal = totalChars > HARD_CAP;
   const budgets = new Array(entries.length).fill(HARD_CAP);
   const exceededBudget = new Array(entries.length).fill(false);
-  if (!overTotal || entries.length <= 1) return { overTotal, budgets, exceededBudget };
+  const precomputed = entries.map(() => ({ isJson: undefined, check: undefined }));
+  if (!overTotal || entries.length <= 1) return { overTotal, budgets, exceededBudget, precomputed };
   // 非命令工具 JSON 豁免槽按 item.len 预扣 remaining,可截断槽扣 min(item.len, effectiveShare) 防预算浪费
   let remaining = HARD_CAP;
   const order = [];
   for (let idx = 0; idx < entries.length; idx += 1) {
     const t = entries[idx].text;
     // 与 truncateText 保持一致:<=JSON_EXEMPT_MAX_CHARS 且装得下总预算 remaining 的 JSON 块才豁免
-    if (!isCmd && t.length <= JSON_EXEMPT_MAX_CHARS && t.length <= remaining && isValidJsonString(t)) {
+    let jsonHit = false;
+    if (!isCmd && t.length <= JSON_EXEMPT_MAX_CHARS && t.length <= remaining) {
+      const isJson = isValidJsonString(t);
+      precomputed[idx].isJson = isJson;
+      jsonHit = isJson;
+    }
+    if (jsonHit) {
       budgets[idx] = t.length;
       remaining -= t.length;
     } else {
@@ -449,13 +456,15 @@ function allocateBudgets(entries, isCmd) {
     const minFloor = floorByIdx.get(item.idx) || 0;
     const share = Math.max(1, Math.floor(pool / left));
     const effectiveShare = minFloor + share;
-    const fitWithoutTrunc = item.len <= effectiveShare && !exceedsThreshold(ent.text, isCmd).over;
+    const check = exceedsThreshold(ent.text, isCmd);
+    precomputed[item.idx].check = check;
+    const fitWithoutTrunc = item.len <= effectiveShare && !check.over;
     budgets[item.idx] = fitWithoutTrunc ? item.len : effectiveShare;
     const extraUsed = Math.max(0, Math.min(item.len, effectiveShare) - minFloor);
     pool = Math.max(0, pool - extraUsed);
     left -= 1;
   }
-  return { overTotal, budgets, exceededBudget };
+  return { overTotal, budgets, exceededBudget, precomputed };
 }
 
 function isPlainObject(v) {
@@ -506,12 +515,13 @@ export function guardResult(exec, res, opts = {}) {
         }
       }
       if (!entries.length) return res;
-      const { overTotal, budgets, exceededBudget } = allocateBudgets(entries, isCmd);
+      const { overTotal, budgets, exceededBudget, precomputed } = allocateBudgets(entries, isCmd);
       let anyChanged = false;
       const mapped = res.slice();
       for (let k = 0; k < entries.length; k += 1) {
         const { i, text } = entries[k];
-        const r = truncateText(text, { ...meta, hardCap: budgets[k], forceTrunc: overTotal, exceededBudget: exceededBudget[k] });
+        const pre = precomputed[k];
+        const r = truncateText(text, { ...meta, hardCap: budgets[k], forceTrunc: overTotal, exceededBudget: exceededBudget[k], isJson: pre.isJson, check: pre.check });
         if (!r.changed) continue;
         anyChanged = true;
         reportHit(r);
@@ -553,7 +563,7 @@ export function guardResult(exec, res, opts = {}) {
         }
       }
       if (!entries.length) return res;
-      const { overTotal, budgets, exceededBudget } = allocateBudgets(entries, isCmd);
+      const { overTotal, budgets, exceededBudget, precomputed } = allocateBudgets(entries, isCmd);
       let anyChanged = false;
       const nextObj = { ...res };
       let nextContent = null;
@@ -562,7 +572,8 @@ export function guardResult(exec, res, opts = {}) {
       let nextStructuredObj = null;
       for (let k = 0; k < entries.length; k += 1) {
         const e = entries[k];
-        const r = truncateText(e.text, { ...meta, hardCap: budgets[k], forceTrunc: overTotal, exceededBudget: exceededBudget[k], preserveHeadTail: Boolean(e.preserveHeadTail) });
+        const pre = precomputed[k];
+        const r = truncateText(e.text, { ...meta, hardCap: budgets[k], forceTrunc: overTotal, exceededBudget: exceededBudget[k], preserveHeadTail: Boolean(e.preserveHeadTail), isJson: pre.isJson, check: pre.check });
         if (!r.changed) continue;
         anyChanged = true;
         reportHit(r);

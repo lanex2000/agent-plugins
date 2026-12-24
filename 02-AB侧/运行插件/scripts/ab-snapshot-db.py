@@ -4,6 +4,7 @@
 # 判据：退出码 0＝每个库都出了副本且能 select 一行；1＝有库备份失败
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import sys
 
@@ -41,7 +42,7 @@ def targets():
         for f in files:
             if f.endswith(".db"):
                 out.append(os.path.join(base, f))
-    res = [x for x in out if os.path.exists(x) and is_sqlite(x)]
+    res = [x for x in out if os.path.exists(x)]
     arch = archive_target()
     if arch and os.path.abspath(arch) not in {os.path.abspath(x) for x in res}:
         res.append(arch)
@@ -65,9 +66,17 @@ def main():
             rel = os.path.join("archive", os.path.basename(src_abs))
             dst = os.path.join(stage, rel)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if not is_sqlite(src_abs):
+            try:
+                shutil.copy2(src_abs, dst)
+                print("DB-COPY %s bytes=%d" % (rel, os.path.getsize(dst)))
+            except Exception as e:
+                bad += 1
+                print("DB-FAIL %s %s" % (rel, e))
+            continue
         s = d = None
         try:
-            uri = Path(os.path.abspath(src)).as_uri() + "?mode=ro"
+            uri = Path(src_abs).as_uri() + "?mode=ro"
             s = sqlite3.connect(uri, uri=True, timeout=5.0)
             d = sqlite3.connect(dst, timeout=5.0)
             with d:

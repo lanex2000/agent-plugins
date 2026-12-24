@@ -238,20 +238,30 @@ def get_http_session():
     box = _state()
     old_sess = None
     old_loop = None
+    old_refs = 0
     with box.lock:
         sess = box.session
         if sess is not None and not getattr(sess, "closed", True) and box.session_loop is loop:
             return sess
         old_sess = sess
         old_loop = box.session_loop
+        old_refs = int(getattr(box, "session_refs", 0))
         connector = aiohttp.TCPConnector(limit=32, limit_per_host=12, ttl_dns_cache=300)
         timeout = aiohttp.ClientTimeout(total=15.0)
         sess = aiohttp.ClientSession(connector=connector, timeout=timeout)
         box.session = sess
         box.session_loop = loop
-        box.session_refs = 0
         box.session_closing = False
-    if old_sess is not None:
+        if old_sess is not None and old_refs > 0:
+            # 旧池仍有在途借用：挂入待退休列表，不强关也不归零引用计数
+            retired = getattr(box, "retired_sessions", None)
+            if not isinstance(retired, list):
+                retired = []
+                box.retired_sessions = retired
+            retired.append((old_sess, old_loop))
+        else:
+            box.session_refs = 0
+    if old_sess is not None and old_refs <= 0:
         _retire_session(old_sess, old_loop, loop)
     return sess
 
@@ -275,6 +285,7 @@ def acquire_http_session():
     box = _state()
     old_sess = None
     old_loop = None
+    old_refs = 0
     with box.lock:
         # 会话选择与 refs++ 合并在同一把锁内，不再 get_http_session 后再单独加计数(消除与 release/close 的 TOCTOU)
         sess = box.session
@@ -285,14 +296,23 @@ def acquire_http_session():
             return sess
         old_sess = sess
         old_loop = box.session_loop
+        old_refs = int(getattr(box, "session_refs", 0))
         connector = aiohttp.TCPConnector(limit=32, limit_per_host=12, ttl_dns_cache=300)
         timeout = aiohttp.ClientTimeout(total=15.0)
         sess = aiohttp.ClientSession(connector=connector, timeout=timeout)
         box.session = sess
         box.session_loop = loop
-        box.session_refs = 1
         box.session_closing = False
-    if old_sess is not None:
+        if old_sess is not None and old_refs > 0:
+            retired = getattr(box, "retired_sessions", None)
+            if not isinstance(retired, list):
+                retired = []
+                box.retired_sessions = retired
+            retired.append((old_sess, old_loop))
+            box.session_refs = old_refs + 1
+        else:
+            box.session_refs = 1
+    if old_sess is not None and old_refs <= 0:
         _retire_session(old_sess, old_loop, loop)
     return sess
 
@@ -301,19 +321,32 @@ async def release_http_session() -> bool:
     """归还共享连接池引用；常规请求只减计数保持连接池复用，仅当已标记停机关闭且归零时才关闭共享池。"""
     box = _state()
     sess_to_close = None
+    retired_to_close = []
     with box.lock:
         # 归零判定与摘取待关会话在同锁内完成并直接关闭该 session，不再二次调 force=True 误关新借用的池
         cur = int(getattr(box, "session_refs", 0))
         nxt = max(0, cur - 1)
         box.session_refs = nxt
-        if nxt == 0 and bool(getattr(box, "session_closing", False)):
-            sess_to_close = box.session
-            box.session = None
-            box.session_loop = None
-            box.session_refs = 0
-            box.session_closing = False
+        if nxt == 0:
+            retired = getattr(box, "retired_sessions", None)
+            if isinstance(retired, list) and retired:
+                retired_to_close = list(retired)
+                retired.clear()
+            if bool(getattr(box, "session_closing", False)):
+                sess_to_close = box.session
+                box.session = None
+                box.session_loop = None
+                box.session_refs = 0
+                box.session_closing = False
+    if retired_to_close:
+        try:
+            cur_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            cur_loop = None
+        for r_sess, r_loop in retired_to_close:
+            _retire_session(r_sess, r_loop, cur_loop)
     if sess_to_close is not None:
-        await _safe_close_session(sess_to_close)
+        await asyncio.shield(_safe_close_session(sess_to_close))
         return True
     return False
 

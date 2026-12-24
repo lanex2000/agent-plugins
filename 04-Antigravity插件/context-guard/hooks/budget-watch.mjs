@@ -15,7 +15,8 @@ import {
 } from "./lib.mjs";
 
 // === 阈值常量与输出辅助 ===
-const WINDOW_TOKENS = Number(process.env.CONTEXT_GUARD_WINDOW) || 512000;
+const _rawWin = Number(process.env.CONTEXT_GUARD_WINDOW);
+const WINDOW_TOKENS = Number.isFinite(_rawWin) && _rawWin >= 1 ? Math.floor(_rawWin) : 512000;
 const THRESHOLDS = [
   { pct: 65, level: "warn" },
   { pct: 80, level: "high" },

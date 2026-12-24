@@ -11,9 +11,12 @@ import atexit
 import contextlib
 import json
 import os
+import sys
 import threading
 import time
 import uuid
+
+from .abshared import replace_retry
 
 # === 窗口常量与持久化状态 ===
 _WIN = 20 * 60                  # 点亮后二十分钟内仍算在段内：段里那句「嗯」不该熄灯
@@ -40,6 +43,7 @@ _SAVE_DEBOUNCE_S = 0.08
 _save_seq = 0
 _written_seq = 0
 _flush_req = False
+_stop_writer = False
 _writer_thread: threading.Thread | None = None
 
 
@@ -84,8 +88,8 @@ def _load() -> None:
         try:
             from .pluginlog import warn
             warn("intimate_state", where="load", err=f"{type(e).__name__}: {e}")
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as _log_e:  # noqa: BLE001
+            sys.stderr.write(f"[core_intimate] load warn failed: {type(_log_e).__name__}: {_log_e}\n")
         _loaded = True
         return
     _loaded = True
@@ -152,7 +156,7 @@ def _write_payload(path: str, payload: dict) -> None:
         tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False)
-        os.replace(tmp, path)
+        replace_retry(tmp, path)
     except OSError:
         if tmp:
             with contextlib.suppress(OSError):
@@ -160,14 +164,18 @@ def _write_payload(path: str, payload: dict) -> None:
 
 
 def _writer_loop() -> None:
-    """后台异步去抖落盘线程:合并高频状态变动，仅落最新快照。"""
+    """后台异步去抖落盘线程:合并高频状态变动，仅落最新快照"""
     global _written_seq, _flush_req
     while True:
         with _SAVE_COND:
-            while _written_seq == _save_seq:
+            while _written_seq == _save_seq and not _stop_writer:
                 _SAVE_COND.wait()
-            if not _flush_req:
+            if _stop_writer and _written_seq == _save_seq:
+                return
+            if not _flush_req and not _stop_writer:
                 _SAVE_COND.wait(timeout=_SAVE_DEBOUNCE_S)
+            if _stop_writer and _written_seq == _save_seq:
+                return
             seq = _save_seq
             _prune_locked(time.time())
             # 保持列式持久化 schema（{"abandoned": {key: exp}, ...}），与 pulse_compose.py 跨插件读取对齐
@@ -187,8 +195,9 @@ def _writer_loop() -> None:
 
 
 def _ensure_writer_locked() -> None:
-    global _writer_thread
+    global _writer_thread, _stop_writer
     if _writer_thread is None or not _writer_thread.is_alive():
+        _stop_writer = False
         _writer_thread = threading.Thread(target=_writer_loop, name="intimate-state-writer", daemon=True)
         _writer_thread.start()
 
@@ -218,6 +227,21 @@ def flush_sync(timeout: float = 2.0) -> None:
             if remain <= 0:
                 break
             _SAVE_COND.wait(timeout=remain)
+
+
+def stop_sync(timeout: float = 2.0) -> None:
+    """优雅停止后台落盘线程:置位退出标志、唤醒并 join"""
+    global _stop_writer, _flush_req, _writer_thread
+    with _SAVE_COND:
+        _stop_writer = True
+        _flush_req = True
+        th = _writer_thread
+        _SAVE_COND.notify_all()
+    if th is not None and th.is_alive() and th is not threading.current_thread():
+        th.join(timeout=max(0.05, float(timeout)))
+    with _SAVE_COND:
+        if _writer_thread is th and (th is None or not th.is_alive()):
+            _writer_thread = None
 
 
 atexit.register(flush_sync)

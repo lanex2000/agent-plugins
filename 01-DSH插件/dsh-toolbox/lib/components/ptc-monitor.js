@@ -354,18 +354,17 @@ export function runPostExecute(exec, result, downstream, { state, outCfg, rcCfg,
   const pm = getModes();
   const postMode = pm[outputGuard.NAME] || outCfg.mode || "block";
   const tn = toolName(exec) || String(exec?.toolName || "").toLowerCase();
-  const guarded = (outCfg.enabled !== false && postMode !== "off")
-    ? outputGuard.guardResult({ _tool: tn, arguments: exec?.arguments ?? {} }, base, { ...outCfg, mode: postMode, emit: scopedEmit })
-    : base;
-  let blocks = Array.isArray(guarded) ? guarded : base;
-
   const postSid = resolveSessionId(exec);
   readCache.noteTopCall(postSid);
+
+  let blocks = base;
+  let shortCircuited = false;
   const rcMode = pm[readCache.NAME] || rcCfg.mode || "block";
   if (rcCfg.enabled !== false && process.env.READ_CACHE_OFF !== "1" && rcMode !== "off" && READ_TOOLS.has(tn)) {
-    const rcHit = readCache.maybeShortCircuit({ sessionId: postSid, tool: tn, exec, result, blocks, config: rcCfg });
+    const rcHit = readCache.maybeShortCircuit({ sessionId: postSid, tool: tn, exec, result, blocks: base, config: rcCfg });
     if (rcHit?.shortCircuited && Array.isArray(rcHit.blocks)) {
       blocks = rcHit.blocks;
+      shortCircuited = true;
       scopedEmit({
         source: readCache.NAME,
         detail: rcHit.detail || ("SHORT_CIRCUIT " + tn),
@@ -373,6 +372,11 @@ export function runPostExecute(exec, result, downstream, { state, outCfg, rcCfg,
         ...(rcHit.fixHint ? { fixHint: rcHit.fixHint } : {}),
       });
     }
+  }
+
+  if (!shortCircuited && outCfg.enabled !== false && postMode !== "off") {
+    const guarded = outputGuard.guardResult({ _tool: tn, arguments: exec?.arguments ?? {} }, base, { ...outCfg, mode: postMode, emit: scopedEmit });
+    if (Array.isArray(guarded)) blocks = guarded;
   }
 
   const trailingTexts = [];

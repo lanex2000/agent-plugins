@@ -498,7 +498,7 @@ export function apply(ctx, config = {}) {
       // 同一rootCallId(run_code内循环/批量edit)只计1次,避免单次调用把连续撞闸计数打爆误报STOP-RETRY
       const sameRoot = Boolean(inWindow && normExec._rootCallId && prevS.rootCallId === normExec._rootCallId);
       const streak = sameRoot ? prevS.count : (inWindow ? prevS.count + 1 : 1);
-      state.guardBlockStreaks.set(skey, { ts: normExec._ts, count: streak, ...(normExec._rootCallId ? { rootCallId: normExec._rootCallId } : {}) });
+      state.guardBlockStreaks.set(skey, { ts: normExec._ts, count: streak, tool: normExec._tool, ...(normExec._rootCallId ? { rootCallId: normExec._rootCallId } : {}) });
       const prefix = labelSuffix ? ("[script-inspect:" + labelSuffix + "] ") : "";
       const baseMsg = streak >= 2
         ? ("[STOP-RETRY] 本会话已连续 " + streak + " 次撞到 " + c.name + ",禁止换写法继续重试,请立即改用合规工具或如实汇报阻塞\n" + prefix + hit.message)
@@ -560,7 +560,11 @@ export function apply(ctx, config = {}) {
     }
 
     if (normExec._tool !== "run_code") {
-      for (const c of chain) state.guardBlockStreaks.delete(sid + "|" + c.name);
+      for (const c of chain) {
+        const skey = sid + "|" + c.name;
+        const prevS = state.guardBlockStreaks.get(skey);
+        if (prevS && (prevS.tool === normExec._tool || (c.name === "search-guard" && normExec._tool === "dsh_find"))) state.guardBlockStreaks.delete(skey);
+      }
     }
     noteSearchEvasion(normExec, sid, state, emit);
 
