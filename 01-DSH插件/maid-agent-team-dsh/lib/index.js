@@ -367,7 +367,6 @@ export async function apply(ctx, config = {}) {
           }
           const gateCheck = division.checkMaidModeGate({
             curMode: preCur.mode,
-            curStandby: preCur.standby,
             want,
             hasStandbyArg,
             standby: a.standby,
