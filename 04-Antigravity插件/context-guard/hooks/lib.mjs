@@ -1,6 +1,6 @@
 /**
  * 做什么: context-guard 公共基础库——stdin 解析、会话状态原子读写、轻量跨进程文件锁、transcript 增量 CHECKPOINT 扫描与文件尾切片读取
- * 入口: import { readStdinJson, loadState, saveState, acquireStateLock, syncCompactions, countCompactions, normalizeFilePath, readTailText } from "./lib.mjs"
+ * 入口: import { readStdinJson, loadState, saveState, acquireStateLock, syncCompactions, stateTxKey, countCompactions, normalizeFilePath, readTailText } from "./lib.mjs"
  * 判据: node --check hooks/lib.mjs; 由 verify-agy-plugins.mjs 中 read-guard/budget-watch 探针联合验证
  * 变更: 2026-12-14 架构升级: 跨进程文件锁 + tx* 持久化增量偏移; 2026-12-17(Gemini 4 Neon): 陈旧锁接管改 renameSync 成功才重试, 加 Windows EPERM/EBUSY 重试
  * ⚠ 踩过: saveState 在未持锁时直接跳过(fail-open),避免覆盖其他会话或二次等锁; transcript 临时缺失时保留已有 tx* 偏移防误重置
@@ -218,15 +218,14 @@ export function normalizeFilePath(p) {
 function applyTranscriptIncrement(tx, transcriptPath) {
   const pathStr = transcriptPath ? String(transcriptPath) : "";
   const prevCount = Number(tx.compactions) || 0;
-  if (!pathStr || !existsSync(pathStr)) {
-    // 临时缺失(空值或文件暂不可见)保留已持久化偏移与计数,防止恢复后误报复锚
+  if (!pathStr) {
+    // 临时缺失(空值)保留已持久化偏移与计数,防止恢复后误报复锚
     return prevCount;
   }
   try {
     const st = statSync(pathStr);
     const mtimeMs = Math.trunc(st.mtimeMs);
     const prevSize = Number(tx.txSize) || 0;
-    const prevCount = Number(tx.compactions) || 0;
     const samePath = tx.txPath === pathStr;
     if (samePath && st.size === prevSize && mtimeMs === (Number(tx.txMtimeMs) || 0)) return prevCount;
     let start = 0, carry = "", count = 0;
@@ -309,12 +308,17 @@ export function countCompactions(transcriptPath) {
 }
 
 
+/** tx字段+compaction计数快照:用来判断本轮syncCompactions是否真的改了需要持久化的状态 */
+export function stateTxKey(state) {
+  return JSON.stringify([state.compactions, state.txPath, state.txSize, state.txMtimeMs, state.txCarry]);
+}
+
 /**
  * Read the tail slice of a file (default 128KB) without loading the entire file.
  */
 // === 尾部文本读取工具 ===
 export function readTailText(filePath, maxBytes = 131072) {
-  if (!filePath || !existsSync(filePath)) return "";
+  if (!filePath) return "";
   let fd = -1;
   try {
     const st = statSync(filePath);

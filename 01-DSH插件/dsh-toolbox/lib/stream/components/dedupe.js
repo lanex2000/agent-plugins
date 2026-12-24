@@ -293,32 +293,40 @@ function* iterAssistantToolCalls(msg) {
 }
 
 /** 提取工具结果消息的稳定锚点键(优先tool_call_id,防宿主前裁引起下标错位) */
-function toolAnchorOf(msg) {
+function toolAnchorOf(msg, cache = null) {
   if (!msg || typeof msg !== 'object') return ''
+  if (cache && cache.has(msg)) return cache.get(msg)
   const ids = toolIdsOf(msg)
-  if (ids.length > 0) return 'tc:' + ids[0]
+  if (ids.length > 0) {
+    const val = 'tc:' + ids[0]
+    if (cache) cache.set(msg, val)
+    return val
+  }
   const raw = typeof msg.content === 'string'
     ? msg.content
     : (() => { try { return JSON.stringify(msg.content) ?? '' } catch { return '' } })()
   const digest = createHash('sha1').update(raw).digest('hex').slice(0, 8)
-  return 'fp:' + String(msg.role || '') + ':' + String(msg.name || '') + ':' + raw.length + ':' + digest + ':' + raw.slice(0, 64)
+  const val = 'fp:' + String(msg.role || '') + ':' + String(msg.name || '') + ':' + raw.length + ':' + digest + ':' + raw.slice(0, 64)
+  if (cache) cache.set(msg, val)
+  return val
 }
 
-function findAnchorIndex(messages, anchor, hintIdx = -1) {
+function findAnchorIndex(messages, anchor, hintIdx = -1, cache = null) {
   if (!anchor) return -1
+  const fpCache = cache || new WeakMap()
   // 对 fp: 无 ID 锚点，从旧水位线附近逆序就近查找，防早期相同前缀把水位线倒退
   if (anchor.startsWith('fp:') && Number.isInteger(hintIdx) && hintIdx >= 0 && messages.length > 0) {
     const start = Math.min(hintIdx, messages.length - 1)
     for (let i = start; i >= 0; i -= 1) {
-      if (isToolResultMessage(messages[i]) && toolAnchorOf(messages[i]) === anchor) return i
+      if (isToolResultMessage(messages[i]) && toolAnchorOf(messages[i], fpCache) === anchor) return i
     }
     for (let i = start + 1; i < messages.length; i += 1) {
-      if (isToolResultMessage(messages[i]) && toolAnchorOf(messages[i]) === anchor) return i
+      if (isToolResultMessage(messages[i]) && toolAnchorOf(messages[i], fpCache) === anchor) return i
     }
     return -1
   }
   for (let i = 0; i < messages.length; i += 1) {
-    if (isToolResultMessage(messages[i]) && toolAnchorOf(messages[i]) === anchor) return i
+    if (isToolResultMessage(messages[i]) && toolAnchorOf(messages[i], fpCache) === anchor) return i
   }
   return -1
 }
@@ -660,13 +668,13 @@ export function compactHistory(messages, state = { foldedBefore: 0, foldedAnchor
   const runCodeMinChars = cfgNum(cfg.runCodeFoldMinChars, DEFAULT_COMPACT.runCodeFoldMinChars, 200)
 
   let lastUserIdx = -1
-  let lastUserFp = ''
   const toolIdxs = []
   for (let i = 0; i < messages.length; i += 1) {
     const m = messages[i]
-    if (isRealUserTurn(m)) { lastUserIdx = i; lastUserFp = userTurnFp(m) }
+    if (isRealUserTurn(m)) lastUserIdx = i
     if (isToolResultMessage(m)) toolIdxs.push(i)
   }
+  const lastUserFp = lastUserIdx >= 0 ? userTurnFp(messages[lastUserIdx]) : ''
   stats.lastUserIdx = lastUserIdx
   stats.lastUserFp = lastUserFp
 
@@ -827,8 +835,9 @@ export function mountDedupe(ctx, config = {}) {
     }
     // 无显式sessionId且首条user被宿主裁掉时,按存活锚点浅拷贝续接原会话状态,防劫持原会话
     if (key.startsWith('u:')) {
+      const fpCache = new WeakMap()
       for (const [, candidate] of sessionStates.entries()) {
-        if (candidate.foldedAnchor && findAnchorIndex(msgs, candidate.foldedAnchor, candidate.foldedBefore) >= 0) {
+        if (candidate.foldedAnchor && findAnchorIndex(msgs, candidate.foldedAnchor, candidate.foldedBefore, fpCache) >= 0) {
           const cloned = { ...candidate }
           sessionStates.set(key, cloned)
           while (sessionStates.size > maxSessions) {

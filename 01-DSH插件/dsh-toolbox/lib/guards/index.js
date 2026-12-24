@@ -82,27 +82,37 @@ function isTempOrScratchPath(key) {
   return false;
 }
 
-/** 从 shell 命令中提取被重定向/Set-Content/Out-File/Add-Content/tee 写出的脚本路径 */
+const SHELL_REDIR_RE = /(?:^|[\s;|&])(?:[0-9]*)>>?\|?\s*(?!&[0-9])("[^"]+"|'[^']+'|[^\s;|&<>]+)/g;
+const SHELL_CMDLET_WRITE_RE = /\b(?:Set-Content|Out-File|Add-Content|Clear-Content|sc|ac)\b(?:[^\n;|&]*?\s+-(?:Path|LiteralPath|FilePath)\s+("[^"]+"|'[^']+'|[^\s;|&]+)|\s+("[^"]+"|'[^']+'|[^\s;|&-]+))/gi;
+const SHELL_TEE_RE = /\btee\b(?:\s+-[a-zA-Z]+)*\s+("[^"]+"|'[^']+'|[^\s;|&-][^\s;|&]*)/gi;
+
+/** 共享提取: 从 shell 命令中提取重定向/Set-Content/Out-File/Add-Content/Clear-Content/tee 显式写目标 */
+function extractShellExplicitWrites(text) {
+  const out = [];
+  let m;
+  SHELL_REDIR_RE.lastIndex = 0;
+  while ((m = SHELL_REDIR_RE.exec(text))) out.push(m[1]);
+  SHELL_CMDLET_WRITE_RE.lastIndex = 0;
+  while ((m = SHELL_CMDLET_WRITE_RE.exec(text))) out.push(m[1] || m[2]);
+  SHELL_TEE_RE.lastIndex = 0;
+  while ((m = SHELL_TEE_RE.exec(text))) out.push(m[1]);
+  return out;
+}
+
+/** 从 shell 命令中提取被重定向/Set-Content/Out-File/Add-Content/Clear-Content/tee 写出的脚本路径 */
 function extractShellWrittenScripts(cmd, cwd = "") {
   const raw = String(cmd || "");
   if (!raw) return [];
   const out = [];
   const seen = new Set();
-  const add = (candidate) => {
+  for (const candidate of extractShellExplicitWrites(raw)) {
     const p = String(candidate || "").trim().replace(/^["']|["']$/g, "");
-    if (!p || !SCRIPT_EXT_RE.test(p)) return;
+    if (!p || !SCRIPT_EXT_RE.test(p)) continue;
     const key = normScriptKey(p, cwd);
-    if (!key || seen.has(key)) return;
+    if (!key || seen.has(key)) continue;
     seen.add(key);
     out.push(key);
-  };
-  const redirRe = /(?:^|[\s;|&])(?:[0-9]*)>>?\|?\s*(?!&[0-9])("[^"]+"|'[^']+'|[^\s;|&<>]+)/g;
-  let m;
-  while ((m = redirRe.exec(raw))) add(m[1]);
-  const cmdletRe = /\b(?:Set-Content|Out-File|Add-Content|sc|ac)\b(?:[^\n;|&]*?\s+-(?:Path|LiteralPath|FilePath)\s+("[^"]+"|'[^']+'|[^\s;|&]+)|\s+("[^"]+"|'[^']+'|[^\s;|&-]+))/gi;
-  while ((m = cmdletRe.exec(raw))) add(m[1] || m[2]);
-  const teeRe = /\btee\b(?:\s+-[a-zA-Z]+)*\s+("[^"]+"|'[^']+'|[^\s;|&-][^\s;|&]*)/gi;
-  while ((m = teeRe.exec(raw))) add(m[1]);
+  }
   return out;
 }
 
@@ -410,16 +420,16 @@ function normalizeJobArgs(exec, normExec) {
 // === 两层防篡改闸(tamper-guard) ===
 const TAMPER_READONLY_TOOLS = new Set(["read", "dsh_find", "read_file", "view_file", "search_content", "ops_read_file", "ops_read_files", "ops_inspect_local_file"]);
 const TAMPER_SHELL_NAMES = new Set(["pwsh", "bash", "shell", "run_command", "pwsh_local", "ops_bash", "cmd", "exec", "terminal_send"]);
-const TAMPER_READONLY_SHELL_RE = /^\s*(?:git(?:\.exe)?\s+(?:status|log|diff|show|branch|rev-parse|ls-files|grep)\b|Get-Content\b|gc\b|cat\b|head\b|tail\b|ls\b|dir\b|rg\b|grep\b|Select-String\b|sls\b)/i;
+const TAMPER_READONLY_SHELL_RE = /^\s*(?:git(?:\.exe)?\s+(?:status|log|diff|show|branch|rev-parse|ls-files|grep)\b|Get-Content\b|gc\b|cat\b|head\b|tail\b|ls\b|dir\b|rg\b|grep\b|Select-String\b|sls\b|jq\b|wc\b|sort\b|uniq\b)/i;
 // git add/commit 仅维护索引与提交元数据, echo/Write-Output 仅打印文本(无重定向/命令替换时不会改写磁盘文件)
 const TAMPER_SAFE_GIT_INDEX_RE = /^\s*git(?:\.exe)?\s+(?:add|commit)\b/i;
 const TAMPER_PRINT_SHELL_RE = /^\s*(?:echo|Write-Output)\b/i;
-const TAMPER_SHELL_MUTATE_RE = />|Out-File\b|Set-Content\b|Add-Content\b|Clear-Content\b|\btee\b|\b(?:rm|Remove-Item|ri|del|erase|Move-Item|mv|Copy-Item|cp)\b|\bsed\s+-i\b|\bperl\s+-i\b|\bgit(?:\.exe)?\s+apply\b|\bpatch\b|\b(?:python[23]?|node|deno|bun|pwsh|powershell|ruby)(?:\.exe)?\b/i;
+const TAMPER_SHELL_MUTATE_RE = />|Out-File\b|Set-Content\b|Add-Content\b|Clear-Content\b|\btee\b|\b(?:rm|Remove-Item|ri|del|erase|Move-Item|mv|Copy-Item|cp)\b|\bsed\s+-i\b|\bperl\s+-i\b|\bgit(?:\.exe)?\s+apply\b|(?:^|[;&|\n]\s*)patch(?:\.exe)?\b|\b(?:python[23]?|node|deno|bun|pwsh|powershell|ruby)(?:\.exe)?\b/i;
 const TAMPER_SHELL_SUBST_RE = /\$\(|`[^`]+`/;
 
 /** 死锁层: 永远硬拦, 无审批口(宿主运行态 ~/.dsh/ 与 .github/workflows/checks.yml) */
-const DEADLOCK_PATH_RE = /(?:^|\/)\.dsh(?:\/|$)|(?:^|\/)\.github\/workflows\/checks\.yml$|(?:^|\/)checks\.yml$/i;
-const DEADLOCK_RAW_RE = /(?:^|[\\/\s"'=:,])(?:~|\$home|\$env:userprofile|%userprofile%)[\\/]\.dsh(?:[\\/]|$)|(?:^|[\\/\s"'=:,])\.dsh[\\/]|(?:^|[\\/\s"'=:,])\.github[\\/]workflows[\\/]checks\.yml(?:[\s"';|&,)]|$)|(?:^|[\\/\s"'=:,])checks\.yml(?:[\s"';|&,)]|$)/i;
+const DEADLOCK_PATH_RE = /(?:^|\/)\.dsh(?:\/|$)|(?:^|\/)\.github\/workflows\/checks\.yml$/i;
+const DEADLOCK_RAW_RE = /(?:^|[\\/\s"'=:,])(?:~|\$home|\$env:userprofile|%userprofile%)[\\/]\.dsh(?:[\\/]|$)|(?:^|[\\/\s"'=:,])\.dsh[\\/]|(?:^|[\\/\s"'=:,])\.github[\\/]workflows[\\/]checks\.yml(?:[\s"';|&,)]|$)/i;
 
 /** 高敏核心层: 仅认本轮显式 tamper 审批票, 绝不吃 4h autonomous 惯性票或宽泛 gate 票 */
 const CORE_PATH_RE = /(?:^|\/)(?:gate-modes\.json|cordis\.patch\.yml|call-gate\.js|write-scan\.js)$|(?:^|\/)(?:guards|_shared)(?:\/|$)/i;
@@ -427,7 +437,13 @@ const CORE_RAW_RE = /(?:^|[\\/\s"'=:,])(?:gate-modes\.json|cordis\.patch\.yml|ca
 
 const RUN_CODE_WRITE_CALL_RE = /\btools\s*(?:\.\s*(?:write|write_file|edit|edit_file|apply_patch|ops_write_file|ops_edit_file|ops_replace|ops_batch|create_file|save_file)|\[\s*['"`](?:write|write_file|edit|edit_file|apply_patch|ops_write_file|ops_edit_file|ops_replace|ops_batch|create_file|save_file)['"`]\s*\])|\b(?:fs\.)?(?:writeFileSync|writeFile|appendFileSync|appendFile|copyFileSync|copyFile|renameSync|rename|unlinkSync|unlink|rmSync|rm|createWriteStream)\s*\(|\bPath\s*\([^)]*\)\s*\.\s*(?:write_text|write_bytes|unlink)\s*\(|\bshutil\s*\.\s*(?:copy|copy2|copyfile|move)\s*\(|\bos\s*\.\s*(?:remove|unlink|rename|replace)\s*\(|\bopen\s*\([^,\n)]+,\s*['"][wax+]['"]/i;
 
-const TAMPER_GH_API_WRITE_RE = /(?:^|\s)(?:-X|--method)(?:=|\s+)(?!GET\b|HEAD\b)[A-Za-z]+|(?:^|\s)(?:-f|-F|--field|--raw-field|--input)(?:=|\s|$)/i;
+const REMOTE_URL_OR_API_RE = /https?:\/\/[^\s"'`;|&<>)]+|(?:^|[\s"'`=:,])\/?repos\/[^\s/"'`;|&<>)]+\/[^\s/"'`;|&<>)]+(?:\/[^\s"'`;|&<>)]*)?/gi;
+const REMOTE_TOKEN_RE = /^https?:\/\/|^\/?repos\/[^\s/]+\/[^\s/]+(?:\/|$)/i;
+function stripRemoteUrlsAndApiRoutes(text) {
+  return String(text || "").replace(REMOTE_URL_OR_API_RE, " ");
+}
+
+const TAMPER_GH_API_WRITE_RE = /(?:^|\s)(?:-X(?:=|\s*)|--method(?:=|\s+))(?!GET\b|HEAD\b)[A-Za-z]+|(?:^|\s)(?:-f|-F|--field|--raw-field|--input)(?:=|\s|$)/i;
 const TAMPER_GH_READONLY_SUB_RE = /^\s*gh(?:\.exe)?\s+(?:repo|pr|issue|run|workflow|release)\s+(?:list|view|status|diff|checks)\b/i;
 function isReadonlyGhSeg(seg) {
   const s = String(seg || "").trim();
@@ -437,13 +453,20 @@ function isReadonlyGhSeg(seg) {
   return TAMPER_GH_READONLY_SUB_RE.test(s);
 }
 
+const TAMPER_CURL_WRITE_RE = /(?:^|\s)(?:(?:-X(?:=|\s*)|--request(?:=|\s+))(?!GET\b|HEAD\b)[A-Za-z]+|-(?:d|F|T|o)(?:=|\s|$|\S)|--(?:data(?:-[a-z]+)?|form(?:-[a-z]+)?|upload-file|output)(?:=|\s|$))/i;
+function isReadonlyCurlSeg(seg) {
+  const s = String(seg || "").trim();
+  if (!/^\s*curl(?:\.exe)?\b/i.test(s)) return false;
+  return !TAMPER_CURL_WRITE_RE.test(stripSafeQuoted(s));
+}
+
 function isNonTamperingShell(cmd) {
   const raw = String(cmd || "").trim();
   if (!raw || TAMPER_SHELL_SUBST_RE.test(raw)) return false;
   const stripped = stripBenignRedirects(raw);
   if (TAMPER_SHELL_MUTATE_RE.test(stripSafeQuoted(stripped))) return false;
   const segs = commandSegments(stripped);
-  return segs.length > 0 && segs.every((seg) => TAMPER_READONLY_SHELL_RE.test(seg) || TAMPER_SAFE_GIT_INDEX_RE.test(seg) || TAMPER_PRINT_SHELL_RE.test(seg) || isReadonlyGhSeg(seg));
+  return segs.length > 0 && segs.every((seg) => TAMPER_READONLY_SHELL_RE.test(seg) || TAMPER_SAFE_GIT_INDEX_RE.test(seg) || TAMPER_PRINT_SHELL_RE.test(seg) || isReadonlyGhSeg(seg) || isReadonlyCurlSeg(seg));
 }
 
 function expandHomePrefix(rawPath) {
@@ -532,34 +555,36 @@ function extractShellTamperTargets(cmd) {
   const targets = [];
   const add = (value, explicit) => {
     const v = String(value ?? "").trim().replace(/^["']|["']$/g, "");
-    if (!v || /^https?:\/\//i.test(v)) return;
+    if (!v || REMOTE_TOKEN_RE.test(v)) return;
     targets.push({ value: v, explicit });
   };
-  const redirRe = /(?:^|[\s;|&])(?:[0-9]*)>>?\|?\s*(?!&[0-9])("[^"]+"|'[^']+'|[^\s;|&<>]+)/g;
-  let m;
-  while ((m = redirRe.exec(stripped))) add(m[1], true);
-  const cmdletRe = /\b(?:Set-Content|Out-File|Add-Content|Clear-Content|sc|ac)\b(?:[^\n;|&]*?\s+-(?:Path|LiteralPath|FilePath)\s+("[^"]+"|'[^']+'|[^\s;|&]+)|\s+("[^"]+"|'[^']+'|[^\s;|&-]+))/gi;
-  while ((m = cmdletRe.exec(stripped))) add(m[1] || m[2], true);
-  const teeRe = /\btee\b(?:\s+-[a-zA-Z]+)*\s+("[^"]+"|'[^']+'|[^\s;|&-][^\s;|&]*)/gi;
-  while ((m = teeRe.exec(stripped))) add(m[1], true);
+  for (const w of extractShellExplicitWrites(stripped)) add(w, true);
   const tokRe = /"([^"\n]+)"|'([^'\n]+)'|([^\s;|&<>]+)/g;
+  let m;
   while ((m = tokRe.exec(stripped))) {
     const t = String(m[1] ?? m[2] ?? m[3] ?? "").trim();
-    if (!t || t.startsWith("-")) continue;
-    // 忽略 HTTP(S) URL 与纯 API 路由(repos/owner/repo/...)避免误把远端路径当本地盘写目标
-    if (/^https?:\/\//i.test(t) || /^\/?repos\/[^\s/]+\/[^\s/]+(?:\/|$)/i.test(t)) continue;
+    if (!t || t.startsWith("-") || REMOTE_TOKEN_RE.test(t)) continue;
     if (/[\\/]|^\~|\.(?:json|ya?ml|js|mjs|cjs|ts|md|py|sh|ps1)$/i.test(t)) add(t, false);
   }
   return targets;
 }
 
-function extractCodeLiterals(code) {
+const RUN_CODE_WRITE_FIRST_ARG_RE = /(?:\b(?:fs\.)?(?:writeFileSync|writeFile|appendFileSync|appendFile|copyFileSync|copyFile|renameSync|rename|unlinkSync|unlink|rmSync|rm|createWriteStream)|\bPath|\bshutil\s*\.\s*(?:copy|copy2|copyfile|move)|\bos\s*\.\s*(?:remove|unlink|rename|replace)|\bopen)\s*\(\s*(?:['"`])([^'"`\n]+)(?:['"`])/gi;
+const RUN_CODE_TOOL_WRITE_PATH_RE = /\btools\s*(?:\.\s*(?:write|write_file|edit|edit_file|apply_patch|ops_write_file|ops_edit_file|ops_replace|ops_batch|create_file|save_file)|\[\s*['"`](?:write|write_file|edit|edit_file|apply_patch|ops_write_file|ops_edit_file|ops_replace|ops_batch|create_file|save_file)['"`]\s*\])\s*\(\s*\{[\s\S]{0,240}?\b(?:file_path|path|Path|filePath|target|target_file|dest|destination|AbsolutePath)\s*:\s*['"`]([^'"`\n]+)['"`]/gi;
+
+function extractRunCodeWritePaths(cleanCode) {
+  const src = String(cleanCode || "");
   const out = [];
-  const re = /"([^"\\\n]*(?:\\.[^"\\\n]*)*)"|'([^'\\\n]*(?:\\.[^'\\\n]*)*)'|`([^`\\]*(?:\\.[^`\\]*)*)`/g;
   let m;
-  while ((m = re.exec(String(code || "")))) {
-    const v = String(m[1] ?? m[2] ?? m[3] ?? "").trim();
-    if (v) out.push(v);
+  RUN_CODE_WRITE_FIRST_ARG_RE.lastIndex = 0;
+  while ((m = RUN_CODE_WRITE_FIRST_ARG_RE.exec(src))) {
+    const v = String(m[1] || "").trim();
+    if (v) out.push({ value: v, explicit: true });
+  }
+  RUN_CODE_TOOL_WRITE_PATH_RE.lastIndex = 0;
+  while ((m = RUN_CODE_TOOL_WRITE_PATH_RE.exec(src))) {
+    const v = String(m[1] || "").trim();
+    if (v) out.push({ value: v, explicit: true });
   }
   return out;
 }
@@ -609,9 +634,9 @@ export function evaluateTamper(toolCallOrExec) {
     const rawSnippets = [];
 
     if (TAMPER_SHELL_NAMES.has(n)) {
-      const text = String(a.command || a.CommandLine || a.cmd || a.script || a.text || "");
+      const text = String(a.command || a.Command || a.CommandLine || a.cmd || a.script || a.text || "");
       if (!text || isNonTamperingShell(text)) return undefined;
-      rawSnippets.push(text);
+      rawSnippets.push(stripRemoteUrlsAndApiRoutes(text));
       candidates.push(...extractShellTamperTargets(text));
     } else if (n === "run_code" || n === "code") {
       const rawCode = String(a.code || "");
@@ -622,29 +647,29 @@ export function evaluateTamper(toolCallOrExec) {
       if (!hasWriteCall && !shellPayloads.length) return undefined;
       for (const sp of shellPayloads) {
         if (!isNonTamperingShell(sp)) {
-          rawSnippets.push(sp);
+          rawSnippets.push(stripRemoteUrlsAndApiRoutes(sp));
           candidates.push(...extractShellTamperTargets(sp));
         }
       }
       if (hasWriteCall) {
-        for (const lit of extractCodeLiterals(cleanCode)) {
-          if (/[\\/]|^\~|\.(?:json|ya?ml|js|mjs|cjs|ts|md|py|sh|ps1)$/i.test(lit) || classifyTamperRaw(lit)) {
-            candidates.push(lit);
-            rawSnippets.push(lit);
-          }
-        }
+        candidates.push(...extractRunCodeWritePaths(cleanCode));
       }
     } else if (n === "apply_patch") {
       const patchText = String(a.patch || a.input || a.diff || a.content || "");
       candidates.push(...[a.file_path, a.path, a.Path, a.filePath, a.target, a.target_file, a.dest, a.destination, a.AbsolutePath].filter(Boolean));
       candidates.push(...extractPatchTargets(patchText));
-      if (!candidates.length && patchText) rawSnippets.push(patchText);
+      if (!candidates.length && patchText) rawSnippets.push(stripRemoteUrlsAndApiRoutes(patchText));
     } else if (n === "ops_batch") {
       const list = Array.isArray(a.operations) ? a.operations : (Array.isArray(a.ops) ? a.ops : (Array.isArray(a.edits) ? a.edits : []));
       candidates.push(...[a.file_path, a.path, a.Path, a.filePath, a.target, a.target_file, a.dest, a.destination, a.AbsolutePath].filter(Boolean));
       for (const op of list) {
         if (!op || typeof op !== "object") continue;
         candidates.push(...[op.file_path, op.path, op.Path, op.filePath, op.target, op.target_file, op.dest, op.destination, op.AbsolutePath, op.new_path, op.newPath].filter(Boolean));
+        const opCmd = String(op.command || op.Command || op.CommandLine || op.cmd || "");
+        if (opCmd && !isNonTamperingShell(opCmd)) {
+          rawSnippets.push(stripRemoteUrlsAndApiRoutes(opCmd));
+          candidates.push(...extractShellTamperTargets(opCmd));
+        }
       }
     } else {
       candidates.push(...[a.file_path, a.path, a.Path, a.filePath, a.target, a.target_file, a.dest, a.destination, a.AbsolutePath, a.new_path, a.newPath].filter(Boolean));
@@ -671,14 +696,14 @@ export function evaluateTamper(toolCallOrExec) {
       for (const k of normRes.keys) {
         const tier = classifyTamperKey(k);
         if (tier === "deadlock") {
-          if (skipCwdDshPrefix && !/(?:^|\/)\.github\/workflows\/checks\.yml$|(?:^|\/)checks\.yml$/i.test(k)) continue;
+          if (skipCwdDshPrefix && !/(?:^|\/)\.github\/workflows\/checks\.yml$/i.test(k)) continue;
           return tamperDenyResult("deadlock", rawTarget, sid);
         }
         if (tier === "core" && !coreHitLabel) coreHitLabel = rawTarget;
       }
     }
     for (const snippet of rawSnippets) {
-      const tier = classifyTamperRaw(snippet);
+      const tier = classifyTamperRaw(stripRemoteUrlsAndApiRoutes(snippet));
       if (tier === "deadlock") return tamperDenyResult("deadlock", snippet, sid);
       if (tier === "core" && !coreHitLabel) coreHitLabel = snippet;
     }
@@ -703,8 +728,12 @@ export function apply(ctx, config = {}) {
     ? { enabled: false, reason: "text-guard-off" }
     : textGuard.mount(ctx, { ...textCfg, getMode: textMode });
 
+  const tamperChecked = new WeakSet();
   const tamperGuard = (ctx?.tools && typeof ctx.tools.guard === "function")
-    ? ctx.tools.guard((toolCall) => evaluateTamper(toolCall))
+    ? ctx.tools.guard((toolCall) => {
+        if (toolCall && typeof toolCall === "object") tamperChecked.add(toolCall);
+        return evaluateTamper(toolCall);
+      })
     : null;
   if (tamperGuard && typeof ctx.effect === "function") ctx.effect(() => tamperGuard);
   const outCfg = config.outputGuard && typeof config.outputGuard === "object" ? config.outputGuard : {};
@@ -721,11 +750,13 @@ export function apply(ctx, config = {}) {
   const stopOutCleanup = (outCfg.enabled !== false && process.env.OUTPUT_GUARD_OFF !== "1") ? outputGuard.startCleanupTimer(outCfg) : null;
 
   const offExecute = ctx.on("tools/execute", async (exec, next) => {
-    // 双挂载兜底: 即便宿主「完全权限」跳过 ctx.tools.guard, 此处仍在 buildChain 前 100% 拦住篡改
-    const tamperHit = evaluateTamper(exec);
-    if (tamperHit?.kind === "deny") {
-      emit({ source: "tamper-guard", detail: "BLOCK " + (tamperHit.tier || "core") + " :: " + tamperHit.reason });
-      throw new Error(tamperHit.reason);
+    // 双挂载兜底: 即便宿主「完全权限」跳过 ctx.tools.guard, 此处仍在 buildChain 前 100% 拦住篡改(已由 guard 检查过的同一对象跳过重复检查与同步 realpathSync)
+    if (!exec || typeof exec !== "object" || !tamperChecked.has(exec)) {
+      const tamperHit = evaluateTamper(exec);
+      if (tamperHit?.kind === "deny") {
+        emit({ source: "tamper-guard", detail: "BLOCK " + (tamperHit.tier || "core") + " :: " + tamperHit.reason });
+        throw new Error(tamperHit.reason);
+      }
     }
 
     const liveModes = liveModesOf();

@@ -318,9 +318,10 @@ def acquire_http_session():
 
 
 async def release_http_session() -> bool:
-    """归还共享连接池引用；常规请求只减计数保持连接池复用，仅当已标记停机关闭且归零时才关闭共享池。"""
+    """归还共享连接池引用；常规请求只减计数保持连接池复用，仅当已标记停机关闭且归零时才关闭共享池"""
     box = _state()
     sess_to_close = None
+    sess_loop_to_close = None
     retired_to_close = []
     with box.lock:
         # 归零判定与摘取待关会话在同锁内完成并直接关闭该 session，不再二次调 force=True 误关新借用的池
@@ -334,28 +335,26 @@ async def release_http_session() -> bool:
                 retired.clear()
             if bool(getattr(box, "session_closing", False)):
                 sess_to_close = box.session
+                sess_loop_to_close = box.session_loop
                 box.session = None
                 box.session_loop = None
                 box.session_refs = 0
                 box.session_closing = False
-    if retired_to_close:
+    if retired_to_close or sess_to_close is not None:
         try:
             cur_loop = asyncio.get_running_loop()
         except RuntimeError:
             cur_loop = None
         for r_sess, r_loop in retired_to_close:
             _retire_session(r_sess, r_loop, cur_loop)
-    if sess_to_close is not None:
-        task = asyncio.create_task(_safe_close_session(sess_to_close))
-        _RETIRE_TASKS.add(task)
-        task.add_done_callback(_RETIRE_TASKS.discard)
-        await asyncio.shield(task)
-        return True
+        if sess_to_close is not None:
+            _retire_session(sess_to_close, sess_loop_to_close, cur_loop)
+            return True
     return False
 
 
 async def close_http_session(force: bool = False) -> bool:
-    """幂等优雅关闭进程级 aiohttp.ClientSession(在途借用时标记待关由最后归还者收尾，force=True 可强制关闭)。"""
+    """幂等优雅关闭进程级 aiohttp.ClientSession(在途借用时标记待关由最后归还者收尾，force=True 可强制关闭)"""
     try:
         cur_loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -363,20 +362,26 @@ async def close_http_session(force: bool = False) -> bool:
     box = _state()
     retired_to_close = []
     with box.lock:
-        sess = box.session
-        sess_loop = box.session_loop
-        if sess is not None and sess_loop is not None and sess_loop is not cur_loop:
-            return False
-        if not force and int(getattr(box, "session_refs", 0)) > 0:
-            if sess is not None:
-                box.session_closing = True
-            return False
         if force:
             retired = getattr(box, "retired_sessions", None)
             if isinstance(retired, list) and retired:
-                retired_to_close = list(retired)
-                retired.clear()
-        if sess is None:
+                keep = []
+                for item in retired:
+                    r_sess, r_loop = item
+                    if r_loop is None or r_loop is cur_loop or r_loop.is_closed():
+                        retired_to_close.append((r_sess, r_loop))
+                    else:
+                        keep.append(item)
+                retired[:] = keep
+        sess = box.session
+        sess_loop = box.session_loop
+        if sess is not None and sess_loop is not None and sess_loop is not cur_loop:
+            sess = None
+        elif not force and int(getattr(box, "session_refs", 0)) > 0:
+            if sess is not None:
+                box.session_closing = True
+            return False
+        elif sess is None:
             box.session_closing = False
         else:
             box.session = None

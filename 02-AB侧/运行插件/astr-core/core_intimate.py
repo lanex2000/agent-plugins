@@ -24,7 +24,6 @@ _AFTERGLOW_WIN = 25 * 60        # 熄灯后转余韵25分钟，避免硬切回�
 _ABANDON_WIN = 6 * 3600         # 亲密中途静音断联标记，供 45m 后主动搭话带轻埋怨/不满(6h 有效)
 _ACTIVE_FIELDS = ("state", "start", "role")
 _GLOW_FIELDS = ("afterglow",)
-_ALL_FIELDS = (*_ACTIVE_FIELDS, *_GLOW_FIELDS, "abandoned")
 _STATE_PATH = os.environ.get("AST_CORE_INTIMATE_STATE") or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "data", "intimate_state.json")
 _PERSIST_FIELDS = (
@@ -146,8 +145,8 @@ def _prune_locked(now: float) -> None:
             _sessions.pop(k, None)
 
 
-def _write_payload(path: str, payload: dict) -> None:
-    """原子落盘:唯一临时文件+原子替换；写失败清理临时文件，不拦消息链。"""
+def _write_payload(path: str, payload: dict) -> bool:
+    """原子落盘:唯一临时文件+原子替换；写失败记 warn 并清理临时文件，不拦消息链"""
     tmp = ""
     try:
         d = os.path.dirname(path)
@@ -157,10 +156,17 @@ def _write_payload(path: str, payload: dict) -> None:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False)
         replace_retry(tmp, path)
-    except OSError:
+        return True
+    except OSError as e:
+        try:
+            from .pluginlog import warn
+            warn("intimate_state", where="save", err=f"{type(e).__name__}: {e}")
+        except Exception as _log_e:  # noqa: BLE001
+            sys.stderr.write(f"[core_intimate] save warn failed: {type(_log_e).__name__}: {_log_e}\n")
         if tmp:
             with contextlib.suppress(OSError):
                 os.remove(tmp)
+        return False
 
 
 def _writer_loop() -> None:
@@ -185,13 +191,17 @@ def _writer_loop() -> None:
                 if bucket:
                     payload[fld] = bucket
             path = _STATE_PATH
-        _write_payload(path, payload)
+        ok = _write_payload(path, payload)
         with _SAVE_COND:
-            if seq > _written_seq:
+            if ok and seq > _written_seq:
                 _written_seq = seq
-            if _written_seq == _save_seq:
+            if _written_seq == _save_seq or not ok:
                 _flush_req = False
                 _SAVE_COND.notify_all()
+            if not ok:
+                if _stop_writer:
+                    return
+                _SAVE_COND.wait(timeout=_SAVE_DEBOUNCE_S)
 
 
 def _ensure_writer_locked() -> None:

@@ -31,8 +31,8 @@ jobs:
         run: |
           set -e
           bad=0
-          if git ls-files | grep -E '^05-DSH会话导出/' ; then echo '::error::禁止提交 05-DSH会话导出/'; bad=1; fi
-          if git ls-files | grep -E '\.(zstd|db|sqlite3?|tmp|lock)$|(-wal|-shm)$' ; then echo '::error::禁止提交 *.zstd/*.db/*.sqlite/-wal/-shm/*.tmp/*.lock'; bad=1; fi
+          if git -c core.quotepath=false ls-files | grep -E '^05-DSH会话导出/' ; then echo '::error::禁止提交 05-DSH会话导出/'; bad=1; fi
+          if git -c core.quotepath=false ls-files | grep -E '\.(zstd|db|sqlite3?|tmp|lock)$|(-wal|-shm)$' ; then echo '::error::禁止提交 *.zstd/*.db/*.sqlite/-wal/-shm/*.tmp/*.lock'; bad=1; fi
           if git ls-files -z | xargs -0 grep -nE 'C:[/\\]Users[/\\]LANE' -- 2>/dev/null | grep -v -E '\.env\.|inbox-token' ; then echo '::error::发现本机用户名绝对路径残留'; bad=1; fi
           exit $bad
 

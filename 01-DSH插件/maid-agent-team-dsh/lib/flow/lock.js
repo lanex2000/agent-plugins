@@ -9,12 +9,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { getDshHome } from '../../../_shared/core/dsh-paths.mjs';
+import { sleepSync } from '../../../_shared/core/atomic-fs.mjs';
 
 const held = new Map();
 // === 锁配置与路径 ===
 const STALE_MS = 30_000;
 const WAIT_MS = 5_000;
-const SLEEP_ARR = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
 
 function lockPathOf(key) {
   const dir = join(process.env.MAID_FLOW_DIR || join(getDshHome(), 'flow'), '.locks');
@@ -54,15 +54,6 @@ function isStaleLock(lockPath) {
   }
 }
 
-function pauseSync(ms) {
-  if (SLEEP_ARR) {
-    Atomics.wait(SLEEP_ARR, 0, 0, ms);
-    return;
-  }
-  const until = Date.now() + ms;
-  while (Date.now() < until) { /* fallback spin */ }
-}
-
 // === 文件锁获取释放 ===
 function acquireFileLock(lockPath, key) {
   const deadline = Date.now() + WAIT_MS;
@@ -96,7 +87,7 @@ function acquireFileLock(lockPath, key) {
         continue;
       }
       if (Date.now() >= deadline) throw new Error('获取跨进程文件锁超时: ' + key);
-      pauseSync(15);
+      sleepSync(15);
     }
   }
 }

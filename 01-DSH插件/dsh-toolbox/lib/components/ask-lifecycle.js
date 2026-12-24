@@ -9,7 +9,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DSH_SCRATCH } from "../../../_shared/core/dsh-paths.mjs";
 import { bjTimestamp } from "../../../_shared/core/obs-writer.mjs";
-import { AUQ_NO_RE, AUQ_YES_RE, AUQ_TEAM_YES_RE, AUQ_TEAM_Q_RE, AUQ_VIEW_ONLY_RE, AUQ_AUTONOMOUS_RE, classifyAuthMode } from "../../../_shared/core/auq-match.mjs";
+import { AUQ_TEAM_YES_RE, AUQ_TEAM_Q_RE, AUQ_VIEW_ONLY_RE, classifyAuthMode } from "../../../_shared/core/auq-match.mjs";
 import * as gateGuard from "./gate-guard.js";
 import { trimMap } from "./shared.js";
 // Gemini 4 Neon: 顶层 await 可选加载 division.getUserTurnSeq, 既防脱离女仆插件崩溃又消除首轮异步竞态
@@ -49,8 +49,6 @@ const NO_WORD = "(?:n|no|deny|reject|d|defer|later|cancel|拒绝|不同意|取�
 const YES_RE = new RegExp(`^${YES_WORD}(?:\\s*[\\/／,，]\\s*${YES_WORD})?$`, "i");
 const NO_RE = new RegExp(`^${NO_WORD}(?:\\s*[\\/／,，]\\s*${NO_WORD})?$`, "i");
 // 复用 _shared/core/auq-match.mjs 单一真源, 与 call-gate.js 共用同一套判定口径(否定词始终优先于肯定词)
-const CUSTOM_NO_RE = AUQ_NO_RE;
-const CUSTOM_YES_RE = AUQ_YES_RE;
 const TEAM_QUESTION_RE = AUQ_TEAM_Q_RE;
 const PERIOD_QUESTION_RE = /(?:全角句号|句号闸|保留句号|period)/i;
 const HASH_QUESTION_RE = /(?:哈希|校验和|md5|sha1|sha256|checksum|hash)/i;
@@ -58,7 +56,6 @@ const ARCHIVE_QUESTION_RE = /(?:归档|历史档|archive)/i;
 const IRREVERSIBLE_QUESTION_RE = /(?:不可逆|强推|force\s*push|reset\s*--hard|删库|永久删除|irreversible)/i;
 const BLOCKING_QUESTION_RE = /(?:长等待|同步等|前台等待|sleep|timeout|blocking)/i;
 const TAMPER_QUESTION_RE = /(?:tamper|高敏核心|核心护栏|门禁配置|gate-modes\.json|cordis\.patch\.yml|call-gate\.js|write-scan\.js|guards[\\/]|_shared[\\/])/i;
-const AUTONOMOUS_QUESTION_RE = AUQ_AUTONOMOUS_RE;
 
 function extractOptionText(v) {
   if (v == null) return "";

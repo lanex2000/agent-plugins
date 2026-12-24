@@ -450,7 +450,7 @@ export async function apply(ctx, config = {}) {
             const prevSlugs = curSlugs.length ? [...curSlugs] : (Array.isArray(preCur.usedSlugs) ? [...preCur.usedSlugs] : []);
             const nextStandby = want === 'solo' ? false : (preCur.mode === 'solo' ? true : (hasStandbyArg ? a.standby : undefined));
             const st = division.writeMode(DATA_ROOT, want, a.reason || '', 'model', shouldResetSlugs ? [] : prevSlugs, nextStandby, sid);
-            if (shouldResetSlugs) spawnGate.resetSlugs(sid);
+            if (shouldResetSlugs) curSlugs.length = 0;
             const curTurnSeq = division.getUserTurnSeq(sid);
             const skipDupGrant = want !== 'solo' && Number(wantSlots) > 0 && curTurnSeq > 0 && ticketGrantedTurn.get(sid) === curTurnSeq;
             let tk;

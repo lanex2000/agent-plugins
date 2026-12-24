@@ -4,14 +4,14 @@ description: 本仓「高质量代码」与AI写码护栏判据集：防幻觉�
 ---
 # 本仓高质量代码与AI写码护栏
 
-> 2026-12-12:补齐`01-DSH插件/`根前缀与双侧`checks.yml`口径，将共享原语/同源校验/`_run_db`串行/钩子序等长并入十条不变量
+> 2026-12-24:对齐三侧(`dsh`/`ab`/`agy`)`checks.yml`与仓根`AGENTS.md`唯一真源，补入「加法换乘法」与「护栏四铁律」；CI/本地零检查口径统一见仓根`AGENTS.md`
 
 ## 何时用
 写码前定「什么算好」、改文件前防典型AI幻觉、收口交付前核证据与diff；任何「看起来成了但没读数」的时刻
 
 ## 输入
 - 一句话目标、改动面与调用点清单
-- 校验入口(T0零命令档＝纯文档/注释免跑命令,改人设只跑`node 01-DSH插件/maid-agent-team-dsh/scripts/gen-persona.mjs --write`;直通车与重量改动均本地零检查,严禁跑本地语法/Lint/单测/干跑,统一推仓后经大人批准触发`.github/workflows/checks.yml`)
+- 校验入口：按仓根`AGENTS.md`口径执行(改人设仅跑`gen-persona.mjs --write`，其余统一交获批后的`.github/workflows/checks.yml`)
 - 现场锚：改前`git -C <仓> status --porcelain`与HEAD；质量真源：`_shared/core/rules/code-maid.quality.md`
 
 ## 步骤
@@ -42,6 +42,10 @@ description: 本仓「高质量代码」与AI写码护栏判据集：防幻觉�
 - **假绿**：重量改动只跑「看起来相关」的一条单测而不跑 CI 固定集(未获准触发 CI 时标「待 CI」)
 - **静默跳过**：没跑的检查不标`skipped`/「未验」，在报告里混作全绿
 - **吞异常**：空`catch {}`或只记异常类型不留痕，掩盖真实故障
+
+## 乘法收敛与护栏四铁律
+- **加法换乘法**：改 ≥2 处相似逻辑或准备加白名单/特例正则前，先抽共享原语或统一清洗器一次消掉多坑，顺手删旧重复(如 `atomic-fs.mjs` 统一导出、`extractShellExplicitWrites`、`skipLeadingWrappers`)
+- **护栏四铁律**：① 先剥静态引号与远端 URL/`repos/...` 路由再判定 ② 命令词锚定命令位(禁裸 `\bpatch\b`) ③ `run_code` 只取写调用首路径实参，不扫日志文案 ④ 死锁层只认绝对特征路径(禁裸 `checks.yml`)
 
 ## 产出
 最小diff＋改动清单(文件:行)＋判据原文读数＋未验项＋可回退commit；新增护栏要能回答「它拦住了哪类错」

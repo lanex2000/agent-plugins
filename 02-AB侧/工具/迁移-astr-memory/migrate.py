@@ -386,8 +386,8 @@ async def _write_store(target, plan):
         store = None
         try:
             _restore_target(backup_path, target, existed_before)
-        except Exception:
-            pass
+        except Exception as _re:
+            print(f"ERROR 回滚目标库失败 target={target} backup={backup_path} err={type(_re).__name__}: {_re}", file=sys.stderr)
         raise
     finally:
         if store is not None:

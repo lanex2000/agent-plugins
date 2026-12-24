@@ -114,12 +114,13 @@ function pruneOldSpills(spillDir, keepPath) {
     const kept = [];
     let totalBytes = 0;
     let keepCount = 0;
+    const normKeep = process.platform === "win32" ? String(keepPath || "").toLowerCase() : keepPath;
     for (const name of readdirSync(spillDir)) {
       const full = join(spillDir, name);
       try {
         const st = lstatSync(full);
         if (!st.isFile()) continue;
-        if (full === keepPath) {
+        if ((process.platform === "win32" ? full.toLowerCase() : full) === normKeep) {
           totalBytes += st.size;
           keepCount = 1;
           continue;

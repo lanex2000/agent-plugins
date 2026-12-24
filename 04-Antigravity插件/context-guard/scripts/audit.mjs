@@ -6,9 +6,10 @@
  * 变更: 2026-12-14 终审返工: 统一 Windows 路径规范化与 DupFullRead 判据(仅整读->整读计重复)
  * ⚠ 踩过: 先局部切片再整读不算 DupFullRead; CHECKPOINT 后重置 readCounts
  */
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, posix } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 const args = process.argv.slice(2);
 // === 命令行参数与常量 ===
@@ -40,16 +41,20 @@ function normalizeAuditPath(p) {
   return s;
 }
 
-function analyzeSession(convId, dirPath) {
-  const logsDir = join(dirPath, ".system_generated", "logs");
-  const fullPath = join(logsDir, "transcript_full.jsonl");
-  const compactPath = join(logsDir, "transcript.jsonl");
-  const target = existsSync(fullPath) ? fullPath : compactPath;
-  if (!existsSync(target)) return null;
+const TRANSCRIPT_CHUNK_BYTES = 64 * 1024;
 
-  const st = statSync(target);
-  const raw = readFileSync(target, "utf8");
-  const lines = raw.split(/\r?\n/);
+function analyzeSession(convId, target, mtimeMs) {
+  if (!target) return null;
+  let fileSize = 0;
+  let finalMtimeMs = mtimeMs;
+  try {
+    const st = statSync(target);
+    if (!st.isFile()) return null;
+    fileSize = st.size;
+    if (!Number.isFinite(finalMtimeMs)) finalMtimeMs = st.mtimeMs;
+  } catch {
+    return null;
+  }
 
   let peakTokens = 0;
   let lastTokens = 0;
@@ -62,13 +67,14 @@ function analyzeSession(convId, dirPath) {
   const readCounts = new Map();
   let dupReads = 0;
 
-  for (const ln of lines) {
-    if (!ln) continue;
+  const processLine = (rawLine) => {
+    const ln = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (!ln) return;
     let obj;
     try {
       obj = JSON.parse(ln);
     } catch {
-      continue;
+      return;
     }
 
     if (obj.type === "CHECKPOINT") {
@@ -107,12 +113,38 @@ function analyzeSession(convId, dirPath) {
         }
       }
     }
+  };
+
+  let fd = -1;
+  try {
+    fd = openSync(target, "r");
+    const buf = Buffer.allocUnsafe(TRANSCRIPT_CHUNK_BYTES);
+    const decoder = new StringDecoder("utf8");
+    let pos = 0;
+    let carry = "";
+    while (pos < fileSize) {
+      const n = readSync(fd, buf, 0, Math.min(TRANSCRIPT_CHUNK_BYTES, fileSize - pos), pos);
+      if (n <= 0) break;
+      pos += n;
+      carry += decoder.write(buf.subarray(0, n));
+      const lines = carry.split("\n");
+      carry = lines.pop() || "";
+      for (const ln of lines) processLine(ln);
+    }
+    carry += decoder.end();
+    if (carry) processLine(carry);
+  } catch {
+    return null;
+  } finally {
+    if (fd >= 0) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
   }
 
   return {
     id: convId,
     shortId: convId.slice(0, 8),
-    mtimeMs: st.mtimeMs,
+    mtimeMs: finalMtimeMs,
     turns: plannerTurns,
     peakTokens,
     lastTokens,
@@ -141,16 +173,21 @@ function main() {
     .map((d) => {
       const full = join(BRAIN_DIR, d.name);
       const logsDir = join(full, ".system_generated", "logs");
+      let target = "";
       let mtime = 0;
       for (const name of ["transcript_full.jsonl", "transcript.jsonl"]) {
         const p = join(logsDir, name);
         try {
-          if (existsSync(p)) mtime = Math.max(mtime, statSync(p).mtimeMs);
+          const st = statSync(p);
+          if (!st.isFile()) continue;
+          target = p;
+          mtime = st.mtimeMs;
+          break;
         } catch {
           // 忽略并发消失或不可读的日志
         }
       }
-      return { id: d.name, path: full, mtime };
+      return { id: d.name, path: full, target, mtime };
     })
     .filter((x) => x.mtime > 0);
 
@@ -163,7 +200,7 @@ function main() {
 
   const rows = [];
   for (const e of entries) {
-    const res = analyzeSession(e.id, e.path);
+    const res = analyzeSession(e.id, e.target, e.mtime);
     if (res) rows.push(res);
   }
 

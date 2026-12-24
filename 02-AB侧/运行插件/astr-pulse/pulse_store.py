@@ -122,6 +122,8 @@ _WRITE_TS_KEYS = frozenset({"last_tick"})
 _WRITE_MIN_GAP_S = 60.0
 SENDS_DAY_MAX = 60
 LOG_ROWS_MAX = 20000
+_LOG_PRUNE_EVERY = 50
+_LOG_PRUNE_GAP_S = 300.0
 HIST_ROWS_MAX = 5000
 
 _STATE_EXTRA_COLS = (
@@ -848,15 +850,24 @@ class StoreMixin:
 
     def _log(self, kind, drives, text, meta=None):
         try:
+            now_dt = _now()
             with self._conn() as c:
                 c.execute("INSERT INTO pulse_log (ts, kind, drives, text, meta) VALUES (?,?,?,?,?)",
-                          (_now().isoformat(timespec="seconds"), kind,
+                          (now_dt.isoformat(timespec="seconds"), kind,
                            json.dumps(drives, ensure_ascii=False), text[:400],
                            json.dumps(meta or {}, ensure_ascii=False)))
-                cut = (_now() - timedelta(days=90)).isoformat(timespec="seconds")
-                c.execute("DELETE FROM pulse_log WHERE ts < ? AND ts <> ''", (cut,))
-                c.execute("DELETE FROM pulse_log WHERE id <= (SELECT MAX(id) - ? FROM pulse_log)",
-                          (LOG_ROWS_MAX,))
+                n = int(getattr(self, "_log_write_n", 0) or 0) + 1
+                last_p = float(getattr(self, "_log_last_prune_ts", 0.0) or 0.0)
+                now_m = time.monotonic()
+                if n >= _LOG_PRUNE_EVERY or (now_m - last_p) >= _LOG_PRUNE_GAP_S:
+                    cut = (now_dt - timedelta(days=90)).isoformat(timespec="seconds")
+                    c.execute("DELETE FROM pulse_log WHERE ts < ? AND ts <> ''", (cut,))
+                    c.execute("DELETE FROM pulse_log WHERE id <= (SELECT MAX(id) - ? FROM pulse_log)",
+                              (LOG_ROWS_MAX,))
+                    self._log_write_n = 0
+                    self._log_last_prune_ts = now_m
+                else:
+                    self._log_write_n = n
         except Exception as e:  # noqa: BLE001
             exc("_log", e)
 

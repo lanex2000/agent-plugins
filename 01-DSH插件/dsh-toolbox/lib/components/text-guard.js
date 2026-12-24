@@ -64,15 +64,21 @@ function resolveRealWithParent(p) {
   return start;
 }
 
+let _scratchRootsCache = { key: null, roots: [] };
+
 function scratchRootKeys() {
+  let dshScratch = '';
+  try { dshScratch = getDshScratch() || ''; } catch { /* 可吞:无 scratch 配置时跳过 */ }
+  let sysTmp = '';
+  try { sysTmp = tmpdir() || ''; } catch { /* 可吞 */ }
+  const localApp = process.env.LOCALAPPDATA || '';
+  const cacheKey = `${dshScratch}\0${sysTmp}\0${localApp}`;
+  if (_scratchRootsCache.key === cacheKey) return _scratchRootsCache.roots;
   const raw = [];
-  try { raw.push(getDshScratch()); } catch { /* 可吞:无 scratch 配置时跳过 */ }
-  try { raw.push(tmpdir()); } catch { /* 可吞 */ }
+  if (dshScratch) raw.push(dshScratch);
+  if (sysTmp) raw.push(sysTmp);
   if (SYS_TMP_KEY) raw.push(SYS_TMP_KEY);
-  try {
-    const localApp = process.env.LOCALAPPDATA || '';
-    if (localApp) raw.push(join(localApp, 'Temp'));
-  } catch { /* 可吞 */ }
+  if (localApp) raw.push(join(localApp, 'Temp'));
   if (process.platform !== 'win32') raw.push('/tmp', '/var/tmp');
   const keys = new Set();
   for (const r of raw) {
@@ -81,7 +87,9 @@ function scratchRootKeys() {
     const k2 = normSlashLower(resolveRealWithParent(r));
     if (k2) keys.add(k2);
   }
-  return [...keys];
+  const roots = [...keys];
+  _scratchRootsCache = { key: cacheKey, roots };
+  return roots;
 }
 
 function isUnderRootKey(candidate, roots) {

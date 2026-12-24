@@ -233,16 +233,16 @@ def _unmask_fences(text: str, fences: list[str]) -> str:
 
 
 def _strip_leaked_tags_raw(work: str) -> tuple[str, list[str]]:
-    """在已屏蔽围栏的文本上剥离 XML 思考/提醒标签、句中 JSON 思考片段与行首系统块标记。"""
+    """在已屏蔽围栏的文本上剥离 XML 思考/提醒标签、句中 JSON 思考片段与行首系统块标记"""
     hits = []
-    if _XML_THINK_TAG_RE.search(work):
-        work = _XML_THINK_TAG_RE.sub("", work)
+    work, n = _XML_THINK_TAG_RE.subn("", work)
+    if n:
         hits.append("XML思考/提醒标签")
-    if _THINK_INLINE_RE.search(work):
-        work = _THINK_INLINE_RE.sub("", work)
+    work, n = _THINK_INLINE_RE.subn("", work)
+    if n:
         hits.append("JSON思考片段")
-    if _SYS_BLOCK_LINE_RE.search(work):
-        work = _SYS_BLOCK_LINE_RE.sub("", work)
+    work, n = _SYS_BLOCK_LINE_RE.subn("", work)
+    if n:
         hits.append("系统块标记")
     return work, hits
 
@@ -279,7 +279,7 @@ def _tool_call_id_of(*objs) -> str:
 
 
 def _prune_pending(now=None) -> None:
-    """淘汰超期未回执的待记账项并限容，防 _PENDING 无限增长。"""
+    """淘汰超期未回执的待记账项并限容，防 _PENDING 无限增长"""
     t = time.time() if now is None else now
     stale = [k for k, v in list(_PENDING.items()) if t - float((v or {}).get("ts", 0) or 0) > _PENDING_TTL_S]
     for k in stale:
@@ -537,14 +537,13 @@ def normalize(text: str, intimate: bool = False) -> tuple[str, list[str]]:
     is_long = cur_len > OG_MAX_LEN
 
     for name, rx in SECRETS:
-        matched = False
-        if rx.search(masked):
-            masked = rx.sub("【已打码】", masked)
-            matched = True
+        masked, n = rx.subn("【已打码】", masked)
+        matched = bool(n)
         if name not in _CODE_SAFE_SECRET_NAMES and fences:
             for idx, fb in enumerate(fences):
-                if rx.search(fb):
-                    fences[idx] = rx.sub("【已打码】", fb)
+                new_fb, fn = rx.subn("【已打码】", fb)
+                if fn:
+                    fences[idx] = new_fb
                     matched = True
         if matched:
             hits.append(name)
@@ -810,9 +809,14 @@ class OutputGuard:
                     "baseline": baseline, "ts": time.time(),
                     "sid": _sess_key(event), "tool_call_id": _tool_call_id_of(tool, kw),
                 }
-                keys = [self._call_key(event, tool, kw)]
+                call_key = self._call_key(event, tool, kw)
                 if entry["tool_call_id"]:
-                    keys.append(("toolcall", _sess_key(event), name, entry["tool_call_id"]))
+                    tc_key = ("toolcall", _sess_key(event), name, entry["tool_call_id"])
+                    keys = [tc_key]
+                    if call_key not in _PENDING:
+                        keys.append(call_key)
+                else:
+                    keys = [call_key]
                 entry["aliases"] = keys
                 for _k in keys:
                     _PENDING[_k] = entry
@@ -885,7 +889,7 @@ class OutputGuard:
                 pending = _PENDING.pop(match_key, None)
         if pending is not None:
             for _alias in pending.get("aliases") or []:
-                if _alias != key:
+                if _PENDING.get(_alias) is pending:
                     _PENDING.pop(_alias, None)
         if not pending or self._tool_failed(tool_result):
             return

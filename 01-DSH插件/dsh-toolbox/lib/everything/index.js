@@ -52,7 +52,8 @@ function cacheGet(key) {
   return null;
 }
 function cacheSet(key, r) {
-  if (CACHE.size > 64) CACHE.clear();
+  if (CACHE.has(key)) CACHE.delete(key);
+  else if (CACHE.size > 64) CACHE.delete(CACHE.keys().next().value);
   CACHE.set(key, { t: Date.now(), r });
 }
 

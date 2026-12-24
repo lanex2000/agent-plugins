@@ -7,10 +7,15 @@
  * ⚠ 踩过:contents API 逐文件推既慢又碎,且中途失败会留半个镜像;这里走 Git Data API 一次成型
  */
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 
 const argv = process.argv.slice(2);
-const arg = (k, d = null) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : d; };
+const arg = (k, d = null) => {
+  const i = argv.indexOf(k);
+  if (i < 0) return d;
+  const v = argv[i + 1];
+  return v && !v.startsWith("-") ? v : null;
+};
 const repo = arg("--repo");
 const manifest = arg("--manifest");
 const message = arg("--message", "chore: 多文件原子同步");
@@ -73,9 +78,10 @@ const baseTree = JSON.parse(gh(["api", "repos/" + repo + "/git/commits/" + head]
 const tree = [];
 for (const f of files) {
   if (f.delete) { tree.push({ path: f.remote, mode: "100644", type: "blob", sha: null }); continue; }
+  const mode = (statSync(f.local).mode & 0o111) ? "100755" : "100644";
   const b64 = readFileSync(f.local).toString("base64");
   const blob = JSON.parse(gh(["api", "--method", "POST", "repos/" + repo + "/git/blobs", "--input", "-"], { content: b64, encoding: "base64" })).sha;
-  tree.push({ path: f.remote, mode: "100644", type: "blob", sha: blob });
+  tree.push({ path: f.remote, mode, type: "blob", sha: blob });
 }
 const newTree = JSON.parse(gh(["api", "--method", "POST", "repos/" + repo + "/git/trees", "--input", "-"], { base_tree: baseTree, tree })).sha;
 const commit = JSON.parse(gh(["api", "--method", "POST", "repos/" + repo + "/git/commits", "--input", "-"], { message, tree: newTree, parents: [head] })).sha;

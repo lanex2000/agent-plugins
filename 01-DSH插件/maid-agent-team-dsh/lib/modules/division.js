@@ -134,22 +134,25 @@ function evalTicketRecord(rec, sessionId) {
   };
 }
 
+function readTicketFromRaw(raw, sessionId) {
+  if (!raw) return { remaining: 0, granted: 0, updatedAt: null, reason: '' };
+  const buckets = normalizeBucketsFromRaw(raw);
+  const key = ticketBucketKey(sessionId);
+  const rec = buckets[key];
+  if (!rec) {
+    // 若入参为 null 且文件中存在已绑定 sessionId 的桶，明确返回 session-required
+    if (sessionId == null && Object.keys(buckets).some((k) => k !== GLOBAL_BUCKET)) {
+      return { remaining: 0, granted: 0, updatedAt: null, reason: 'session-required' };
+    }
+    return { remaining: 0, granted: 0, updatedAt: null, reason: sessionId != null ? 'session-mismatch' : '' };
+  }
+  return evalTicketRecord(rec, sessionId);
+}
+
 /** 读一次性拉人票余量;缺件、跨会话、无 sessionId 读已绑定票或非法/过期 grantedAt 均按 0 张 fail-closed */
 export function readSpawnTickets(dataRoot, sessionId = null) {
   try {
-    const raw = readTicketsStoreRaw(dataRoot);
-    if (!raw) return { remaining: 0, granted: 0, updatedAt: null, reason: '' };
-    const buckets = normalizeBucketsFromRaw(raw);
-    const key = ticketBucketKey(sessionId);
-    const rec = buckets[key];
-    if (!rec) {
-      // 若入参为 null 且文件中存在已绑定 sessionId 的桶，明确返回 session-required
-      if (sessionId == null && Object.keys(buckets).some((k) => k !== GLOBAL_BUCKET)) {
-        return { remaining: 0, granted: 0, updatedAt: null, reason: 'session-required' };
-      }
-      return { remaining: 0, granted: 0, updatedAt: null, reason: sessionId != null ? 'session-mismatch' : '' };
-    }
-    return evalTicketRecord(rec, sessionId);
+    return readTicketFromRaw(readTicketsStoreRaw(dataRoot), sessionId);
   } catch { /* 可吞:无票据文件或损坏均按0张fail-closed */ }
   return { remaining: 0, granted: 0, updatedAt: null, reason: '' };
 }
@@ -190,10 +193,11 @@ export function grantSpawnTickets(dataRoot, count, reason = '', sessionId = null
 /** 扣减1张一次性拉人票;余量为0时拒绝扣减并返回consumed=false */
 export function consumeSpawnTicket(dataRoot, sessionId = null) {
   return withLock(ticketsLockKey(dataRoot), () => {
-    const cur = readSpawnTickets(dataRoot, sessionId);
+    const raw = readTicketsStoreRaw(dataRoot);
+    const cur = readTicketFromRaw(raw, sessionId);
     if (cur.remaining <= 0) return { consumed: false, ...cur };
     const nowMs = Date.now();
-    const buckets = pruneExpiredBuckets(normalizeBucketsFromRaw(readTicketsStoreRaw(dataRoot)), nowMs);
+    const buckets = pruneExpiredBuckets(normalizeBucketsFromRaw(raw), nowMs);
     const key = ticketBucketKey(cur.sessionId);
     const next = {
       remaining: cur.remaining - 1,
@@ -212,12 +216,13 @@ export function consumeSpawnTicket(dataRoot, sessionId = null) {
 /** spawn失败时退还1张拉人票(不超过原发放额与上限,solo/未发放不退票) */
 export function refundSpawnTicket(dataRoot, sessionId = null) {
   return withLock(ticketsLockKey(dataRoot), () => {
-    const cur = readSpawnTickets(dataRoot, sessionId);
+    const raw = readTicketsStoreRaw(dataRoot);
+    const cur = readTicketFromRaw(raw, sessionId);
     if (cur.granted <= 0) return cur;
     const cap = Math.min(MAX_MEMBERS - 1, cur.granted);
     if (cur.remaining >= cap) return cur;
     const nowMs = Date.now();
-    const buckets = pruneExpiredBuckets(normalizeBucketsFromRaw(readTicketsStoreRaw(dataRoot)), nowMs);
+    const buckets = pruneExpiredBuckets(normalizeBucketsFromRaw(raw), nowMs);
     const key = ticketBucketKey(cur.sessionId);
     const next = {
       remaining: Math.min(cap, cur.remaining + 1),

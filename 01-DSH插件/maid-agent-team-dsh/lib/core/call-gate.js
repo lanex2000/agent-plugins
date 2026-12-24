@@ -28,6 +28,10 @@ const ASSISTANT_SRC_EXT_RE = /\.(?:js|mjs|cjs|ts|tsx|jsx|py|go|rs|java|cs|cpp|c|
 const ASSISTANT_CHAIN_CMD_RE = /[;&|\r\n`]|(?:\$\()/;
 // 拦截 git diff --output=pwn.js / -o / --ext-diff / > / >> 等写文件或外部命令参数与重定向(放行 2>&1)
 const ASSISTANT_WRITE_REDIRECT_RE = /(?:^|\s)(?:--output(?:=|\s+)|-o\s+)\S|(?:^|\s)--ext-diff(?=$|\s|=)|(?:^|[^<>])>>?(?!\s*&)\s*\S/i;
+// 复用 write-scan.js stripQuotes 口径，避免 git log --grep="a|b" / "a->b" 误拦
+function stripShellQuotes(s) {
+  return String(s ?? '').replace(/'(?:[^'\\]|\\.)*'/g, "''").replace(/"(?:[^"\\]|\\.)*"/g, '""');
+}
 const GIT_GLOBAL_OPTS = '(?:\\s+(?:-C\\s+(?:"[^"]+"|\'[^\']+\'|\\S+)|--no-pager|--paginate|--bare|--git-dir=\\S+|--work-tree=\\S+))*';
 const GIT_BRANCH_READONLY = 'branch(?:\\s+(?:--show-current|--all|--remotes|--list|--verbose|--merged|--no-merged|--contains|--sort=\\S+|-[arlv]+))*\\s*$';
 const ASSISTANT_ALLOW_CMD_RE = new RegExp(
@@ -157,6 +161,10 @@ function grantFromAuqAnswers(answers, questions, sid, opts = {}) {
   return grantLevel;
 }
 
+function buildAuqDedupeKey(sid, reqId, answers) {
+  return reqId ? `reqid:${sid}:${reqId}` : `content:${sid}:${JSON.stringify(answers).slice(0, 120)}`;
+}
+
 /** 宿主 ask_user_question(id 以 maid_team 开头或题面涉及开团/叫人)点选同意后同步授予本回合结构化授权 */
 function maybeGrantFromAskUserQuestion(toolName, res, sid, args = null, obs = {}) {
   if (!/(?:^|[:/.])ask_user_question$/i.test(String(toolName || ''))) return;
@@ -170,7 +178,7 @@ function maybeGrantFromAskUserQuestion(toolName, res, sid, args = null, obs = {}
   }
   const questions = Array.isArray(rawQs) ? rawQs : [];
   const reqId = payload?.requestId ?? res?.requestId ?? args?.id ?? payload?.callId ?? res?.callId ?? '';
-  const dedupeKey = reqId ? `reqid:${sid}:${reqId}` : `content:${sid}:${JSON.stringify(answers).slice(0, 120)}`;
+  const dedupeKey = buildAuqDedupeKey(sid, reqId, answers);
   grantFromAuqAnswers(answers, questions, sid, { source: 'tool', dedupeKey, safeNote: obs.safeNote, logger: obs.logger });
 }
 
@@ -284,6 +292,16 @@ export function mountCallGate(ctx, config, deps) {
         let spawnReserved = false;
         let spawnSlot = null;
         const isSpawnCall = /(?:^|[:/.])spawn_teammate$/i.test(String(tn));
+        let modeStateCache;
+        const getModeState = () => {
+          if (modeStateCache === undefined) modeStateCache = division.readMode(DATA_ROOT, modeSid);
+          return modeStateCache;
+        };
+        let wrCache;
+        const getWriteClass = () => {
+          if (wrCache === undefined) wrCache = classifyWrite(tn, args);
+          return wrCache;
+        };
         try {
           // 全格永久硬拦通用子代理工具，且严禁子格拉人
           if (SUBAGENT_TOOL_RE.test(String(tn))) {
@@ -322,24 +340,19 @@ export function mountCallGate(ctx, config, deps) {
             gatePath = String(fp);
             if (localTouch) localTouch.path = gatePath;
           }
-          // === 写盘分类(仅服务待命只读锁与助理轻分层) ===
-          const wr = classifyWrite(tn, args);
-          // 待命全锁:非 solo 且 standby=true 时,双端物理硬拦(主格禁派活与非 read 写盘/commit + 子格禁一切工具执行)
+          // === 待命只读锁(复用单份 modeState，按需调用 classifyWrite) ===
           const isStandbyDispatch = !isSub && (
             STANDBY_DISPATCH_RE.test(String(tn))
             || (/(?:^|[:/.])maid_session$/i.test(String(tn)) && String(args.action ?? '').trim().toLowerCase() === 'send')
             || (/(?:^|[:/.])maid_flow$/i.test(String(tn)) && String(args.action ?? 'open').trim().toLowerCase() === 'open')
           );
-          const isLeadWrite = !isSub && wr.verdict !== 'read';
-          if (isSub || isStandbyDispatch || isLeadWrite) {
-            const modeState = division.readMode(DATA_ROOT, modeSid);
-            if (modeState.mode !== 'solo' && modeState.standby === true) {
-              const kind = isSub ? 'subagent-any' : (isStandbyDispatch ? 'lead-dispatch' : 'lead-write');
-              const msg = isSub ? STANDBY_BLOCK_MSG : (isStandbyDispatch ? STANDBY_DISPATCH_BLOCK_MSG : STANDBY_LEAD_WRITE_BLOCK_MSG);
-              safeNote(`待命只读锁｜block｜${kind}｜mode=${modeState.mode}｜tool=${tn}`);
-              CALLS?.tool(tn, '拦下', 'standby-' + kind + ' ' + summarizeArgs(args));
-              throw new Error(msg);
-            }
+          const modeState = getModeState();
+          if (modeState.mode !== 'solo' && modeState.standby === true && (isSub || isStandbyDispatch || getWriteClass().verdict !== 'read')) {
+            const kind = isSub ? 'subagent-any' : (isStandbyDispatch ? 'lead-dispatch' : 'lead-write');
+            const msg = isSub ? STANDBY_BLOCK_MSG : (isStandbyDispatch ? STANDBY_DISPATCH_BLOCK_MSG : STANDBY_LEAD_WRITE_BLOCK_MSG);
+            safeNote(`待命只读锁｜block｜${kind}｜mode=${modeState.mode}｜tool=${tn}`);
+            CALLS?.tool(tn, '拦下', 'standby-' + kind + ' ' + summarizeArgs(args));
+            throw new Error(msg);
           }
           // assistant 轻分层与闭环:硬拦源码写入/apply_patch/ops_batch/maid_git(commit)/终审approved/串联命令;白名单仅放行只读 git
           if (isAssistantAgent(exec, ctx)) {
@@ -355,7 +368,7 @@ export function mountCallGate(ctx, config, deps) {
               || (shortTn === 'maid_git' && String(args.action ?? '').trim().toLowerCase() === 'commit');
             const isSrcWrite = isForbiddenWriteTool
               || (isFileTool && gatePaths.some((p) => ASSISTANT_SRC_EXT_RE.test(String(p))))
-              || (wr.verdict === 'write' && ASSISTANT_SRC_EXT_RE.test(String(cmd || gatePath || '')));
+              || (!isFileTool && getWriteClass().verdict === 'write' && ASSISTANT_SRC_EXT_RE.test(String(cmd || gatePath || '')));
             if (isSrcWrite) {
               safeNote(`工序闸｜block｜assistant-src-write｜${tn}`);
               CALLS?.tool(tn, '拦下', 'assistant-src-write ' + summarizeArgs(args));
@@ -363,12 +376,13 @@ export function mountCallGate(ctx, config, deps) {
             }
             const trimmedCmd = String(cmd || '').trim();
             if (trimmedCmd && /(?:pwsh|bash|sh|exec|shell|command)/i.test(String(tn))) {
-              if (ASSISTANT_CHAIN_CMD_RE.test(trimmedCmd)) {
+              const unquotedCmd = stripShellQuotes(trimmedCmd);
+              if (ASSISTANT_CHAIN_CMD_RE.test(unquotedCmd)) {
                 safeNote(`工序闸｜block｜assistant-chain-cmd｜${tn}`);
                 CALLS?.tool(tn, '拦下', 'assistant-chain-cmd ' + summarizeArgs(args));
                 throw new Error('[工序闸·拦] 女仆助理禁执行多命令串联/管道/命令替换(含 ; & | 换行 反引号 $())｜过闸方法：请拆为单条只读 git 命令，或用 send_message 交女仆(maid1~4)执行');
               }
-              if (ASSISTANT_WRITE_REDIRECT_RE.test(trimmedCmd)) {
+              if (ASSISTANT_WRITE_REDIRECT_RE.test(unquotedCmd)) {
                 safeNote(`工序闸｜block｜assistant-write-redirect｜${tn}`);
                 CALLS?.tool(tn, '拦下', 'assistant-write-redirect ' + summarizeArgs(args));
                 throw new Error('[工序闸·拦] 女仆助理禁执行带文件输出/重定向的命令(--output/-o/>/>>)｜过闸方法：移除输出重定向参数仅做只读查看，或用 send_message 交女仆(maid1~4)处理');
@@ -401,7 +415,7 @@ export function mountCallGate(ctx, config, deps) {
           return createIfMissing ? (spawnGate.usedSlugs = []) : [];
         };
         if (isSpawnCall && spawnGate && typeof spawnGate.reserve === 'function') {
-          const modeForRoster = division.readMode(DATA_ROOT, modeSid || execSid);
+          const modeForRoster = getModeState();
           const roster = rosterForWindow({ setIndex: modeForRoster.nameSetIndex, sessionId: modeSid || execSid });
           const rawName = String(args.name ?? '').trim().toLowerCase();
           const committedSlugs = readCommittedSlugs();
@@ -443,7 +457,7 @@ export function mountCallGate(ctx, config, deps) {
             // 防宿主传入冻结/只读 args 抛 TypeError 吞票: 优先浅拷贝替换 exec.arguments，不可写时温和跳过注签不阻断拉人
             // 待命锁(standby=true)生效期间拉人: 物理剥离主格偷塞的任务词，强制覆写为纯报到待命指令，防止未下开工令就让子格跑起来干活
             const tag = '[本窗名号]' + pendingSlot.label;
-            const curModeForSpawn = division.readMode(DATA_ROOT, modeSid);
+            const curModeForSpawn = getModeState();
             const isStandbySpawn = Boolean(curModeForSpawn && curModeForSpawn.mode !== 'solo' && curModeForSpawn.standby === true);
             const standbyPrompt = tag + '\n[待命只读锁] 你刚被唤入团队，当前处于待命阶段(standby=true)，大人尚未下开工令;严禁调用任何工具、严禁开始分析或干活，请只用一句话简短报到「已到位待命」，等大人下开工令并由女仆长解锁后再接收任务';
             const standbyDesc = tag + '｜女仆团成员(实时待命/开工状态以 maid_mode 与门禁为准)';
@@ -616,7 +630,7 @@ export function mountCallGate(ctx, config, deps) {
               ? request.questions
               : (Array.isArray(request?.args?.questions) ? request.args.questions : []);
             const reqId = request?.id || request?.callId || request?.requestId || '';
-            const dedupeKey = reqId ? `reqid:${reqSid}:${reqId}` : `content:${reqSid}:${JSON.stringify(answers).slice(0, 120)}`;
+            const dedupeKey = buildAuqDedupeKey(reqSid, reqId, answers);
             grantFromAuqAnswers(answers, questions, reqSid, { source: 'waterfall', dedupeKey, safeNote, logger: LOGGER });
           });
           return answer;
@@ -637,7 +651,7 @@ export function mountCallGate(ctx, config, deps) {
               ? event.questions
               : (Array.isArray(event?.payload?.questions) ? event.payload.questions : []);
             const reqId = event?.requestId || event?.source?.requestId || event?.callId || event?.id || '';
-            const dedupeKey = reqId ? `reqid:${evtSid}:${reqId}` : `content:${evtSid}:${JSON.stringify(answers).slice(0, 120)}`;
+            const dedupeKey = buildAuqDedupeKey(evtSid, reqId, answers);
             grantFromAuqAnswers(answers, questions, evtSid, { source: 'session-event', dedupeKey, safeNote, logger: LOGGER });
           });
         });

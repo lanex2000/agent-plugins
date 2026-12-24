@@ -361,12 +361,25 @@ function loadState(fp, canBackup = false) {
   }
 }
 
+function sameSessionEntry(a, b) {
+  if (!a || !b) return false;
+  return a.model === b.model
+    && a.ver === b.ver
+    && a.l2 === b.l2
+    && a.compactions === b.compactions
+    && a.txPath === b.txPath
+    && a.txSize === b.txSize
+    && a.txMtimeMs === b.txMtimeMs
+    && a.txCarry === b.txCarry
+    && a.txModel === b.txModel;
+}
+
 /** LRU 刷新: 命中时 delete 再 set 排到末尾(最新), 超 200 槽只淘汰最久未用 */
 function touchSession(st, cid, entry) {
   const keysBefore = Object.keys(st);
   const wasLast = keysBefore.length > 0 && keysBefore[keysBefore.length - 1] === cid;
   const had = Object.prototype.hasOwnProperty.call(st, cid);
-  const sameEntry = had && JSON.stringify(st[cid]) === JSON.stringify(entry);
+  const sameEntry = had && sameSessionEntry(st[cid], entry);
   if (had) delete st[cid];
   st[cid] = entry;
   const keys = Object.keys(st);
@@ -424,10 +437,19 @@ function main() {
       const st = loadState(fp, locked);
       const prev = normalizeEntry(Object.hasOwn(st, cid) ? st[cid] : undefined);
       const prevCompactions = prev.compactions;
-      const prevTxSnap = JSON.stringify([prev.txPath, prev.txSize, prev.txMtimeMs, prev.txCarry, prev.txModel, prev.compactions]);
+      const prevTxPath = prev.txPath;
+      const prevTxSize = prev.txSize;
+      const prevTxMtimeMs = prev.txMtimeMs;
+      const prevTxCarry = prev.txCarry;
+      const prevTxModel = prev.txModel;
       // 增量偏移持久化在会话条目的 tx* 字段, transcript 未变时 0 字节读直接复用 txModel/compactions
       const tx = inspectTranscript(prev, payload.transcriptPath);
-      const txChanged = JSON.stringify([prev.txPath, prev.txSize, prev.txMtimeMs, prev.txCarry, prev.txModel, prev.compactions]) !== prevTxSnap;
+      const txChanged = prev.txPath !== prevTxPath
+        || prev.txSize !== prevTxSize
+        || prev.txMtimeMs !== prevTxMtimeMs
+        || prev.txCarry !== prevTxCarry
+        || prev.txModel !== prevTxModel
+        || prev.compactions !== prevCompactions;
       let rawModel = typeof payload.modelName === "string" ? payload.modelName.trim() : "";
       if (!rawModel || rawModel.toLowerCase() === "auto") rawModel = tx.model;
       const ident = parseIdentity(rawModel);

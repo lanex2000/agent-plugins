@@ -497,6 +497,12 @@ function invalidateReadSlices(st, name, exec) {
   const isRemove = REMOVE_TOOLS.has(name);
   if (!isWrite && !isRemove) return;
 
+  let hasReadSlices = false;
+  for (const s of STATES.values()) {
+    if (s?.readSlices?.size > 0) { hasReadSlices = true; break; }
+  }
+  if (!hasReadSlices) return;
+
   const args = exec?.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
   const base = String(args.cwd || args.workdir || exec?.cwd || '');
 

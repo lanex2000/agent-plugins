@@ -4,7 +4,7 @@ description: 本机开发流程SOP(**唯一真源**)——首屏＝轻重分流(
 ---
 # 开发流程SOP · v3(首屏)
 
-> 2026-12-20:对齐三侧(`dsh`/`ab`/`agy`)`.github/workflows/checks.yml`手动批准 CI、补丁落盘四步与异步作业自动回报口径
+> 2026-12-24:对齐仓根`AGENTS.md`唯一真源(三侧`checks.yml`手动批准 CI、补丁落盘四步、异步作业自动回报与乘法重构口径)
 
 ## 轻重分流(开工先定档)
 - **T0微调(纯文档/注释/人设微调)**：仅改文档、注释或人设文本且不碰运行逻辑时，**免跑`CI 检查`**；改人设只跑`node 01-DSH插件/maid-agent-team-dsh/scripts/gen-persona.mjs --write`(内置自核)即可

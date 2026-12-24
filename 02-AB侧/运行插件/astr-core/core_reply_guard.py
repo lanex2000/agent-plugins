@@ -96,26 +96,26 @@ def _has_third_party_she(utxt: str, is_reply: bool = False) -> bool:
 
 
 def _split_clauses(text):
-    """按，。；！？切分句，保留标点；空串返回 []。
+    """按，。；！？切分句，保留标点；空串返回 []
 
     半角句点两侧都非英数字时也当句读(中文里有人拿它断句);
     3.14、test.py、a.com 这类两侧带英数字的点不切,避免把数字与文件名拆坏
     """
-    out, buf = [], ""
+    out = []
+    start = 0
     n = len(text)
     for i, ch in enumerate(text):
-        buf += ch
         if ch in _PUNCT:
-            out.append(buf)
-            buf = ""
+            out.append(text[start:i + 1])
+            start = i + 1
         elif ch == ".":
             prev = text[i - 1] if i else ""
             nxt = text[i + 1] if i + 1 < n else ""
             if prev != "." and nxt != "." and not (_ASCII_ALNUM_RE.match(prev) and _ASCII_ALNUM_RE.match(nxt)):
-                out.append(buf)
-                buf = ""
-    if buf:
-        out.append(buf)
+                out.append(text[start:i + 1])
+                start = i + 1
+    if start < n:
+        out.append(text[start:])
     return out
 
 
@@ -182,8 +182,9 @@ def reply_guard(text, ctx=None):
         for i, c in enumerate(clauses):
             _he_n += c.count("他们")
             c = c.replace("他们", "她们")
-            _he_n += len(_HE_PRONOUN_RE.findall(c))
-            clauses[i] = _HE_PRONOUN_RE.sub("她", c)
+            c, _n = _HE_PRONOUN_RE.subn("她", c)
+            _he_n += _n
+            clauses[i] = c
     if _he_n:
         marks.append("pronoun_he:%d" % _he_n)
 

@@ -19,7 +19,7 @@ from astrbot.api import star
 from astrbot.api.event import AstrMessageEvent
 from astrbot.api.provider import ProviderRequest
 
-from .abshared import cut_injected_suffix, now_bj, purge_marks as _purge_ctx
+from .abshared import cut_injected_suffix, now_bj, purge_marks as _purge_ctx, replace_retry
 from .core_const import (
     _DB_PATH,
     _HOST_DATETIME_SR_RE,
@@ -430,7 +430,7 @@ class Hygiene:
         self._task = None
         self._saved = 0
         self._saved_think = 0
-        self._pinned: set[str] = set()
+        self._pinned: dict[str, None] = {}
         self._warned = False
         self._budget_warn_ts = 0.0
         base = os.path.dirname(os.path.abspath(__file__))
@@ -595,7 +595,9 @@ class Hygiene:
             return
         await self.context.conversation_manager.update_conversation(umo, cid, persona_id=persona_id)
         conv.persona_id = persona_id
-        self._pinned.add(cid_key)
+        if len(self._pinned) >= 512 and cid_key not in self._pinned:
+            self._pinned.pop(next(iter(self._pinned)), None)
+        self._pinned[cid_key] = None
         info("purge", detail=f"钉人设锚：会话 {cid} → persona_id={persona_id!r}")
 
     # === 思考记录管理 ===
@@ -640,7 +642,7 @@ class Hygiene:
         try:
             with open(tmp, "wb") as f:
                 f.write(tail)
-            os.replace(tmp, self._reason_path)
+            replace_retry(tmp, self._reason_path)
         except OSError:
             if os.path.exists(tmp):
                 with contextlib.suppress(OSError):

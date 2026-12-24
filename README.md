@@ -8,7 +8,7 @@
 
 - `01-DSH插件/`：DSH 桌面端插件套件(`maid-agent-team-dsh` / `dsh-toolbox` / `bmpt-preset` / `_shared` / `_registry` / `google-proxy` / `scripts` / `spec`)
   - `dsh-toolbox`：六件合一(`obs` / `guards` / `stream` / `everything` / `inbox` / `maid-lore`)，22 个组件文件、11 个测试套件(`test/*.cases.mjs`)与 `check.mjs`
-  - 核心护栏口径：`blocking-guard`(禁前台干睡 `>=3s` 或单独成句 `>=1s`、`sleep>=60s`)、`repo-guard`(禁重克隆与禁私仓)、`repeat-guard`(3 分钟内网络操作连续失败 2 次熔断)、`guards/index.js`(`STOP-RETRY` 同闸连续撞闸 ≥2 次熔断 + 脚本载荷前置检查 + `tamper-guard` 单调硬闸)、`gate-guard`(严格零本地检查，仅白名单 `gen-persona.mjs --write`)
+  - 核心护栏口径：`blocking-guard`(禁前台干睡 `>=3s` 或单独成句 `>=1s`、`sleep>=60s`)、`repo-guard`(禁重克隆与禁私仓)、`repeat-guard`(3 分钟内网络操作连续失败 2 次熔断)、`guards/index.js`(`STOP-RETRY` 同闸连续撞闸 ≥2 次熔断 + 脚本载荷前置检查 + `tamper-guard` 两层防篡改闸: 死锁层无审批口硬拦 / 高敏核心层仅认本轮显式 `tamper` 审批票)、`gate-guard`(严格零本地检查，仅白名单 `gen-persona.mjs --write`)
   - `maid-agent-team-dsh`：桌面档 `cordis.patch.yml` 启用 `kernel.nativeSkillTool: true`(由原生 `dsh-tool-skill` 接管)，`antiEarlyExit: false` 默认关闭
 - `02-AB侧/`：AstrBot 运行插件(`astr-core` / `astr-memory` / `astr-pulse` / `astr-tools` / `astr-tts` / `scripts` / `工具/`)
 - `04-Antigravity插件/`：Antigravity 全局插件套件(`chief-partner` / `context-guard` / `everything-search` + `verify-agy-plugins.mjs`)
@@ -19,4 +19,3 @@
 - 三仓本地零检查(严禁一切语法/Lint/类型/干跑/单测检查，仅白名单 `gen-persona.mjs --write`)；改完直接推仓标「待 CI」，结果以获批触发的 GitHub Actions CI 为准
 - 不入库：人设私密内容、`_logs/`、`astr-*/data/`、`node_modules/`、`05-DSH会话导出/`、`.bak`/`before/` 副本
 - 原上游依赖 `T-Auto/dsh-ops`(v0.5.7) 已退役且不再随本仓携带(`ops_glob`/`ops_grep` 停用，文件检索统一走 `dsh_find`)
-<!-- ci-trigger 2026-12-20 -->

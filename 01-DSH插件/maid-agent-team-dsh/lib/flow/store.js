@@ -5,10 +5,10 @@
  * 变更:2026-11-28 增加 resubmit、禁覆写 approved；2026-12-01 inquiry 改可选；2026-12-12 原子落盘复用 atomic-fs、缺 writer 拒裁决、approved 禁 addCommit
  * ⚠ 踩过:状态机只允许 pending→in_review→approved|changes_requested(退回须带「文件:行号」)；task id 必须是 task-<数字>
  */
-import { readFileSync, existsSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs';
+import { readFileSync, existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { atomicWriteJson, atomicWriteText } from '../../../_shared/core/atomic-fs.mjs';
+import { atomicWriteJson, atomicWriteText, renameWithRetry } from '../../../_shared/core/atomic-fs.mjs';
 import { getDshHome } from '../../../_shared/core/dsh-paths.mjs';
 import { assertFlowWritable } from './migration.js';
 import { withLock } from './lock.js';
@@ -106,33 +106,6 @@ function setCurrent(task) {
     ensureDir();
     atomicWriteJson(join(activeFlowDir(), 'current.json'), { task }, 2);
   });
-}
-
-const SLEEP_BUF = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
-
-function sleepSync(ms) {
-  if (SLEEP_BUF) {
-    Atomics.wait(SLEEP_BUF, 0, 0, ms);
-    return;
-  }
-  const until = Date.now() + ms;
-  while (Date.now() < until) { /* fallback spin */ }
-}
-
-function renameWithRetry(from, to) {
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      renameSync(from, to);
-      return;
-    } catch (e) {
-      const code = e?.code;
-      if ((code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') && attempt < 2) {
-        sleepSync(25 * (attempt + 1));
-        continue;
-      }
-      throw e;
-    }
-  }
 }
 
 function snapshotCurrent() {

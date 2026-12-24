@@ -2,7 +2,7 @@
   "name": "dsh-plugins-shared-tools",
   "private": true,
   "type": "module",
-  "description": "DSH-Plugins仓内共用检查工具的依赖位(不随插件发布):eslint+globals,供仓根 eslint.config.mjs 使用",
+  "description": "DSH-Plugins仓内共用检查工具的依赖位(不随插件发布):eslint+globals,供 01-DSH插件/eslint.config.mjs 使用",
   "scripts": {
     "check:names": "cd .. && node _shared/node_modules/eslint/bin/eslint.js --config eslint.config.mjs _shared/core _shared/fold-fallback.mjs _shared/gate-modes.mjs maid-agent-team-dsh/lib dsh-toolbox/lib google-proxy/lib"
   },

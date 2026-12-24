@@ -66,7 +66,8 @@ class AstrCorePlugin(Hygiene, Inject, OutputGuard, ToolGuard, MsgMerge, ChatArch
 
     async def terminate(self) -> None:
         box = _pack_box()
-        if getattr(box, "_astr_core_slot_owner", None) == getattr(self, "_slot_owner", None):
+        is_owner = getattr(box, "_astr_core_slot_owner", None) == getattr(self, "_slot_owner", None)
+        if is_owner:
             register_outgoing_normalizer(None)
             register_reply_guard(None)
             register_intimate_phase_checker(None)
@@ -83,18 +84,15 @@ class AstrCorePlugin(Hygiene, Inject, OutputGuard, ToolGuard, MsgMerge, ChatArch
             except Exception as e:  # noqa: BLE001
                 exc(f"AstrCorePlugin.terminate.{_name}", e)
         try:
-            await asyncio.to_thread(intimate_flush_sync, 2.0)
-        except Exception as e:  # noqa: BLE001
-            exc("AstrCorePlugin.terminate.intimate_flush_sync", e)
-        try:
             await asyncio.to_thread(intimate_stop_sync, 2.0)
         except Exception as e:  # noqa: BLE001
             exc("AstrCorePlugin.terminate.intimate_stop_sync", e)
-        try:
-            from .abnet import close_http_session
-            await close_http_session()
-        except Exception as e:  # noqa: BLE001
-            exc("AstrCorePlugin.terminate.close_http_session", e)
+        if is_owner:
+            try:
+                from .abnet import close_http_session
+                await close_http_session()
+            except Exception as e:  # noqa: BLE001
+                exc("AstrCorePlugin.terminate.close_http_session", e)
 
     # === 消息接收与注入 ===
     @filter.event_message_type(EventMessageType.ALL, priority=10)

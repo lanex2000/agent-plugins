@@ -308,8 +308,9 @@ function recordHit(bucket, sp, matched) {
   }
 }
 
-function evaluateCache({ sessionId, tool, exec, result, blocks, config = {}, allowPartial = false, scope = 'top' }) {
+function evaluateCache({ sessionId, tool, exec, result, blocks, config = {}, allowPartial = null, scope = 'top' }) {
   const tn = String(tool || exec?._tool || toolName(exec) || '').toLowerCase();
+  const canPartial = allowPartial === null ? tn === 'ops_read_files' : Boolean(allowPartial);
   if (!READ_TOOLS.has(tn)) return { hit: false, partialHit: false, tn };
   if (result && typeof result === 'object' && result.isError === true) return { hit: false, partialHit: false, tn };
 
@@ -330,26 +331,20 @@ function evaluateCache({ sessionId, tool, exec, result, blocks, config = {}, all
   const resolvedSpecs = [];
   for (let i = 0; i < specs.length; i += 1) {
     const rev = extractRevision(specs[i], i, specs.length, result);
-    if (!rev && !allowPartial) return { hit: false, partialHit: false, tn };
+    if (!rev && !canPartial) return { hit: false, partialHit: false, tn };
     const isFull = rev ? isTrueFullResult(specs[i], i, specs.length, result, blocks) : false;
     resolvedSpecs.push({ ...specs[i], revision: rev, isFull });
   }
 
-  const escaped = new Array(resolvedSpecs.length).fill(false);
-  const itemMatches = resolvedSpecs.map((sp, idx) => {
+  const itemMatches = resolvedSpecs.map((sp) => {
     if (escapeOk || !sp.revision) return null;
-    const prevHits = bucket.hitCounts.get(sp.key) || 0;
-    if (prevHits >= escapeHits) {
-      const m = findMatchingEntry(bucket, st.turn, sp, hotWindow);
-      if (m) escaped[idx] = true;
-      return null;
-    }
+    if ((bucket.hitCounts.get(sp.key) || 0) >= escapeHits) return null;
     return findMatchingEntry(bucket, st.turn, sp, hotWindow);
   });
 
   const hitCount = itemMatches.filter(Boolean).length;
   const allHit = hitCount === resolvedSpecs.length && hitCount > 0;
-  const partialHit = allowPartial && !allHit && hitCount > 0;
+  const partialHit = canPartial && !allHit && hitCount > 0;
 
   if (allHit) {
     const seenHitKeys = new Set();
@@ -463,15 +458,14 @@ export function invalidateWrite(sessionId, exec) {
   const st = SESSIONS.get(sid);
   if (!st) return 0;
   const base = String(exec?.arguments?.cwd || exec?.arguments?.workdir || exec?.cwd || '');
-  const paths = extractWritePaths(exec);
+  const paths = extractWritePaths(exec, { tools: ALL_INVALIDATE_TOOLS });
   let pathSet = null;
   if (paths.length) {
     pathSet = new Set();
     for (const raw of paths) {
-      const { norm } = normPathKey(raw, base);
+      const { norm, lexicalNorm } = normPathKey(raw, base);
       if (norm) pathSet.add(norm);
-      const lex = resolveAnyPath(raw, base);
-      if (lex) pathSet.add(lex.replace(/\\/g, '/').toLowerCase());
+      if (lexicalNorm) pathSet.add(lexicalNorm);
     }
     if (pathSet.size === 0) pathSet = null;
   }
@@ -508,7 +502,6 @@ export function invalidateSession(sessionId) {
  * @returns {{ shortCircuited: boolean, partial?: boolean, blocks?: Array<{type:string,text:string}>, detail?: string, fixHint?: string }}
  */
 export function maybeShortCircuit({ sessionId, tool, exec, result, blocks, config = {} } = {}) {
-  const tnPre = String(tool || exec?._tool || toolName(exec) || '').toLowerCase();
   const ev = evaluateCache({
     sessionId,
     tool,
@@ -516,7 +509,6 @@ export function maybeShortCircuit({ sessionId, tool, exec, result, blocks, confi
     result,
     blocks,
     config,
-    allowPartial: tnPre === 'ops_read_files',
     scope: 'top',
   });
   if (ev.hit) {

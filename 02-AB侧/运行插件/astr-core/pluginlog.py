@@ -18,6 +18,8 @@ KEEP_DAYS = 14
 MAX_BYTES = 20 * 1024 * 1024
 _LOG_LOCK = threading.Lock()
 _last_cleanup_day = None
+_last_rotate_fail_ts = 0.0
+_ROTATE_RETRY_COOLDOWN_S = 60.0
 _warned = False
 
 
@@ -63,7 +65,7 @@ def _cleanup(root, today):
 
 # === 写入与级别封装 ===
 def _write(line):
-    global _warned
+    global _warned, _last_rotate_fail_ts
     root = _resolve_root()
     with _LOG_LOCK:
         try:
@@ -72,17 +74,22 @@ def _write(line):
             _cleanup(root, day)
             p = os.path.join(root, _plugin_name() + '-' + day + '.log')
             if os.path.exists(p) and os.path.getsize(p) > MAX_BYTES:
-                for _i in range(3):
-                    try:
-                        os.replace(p, p + '.1')
-                        break
-                    except PermissionError:
-                        if _i < 2:
-                            time.sleep(0.05 * (_i + 1))
-                        # 仍被占用则降级继续追加原文件，避免丢日志
-                    except OSError:
-                        # 其余轮转异常同样降级继续追加原文件，避免丢日志
-                        break
+                now_ts = time.monotonic()
+                if _last_rotate_fail_ts <= 0.0 or (now_ts - _last_rotate_fail_ts) >= _ROTATE_RETRY_COOLDOWN_S:
+                    for _i in range(3):
+                        try:
+                            os.replace(p, p + '.1')
+                            _last_rotate_fail_ts = 0.0
+                            break
+                        except PermissionError:
+                            if _i < 2:
+                                time.sleep(0.05 * (_i + 1))
+                            else:
+                                _last_rotate_fail_ts = time.monotonic()
+                            # 仍被占用则降级继续追加原文件，避免丢日志
+                        except OSError:
+                            # 其余轮转异常同样降级继续追加原文件，避免丢日志
+                            break
             with open(p, 'a', encoding='utf-8') as fh:
                 fh.write(line + '\n')
         except OSError as e:

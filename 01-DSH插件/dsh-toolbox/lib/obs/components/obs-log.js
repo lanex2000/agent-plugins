@@ -46,14 +46,19 @@ const SKILLS_POLL_MAX = 100 // 合计约 5 s
 const MAX_ERROR_CHARS = 400
 
 // === 脱敏与摘要工具函数 ===
+const SECRET_KEY_RE_SRC = 'authorization|set-cookie|cookie|x-api-key|client[_-]?secret|private[_-]?key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|token|password|passwd|secret'
+const RE_SECRET_JSON = new RegExp(`(["'])(${SECRET_KEY_RE_SRC})\\1\\s*:\\s*(["'])((?:\\\\.|(?!\\3).)*)\\3`, 'gi')
+const RE_SECRET_KV = new RegExp(`\\b(${SECRET_KEY_RE_SRC})\\s*([=:])\\s*([^\\s,&;"']+)`, 'gi')
+
 /** 脱敏并截断错误文本，防止 Bearer/API Key/超长 stdout 写入明文 JSONL */
 function sanitizeError(e, maxLen = MAX_ERROR_CHARS) {
   const raw = String(e?.message ?? e ?? '')
     .replace(/[\r\n]+/g, ' ')
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [REDACTED]')
-    .replace(/(["'])(api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|secret)\1\s*:\s*(["'])((?:\\.|(?!\3).)*)\3/gi, '$1$2$1:$3[REDACTED]$3')
-    .replace(/\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|secret)\s*([=:])\s*([^\s,&;"']+)/gi, '$1$2[REDACTED]')
+    .replace(RE_SECRET_JSON, '$1$2$1:$3[REDACTED]$3')
+    .replace(RE_SECRET_KV, '$1$2[REDACTED]')
     .replace(/([?&](?:key|api_key|apikey|token|access_token|secret)=)[^&\s]+/gi, '$1[REDACTED]')
+    .replace(/\b(?:sk-|ghp_|AIza)[A-Za-z0-9._~-]+/g, '[REDACTED]')
     .trim()
   if (raw.length <= maxLen) return raw
   return raw.slice(0, maxLen) + '…'

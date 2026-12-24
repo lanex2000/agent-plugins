@@ -10,6 +10,7 @@ import { extname } from "node:path";
 import {
   acquireStateLock,
   syncCompactions,
+  stateTxKey,
   loadState,
   normalizeFilePath,
   readStdinJson,
@@ -128,11 +129,6 @@ function countLinesFast(filePath, maxSize = 2 * 1024 * 1024) {
   }
   const lines = buf.length === 0 ? 0 : newlines + (buf[buf.length - 1] === 10 ? 0 : 1);
   return { size: st.size, lines, mtimeMs: Math.trunc(st.mtimeMs), exact: true };
-}
-
-/** tx字段+compaction计数快照:用来判断本轮syncCompactions是否真的改了需要持久化的状态 */
-function stateTxKey(state) {
-  return JSON.stringify([state.compactions, state.txPath, state.txSize, state.txMtimeMs, state.txCarry]);
 }
 
 function toPosInt(v) {
@@ -283,13 +279,7 @@ function main() {
     }
     if (stateDirty || shouldTrackRead) saveState(convId, state);
 
-    if (overwrite) {
-      return out({
-        decision: "allow",
-        overwrite,
-        reason: `[Context Guard] 目标文件共 ${info.exact ? "" : "~"}${info.lines} 行（${Math.round(info.size / 1024)}KB），已自动收口为 ${effStart}-${effEnd} 行；如需后续段落请按行号分段读取`,
-      });
-    }
+    if (overwrite) return out(buildOverwriteRes());
 
     return out({ decision: "allow" });
   } finally {

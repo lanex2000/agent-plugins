@@ -16,6 +16,7 @@ const OUT_MAX = 6000;
 // 多目录逐目录翻页时单目录最多预取的条数(足够覆盖常见offset窗口;防极端offset无限拉取)
 const INTERNAL_MULTI_FETCH_MAX = 2048;
 const CONCURRENCY_LIMIT = 4;
+const TIMEOUT_MS = 8000;
 
 const TOOL_DEF = {
   name: 'everything_find',
@@ -43,7 +44,7 @@ const TOOL_DEF = {
       literal: { type: 'boolean', description: '内容检索按定串匹配，默认是；false 走正则' },
       depth: { type: 'integer', description: '内容检索目录递归深度，默认 8，上限 32' },
       // 显式声明时间预算与内容匹配上限入参，避免 additionalProperties:false 拒收
-      timeBudgetMs: { type: 'integer', description: '单次检索时间预算（毫秒），默认 6000，上限 30000' },
+      timeBudgetMs: { type: 'integer', description: `单次检索时间预算（毫秒），默认 ${TIMEOUT_MS}，上限 30000` },
       maxMatchesPerFile: { type: 'integer', description: '内容检索单文件最多返回命中行数，默认 50，上限 200' },
       maxMatchesChars: { type: 'integer', description: '内容检索所有命中预览总字符上限，默认 16000，上限 64000' },
     },
@@ -212,11 +213,11 @@ async function find(args) {
   const es = resolveEs();
   if (!es) return { ok: false, count: 0, lines: '', note: '没找到 es.exe；用 AGY_EVERYTHING_ES / DSH_EVERYTHING_ES 指定', reason: 'es-missing' };
 
-  const cacheKey = argv.join('\u0001') + '\u0002' + (paths || []).join('\u0003') + '\u0002' + offset + '\u0002' + String(Boolean(safe.desc));
+  const cacheKey = es + '\u0000' + argv.join('\u0001') + '\u0002' + (paths || []).join('\u0003') + '\u0002' + offset + '\u0002' + String(Boolean(safe.desc));
   const cached = cacheGet(cacheKey);
   if (cached) return cached;
   const rawBudget = Number(safe.timeBudgetMs);
-  const budgetMs = Number.isFinite(rawBudget) && rawBudget > 0 ? Math.min(30000, Math.max(1, Math.trunc(rawBudget))) : 6000;
+  const budgetMs = Number.isFinite(rawBudget) && rawBudget > 0 ? Math.min(30000, Math.max(1, Math.trunc(rawBudget))) : TIMEOUT_MS;
   const deadline = Date.now() + budgetMs;
   try {
     let count = 0, lines = [], files = [], multiTotal, multiSubCapped = false, budgetHit = false;

@@ -6,6 +6,7 @@
 # 踩过:连发补句须透传启动前快照的 tier/reason_src，断网跳拍不累加 veto_streak
 import asyncio
 from datetime import timedelta
+import hashlib
 import json
 import os
 import random
@@ -315,11 +316,43 @@ class BeatMixin:
             return False
         for _rid, _txt, _umo, _tok in due_rows:
             self._last_reason_src = "reminder"
+            _send_t0 = _now().isoformat(timespec="seconds")
+            _txt_hash = hashlib.sha256(str(_txt or "").encode("utf-8")).hexdigest()[:16]
             try:
                 _res = await self._send(_txt, "reminder", drives, respect_quota=False, umo=_umo)
             except asyncio.CancelledError:
-                await asyncio.shield(self._run_db(self._mark_reminder_unknown, _rid, _tok, _allow_closing=True))
-                warn("[astr-pulse] 到点提醒发送被取消，已挂账待对账（不重发）：%s" % str(_txt)[:24])
+                def _settle_cancel():
+                    _sent_maybe = False
+                    try:
+                        with self._conn() as c:
+                            rows = c.execute(
+                                "SELECT meta FROM pulse_log WHERE kind='decision' AND ts >= ? ORDER BY id DESC LIMIT 20",
+                                (_send_t0,),
+                            ).fetchall()
+                        for (_raw_meta,) in rows:
+                            try:
+                                _m = json.loads(_raw_meta or "{}")
+                            except ValueError:
+                                continue
+                            if (
+                                _m.get("reason") == "reminder"
+                                and _m.get("text_hash") == _txt_hash
+                                and _m.get("gate") in ("unknown", "ok")
+                            ):
+                                _sent_maybe = True
+                                break
+                    except Exception:  # noqa: BLE001
+                        _sent_maybe = True
+                    if _sent_maybe:
+                        self._mark_reminder_unknown(_rid, _tok)
+                    else:
+                        self._release_reminder(_rid, _tok)
+                    return _sent_maybe
+                _marked = await asyncio.shield(self._run_db(_settle_cancel, _allow_closing=True))
+                if _marked:
+                    warn("[astr-pulse] 到点提醒发送被取消，已挂账待对账（不重发）：%s" % str(_txt)[:24])
+                else:
+                    warn("[astr-pulse] 到点提醒发送前被取消，已退回待重试：%s" % str(_txt)[:24])
                 raise
             if _res is SEND_OK:
                 await asyncio.shield(self._run_db(self._done_reminder, _rid, _tok, _allow_closing=True))
@@ -328,7 +361,7 @@ class BeatMixin:
                 await asyncio.shield(self._run_db(self._suppress_reminder, _rid, _tok, _allow_closing=True))
                 warn("[astr-pulse] 到点提醒被出口闸判为不发，置终态不再重试：%s" % str(_txt)[:24])
             elif _res is SEND_FAIL:
-                await self._run_db(self._release_reminder, _rid, _tok)
+                await asyncio.shield(self._run_db(self._release_reminder, _rid, _tok, _allow_closing=True))
                 info("[astr-pulse] 到点提醒未发成，已退回待重试：%s" % str(_txt)[:24])
             else:
                 await asyncio.shield(self._run_db(self._mark_reminder_unknown, _rid, _tok, _allow_closing=True))

@@ -76,18 +76,16 @@ function markerRoot(start) {
 export function repoOf(path) {
   const p = resolve(String(path || '.'));
   let start = dirname(p);
-  if (existsSync(p)) {
-    try { start = statSync(p).isDirectory() && !p.endsWith('.git') ? p : dirname(p); } catch { start = dirname(p); }
-  }
+  try { start = statSync(p).isDirectory() && !p.endsWith('.git') ? p : dirname(p); } catch { start = dirname(p); }
+  const now = Date.now();
+  const hit = repoCache.get(start);
+  if (hit && now - hit.at < REPO_TTL_MS) return hit.v;
   let dir = start;
   while (dir && !existsSync(dir)) {
     const up = dirname(dir);
     if (up === dir) break;
     dir = up;
   }
-  const now = Date.now();
-  const hit = repoCache.get(start);
-  if (hit && now - hit.at < REPO_TTL_MS) return hit.v;
   let out = null;
   const root = markerRoot(dir);
   if (root) {

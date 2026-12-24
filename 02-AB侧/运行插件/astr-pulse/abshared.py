@@ -173,9 +173,9 @@ def replace_retry(src: str, dst: str, retries: int = 3, delay: float = 0.05) -> 
             time.sleep(float(delay) * (i + 1))
 
 
-def _write_turn_injects_atomic(path: str, snap: list) -> None:
+def _write_turn_injects_atomic(path: str, snap: list) -> bool:
     if not path:
-        return
+        return False
     tmp = ""
     try:
         d = os.path.dirname(path)
@@ -187,6 +187,7 @@ def _write_turn_injects_atomic(path: str, snap: list) -> None:
             f.flush()
             os.fsync(f.fileno())
         replace_retry(tmp, path)
+        return True
     except OSError:
         swallow("note_turn_injected.save")
         if tmp and os.path.exists(tmp):
@@ -194,10 +195,11 @@ def _write_turn_injects_atomic(path: str, snap: list) -> None:
                 os.remove(tmp)
             except OSError:
                 swallow("note_turn_injected.cleanup")
+        return False
 
 
 def _flush_turn_injects_bg() -> None:
-    """后台防抖落盘（及退出兜底 flush）：锁内浅拷贝快照，锁外按单调序号防旧快照覆写新快照。"""
+    """后台防抖落盘（及退出兜底 flush）：锁内浅拷贝快照，锁外按单调序号防旧快照覆写新快照"""
     box = _pack_box()
     with _turn_injects_lock(box):
         box.turn_injects_timer = None
@@ -212,11 +214,16 @@ def _flush_turn_injects_bg() -> None:
         if wlock is None:
             wlock = threading.Lock()
             box.turn_injects_write_lock = wlock
+    ok = True
     with wlock:
         if seq < int(getattr(box, "turn_injects_written_seq", 0)):
             return
-        _write_turn_injects_atomic(path, snap)
-        box.turn_injects_written_seq = seq
+        ok = _write_turn_injects_atomic(path, snap)
+        if ok:
+            box.turn_injects_written_seq = seq
+    if not ok:
+        with _turn_injects_lock(box):
+            box.turn_injects_dirty = True
 
 
 def _save_turn_injects_locked(reg, box=None) -> None:
@@ -224,6 +231,21 @@ def _save_turn_injects_locked(reg, box=None) -> None:
     if not path:
         return
     if "AB_TURN_INJECTS_FILE" in os.environ or box is None:
+        if box is not None:
+            seq = int(getattr(box, "turn_injects_flush_seq", 0)) + 1
+            box.turn_injects_flush_seq = seq
+            wlock = getattr(box, "turn_injects_write_lock", None)
+            if wlock is None:
+                wlock = threading.Lock()
+                box.turn_injects_write_lock = wlock
+            snap = list(reg[-128:])
+            with wlock:
+                if seq >= int(getattr(box, "turn_injects_written_seq", 0)):
+                    if _write_turn_injects_atomic(path, snap):
+                        box.turn_injects_written_seq = seq
+                    else:
+                        box.turn_injects_dirty = True
+            return
         _write_turn_injects_atomic(path, list(reg[-128:]))
         return
     box.turn_injects_dirty = True

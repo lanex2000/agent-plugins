@@ -2,6 +2,7 @@
 # 做什么：把正在被后端占用的库走 sqlite3 backup API 复制到暂存目录，躲开「文件被锁」
 # 入口：py -3 scripts/ab-snapshot-db.py <暂存目录>
 # 判据：退出码 0＝每个库都出了副本且能 select 一行；1＝有库备份失败
+import contextlib
 import os
 from pathlib import Path
 import shutil
@@ -86,7 +87,8 @@ def main():
         except Exception as e:
             bad += 1
             if d is not None:
-                d.close()
+                with contextlib.suppress(Exception):
+                    d.close()
                 d = None
             if os.path.exists(dst):
                 try:
@@ -96,9 +98,11 @@ def main():
             print("DB-FAIL %s %s" % (rel, e))
         finally:
             if d is not None:
-                d.close()
+                with contextlib.suppress(Exception):
+                    d.close()
             if s is not None:
-                s.close()
+                with contextlib.suppress(Exception):
+                    s.close()
     return 1 if bad else 0
 
 

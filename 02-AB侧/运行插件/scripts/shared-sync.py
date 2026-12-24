@@ -9,6 +9,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 
 # === 路径与摘要计算 ===
 PLUGINS = ('astr-core', 'astr-memory', 'astr-pulse', 'astr-tools', 'astr-tts')
@@ -74,7 +75,14 @@ def do_write(root):
                     wf.flush()
                     os.fsync(wf.fileno())
                 shutil.copymode(src, tmp_path)
-                os.replace(tmp_path, dst)
+                for _i in range(3):
+                    try:
+                        os.replace(tmp_path, dst)
+                        break
+                    except PermissionError:
+                        if _i + 1 >= 3:
+                            raise
+                        time.sleep(0.05 * (_i + 1))
             except Exception:
                 if os.path.exists(tmp_path):
                     os.unlink(tmp_path)

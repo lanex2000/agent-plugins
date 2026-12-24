@@ -211,9 +211,9 @@ def _parse_retry_after(raw, default: float = 0.3, cap: float = 2.0) -> float:
     return _pkg_abnet._parse_retry_after(raw, default=default, cap=cap)
 
 
-_ERR_AUTH_BEARER_RE = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-+/=]+")
+_ERR_AUTH_BEARER_RE = re.compile(r"(?i)((?:Bearer|Basic)\s+)[A-Za-z0-9._\-+/=]+")
 _ERR_SECRET_KV_RE = re.compile(
-    r"(?i)([\"']?(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|authorization)[\"']?\s*[:=]\s*[\"']?)([^\"'\s&,;}]+)"
+    r"(?i)([\"']?(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|authorization|set-cookie|cookie)[\"']?\s*[:=]\s*[\"']?)([^\"'\s&,;}]+)"
 )
 _ERR_SK_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}")
 
@@ -269,7 +269,10 @@ class ProviderDeepSeekTTS(TTSProvider):
             raise ValueError("astr-tts api_base 必须以 http:// 或 https:// 开头：%r" % self.api_base)
         self.voice_id = str(provider_config.get("voice_id") or DEFAULT_VOICE)
         try:
-            _t = float(provider_config.get("timeout") if provider_config.get("timeout") is not None else 18)
+            _raw_t = provider_config.get("timeout")
+            if isinstance(_raw_t, bool):
+                raise ValueError("bool timeout")
+            _t = float(_raw_t if _raw_t is not None else 18)
             if not math.isfinite(_t) or _t <= 0:
                 raise ValueError("non-positive timeout")
             self.timeout = min(300.0, max(1.0, _t))
@@ -352,12 +355,17 @@ class ProviderDeepSeekTTS(TTSProvider):
             try:
                 for _attempt in range(2):
                     _retry_delay = None
+                    if _attempt == 0:
+                        _is_probe = _brk_chk("deepseek_tts") if callable(_brk_chk) else False
+                        _deadline = time.monotonic() + self.timeout
+                    _remain = _deadline - time.monotonic()
+                    if _remain <= 0.1:
+                        _note_fail()
+                        _settled = True
+                        raise asyncio.TimeoutError("DeepSeek TTS 总时间预算耗尽(%.1fs)" % self.timeout)
                     async with contextlib.AsyncExitStack() as _stack:
                         if _sem is not None:
                             await _stack.enter_async_context(_sem)
-                        if _attempt == 0:
-                            _is_probe = _brk_chk("deepseek_tts") if callable(_brk_chk) else False
-                            _deadline = time.monotonic() + self.timeout
                         session = (
                             _shared_sess
                             if _shared_sess is not None

@@ -116,7 +116,10 @@ def _arch_connect():
             con.executescript(_ARCH_DDL)
             ok = _arch_migrate(con)
             has_receipt = bool(ok) and ("receipt_id" in _arch_cols(con))
-            con.execute("pragma journal_mode=wal")
+            try:
+                con.execute("pragma journal_mode=wal")
+            except sqlite3.DatabaseError:
+                pass
             con.commit()
         except Exception:
             with contextlib.suppress(Exception):
@@ -128,8 +131,6 @@ def _arch_connect():
             _ARCH_READY_PATHS.discard(_oldest)
         _ARCH_SCHEMA[key] = has_receipt
         if has_receipt:
-            if len(_ARCH_READY_PATHS) >= _ARCH_READY_MAX and key not in _ARCH_READY_PATHS:
-                _ARCH_READY_PATHS.pop()
             _ARCH_READY_PATHS.add(key)
         elif not _ARCH_WARNED["degrade"]:
             _ARCH_WARNED["degrade"] = True

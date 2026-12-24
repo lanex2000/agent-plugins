@@ -63,6 +63,7 @@ function sleepSegmentMs(seg) {
 
 // 仅匹配 Windows timeout(/t / /nobreak / 负数 / 后无子命令),放行 GNU timeout <n> <cmd>
 const WIN_TIMEOUT_SOURCE = '(?:^|[\\s;&|(`"\'])timeout(?:\\.exe)?\\s+(?:(?:\\/[a-z]+\\s+)*\\/t\\s+(-?\\d+)|(?:\\/[a-z]+\\s+)+(-?\\d+)|(-1)(?=\\s|$|[;&|)])|(\\d+)(?=\\s*(?:$|[;&|)\\n])))';
+const WIN_TIMEOUT_RE = new RegExp(WIN_TIMEOUT_SOURCE, 'gi');
 
 /** 按已脱引号的命令段累加前台等待毫秒数(含多段sleep求和/Thread.Sleep/ping双向顺序/choice/Wait-Event/time.sleep/setTimeout;放行 GNU timeout <n> <cmd>) */
 function foregroundSleepMs(clean) {
@@ -78,8 +79,8 @@ function foregroundSleepMs(clean) {
       totalMs += Number(m[1]) * 1000;
     }
     totalMs += maxJsTimerDelayMs(seg);
-    const winTimeoutRe = new RegExp(WIN_TIMEOUT_SOURCE, 'gi');
-    while ((m = winTimeoutRe.exec(seg))) {
+    WIN_TIMEOUT_RE.lastIndex = 0;
+    while ((m = WIN_TIMEOUT_RE.exec(seg))) {
       const sec = Number(m[1] ?? m[2] ?? m[3] ?? m[4]);
       totalMs += sec < 0 ? LIMIT_MS : sec * 1000;
     }
@@ -250,6 +251,7 @@ const SYNC_PROC_MAX_MS = 30000;
 const SYNC_PROC_NAMES = 'spawnSync|execFileSync|execSync';
 const SYNC_PROC_CALL_SOURCE = '(?:\\b(?:' + SYNC_PROC_NAMES + ')|\\[\\s*[\'\"`](?:' + SYNC_PROC_NAMES + ')[\'\"`]\\s*\\])\\s*\\(';
 const SYNC_PROC_TEST_RE = new RegExp(SYNC_PROC_CALL_SOURCE);
+const SYNC_PROC_CALL_RE = new RegExp(SYNC_PROC_CALL_SOURCE, 'g');
 
 function loopBodyHasSyncChildProcess(t) {
   const bodies = extractLoopBodies(t, /\b(?:while|for)\s*\(/g).concat(extractForEachBodies(t));
@@ -262,9 +264,9 @@ function loopBodyHasSyncChildProcess(t) {
 }
 
 function checkSyncChildProcessTimeout(t) {
-  const re = new RegExp(SYNC_PROC_CALL_SOURCE, 'g');
+  SYNC_PROC_CALL_RE.lastIndex = 0;
   let m;
-  while ((m = re.exec(t))) {
+  while ((m = SYNC_PROC_CALL_RE.exec(t))) {
     const start = m.index + m[0].length;
     const { end, closed } = findMatchingParenEnd(t, start);
     const argsText = t.slice(start, closed ? end - 1 : end);
@@ -291,8 +293,8 @@ function timedHit(t, isShell = true) {
       return { why: 'sleep ' + label };
     }
   }
-  const winTimeoutRe = new RegExp(WIN_TIMEOUT_SOURCE, 'gi');
-  while ((m = winTimeoutRe.exec(t))) {
+  WIN_TIMEOUT_RE.lastIndex = 0;
+  while ((m = WIN_TIMEOUT_RE.exec(t))) {
     const sec = Number(m[1] ?? m[2] ?? m[3] ?? m[4]);
     if (sec < 0 || sec >= LIMIT_S) return { why: 'timeout ' + sec + '秒' };
   }

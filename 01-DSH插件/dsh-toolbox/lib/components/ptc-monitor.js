@@ -14,6 +14,7 @@ import * as searchGuard from "./search-guard.js";
 import {
   READ_TOOLS,
   REMOVE_TOOLS,
+  SHELL_TOOLS,
   WRITE_INVALIDATE_TOOLS,
   extractReadPaths,
   extractWritePaths,
@@ -22,6 +23,8 @@ import {
   toolName,
   trimMap,
 } from "./shared.js";
+
+const ALL_INVALIDATE_TOOLS = new Set([...WRITE_INVALIDATE_TOOLS, ...REMOVE_TOOLS, ...SHELL_TOOLS]);
 
 // === 常量与轮询检测 ===
 const MAX_PTC_HINTS_PER_WINDOW = 8;
@@ -226,12 +229,12 @@ function readSliceKey(normP, args) {
 export function trackInnerPostExecute(exec, rootKey, ownHints, state) {
   const innerSid = resolveSessionId(exec);
   const innerTool = toolName(exec);
-  if (WRITE_INVALIDATE_TOOLS.has(innerTool)) {
+  if (ALL_INVALIDATE_TOOLS.has(innerTool)) {
     const writeExec = { _tool: innerTool, arguments: exec?.arguments || {}, cwd: exec?.cwd };
     readCache.invalidateWrite(innerSid, writeExec);
     const sReads = state.ptcRecentReads.get(innerSid);
     if (sReads) {
-      for (const wt of extractWritePaths(writeExec)) {
+      for (const wt of extractWritePaths(writeExec, { tools: ALL_INVALIDATE_TOOLS })) {
         sReads.delete(wt);
         const prefix = wt + "#";
         for (const k of sReads.keys()) {

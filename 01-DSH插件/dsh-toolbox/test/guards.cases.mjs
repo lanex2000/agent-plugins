@@ -1403,8 +1403,8 @@ expect('BLK 前台sleep 10单独成句硬拦', blk.decide(cmd('sleep 10')), true
     expect('TAMPER 死锁层 .github/workflows/checks.yml 硬拦(' + sid + ')',
       evaluateTamper({ name: 'edit', sessionId: sid, arguments: { file_path: '.github/workflows/checks.yml', content: 'x' } })?.tier === 'deadlock', true);
   }
-  expect('TAMPER 死锁层 checks.yml 精确路径硬拦',
-    evaluateTamper({ name: 'write', sessionId: sidApproved, arguments: { file_path: '/repo/checks.yml', content: 'x' } })?.tier === 'deadlock', true);
+  expect('TAMPER 死锁层 仅 .github/workflows/checks.yml 死锁拦, 普通 checks.yml 放行',
+    evaluateTamper({ name: 'write', sessionId: sidApproved, arguments: { file_path: '/repo/checks.yml', content: 'x' } }), false);
   expect('TAMPER 死锁层 Windows \\.dsh\\ 路径硬拦',
     evaluateTamper({ name: 'write', sessionId: sidApproved, arguments: { file_path: 'C:\\Users\\a\\.dsh\\config.yml', content: 'x' } })?.tier === 'deadlock', true);
 
@@ -1522,6 +1522,26 @@ expect('BLK 前台sleep 10单独成句硬拦', blk.decide(cmd('sleep 10')), true
     evaluateTamper({ name: 'pwsh', sessionId: sidNoTicket, args: { cwd: dshCwd, command: 'Set-Content settings.json "{}"' } })?.tier === 'deadlock', true);
   expect('TAMPER ~/.dsh cwd 下 write 工具改相对文件仍死锁拦',
     evaluateTamper({ name: 'write', sessionId: sidNoTicket, args: { cwd: dshCwd, file_path: 'settings.json', content: '{}' } })?.tier === 'deadlock', true);
+
+  // Fix-1 回归: cordis.patch.yml 读取放行、只读管道/curl、-XPOST 无空格拦截、普通 checks.yml 放行、ops_batch 内嵌 command、run_code 日志字面量放行
+  expect('TAMPER Get-Content cordis.patch.yml 放行',
+    evaluateTamper({ name: 'pwsh', sessionId: sidNoTicket, args: { command: 'Get-Content "~/.dsh/cordis.patch.yml"' } }), false);
+  expect('TAMPER cat cordis.patch.yml 放行',
+    evaluateTamper({ name: 'bash', sessionId: sidNoTicket, args: { command: 'cat ~/.dsh/cordis.patch.yml' } }), false);
+  expect('TAMPER gh api | jq 放行',
+    evaluateTamper({ name: 'bash', sessionId: sidNoTicket, args: { cwd: dshCwd, command: 'gh api repos/lanex2000/agent-plugins/commits/main | jq .name' } }), false);
+  expect('TAMPER curl -s | jq 放行',
+    evaluateTamper({ name: 'bash', sessionId: sidNoTicket, args: { cwd: dshCwd, command: 'curl -s https://api.github.com/repos/lanex2000/agent-plugins/commits/main | jq .' } }), false);
+  expect('TAMPER cat ~/.dsh/foo.log | wc -l 放行',
+    evaluateTamper({ name: 'bash', sessionId: sidNoTicket, args: { command: 'cat ~/.dsh/foo.log | wc -l' } }), false);
+  expect('TAMPER gh api -XPOST 无空格仍被判为写请求并拦目标文件',
+    evaluateTamper({ name: 'bash', sessionId: sidNoTicket, args: { command: 'gh api -XPOST repos/lanex2000/agent-plugins/dispatches -o gate-modes.json' } })?.tier === 'core', true);
+  expect('TAMPER /tmp/my-app/checks.yml 放行',
+    evaluateTamper({ name: 'write', sessionId: sidNoTicket, args: { file_path: '/tmp/my-app/checks.yml', content: 'ok' } }), false);
+  expect('TAMPER ops_batch 内嵌 command 写高敏文件拦',
+    evaluateTamper({ name: 'ops_batch', sessionId: sidNoTicket, args: { operations: [{ command: 'Set-Content gate-modes.json "{}"' }] } })?.tier === 'core', true);
+  expect('TAMPER run_code 写普通文件含高敏日志字面量放行',
+    evaluateTamper({ name: 'run_code', sessionId: sidNoTicket, args: { code: 'fs.writeFileSync("/tmp/out.txt", "ok"); console.log("checked ~/.dsh/cordis.patch.yml and gate-modes.json");' } }), false);
 
   gateMod.resetCounters();
   askMod.reset();

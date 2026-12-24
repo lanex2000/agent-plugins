@@ -8,6 +8,7 @@
 import {
   acquireStateLock,
   syncCompactions,
+  stateTxKey,
   loadState,
   readStdinJson,
   readTailText,
@@ -68,11 +69,6 @@ function getLatestTokenUsage(transcriptPath) {
 
 function fmtK(n) {
   return `${Math.round(n / 1000)}K`;
-}
-
-/** tx字段+compaction计数快照:用来判断本轮syncCompactions是否真的改了需要持久化的状态 */
-function stateTxKey(state) {
-  return JSON.stringify([state.compactions, state.txPath, state.txSize, state.txMtimeMs, state.txCarry]);
 }
 
 // === 预算监测主入口 ===

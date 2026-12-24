@@ -273,6 +273,40 @@ function extractBacktickSubstitutions(src) {
   return out;
 }
 
+const WRAPPER_CMD_RE = /^(?:sudo|doas|env|command|no[h]up|time|xargs|timeout|nice|stdbuf|setsid|start)$/i;
+const WRAPPER_PAYLOAD_STOP = new Set(["env", "rg", "ripgrep"]);
+
+function skipLeadingWrappers(tokens, stopSet = null, stripLeadPunct = false) {
+  while (tokens.length) {
+    if (stripLeadPunct) {
+      const first = String(tokens[0]);
+      let stripped = 0;
+      while (stripped < first.length && LEAD_PUNCT.includes(first[stripped])) stripped += 1;
+      if (stripped) {
+        const rest = first.slice(stripped);
+        if (!rest) { tokens.shift(); continue; }
+        tokens[0] = rest;
+      }
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) { tokens.shift(); continue; }
+    const wrap = basenameToken(tokens[0]).replace(/\.(?:exe|cmd|bat)$/, "");
+    if (stopSet && stopSet.has(wrap)) break;
+    if (!WRAPPER_CMD_RE.test(wrap)) break;
+    tokens.shift();
+    while (tokens.length && /^-\S+$/.test(tokens[0])) {
+      const flag = tokens.shift();
+      if (wrap === "nice" && flag === "-n" && tokens.length) tokens.shift();
+      if (wrap === "xargs" && (/^-[InPLdEas]$/.test(flag) || /^--(?:arg-file|max-args|max-chars|delimiter|replace|max-procs)$/.test(flag)) && tokens.length) tokens.shift();
+      if (wrap === "timeout" && /^-[ks]$/.test(flag) && tokens.length) tokens.shift();
+      if (wrap === "env" && (/^-[uCSa]$/.test(flag) || /^-[A-Za-z]*S$/.test(flag) || /^--(?:unset|chdir|split-string|argv0)$/.test(flag)) && tokens.length) tokens.shift();
+      if (wrap === "sudo" && /^-[ughprtCDTU]$/.test(flag) && tokens.length) tokens.shift();
+      if (wrap === "doas" && /^-[uC]$/.test(flag) && tokens.length) tokens.shift();
+    }
+    if (wrap === "timeout" && tokens.length && /^\d+(?:\.\d+)?[smhd]?$/i.test(tokens[0])) tokens.shift();
+  }
+  return tokens;
+}
+
 /** 省去sudo/env/变量赋值等前缀,让真正的可执行文件回到tokens[0] */
 // === 令牌归一与壳层解包 ===
 function normalizeSegmentTokens(rawTokens) {
@@ -284,34 +318,7 @@ function normalizeSegmentTokens(rawTokens) {
       return s.replace(/[)}]+$/, "");
     })
     .filter((t) => t !== "");
-  while (tokens.length) {
-    const first = String(tokens[0]);
-    let stripped = 0;
-    while (stripped < first.length && LEAD_PUNCT.includes(first[stripped])) stripped += 1;
-    if (stripped) {
-      const rest = first.slice(stripped);
-      if (!rest) { tokens.shift(); continue; }
-      tokens[0] = rest;
-    }
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) { tokens.shift(); continue; }
-    if (/^(?:sudo|doas|env|command|no[h]up|time|xargs|timeout|nice|stdbuf|setsid|start)$/i.test(basenameToken(tokens[0]))) {
-      const wrap = basenameToken(tokens[0]).replace(/\.(?:exe|cmd|bat)$/, "");
-      tokens.shift();
-      while (tokens.length && /^-\S+$/.test(tokens[0])) {
-        const flag = tokens.shift();
-        if (wrap === "nice" && flag === "-n" && tokens.length) tokens.shift();
-        if (wrap === "xargs" && (/^-[InPLdEas]$/.test(flag) || /^--(?:arg-file|max-args|max-chars|delimiter|replace|max-procs)$/.test(flag)) && tokens.length) tokens.shift();
-        if (wrap === "timeout" && /^-[ks]$/.test(flag) && tokens.length) tokens.shift();
-        if (wrap === "env" && (/^-[uCSa]$/.test(flag) || /^-[A-Za-z]*S$/.test(flag) || /^--(?:unset|chdir|split-string|argv0)$/.test(flag)) && tokens.length) tokens.shift();
-        if (wrap === "sudo" && /^-[ughprtCDTU]$/.test(flag) && tokens.length) tokens.shift();
-        if (wrap === "doas" && /^-[uC]$/.test(flag) && tokens.length) tokens.shift();
-      }
-      if (wrap === "timeout" && tokens.length && /^\d+(?:\.\d+)?[smhd]?$/i.test(tokens[0])) tokens.shift();
-      continue;
-    }
-    break;
-  }
-  return tokens;
+  return skipLeadingWrappers(tokens, null, true);
 }
 
 function joinShellTokens(arr) {
@@ -502,26 +509,7 @@ const DOTGIT_TOKEN_RE = /(?:^|[\\/])\.git(?:[\\/]|$)/i;
 function extractWrapperPayloads(rawTokens) {
   const payloads = [];
   // 先剥除前导 sudo/doas/command/timeout/xargs 等外层包装，再识别 env -S / rg --pre
-  const scan = rawTokens.map((t) => String(t));
-  while (scan.length) {
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(scan[0])) { scan.shift(); continue; }
-    const w = basenameToken(scan[0]).replace(/\.(?:exe|cmd|bat)$/, "");
-    if (w === "env" || w === "rg" || w === "ripgrep") break;
-    if (/^(?:sudo|doas|command|no[h]up|time|xargs|timeout|nice|stdbuf|setsid|start)$/i.test(w)) {
-      scan.shift();
-      while (scan.length && /^-\S+$/.test(scan[0])) {
-        const flag = scan.shift();
-        if (w === "nice" && flag === "-n" && scan.length) scan.shift();
-        if (w === "xargs" && (/^-[InPLdEas]$/.test(flag) || /^--(?:arg-file|max-args|max-chars|delimiter|replace|max-procs)$/.test(flag)) && scan.length) scan.shift();
-        if (w === "timeout" && /^-[ks]$/.test(flag) && scan.length) scan.shift();
-        if (w === "sudo" && /^-[ughprtCDTU]$/.test(flag) && scan.length) scan.shift();
-        if (w === "doas" && /^-[uC]$/.test(flag) && scan.length) scan.shift();
-      }
-      if (w === "timeout" && scan.length && /^\d+(?:\.\d+)?[smhd]?$/i.test(scan[0])) scan.shift();
-      continue;
-    }
-    break;
-  }
+  const scan = skipLeadingWrappers(rawTokens.map((t) => String(t)), WRAPPER_PAYLOAD_STOP);
   const cmd = basenameToken(scan[0] || "").replace(/\.(?:exe|cmd|bat)$/, "");
   if (cmd === "env") {
     for (let j = 1; j < scan.length; j += 1) {
@@ -578,7 +566,6 @@ function checkGitConfigKv(kv, depth, cwd) {
 function checkCommand(rawCmd, depth, cwd = "") {
   const cleaned = stripShellComments(rawCmd);
   const pipelines = lexShellPipelines(cleaned);
-  const inThreeRepos = THREE_REPO_RE.test(cleaned) || THREE_REPO_RE.test(String(cwd || ""));
   let sawAsk = null;
   const subs = [...extractCommandSubstitutions(cleaned), ...extractBacktickSubstitutions(cleaned)];
   for (const inner of subs) {
@@ -637,6 +624,7 @@ function checkCommand(rawCmd, depth, cwd = "") {
       if (hasPipe && rawHasDotGit) sawDotGitUpstream = true;
       continue;
     }
+    const inThreeRepos = THREE_REPO_RE.test(String(cwd || "")) || tokens.some((t) => THREE_REPO_RE.test(String(t)));
     const testBlock = checkLocalTestBlock(bare, tokens, inThreeRepos, cwd);
     if (testBlock) return testBlock;
     if (bare === "git") {
@@ -713,9 +701,11 @@ function checkRunCommand(rawCmd, cwd = "") {
 
 function stripWinTrailingDotsSpaces(seg) {
   if (seg === "." || seg === "..") return seg;
-  const noSpace = seg.replace(/ +$/, "");
-  if (noSpace === "." || noSpace === "..") return noSpace;
-  return noSpace.replace(/[. ]+$/, "");
+  if (seg.includes(".") && /^[. ]+$/.test(seg)) {
+    const dots = seg.replace(/ +/g, "");
+    return dots.length >= 2 ? ".." : ".";
+  }
+  return seg.replace(/[. ]+$/, "");
 }
 
 function normalizeTargetPath(raw) {

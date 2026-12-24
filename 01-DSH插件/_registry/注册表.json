@@ -214,6 +214,15 @@
           "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         },
         {
+          "name": "long-doc-chunking",
+          "description": "长文档(.md/.txt 且 >=500 行或 >=15,000 字)整篇审校、改写或方案输出时的分块处理流程——含分块尺度、4 步流程、固定输出模板(问题上限<=8条)与子代理摘要约束；代码文件不触发",
+          "bodyLines": 35,
+          "chars": 998,
+          "source": "maid-agent-team-dsh",
+          "path": "<DSH_PLUGINS_ROOT>/maid-agent-team-dsh/skills/long-doc-chunking/SKILL.md",
+          "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
+        },
+        {
           "name": "maid-ab-restart",
           "description": "AB侧(AstrBot)后端静默重启流程——含四条判据、一次停启纪律与四项回退动作",
           "bodyLines": 32,
@@ -300,7 +309,7 @@
     {
       "name": "dsh-plugins-shared-tools",
       "version": "",
-      "purpose": "DSH-Plugins仓内共享原语(_shared/core/{atomic-fs,auq-match,dsh-paths,inject-sections,obs-writer,session-id}.mjs)与共用检查工具依赖位(不随插件发布:eslint+globals,供仓根eslint.config.mjs使用)",
+      "purpose": "DSH-Plugins仓内共享原语(_shared/core/{atomic-fs,auq-match,dsh-paths,inject-sections,obs-writer,session-id}.mjs)与共用检查工具依赖位(不随插件发布:eslint+globals,供01-DSH插件/eslint.config.mjs使用)",
       "path": "<DSH_PLUGINS_ROOT>/_shared",
       "bundlePatch": null,
       "loadedIn": [],
