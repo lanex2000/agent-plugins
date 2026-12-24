@@ -754,7 +754,72 @@ try {
     assert.ok(gV71.note.includes('待命锁期间不得靠切 solo 躲闸，散班须经大人同意'), '越权硬闸应提示待命锁期不得靠切 solo 躲闸');
   }
 
-  console.log('MODE GATE SELFTEST PASS', JSON.stringify({ cases: 23, soloStandbyBlocked: true, sameTurnBypassBlocked: true, negExcluded: true, suspectStandbyBlocked: true, v10Regressions: true, holisticRegressions: true, session4e7adaeaRegressions: true, autoProceedAndHostFallback: true, v71Regressions: true }));
+  // 用例 24(2026-12-24 方案 B): F3 写盘闸已退役，非待命主格命令写盘放行;待命态与助理写源码仍硬拦
+  {
+    const sidF3 = sid + '-f3-retired';
+    division.resetTurnAuth(sidF3);
+    // ① 非待命主格(solo)执行带写盘特征的 bash 命令应放行(不再被 F3 拦)
+    let leadPassed = false;
+    const leadRes = await execHooks[0]({
+      name: 'bash',
+      toolName: 'bash',
+      tool: { name: 'bash' },
+      arguments: { command: 'echo ok > f3-retired.tmp' },
+      agent: { session: { id: sidF3 }, role: 'lead' },
+    }, async () => {
+      leadPassed = true;
+      return { ok: true };
+    });
+    assert.equal(leadPassed, true, 'F3 退役后非待命态主格命令写盘必须放行');
+    assert.equal(leadRes?.ok, true, 'F3 退役后放行返回值应原样透传');
+
+    // ② 待命态(standby=true)主格命令写盘仍必须被待命只读锁硬拦
+    division.writeMode(tempRoot, 'duo', 'f3-test', 'model', [], true, sidF3);
+    let standbyLeadBlocked = false;
+    try {
+      await execHooks[0]({
+        name: 'bash',
+        toolName: 'bash',
+        tool: { name: 'bash' },
+        arguments: { command: 'echo ok > f3-retired.tmp' },
+        agent: { session: { id: sidF3 }, role: 'lead' },
+      }, async () => ({ ok: true }));
+    } catch (e) {
+      standbyLeadBlocked = String(e?.message || e).includes('[待命只读锁]');
+    }
+    assert.equal(standbyLeadBlocked, true, '待命态 standby=true 时主格命令写盘仍必须被硬拦');
+
+    // ③ 解锁后(standby=false)，主格命令写盘放行，但女仆助理写源码仍必须被硬拦
+    division.writeMode(tempRoot, 'duo', 'f3-test', 'model', [], false, sidF3);
+    let unlockedLeadPassed = false;
+    await execHooks[0]({
+      name: 'bash',
+      toolName: 'bash',
+      tool: { name: 'bash' },
+      arguments: { command: 'echo ok > f3-retired.tmp' },
+      agent: { session: { id: sidF3 }, role: 'lead' },
+    }, async () => {
+      unlockedLeadPassed = true;
+      return { ok: true };
+    });
+    assert.equal(unlockedLeadPassed, true, '非待命态 duo(standby=false) 主格命令写盘必须放行');
+
+    let assistantSrcBlocked = false;
+    try {
+      await execHooks[0]({
+        name: 'bash',
+        toolName: 'bash',
+        tool: { name: 'bash' },
+        arguments: { command: 'echo x > src/app.js' },
+        agent: { session: { id: sidF3 + '-asst' }, parentSessionId: sidF3, role: 'assistant', name: 'assistant' },
+      }, async () => ({ ok: true }));
+    } catch (e) {
+      assistantSrcBlocked = String(e?.message || e).includes('女仆助理禁写源码');
+    }
+    assert.equal(assistantSrcBlocked, true, 'F3 退役后女仆助理写源码仍必须被硬拦');
+  }
+
+  console.log('MODE GATE SELFTEST PASS', JSON.stringify({ cases: 24, soloStandbyBlocked: true, sameTurnBypassBlocked: true, negExcluded: true, suspectStandbyBlocked: true, v10Regressions: true, holisticRegressions: true, session4e7adaeaRegressions: true, autoProceedAndHostFallback: true, v71Regressions: true, f3Retired: true }));
 } finally {
   division.resetTurnAuth();
   try { rmSync(tempRoot, { recursive: true, force: true }); } catch { /* 可吞:清理临时目录失败不影响测试结果 */ }

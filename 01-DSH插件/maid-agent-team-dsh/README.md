@@ -17,7 +17,7 @@
 
 | 开关 | 作用 | 默认 |
 | --- | --- | --- |
-| `config.writeGate` | 工序闸对写盘动作:只报或拦住 | 拦住(`block`),见 `cordis.patch.yml` |
+| `config.writeGate` | F3 写盘闸已按方案 B 退役(`classifyWrite` 仅服务待命只读锁与助理轻分层) | 关闭(`off`),见 `cordis.patch.yml` |
 | `config.ledgerDir` | 改件台账改道 | 数据根 |
 | `config.budget` | token 水位观测 | 只测不调 |
 | `config.antiEarlyExit` | 防早退钩子(`agent/turn-stopping`) | `false`,见 `cordis.patch.yml` |
@@ -96,7 +96,7 @@
 
 ## 工具调用钩子
 
-`lib/core/call-gate.js` 挂 `tools/execute`:工序闸(P1/P2 硬拦)、待命双端只读锁(`standby=true` 同时硬拦子格所有读写/改盘工具与主格派活/写盘/git 提交,含 `suspect` 分类)、`spawn_teammate` 一次性拉人票扣减与被拦同回合锁、写盘识别(`write-scan`)、A1 改件 sha16 台账(`ledger-*.jsonl`)、脱敏调用日志
+`lib/core/call-gate.js` 挂 `tools/execute`:工序闸(P1/P2 硬拦)、待命双端只读锁(`standby=true` 同时硬拦子格所有读写/改盘工具与主格派活/写盘/git 提交,含 `suspect` 分类)、助理轻分层(`isAssistantAgent` 禁写源码与终审)、`spawn_teammate` 一次性拉人票扣减与被拦同回合锁、写盘分类(`write-scan`,仅服务待命只读锁与助理轻分层,F3 写盘闸已按方案 B 退役)、A1 改件 sha16 台账(`ledger-*.jsonl`)、脱敏调用日志
 
 ## 前置依赖
 

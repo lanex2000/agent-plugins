@@ -57,6 +57,7 @@ const HASH_QUESTION_RE = /(?:哈希|校验和|md5|sha1|sha256|checksum|hash)/i;
 const ARCHIVE_QUESTION_RE = /(?:归档|历史档|archive)/i;
 const IRREVERSIBLE_QUESTION_RE = /(?:不可逆|强推|force\s*push|reset\s*--hard|删库|永久删除|irreversible)/i;
 const BLOCKING_QUESTION_RE = /(?:长等待|同步等|前台等待|sleep|timeout|blocking)/i;
+const TAMPER_QUESTION_RE = /(?:tamper|高敏核心|核心护栏|门禁配置|gate-modes\.json|cordis\.patch\.yml|call-gate\.js|write-scan\.js|guards[\\/]|_shared[\\/])/i;
 const AUTONOMOUS_QUESTION_RE = AUQ_AUTONOMOUS_RE;
 
 function extractOptionText(v) {
@@ -148,12 +149,14 @@ function scopeOfKey(id, questionObj = null) {
     if (/^(?:maid_)?hash(?:$|[_-])/.test(cand)) return "hash";
     if (/^(?:maid_)?period(?:$|[_-])/.test(cand)) return "period";
     if (/^(?:maid_)?archive(?:$|[_-])/.test(cand)) return "archive";
+    if (/^(?:maid_)?tamper(?:$|[_-])/.test(cand)) return "tamper";
   }
   const metaText = [id, questionObj?.id, questionObj?.header, questionObj?.question, questionObj?.title]
     .filter((x) => typeof x === "string" && x.trim())
     .join(" ");
   if (metaText) {
     if (TEAM_QUESTION_RE.test(metaText)) return "team";
+    if (TAMPER_QUESTION_RE.test(metaText)) return "tamper";
     if (ARCHIVE_QUESTION_RE.test(metaText)) return "archive";
     if (PERIOD_QUESTION_RE.test(metaText)) return "period";
     if (HASH_QUESTION_RE.test(metaText)) return "hash";

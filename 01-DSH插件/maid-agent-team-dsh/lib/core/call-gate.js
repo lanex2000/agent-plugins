@@ -1,22 +1,18 @@
 /**
- * 做什么:tools/execute钩子本体(工序闸P1/P2/P5、F3写盘识别、待命只读锁、助理轻分层、改件留痕、拉人票扣减与调用日志)
+ * 做什么:tools/execute钩子本体(工序闸P1/P2/P5、待命只读锁、助理轻分层、改件留痕、拉人票扣减与调用日志;F3 写盘闸已按方案 B 退役)
  * 入口:touchedPath、summarizeArgs、isMaidSubagent、mountCallGate
  * 判据:node --check;桩ctx里tools/execute钩子仍在且事件名单不变;改一次文件后台账多一行
- * 变更:2026-12-20(Gemini 4 Neon) 收敛:AsyncLocalStorage消除TOUCHED_PATH并发竞态;调用日志脱敏只记argKeys/长度/类别;待命锁(standby=true)双端硬拦子格全工具与主格派活/非read写盘;全格硬拦通用子代理工具及子格spawn;spawn拉人票一次性硬扣减(已占slug先拒不耗票,isError/ok:false错误信封退票回滚slug,被拦锁定maid_mode自助授权);isMaidSubagent与isAssistantAgent兼容exec.scope对象并查subagents.namesOf;助理禁写源码/apply_patch/ops_batch/maid_git(commit)/终审approved/串联命令,白名单仅放行只读git并拦截--output/-o/文件重定向(放行2>&1);ASSISTANT_WARNED_ONCE有界Set随dispose清理;writeGate纯文件工具判定逐hit核对
+ * 变更:2026-12-20(Gemini 4 Neon) 收敛:AsyncLocalStorage消除TOUCHED_PATH并发竞态;调用日志脱敏只记argKeys/长度/类别;待命锁(standby=true)双端硬拦子格全工具与主格派活/非read写盘;全格硬拦通用子代理工具及子格spawn;spawn拉人票一次性硬扣减(已占slug先拒不耗票,isError/ok:false错误信封退票回滚slug,被拦锁定maid_mode自助授权);isMaidSubagent与isAssistantAgent兼容exec.scope对象并查subagents.namesOf;助理禁写源码/apply_patch/ops_batch/maid_git(commit)/终审approved/串联命令,白名单仅放行只读git并拦截--output/-o/文件重定向(放行2>&1);ASSISTANT_WARNED_ONCE有界Set随dispose清理
+ *      2026-12-24 按方案 B 退役 F3 写盘拦截段与 suspect 警告段,保留 classifyWrite() 专供待命只读锁与助理轻分层,同步清理死代码与未用导入
  * ⚠ 踩过:钩子里的日志/审计失败可以吞,但不许反过来拦活;只有「工序闸·拦」与「待命只读锁」向外抛
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { existsSync, readdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
-import { gateSection } from '../../../_shared/gate-modes.mjs';
 import { rosterForWindow } from '../persona/naming.js';
 import * as anchors from '../modules/anchors.js';
 import * as gitx from '../modules/gitx.js';
 import * as division from '../modules/division.js';
 import { classifyWrite } from '../modules/write-scan.js';
 import { resolveSessionId, resolveParentSessionId } from '../../../_shared/core/session-id.mjs';
-import { getDshHome } from '../../../_shared/core/dsh-paths.mjs';
-import { load as loadFlow } from '../flow/store.js';
 import { SUBAGENT_TOOL_NAMES } from './tool-strip.js';
 
 // === 角色与命令正则 ===
@@ -178,73 +174,6 @@ function maybeGrantFromAskUserQuestion(toolName, res, sid, args = null, obs = {}
   grantFromAuqAnswers(answers, questions, sid, { source: 'tool', dedupeKey, safeNote: obs.safeNote, logger: obs.logger });
 }
 
-const ACTIVE_FLOW_VERDICTS = new Set(['pending', 'in_review', 'changes_requested']);
-const ACTIVE_FLOW_CACHE_TTL_MS = 600;
-const _activeFlowCache = { dir: '', sig: '', checkedAt: 0, value: false };
-function hasActiveFlowTask() {
-  try {
-    const dir = process.env.MAID_FLOW_DIR || join(getDshHome(), 'flow');
-    if (!existsSync(dir)) {
-      _activeFlowCache.dir = dir;
-      _activeFlowCache.sig = '';
-      _activeFlowCache.checkedAt = Date.now();
-      _activeFlowCache.value = false;
-      return false;
-    }
-    const now = Date.now();
-    const files = readdirSync(dir).filter((f) => /^task-\d+\.json$/.test(f)).sort();
-    const dirSt = statSync(dir, { bigint: true });
-    const sigParts = [String(dirSt.mtimeNs)];
-    for (const f of files) {
-      try {
-        const st = statSync(join(dir, f), { bigint: true });
-        sigParts.push(`${f}:${st.ino}:${st.mtimeNs}:${st.size}`);
-      } catch {
-        sigParts.push(`${f}:missing`);
-      }
-    }
-    const sig = sigParts.join('|');
-    if (
-      _activeFlowCache.dir === dir
-      && _activeFlowCache.sig === sig
-      && (now - _activeFlowCache.checkedAt) < ACTIVE_FLOW_CACHE_TTL_MS
-    ) {
-      return _activeFlowCache.value;
-    }
-    let active = false;
-    for (const f of files) {
-      let rec = null;
-      try { rec = loadFlow(f.slice(0, -5)); } catch { continue; }
-      if (rec && ACTIVE_FLOW_VERDICTS.has(String(rec.verdict || ''))) {
-        active = true;
-        break;
-      }
-    }
-    _activeFlowCache.dir = dir;
-    _activeFlowCache.sig = sig;
-    _activeFlowCache.checkedAt = now;
-    _activeFlowCache.value = active;
-    return active;
-  } catch {
-    return false;
-  }
-}
-
-const PURE_LOCAL_GIT_COMMIT_RE = new RegExp(
-  '^\\s*git(?:\\.exe)?' + GIT_GLOBAL_OPTS + '\\s+commit(?:\\s+[^;&|`$<>\\r\\n]*)?\\s*$',
-  'i'
-);
-function isPureLocalGitCommitCmd(cmd) {
-  const s = String(cmd || '').trim();
-  if (!s || /[\r\n]/.test(s)) return false;
-  if (/[;&|`<>]|\$\(/.test(s)) return false;
-  if (!PURE_LOCAL_GIT_COMMIT_RE.test(s)) return false;
-  const noQuotes = s.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""');
-  if (/(?:^|\s)--ext-diff(?=$|\s|=)/i.test(noQuotes)) return false;
-  if (/\b(?:push|reset|clean|rebase|checkout)\b/i.test(noQuotes)) return false;
-  return true;
-}
-
 /** 识别女仆子格(非主格),供待命只读锁精准拦截(复用 resolveParentSessionId 并查 subagents.namesOf) */
 export function isMaidSubagent(exec, ctx = null) {
   if (!exec || typeof exec !== 'object') return false;
@@ -307,11 +236,6 @@ export function summarizeArgs(args) {
   }
   const redact = cats.size ? [...cats].sort().join('|') : 'none';
   return 'argKeys=' + (keys.join(',') || '-') + ' bytes=' + bytes + ' len=' + (lens.join(',') || '-') + ' redact=' + redact;
-}
-
-/** 全机闸门唯一开关:profile配置可覆盖本文件 */
-function sharedMaidModes() {
-  return gateSection('maid-agent-team');
 }
 
 const TOUCHED_STORE = new AsyncLocalStorage();
@@ -398,8 +322,7 @@ export function mountCallGate(ctx, config, deps) {
             gatePath = String(fp);
             if (localTouch) localTouch.path = gatePath;
           }
-          const maidModes = sharedMaidModes();
-          // === F3写盘识别 ===
+          // === 写盘分类(仅服务待命只读锁与助理轻分层) ===
           const wr = classifyWrite(tn, args);
           // 待命全锁:非 solo 且 standby=true 时,双端物理硬拦(主格禁派活与非 read 写盘/commit + 子格禁一切工具执行)
           const isStandbyDispatch = !isSub && (
@@ -458,43 +381,6 @@ export function mountCallGate(ctx, config, deps) {
                 }
               }
             }
-          }
-          if (wr.verdict === 'write') {
-            const why = 'F3写盘：' + wr.hits.join(',');
-            const shortTnForWrite = String(tn || '').split(/[:/.]/).pop().toLowerCase();
-            // 仅当命中全部是纯文件工具(宿主file-tool或run_code内tools.write/edit)才免告警;混入fs-write等仍按writeGate warn/block
-            const isPureFileTool = wr.hits.length > 0 && wr.hits.every((h) => h === 'file-tool' || h === 'tools-write' || h === 'tools-write-bracket');
-            // 受控本地提交通道:已过上方 standby 与 assistant 硬闸的 maid_git(action=commit) 由 gitx.commitAll 负责分支保护、仓内归属与 B/D/E 过滤
-            const isControlledGitCommit = shortTnForWrite === 'maid_git'
-              && wr.hits.length > 0
-              && wr.hits.every((h) => h === 'maid-git-commit');
-            const isLocalFlowGitCommit = !isControlledGitCommit
-              && wr.hits.length > 0
-              && wr.hits.every((h) => h === 'git-write')
-              && isPureLocalGitCommitCmd(cmd)
-              && hasActiveFlowTask();
-            if (isControlledGitCommit || isLocalFlowGitCommit) {
-              safeNote(`工序闸｜allow｜${why}｜${isControlledGitCommit ? 'controlled-local-commit' : 'flow-local-git-commit'}`);
-              CALLS?.tool(tn, '放行', (isControlledGitCommit ? 'controlled-maid-git-commit ' : 'flow-local-git-commit ') + summarizeArgs(args));
-            } else if (!isPureFileTool) {
-              const wgPolicy = String(config?.writeGate || maidModes.writeGate || 'warn').toLowerCase();
-              if (wgPolicy !== 'off') {
-                safeNote(`工序闸｜${wgPolicy === 'block' ? 'block' : 'warn'}｜${why}｜cmdLen=${cmd.length}`);
-              }
-              if (wgPolicy === 'block') {
-                CALLS?.tool(tn, '拦下', why + ' ' + summarizeArgs(args));
-                const isCommitHit = wr.hits.some((h) => h === 'maid-git-commit');
-                const fixTip = isCommitHit
-                  ? '请改用受控工具 maid_git({ action: "commit", path, message }) 在非待命态提交，或先确认目标路径命中 maid_flow scopes'
-                  : '请改用宿主文件工具(write/edit/apply_patch)改盘，勿在命令里直接写文件';
-                throw new Error(`[工序闸·拦] ${why}｜命令：${procedure.clipCommand(String(cmd))}｜过闸方法：${fixTip}`);
-              }
-              if (wgPolicy !== 'off') LOGGER?.warn(`工序闸：${why}（writeGate=warn，只报不拦）`);
-            }
-          }
-          if (wr.verdict === 'suspect') {
-            safeNote(`工序闸｜warn｜F3-opaque｜${tn}`);
-            LOGGER?.warn(`工序闸：F3 脚本执行不可判是否写盘（${tn}），按 warn 放行`);
           }
           if (isFileTool) {
             lfBefore = procedure.probeLineEnding(gatePath);

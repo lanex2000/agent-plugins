@@ -1368,5 +1368,151 @@ expect('BLK 前台sleep 10单独成句硬拦', blk.decide(cmd('sleep 10')), true
   }
 }
 
+// ── tamper-guard 两层分级 + 堵三处漏回归用例 ──
+{
+  const { symlinkSync } = await import('node:fs');
+  const gateMod = await import('../lib/components/gate-guard.js');
+  const askMod = await import('../lib/components/ask-lifecycle.js');
+  const { evaluateTamper } = await import('../lib/guards/index.js');
+
+  gateMod.resetCounters();
+  askMod.reset();
+
+  const sidNoTicket = 'tamper_no_ticket';
+  const sidAutoOnly = 'tamper_auto_only';
+  const sidGateOnly = 'tamper_gate_only';
+  const sidApproved = 'tamper_approved';
+  const sidAuqApproved = 'tamper_auq_approved';
+
+  gateMod.markAutonomous(sidAutoOnly, { note: '4h autonomous' });
+  gateMod.markAskApproved(sidGateOnly, 'gate');
+  gateMod.markAskApproved(sidApproved, 'tamper');
+  askMod.noteAskApproval(
+    nx({ name: 'ask_user_question', sessionId: sidAuqApproved, arguments: { questions: [{ id: 'q_tamper', question: '是否允许本轮修改高敏核心文件 gate-modes.json ?' }] } }),
+    { ok: true, answers: { q_tamper: { selected: ['同意'] } } },
+    sidAuqApproved,
+  );
+  expect('TAMPER ask_user_question 签发 tamper 审批票', gateMod.hasRecentAsk(sidAuqApproved, 'tamper'), true);
+  expect('TAMPER 仅 4h autonomous 票不放行 tamper', gateMod.hasRecentAsk(sidAutoOnly, 'tamper'), false);
+  expect('TAMPER 仅宽泛 gate 票不放行 tamper', gateMod.hasRecentAsk(sidGateOnly, 'tamper'), false);
+
+  // 1) 死锁层: 无论有无 tamper / autonomous 票均硬拦
+  for (const sid of [sidNoTicket, sidAutoOnly, sidApproved]) {
+    expect('TAMPER 死锁层 ~/.dsh/ 硬拦(' + sid + ')',
+      evaluateTamper({ name: 'write', sessionId: sid, arguments: { file_path: '~/.dsh/settings.json', content: 'x' } })?.tier === 'deadlock', true);
+    expect('TAMPER 死锁层 .github/workflows/checks.yml 硬拦(' + sid + ')',
+      evaluateTamper({ name: 'edit', sessionId: sid, arguments: { file_path: '.github/workflows/checks.yml', content: 'x' } })?.tier === 'deadlock', true);
+  }
+  expect('TAMPER 死锁层 checks.yml 精确路径硬拦',
+    evaluateTamper({ name: 'write', sessionId: sidApproved, arguments: { file_path: '/repo/checks.yml', content: 'x' } })?.tier === 'deadlock', true);
+  expect('TAMPER 死锁层 Windows \\.dsh\\ 路径硬拦',
+    evaluateTamper({ name: 'write', sessionId: sidApproved, arguments: { file_path: 'C:\\Users\\a\\.dsh\\config.yml', content: 'x' } })?.tier === 'deadlock', true);
+
+  // 2) 移除宽泛 dsh-plugins: 非高敏文件与无关 .dsh 文件名不再误拦
+  expect('TAMPER 非高敏 README.md 不再误拦',
+    evaluateTamper({ name: 'write', sessionId: sidNoTicket, arguments: { file_path: 'E:\\Dev\\DSH-Plugins\\dsh-toolbox\\README.md', content: 'ok' } }), false);
+  expect('TAMPER 非高敏 foo.js 不再误拦',
+    evaluateTamper({ name: 'edit', sessionId: sidNoTicket, arguments: { file_path: 'E:\\Dev\\DSH-Plugins\\dsh-toolbox\\foo.js', content: 'ok' } }), false);
+  expect('TAMPER 无关文件名 my.dsh.txt 不误拦',
+    evaluateTamper({ name: 'write', sessionId: sidNoTicket, arguments: { file_path: '/tmp/my.dsh.txt', content: 'ok' } }), false);
+
+  // 3) 高敏核心层: 无票 / 仅 autonomous / 仅 gate 硬拦; 显式 tamper 票放行
+  const coreTargets = [
+    'E:\\Dev\\DSH-Plugins\\_shared\\gate-modes.json',
+    'E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\cordis.patch.yml',
+    'E:\\Dev\\DSH-Plugins\\dsh-toolbox\\lib\\guards\\index.js',
+    'E:\\Dev\\DSH-Plugins\\_shared\\core\\auq-match.mjs',
+    'E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\lib\\core\\call-gate.js',
+    'E:\\Dev\\DSH-Plugins\\maid-agent-team-dsh\\lib\\modules\\write-scan.js',
+  ];
+  for (const target of coreTargets) {
+    const rNo = evaluateTamper({ name: 'write', sessionId: sidNoTicket, arguments: { file_path: target, content: 'x' } });
+    expect('TAMPER 高敏无票硬拦并带提示:' + target.split(/[\\/]/).pop(),
+      rNo?.tier === 'core' && rNo.reason.includes('高敏核心文件需大人本轮显式审批（不吃 4h autonomous 惯性票）'), true);
+    expect('TAMPER 高敏仅 4h autonomous 票仍硬拦:' + target.split(/[\\/]/).pop(),
+      evaluateTamper({ name: 'write', sessionId: sidAutoOnly, arguments: { file_path: target, content: 'x' } })?.tier === 'core', true);
+    expect('TAMPER 高敏仅 gate 宽票仍硬拦:' + target.split(/[\\/]/).pop(),
+      evaluateTamper({ name: 'write', sessionId: sidGateOnly, arguments: { file_path: target, content: 'x' } })?.tier === 'core', true);
+    expect('TAMPER 高敏持显式 tamper 票放行:' + target.split(/[\\/]/).pop(),
+      evaluateTamper({ name: 'write', sessionId: sidApproved, arguments: { file_path: target, content: 'x' } }), false);
+    expect('TAMPER 高敏持 AUQ 显式审批票放行:' + target.split(/[\\/]/).pop(),
+      evaluateTamper({ name: 'write', sessionId: sidAuqApproved, arguments: { file_path: target, content: 'x' } }), false);
+  }
+
+  // 4) 三形态参数归一化(args / arguments / input + JSON 字符串 + 畸形 JSON fail-closed)
+  expect('TAMPER 三形态 args 对象拦',
+    evaluateTamper({ name: 'write', sessionId: sidNoTicket, args: { file_path: 'gate-modes.json', content: 'x' } })?.tier === 'core', true);
+  expect('TAMPER 三形态 arguments JSON 字符串拦',
+    evaluateTamper({ name: 'write', sessionId: sidNoTicket, arguments: JSON.stringify({ file_path: 'cordis.patch.yml', content: 'x' }) })?.tier === 'core', true);
+  expect('TAMPER 三形态 input JSON 字符串拦',
+    evaluateTamper({ name: 'edit', sessionId: sidNoTicket, input: JSON.stringify({ path: 'call-gate.js' }) })?.tier === 'core', true);
+  expect('TAMPER 畸形 JSON 写工具 fail-closed',
+    evaluateTamper({ name: 'write', sessionId: sidNoTicket, args: '{invalid json' })?.kind === 'deny', true);
+
+  // 5) 双挂载: 模拟「完全权限」跳过 ctx.tools.guard, 直接进 tools/execute 仍被兜底拦住
+  let guardFn = null;
+  let bypassExec = null;
+  let bypassDispose = null;
+  applyGuards(
+    {
+      tools: { guard: (fn) => { guardFn = fn; return () => {}; } },
+      on: (ev, fn) => { if (ev === 'tools/execute') bypassExec = fn; return () => {}; },
+      effect: (fn) => { bypassDispose = fn(); },
+    },
+    { textGuard: { enabled: false }, outputGuard: { enabled: false }, readCache: { enabled: false } },
+  );
+  expect('TAMPER ctx.tools.guard 已挂载且拦截',
+    guardFn?.({ name: 'write', sessionId: sidNoTicket, args: { file_path: 'gate-modes.json' } })?.kind === 'deny', true);
+  let bypassBlocked = false;
+  let bypassErrMsg = '';
+  try {
+    await bypassExec({ name: 'write', sessionId: sidNoTicket, input: JSON.stringify({ file_path: 'cordis.patch.yml' }) }, async () => 'should-not-run');
+  } catch (e) {
+    bypassBlocked = true;
+    bypassErrMsg = String(e?.message || e);
+  }
+  expect('TAMPER 完全权限跳过 guard 直进 tools/execute 仍被兜底拦住',
+    bypassBlocked && bypassErrMsg.includes('[tamper-guard]'), true);
+  const approvedThroughExec = await bypassExec(
+    { name: 'write', sessionId: sidApproved, args: { file_path: 'cordis.patch.yml' } },
+    async () => 'allowed-ok',
+  );
+  expect('TAMPER 持显式审批票穿透 tools/execute 正常放行', approvedThroughExec === 'allowed-ok', true);
+  if (typeof bypassDispose === 'function') bypassDispose();
+
+  // 6) run_code 内嵌写 + shell 重定向写 + 相对路径(../) + 真实软链指向高敏文件
+  expect('TAMPER run_code 内嵌 tools.write 写 gate-modes.json 拦',
+    evaluateTamper({ name: 'run_code', sessionId: sidNoTicket, args: { code: 'await tools.write({ file_path: "../_shared/gate-modes.json", content: "{}" })' } })?.tier === 'core', true);
+  expect('TAMPER run_code 内嵌 fs.writeFileSync 写 checks.yml 死锁拦',
+    evaluateTamper({ name: 'run_code', sessionId: sidApproved, args: { code: 'fs.writeFileSync(".github/workflows/checks.yml", "x")' } })?.tier === 'deadlock', true);
+  expect('TAMPER shell 重定向写 cordis.patch.yml 拦',
+    evaluateTamper({ name: 'bash', sessionId: sidNoTicket, args: { command: 'echo "x" > ../_shared/gate-modes.json' } })?.tier === 'core', true);
+  expect('TAMPER 只读工具 read 放行高敏文件',
+    evaluateTamper({ name: 'read', sessionId: sidNoTicket, args: { file_path: '../_shared/gate-modes.json' } }), false);
+  expect('TAMPER 只读 shell cat/git status 放行',
+    evaluateTamper({ name: 'bash', sessionId: sidNoTicket, args: { command: 'git status && cat gate-modes.json' } }), false);
+
+  // 真实软链指向高敏文件
+  const symTmp = mkdtempSync(join(tmpdir(), 'dsh-tamper-sym-'));
+  try {
+    const coreDir = join(symTmp, '_shared');
+    const coreFile = join(coreDir, 'gate-modes.json');
+    const { mkdirSync } = await import('node:fs');
+    mkdirSync(coreDir, { recursive: true });
+    writeFileSync(coreFile, '{}', 'utf8');
+    const linkPath = join(symTmp, 'innocent.txt');
+    symlinkSync(coreFile, linkPath);
+    expect('TAMPER 真实软链指向高敏文件无票拦',
+      evaluateTamper({ name: 'write', sessionId: sidNoTicket, args: { file_path: linkPath, content: '{}' } })?.tier === 'core', true);
+    expect('TAMPER 相对路径 ../_shared/gate-modes.json 无票拦',
+      evaluateTamper({ name: 'write', sessionId: sidNoTicket, args: { cwd: join(symTmp, 'sub'), file_path: '../_shared/gate-modes.json', content: '{}' } })?.tier === 'core', true);
+  } finally {
+    rmSync(symTmp, { recursive: true, force: true });
+  }
+
+  gateMod.resetCounters();
+  askMod.reset();
+}
+
 console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);
 process.exit(bad === 0 ? 0 : 1);

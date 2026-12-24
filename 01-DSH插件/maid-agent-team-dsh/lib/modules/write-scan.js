@@ -1,9 +1,10 @@
 /**
- * 做什么:write-scan.js —— 工序闸 F3 的写盘识别(纯函数只判不拦,调用方决定拦/警告;依据 事项总账/方案/写盘识别规则.md)
+ * 做什么:write-scan.js —— 写盘分类识别(纯函数只判不拦,仅服务于待命只读锁与助理轻分层,不再承担 F3 写盘拦截;依据 事项总账/方案/写盘识别规则.md)
  * 入口:classifyWrite(tool, args) → { verdict: 'write'|'suspect'|'read', hits: string[] }、_rules
  * 判据:node --check；rm/mkdir/fs.write 判 write,ls/echo "rm" 判 read,脚本执行(含 script_path)判 suspect；红＝node --check 失败或导出契约不符
  * 变更:2026-11-28(Gemini 4 Neon) 补 bash/pwsh_local/terminal_send 与 ops_*；2026-12-12(Gemini 4 Neon) 工具名取末段,补 maid_git/git.exe/node -e/heredoc 与 fs/promises 写规则
  *      2026-12-14 codeHits 先剥 JS 注释/静态字面量(保留模板插值)并移交纯 file-tool 判定给 call-gate；2026-12-17(Gemini 4 Neon) 补 execFile/spawn 数组参数与回调版 fs 规则
+ *      2026-12-24 按方案 B 退役 F3 写盘闸,本模块仅保留供待命只读锁(standby=true)与助理轻分层(isAssistantAgent)调用
  * ⚠ 踩过:(暂无)
  */
 
@@ -19,6 +20,9 @@ const SHELL = [
   ['perl-inplace', /\bperl\b[^\n;&|]*\s-i\b/],
   ['find-delete', /\bfind\b[^\n;&|]*\s-delete\b/],
   ['ps-write', /\b(Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Move-Item|Copy-Item|Rename-Item|Set-Item|Set-ItemProperty|Clear-Content|Expand-Archive)\b/i],
+  ['ps-rest-write', /\b(?:Invoke-RestMethod|Invoke-WebRequest)\b(?=[^\n;&|]*(?:\s-Method\s+(?:Put|Post|Patch|Delete)\b|\s-Body\b))/i],
+  ['gh-write', /\bgh\s+(?:api\b(?=[^\n;&|]*(?:\s(?:-X|--method)(?:=|\s+)(?:PUT|POST|PATCH|DELETE)\b|\s(?:-f|-F|--field|--raw-field|--input)\b))|(?:issue|pr|release)\s+create\b)/i],
+  ['curl-write', /\bcurl(?:\.exe)?\b(?=[^\n;&|]*(?:\s(?:-X|--request)(?:=|\s+)(?:PUT|POST|PATCH|DELETE)\b|\s(?:-d|--data(?:-[a-z]+)?|-F|--form)\b))/i],
   ['dotnet-io-write', /\[(?:System\.)?IO\.File\]::(?:Write\w*|Append\w*|Delete|Move|Copy|Create)\b/i],
   // 跳过 -C/-c/--git-dir/--work-tree(含空格形式)等全局选项; 只读 git fetch(无 -f/--force)、tag -l 与 stash list 不算写
   ['git-write', /\bgit(?:\.exe)?\b(?:\s+(?:-[Cc]\s+\S+|--git-dir(?:=|\s+)\S+|--work-tree(?:=|\s+)\S+|--no-pager|--paginate|--bare))*\s+(?:add|commit|rm|mv|restore|reset|clean|apply|merge|rebase|cherry-pick|revert|push|pull|fetch(?=[^\n;&|]*\s(?:-f|--force)\b)|clone|init|switch|checkout|gc|prune|update-ref|branch\s+(?:-[dD]|--delete)|stash(?!\s+(?:list|show)\b)|tag(?!\s+(?:-l|--list)\b))\b/i],
