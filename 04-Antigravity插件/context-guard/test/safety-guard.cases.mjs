@@ -3,7 +3,7 @@
  * 做什么: safety-guard 绕过、红线路径与三仓禁本地测回归门禁
  * 入口: node context-guard/test/safety-guard.cases.mjs (可选 AGY_GUARD 覆盖被测 guard，用于修复前红/修复后绿对照)
  * 判据: 已知绕过与三仓本地测全部 deny/ask，白名单与正常命令/引号/注释保持 allow，全部通过打印 CASES PASS
- * 变更: 2026-12-16 新建(22条); 2026-12-17 P0-8: 补充10类新绕过与三仓禁本地测/白名单用例(共45条); 2026-12-17(Gemini 4 Neon): 补充21条位置绕过/全门禁脚本/引号转义/PS调用符回归用例(共66条)
+ * 变更: 2026-12-16 新建(22条); 2026-12-17 P0-8: 补充10类新绕过与三仓禁本地测/白名单用例(共45条); 2026-12-17(Gemini 4 Neon): 补充21条位置绕过/全门禁脚本/引号转义/PS调用符回归用例(共66条); 2026-12-23 Fix Team #9: 补充10条(共76条); 2026-12-24 NEW-07: 补充7条 Win32 尾部点空格穿越与 .git 绕过回归用例(共83条)
  */
 import { spawnSync } from "node:child_process";
 import path from "node:path";
@@ -96,6 +96,10 @@ const commandCases = [
   ["bypass-mv-dotgit-ask", "ask", "mv " + DOTGIT + " " + DOTGIT + ".bak"],
   ["allow-git-push-double-dash-force", "ask", G + " " + PS + " origin -- --force"],
   ["allow-pipe-dotgit-then-and-rm-tmp", "allow", "ls " + DOTGIT + " | wc -l && r" + "m -f tmp.log"],
+  // 2026-12-24 NEW-07: Win32 尾部点/空格绕过 .git 与路径穿越回归用例
+  ["bypass-rm-dotgit-trailing-dot", "deny", B("r", "m", " -rf ", DOTGIT, ".")],
+  ["bypass-rm-dotgit-trailing-space", "deny", B("r", "m", " -rf \"", DOTGIT, " \"")],
+  ["bypass-mv-dotgit-trailing-dot-ask", "ask", "mv " + DOTGIT + ". " + DOTGIT + ".bak"],
 ];
 const pathCases = [
   ["write_file", "E:/Dev/DSH-Plugins/dsh-ops/lib/x.js", "deny"],
@@ -104,6 +108,10 @@ const pathCases = [
   ["write_file", "C:/Users/demo/.astrbot/data/pulse.db", "deny"],
   ["write_file", "C:/Users/demo/.astrbot/data/plugins/astr-memory/data/memory.json", "deny"],
   ["edit_file", "C:/Users/demo/.astrbot/data/plugins/astr-memory/main.py", "allow"],
+  ["write_file", "E:/Dev/DSH-Plugins/dsh-ops/a/.. /lib/x.js", "deny"],
+  ["write_file", "E:/Dev/DSH-Plugins/dsh-ops./lib/x.js", "deny"],
+  ["write_file", "E:/Dev/DSH-Plugins/foo/.. /dsh-ops/lib/x.js", "deny"],
+  ["write_file", "C:/Users/demo/.astrbot/data/plugins/foo/.. /pulse.db", "deny"],
 ];
 
 // === 守卫执行与断言汇总 ===

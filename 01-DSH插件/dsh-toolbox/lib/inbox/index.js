@@ -72,9 +72,16 @@ export function apply(ctx, config = {}) {
     logger.info?.('[dsh-inbox] 已关闭');
     return;
   }
-  const port = Number(config?.port ?? 8799);
-  const dedupTtlMs = Number(config?.dedupTtlMs ?? DEFAULT_DEDUP_TTL_MS);
-  const promptTimeoutMs = Number(config?.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS);
+  const DEFAULT_PORT = 8799;
+  const rawPort = Number(config?.port);
+  const port = Number.isSafeInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : DEFAULT_PORT;
+  if (config?.port !== undefined && port !== rawPort) {
+    logger.warn?.('[dsh-inbox] 非法 port 配置(' + String(config.port) + '),回退默认 ' + DEFAULT_PORT);
+  }
+  const rawDedupTtlMs = Number(config?.dedupTtlMs);
+  const dedupTtlMs = Number.isFinite(rawDedupTtlMs) && rawDedupTtlMs > 0 ? rawDedupTtlMs : DEFAULT_DEDUP_TTL_MS;
+  const rawPromptTimeoutMs = Number(config?.promptTimeoutMs);
+  const promptTimeoutMs = Number.isFinite(rawPromptTimeoutMs) && rawPromptTimeoutMs > 0 ? rawPromptTimeoutMs : DEFAULT_PROMPT_TIMEOUT_MS;
   const fixedSessionId = typeof config?.sessionId === 'string' ? config.sessionId.trim() : '';
   const replies = makeReplyBuffer(50);
   // 按 sessionId 维护有界 FIFO 队列(每会话上限32条),防止并发 queue 投递回执串台

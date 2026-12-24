@@ -418,7 +418,7 @@ function classifySegment(seg, depth = 0, writtenScripts = null, piped = false, p
     if (piped && hops === 1 && program === "jq") {
       const prevTok = tokenize(prevSeg);
       const prevBin = prevTok.length ? progName(prevTok[0]) : "";
-      if (["gh", "curl", "wget", "irm", "iwr", "invoke-restmethod", "invoke-webrequest"].includes(prevBin)) return null;
+      if (["gh", "git", "curl", "wget", "irm", "iwr", "invoke-restmethod", "invoke-webrequest"].includes(prevBin)) return null;
     }
     if (SEARCH_PROGRAMS.has(program)) {
       if (["get-childitem", "gci", "ls", "dir"].includes(program)) {

@@ -171,7 +171,7 @@ def _refresh_state() -> dict:
             st = os.stat(p)
         except OSError:
             continue
-        key_parts.append((p, st.st_mtime_ns, st.st_size))
+        key_parts.append((p, st.st_mtime_ns, st.st_size, st.st_ino))
     key = tuple(key_parts)
     now_mono = time.monotonic()
     if key and _SCAN_CACHE["key"] == key and now_mono - _SCAN_CACHE["at"] < SCAN_CACHE_S:
@@ -213,7 +213,14 @@ def _refresh_state() -> dict:
             json.dump(rec, fh, ensure_ascii=False)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, sp)
+        for attempt in range(4):
+            try:
+                os.replace(tmp, sp)
+                break
+            except PermissionError:
+                if attempt >= 3:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
         try:
             _STATE_CACHE.update({"key": _stat_key(sp), "rec": dict(rec)})
         except OSError:

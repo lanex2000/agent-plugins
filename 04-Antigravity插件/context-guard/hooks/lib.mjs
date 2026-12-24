@@ -20,7 +20,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { StringDecoder } from "node:string_decoder";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 // === 输入读取与状态路径 ===
 export function readStdinJson() {
@@ -193,7 +193,19 @@ export function normalizeFilePath(p) {
   try {
     norm = realpathSync.native(abs);
   } catch {
-    norm = abs;
+    // 目标不存在或悬空软链时向上解析最近存在的祖先目录，保证同父软链归一路经一致
+    let cur = abs;
+    const tail = [];
+    while (true) {
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      tail.unshift(cur.slice(parent.length).replace(/^[\\/]+/, ""));
+      cur = parent;
+      try {
+        norm = join(realpathSync.native(cur), ...tail);
+        break;
+      } catch { /* 继续向上 */ }
+    }
   }
   return process.platform === "win32" ? norm.toLowerCase() : norm;
 }

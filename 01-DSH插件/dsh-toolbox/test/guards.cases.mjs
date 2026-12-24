@@ -1347,5 +1347,26 @@ expect('BLK 前台sleep 10单独成句硬拦', blk.decide(cmd('sleep 10')), true
   if (typeof binDispose === 'function') binDispose();
 }
 
+// ── NEW-02 回归: REPO_GUARD_OFF=1 不得绕过禁私仓闸 ──
+{
+  const prevOff = process.env.REPO_GUARD_OFF;
+  process.env.REPO_GUARD_OFF = '1';
+  try {
+    const chain = [];
+    rg.mount(chain, {});
+    const item = chain.find((c) => c.name === 'repo-guard');
+    expect('NEW-02 REPO_GUARD_OFF=1 仍保持 repo-guard 挂载启用', Boolean(item && item.enabled), true);
+    const privCreate = item.check(nx({ name: 'bash', arguments: { command: 'gh repo create owner/secret --private' } }));
+    expect('NEW-02 REPO_GUARD_OFF=1 仍拦 gh repo create --private', Boolean(privCreate && privCreate.message.includes('禁私仓闸')), true);
+    const privApi = item.check(nx({ name: 'bash', arguments: { command: 'gh api repos/owner/demo -X PATCH -f private=true' } }));
+    expect('NEW-02 REPO_GUARD_OFF=1 仍拦 gh api private=true', Boolean(privApi && privApi.message.includes('禁私仓闸')), true);
+    const forcePush = item.check(nx({ name: 'bash', arguments: { command: 'git push --force origin main' } }));
+    expect('NEW-02 REPO_GUARD_OFF=1 仍关闭普通危险git检查', forcePush, false);
+  } finally {
+    if (prevOff === undefined) delete process.env.REPO_GUARD_OFF;
+    else process.env.REPO_GUARD_OFF = prevOff;
+  }
+}
+
 console.log(bad === 0 ? 'CASES PASS' : 'CASES FAIL ' + bad);
 process.exit(bad === 0 ? 0 : 1);

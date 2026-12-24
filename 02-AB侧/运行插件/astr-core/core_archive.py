@@ -136,6 +136,13 @@ def _arch_connect():
             with contextlib.suppress(Exception):
                 warn("archive", where="migrate", reason="receipt_id_missing", fallback="9cols")
     if not is_tmp and not _is_arch_closed():
+        if len(_ARCH_CONNS) >= _ARCH_READY_MAX and key not in _ARCH_CONNS:
+            _old_key = next(iter(_ARCH_CONNS))
+            _old_con = _ARCH_CONNS.pop(_old_key, None)
+            if _old_con is not None:
+                _ARCH_CONN_KEYS.pop(id(_old_con), None)
+                with contextlib.suppress(Exception):
+                    _old_con.close()
         _ARCH_CONNS[key] = con
     _ARCH_CONN_KEYS[id(con)] = key
     return con

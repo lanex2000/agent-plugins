@@ -113,12 +113,17 @@ function pruneOldSpills(spillDir, keepPath) {
     const cutoff = Date.now() - PRUNE_AGE_MS;
     const kept = [];
     let totalBytes = 0;
+    let keepCount = 0;
     for (const name of readdirSync(spillDir)) {
       const full = join(spillDir, name);
-      if (full === keepPath) continue;
       try {
         const st = lstatSync(full);
         if (!st.isFile()) continue;
+        if (full === keepPath) {
+          totalBytes += st.size;
+          keepCount = 1;
+          continue;
+        }
         if (st.mtimeMs < cutoff) {
           unlinkSync(full);
           continue;
@@ -127,11 +132,11 @@ function pruneOldSpills(spillDir, keepPath) {
         kept.push({ full, size: st.size, mtimeMs: st.mtimeMs });
       } catch { /* ignore */ }
     }
-    if (kept.length > PRUNE_MAX_FILES || totalBytes > PRUNE_MAX_BYTES) {
+    if (kept.length + keepCount > PRUNE_MAX_FILES || totalBytes > PRUNE_MAX_BYTES) {
       const targetFiles = Math.floor(PRUNE_MAX_FILES * PRUNE_TARGET_RATIO);
       const targetBytes = Math.floor(PRUNE_MAX_BYTES * PRUNE_TARGET_RATIO);
       kept.sort((a, b) => a.mtimeMs - b.mtimeMs);
-      let remFiles = kept.length;
+      let remFiles = kept.length + keepCount;
       for (const item of kept) {
         if (remFiles <= targetFiles && totalBytes <= targetBytes) break;
         try {

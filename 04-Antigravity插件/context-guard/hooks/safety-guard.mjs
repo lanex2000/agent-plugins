@@ -125,6 +125,13 @@ function lexShellPipelines(src) {
       i += 1;
       continue;
     }
+    // 2>&1 / >&2 等重定向里的 & 不是管道/后台分隔符
+    if (ch === "&" && i > 0 && s[i - 1] === ">" && s[i + 1] !== "&") {
+      cur += ch;
+      inToken = true;
+      i += 1;
+      continue;
+    }
     if (ch === "\n" || ch === "\r" || ch === ";" || ch === "|" || ch === "&") {
       endPipeline();
       if ((ch === "|" || ch === "&") && s[i + 1] === ch) i += 2; else i += 1;
@@ -293,8 +300,11 @@ function normalizeSegmentTokens(rawTokens) {
       while (tokens.length && /^-\S+$/.test(tokens[0])) {
         const flag = tokens.shift();
         if (wrap === "nice" && flag === "-n" && tokens.length) tokens.shift();
-        if (wrap === "xargs" && /^-[InPLdE]$/.test(flag) && tokens.length) tokens.shift();
+        if (wrap === "xargs" && (/^-[InPLdEas]$/.test(flag) || /^--(?:arg-file|max-args|max-chars|delimiter|replace|max-procs)$/.test(flag)) && tokens.length) tokens.shift();
         if (wrap === "timeout" && /^-[ks]$/.test(flag) && tokens.length) tokens.shift();
+        if (wrap === "env" && (/^-[uCSa]$/.test(flag) || /^-[A-Za-z]*S$/.test(flag) || /^--(?:unset|chdir|split-string|argv0)$/.test(flag)) && tokens.length) tokens.shift();
+        if (wrap === "sudo" && /^-[ughprtCDTU]$/.test(flag) && tokens.length) tokens.shift();
+        if (wrap === "doas" && /^-[uC]$/.test(flag) && tokens.length) tokens.shift();
       }
       if (wrap === "timeout" && tokens.length && /^\d+(?:\.\d+)?[smhd]?$/i.test(tokens[0])) tokens.shift();
       continue;
@@ -302,6 +312,13 @@ function normalizeSegmentTokens(rawTokens) {
     break;
   }
   return tokens;
+}
+
+function joinShellTokens(arr) {
+  return arr.map((t) => {
+    const s = String(t);
+    return /\s/.test(s) && !/^["']/.test(s) ? JSON.stringify(s) : s;
+  }).join(" ").trim();
 }
 
 /** 剥一层壳返回 {nested} 或 {ask} 或 null;深度封顶防无限递归 */
@@ -313,13 +330,13 @@ function unwrapShellCommand(bare, tokens) {
         return { ask: "[Safety Guard] 检测到 PowerShell -EncodedCommand 编码命令，需大人确认后放行" };
       }
       if (PWSH_CMD_FLAG_RE.test(t)) {
-        const body = tokens.slice(i + 1).join(" ").trim();
+        const body = tokens.length === i + 2 ? String(tokens[i + 1]).trim() : joinShellTokens(tokens.slice(i + 1));
         return body ? { nested: body } : null;
       }
       if (/^-(?:f|fi|fil|file)$/i.test(t)) return null;
       if (PWSH_VAL_FLAG_RE.test(t)) { i += 1; continue; }
       if (t.startsWith("-")) continue;
-      const body = tokens.slice(i).join(" ").trim();
+      const body = tokens.length === i + 1 ? String(tokens[i]).trim() : joinShellTokens(tokens.slice(i));
       return body ? { nested: body } : null;
     }
     return null;
@@ -341,7 +358,8 @@ function unwrapShellCommand(bare, tokens) {
       if (m) {
         const attached = m[1] || "";
         const rest = tokens.slice(i + 1);
-        const body = (attached ? [attached, ...rest] : rest).join(" ").trim();
+        const all = attached ? [attached, ...rest] : rest;
+        const body = all.length === 1 ? String(all[0]).trim() : joinShellTokens(all);
         return body ? { nested: body } : null;
       }
     }
@@ -483,29 +501,49 @@ const DOTGIT_TOKEN_RE = /(?:^|[\\/])\.git(?:[\\/]|$)/i;
 
 function extractWrapperPayloads(rawTokens) {
   const payloads = [];
-  let i = 0;
-  while (i < rawTokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(rawTokens[i])) i += 1;
-  const cmd = basenameToken(rawTokens[i] || "").replace(/\.(?:exe|cmd|bat)$/, "");
+  // 先剥除前导 sudo/doas/command/timeout/xargs 等外层包装，再识别 env -S / rg --pre
+  const scan = rawTokens.map((t) => String(t));
+  while (scan.length) {
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(scan[0])) { scan.shift(); continue; }
+    const w = basenameToken(scan[0]).replace(/\.(?:exe|cmd|bat)$/, "");
+    if (w === "env" || w === "rg" || w === "ripgrep") break;
+    if (/^(?:sudo|doas|command|no[h]up|time|xargs|timeout|nice|stdbuf|setsid|start)$/i.test(w)) {
+      scan.shift();
+      while (scan.length && /^-\S+$/.test(scan[0])) {
+        const flag = scan.shift();
+        if (w === "nice" && flag === "-n" && scan.length) scan.shift();
+        if (w === "xargs" && (/^-[InPLdEas]$/.test(flag) || /^--(?:arg-file|max-args|max-chars|delimiter|replace|max-procs)$/.test(flag)) && scan.length) scan.shift();
+        if (w === "timeout" && /^-[ks]$/.test(flag) && scan.length) scan.shift();
+        if (w === "sudo" && /^-[ughprtCDTU]$/.test(flag) && scan.length) scan.shift();
+        if (w === "doas" && /^-[uC]$/.test(flag) && scan.length) scan.shift();
+      }
+      if (w === "timeout" && scan.length && /^\d+(?:\.\d+)?[smhd]?$/i.test(scan[0])) scan.shift();
+      continue;
+    }
+    break;
+  }
+  const cmd = basenameToken(scan[0] || "").replace(/\.(?:exe|cmd|bat)$/, "");
   if (cmd === "env") {
-    for (let j = i + 1; j < rawTokens.length; j += 1) {
-      const t = String(rawTokens[j]);
-      if (t === "-S" || t === "--split-string") {
-        const body = String(rawTokens[j + 1] || "").trim();
+    for (let j = 1; j < scan.length; j += 1) {
+      const t = scan[j];
+      if (t === "-S" || t === "--split-string" || /^-[A-Za-z]*S$/.test(t)) {
+        const body = String(scan[j + 1] || "").trim();
         if (body) payloads.push(body);
         j += 1;
       } else if (t.startsWith("--split-string=")) {
         const body = t.slice("--split-string=".length).trim();
         if (body) payloads.push(body);
-      } else if (/^-S.+$/.test(t)) {
-        const body = t.slice(2).trim();
+      } else if (/^-[A-Za-z]*S(.+)$/.test(t)) {
+        const m = /^-[A-Za-z]*S(.+)$/.exec(t);
+        const body = String(m?.[1] || "").trim();
         if (body) payloads.push(body);
       }
     }
   } else if (cmd === "rg" || cmd === "ripgrep") {
-    for (let j = i + 1; j < rawTokens.length; j += 1) {
-      const t = String(rawTokens[j]);
+    for (let j = 1; j < scan.length; j += 1) {
+      const t = scan[j];
       if (t === "--pre") {
-        const body = String(rawTokens[j + 1] || "").trim();
+        const body = String(scan[j + 1] || "").trim();
         if (body) payloads.push(body);
         j += 1;
       } else if (t.startsWith("--pre=")) {
@@ -521,14 +559,14 @@ function checkGitConfigKv(kv, depth, cwd) {
   const eq = kv.indexOf("=");
   const key = (eq >= 0 ? kv.slice(0, eq) : kv).trim();
   const val = eq >= 0 ? kv.slice(eq + 1) : "";
-  if (/^alias\./i.test(key) && val.trimStart().startsWith("!")) {
-    const aliasCmd = val.trimStart().slice(1).trim();
-    if (aliasCmd) {
+  if (val.trimStart().startsWith("!")) {
+    const bangCmd = val.trimStart().slice(1).trim();
+    if (bangCmd) {
       if (depth >= MAX_SHELL_DEPTH) return { action: "ask", reason: "[Safety Guard] 嵌套 shell 超过深度上限（8 层），需大人确认后放行" };
-      const inner = checkCommand(aliasCmd, depth + 1, cwd);
+      const inner = checkCommand(bangCmd, depth + 1, cwd);
       if (inner) return inner;
     }
-    return { action: "ask", reason: `[Safety Guard] 检测到 git -c ${key}=!... 外部命令别名，需大人确认后放行` };
+    return { action: "ask", reason: `[Safety Guard] 检测到 git -c ${key}=!... 外部命令执行，需大人确认后放行` };
   }
   if (GIT_DANGEROUS_CFG_RE.test(key)) {
     return { action: "ask", reason: `[Safety Guard] 检测到高危 git 配置项（${key}），需大人确认后放行` };
@@ -628,7 +666,7 @@ function checkCommand(rawCmd, depth, cwd = "") {
         }
       }
       const sub = String(tokens[i] || "").toLowerCase();
-      const rawArgs = tokens.slice(i + 1);
+      const rawArgs = tokens.slice(i + 1).map((a) => String(a).replace(/[<>].*$/, ""));
       const ddIdx = rawArgs.indexOf("--");
       const args = ddIdx >= 0 ? rawArgs.slice(0, ddIdx) : rawArgs;
       if (sub === "push") {
@@ -651,14 +689,14 @@ function checkCommand(rawCmd, depth, cwd = "") {
       continue;
     }
     if (DELETE_CMD_RE.test(bare)) {
-      const targets = tokens.slice(1).map((t) => t.replace(/^-[A-Za-z]+:/, "").replace(/["']/g, "").replace(/[\\/]+$/, ""));
+      const targets = tokens.slice(1).map((t) => t.replace(/^-[A-Za-z]+:/, "").replace(/["']/g, "").replace(/\\/g, "/").replace(/\/+$/, "").split("/").map(stripWinTrailingDotsSpaces).join("/"));
       if (targets.some((t) => DOTGIT_TOKEN_RE.test(t)) || sawDotGitUpstream) {
         return { action: "deny", reason: "[Safety Guard] 检测到删除 .git 目录或内部文件，请整体移动弃仓并留记录" };
       }
     }
     if (MOVE_CMD_RE.test(bare)) {
-      const targets = tokens.slice(1).map((t) => t.replace(/^-[A-Za-z]+:/, "").replace(/["']/g, "").replace(/[\\/]+$/, ""));
-      if (targets.some((t) => DOTGIT_TOKEN_RE.test(t))) {
+      const targets = tokens.slice(1).map((t) => t.replace(/^-[A-Za-z]+:/, "").replace(/["']/g, "").replace(/\\/g, "/").replace(/\/+$/, "").split("/").map(stripWinTrailingDotsSpaces).join("/"));
+      if (targets.some((t) => DOTGIT_TOKEN_RE.test(t)) || sawDotGitUpstream) {
         if (!sawAsk) sawAsk = { action: "ask", reason: "[Safety Guard] 检测到移动 .git 目录或内部文件，需大人确认后放行" };
       }
     }
@@ -673,11 +711,20 @@ function checkRunCommand(rawCmd, cwd = "") {
   return checkCommand(rawCmd, 0, cwd);
 }
 
+function stripWinTrailingDotsSpaces(seg) {
+  if (seg === "." || seg === "..") return seg;
+  const noSpace = seg.replace(/ +$/, "");
+  if (noSpace === "." || noSpace === "..") return noSpace;
+  return noSpace.replace(/[. ]+$/, "");
+}
+
 function normalizeTargetPath(raw) {
   let s = String(raw || "").trim();
   if (!s) return "";
   s = s.replace(/\\/g, "/").replace(/\/{2,}/g, "/");
   if (/^[A-Za-z]:\//.test(s)) s = s.slice(0, 2).toLowerCase() + s.slice(2);
+  // 先逐段剥离 Win32 尾部多余点号与空格(保留 . 与 .. 段)，再交给 posix.normalize 折叠穿越
+  s = s.split("/").map(stripWinTrailingDotsSpaces).join("/");
   s = posix.normalize(s);
   return s.replace(/\/+$/, "");
 }

@@ -4,7 +4,6 @@
  * 判据:node --check；rm/mkdir/fs.write 判 write,ls/echo "rm" 判 read,脚本执行(含 script_path)判 suspect；红＝node --check 失败或导出契约不符
  * 变更:2026-11-28(Gemini 4 Neon) 补 bash/pwsh_local/terminal_send 与 ops_*；2026-12-12(Gemini 4 Neon) 工具名取末段,补 maid_git/git.exe/node -e/heredoc 与 fs/promises 写规则
  *      2026-12-14 codeHits 先剥 JS 注释/静态字面量(保留模板插值)并移交纯 file-tool 判定给 call-gate；2026-12-17(Gemini 4 Neon) 补 execFile/spawn 数组参数与回调版 fs 规则
- *      2026-12-24 去掉 gh api/curl/Invoke-WebRequest 等网络写规则:它们不是本地写盘,曾把只读 GraphQL -f 查询和云端同步误判成 F3 写盘
  * ⚠ 踩过:(暂无)
  */
 
@@ -15,14 +14,15 @@ const SHELL = [
   ['heredoc', /(?<!<)<<(?!<)-?\s*(?:''|""|[A-Za-z_]\w*)/],
   // verb 支持大小写不敏感、PowerShell 写盘别名 ri/ni/sc 与 [IO.File]::Write*
   ['verb', /(?:^|[;&|\r\n])\s*(?:[A-Za-z_]\w*=\S+\s+)*(?:sudo\s+)?(rm|del|erase|rmdir|rd|mv|move|cp|copy|xcopy|robocopy|mkdir|touch|tee|truncate|ln|chmod|chown|attrib|icacls|unzip|ri|ni|sc(?:\.exe)?(?!\s+(?:query|queryex|qc|qdescription|qsidtype|qfailure|qtriggerinfo|enumdepend|getdisplayname|getkeyname)\b))\b/i],
-  ['tar-extract', /\btar\b[^\n]*\s-x/],
-  ['sed-inplace', /\bsed\b[^\n]*\s-i\b/],
-  ['perl-inplace', /\bperl\b[^\n]*\s-i\b/],
-  ['find-delete', /\bfind\b[^\n]*\s-delete\b/],
+  ['tar-extract', /(?:^|[;&|\r\n])\s*(?:[A-Za-z_]\w*=\S+\s+)*(?:sudo\s+)?tar(?:\.exe)?\b[^\n;&|]*\s-x/],
+  ['sed-inplace', /\bsed\b[^\n;&|]*\s-i\b/],
+  ['perl-inplace', /\bperl\b[^\n;&|]*\s-i\b/],
+  ['find-delete', /\bfind\b[^\n;&|]*\s-delete\b/],
   ['ps-write', /\b(Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Move-Item|Copy-Item|Rename-Item|Set-Item|Set-ItemProperty|Clear-Content|Expand-Archive)\b/i],
   ['dotnet-io-write', /\[(?:System\.)?IO\.File\]::(?:Write\w*|Append\w*|Delete|Move|Copy|Create)\b/i],
-  // 跳过 -C/-c/--git-dir(含空格形式)等全局选项; 只读 git fetch(无 -f/--force)、tag -l 与 stash list 不算写
-  ['git-write', /\bgit(?:\.exe)?\b(?:\s+(?:-[Cc]\s+\S+|--git-dir(?:=|\s+)\S+|--work-tree=\S+|--no-pager|--paginate|--bare))*\s+(?:add|commit|rm|mv|restore|reset|clean|apply|merge|rebase|cherry-pick|revert|push|pull|fetch(?=[^\n]*\s(?:-f|--force)\b)|clone|init|switch|checkout|gc|prune|update-ref|branch\s+(?:-[dD]|--delete)|stash(?!\s+(?:list|show)\b)|tag(?!\s+(?:-l|--list)\b))\b/i],
+  // 跳过 -C/-c/--git-dir/--work-tree(含空格形式)等全局选项; 只读 git fetch(无 -f/--force)、tag -l 与 stash list 不算写
+  ['git-write', /\bgit(?:\.exe)?\b(?:\s+(?:-[Cc]\s+\S+|--git-dir(?:=|\s+)\S+|--work-tree(?:=|\s+)\S+|--no-pager|--paginate|--bare))*\s+(?:add|commit|rm|mv|restore|reset|clean|apply|merge|rebase|cherry-pick|revert|push|pull|fetch(?=[^\n;&|]*\s(?:-f|--force)\b)|clone|init|switch|checkout|gc|prune|update-ref|branch\s+(?:-[dD]|--delete)|stash(?!\s+(?:list|show)\b)|tag(?!\s+(?:-l|--list)\b))\b/i],
+  ['git-output', /\bgit(?:\.exe)?\b[^\n;&|]*\s(?:--output(?:=|\s+)|-o\s+)\S/i],
   ['dd-write', /\bdd\s+if=/],
 ];
 const CODE = [
@@ -40,8 +40,8 @@ const CODE = [
   ['tools-terminal-bracket', /\btools\[['"](terminal_send|terminal_open)['"]\]\s*\(/],
   ['tools-write-bracket', /\btools\[['"](write|edit|ops_write_file|ops_edit_file|ops_replace|ops_remove|ops_batch|apply_patch)['"]\]\s*\(/],
 ];
-const CMD_FIELD = /\b(?:command|cmd|script)\s*:\s*([\s\S]{0,4000}?)(?=,\s*\w+\s*:|\}\s*\)|$)/g;
-const EXEC_CALL = /\b(execSync|exec|spawnSync|spawn|execFile|execFileSync)\s*\(\s*(['"`])([\s\S]{0,2000}?)\2/g;
+const TOOL_SHELL_CALL = /\btools(?:\.(pwsh|pwsh_local|bash|ops_bash|ops_run_background|shell|cmd|run_command|exec)|\[['"](pwsh|pwsh_local|bash|ops_bash|ops_run_background|shell|cmd|run_command|exec)['"]\])\s*\(/g;
+const EXEC_CALL = /\b(execSync|exec|spawnSync|spawn|execFile|execFileSync)\s*\(\s*(['"`])((?:\\.|(?!\2)[\s\S]){0,2000})\2/g;
 const EXEC_ARRAY_CALL = /\b(?:spawnSync|spawn|execFile|execFileSync)\s*\(\s*(['"`])([^'"`\r\n]{1,200})\1\s*,\s*\[([\s\S]{0,2000}?)\]/g;
 // 忽略 2>$null/2>Nul 等空设备重定向误报(大小写不敏感且限词尾边界)
 const NULLISH = /(^|[\s;&|])([\d*]?)>>?\s*('?)(\/dev\/null|nul|\$null)\3(?=$|[\s;&|)])/gi;
@@ -206,38 +206,151 @@ function stripJsCodeNoise(code) {
 /** 依赖引号内文本的规则(模式串/import说明符/SQL/括号取属性名)对去注释文本判;其余标识符类规则对剥净文本判 */
 const STRING_DEPENDENT = new Set(['fs-promises-fn', 'open-write', 'python-write', 'db-write', 'sqlite-api', 'tools-write-bracket', 'tools-terminal-bracket']);
 
-/** 剥离 JS 字符串字面量外层引号(含拼接段),让 shellHits 能真实扫描 command:'...' 内命令 */
-function unwrapCmdExpr(expr) {
-  const s = String(expr ?? '').trim();
-  if (s.length >= 2 && (s[0] === "'" || s[0] === '"' || s[0] === '`') && s[s.length - 1] === s[0]) {
-    return s.slice(1, -1).replace(/\\([nrt'"`\\])/g, (_, c) => (c === 'n' ? '\n' : c === 'r' ? '\r' : c === 't' ? '\t' : c));
-  }
-  // 拼接表达式如 'rm -rf ' + p: 提取各字符串字面量片段拼合扫描
-  const parts = [];
-  for (const sm of s.matchAll(/(['"`])((?:\\.|(?!\1)[^\\])*)\1/g)) parts.push(sm[2]);
-  return parts.length ? parts.join(' ') : s;
+function decodeJsEscapes(s) {
+  return String(s ?? '').replace(/\\([nrt'"`\\])/g, (_, c) => (c === 'n' ? '\n' : c === 'r' ? '\r' : c === 't' ? '\t' : c));
 }
 
-function codeHits(code) {
+/** 扫描平衡括号/引号,返回闭合位置(不含越界) */
+function scanBalancedEnd(src, start, openCh, closeCh) {
+  let depth = 0;
+  for (let i = start; i < src.length; i += 1) {
+    const ch = src[i];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const q = ch;
+      i += 1;
+      while (i < src.length) {
+        if (src[i] === '\\') { i += 2; continue; }
+        if (src[i] === q) break;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === openCh) depth += 1;
+    else if (ch === closeCh) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/** 从 tools.(pwsh|bash|ops_bash|...)(...) 提取顶层对象参数字段,避免字符串内逗号/花括号截断 */
+function extractToolShellFields(noComments) {
+  const fields = [];
+  for (const m of noComments.matchAll(TOOL_SHELL_CALL)) {
+    const openParen = m.index + m[0].length - 1;
+    const closeParen = scanBalancedEnd(noComments, openParen, '(', ')');
+    const inner = (closeParen > openParen ? noComments.slice(openParen + 1, closeParen) : noComments.slice(openParen + 1)).trim();
+    if (!inner) continue;
+    if (inner[0] !== '{') {
+      // 直接传变量或非对象参数(如 tools.bash(cmd))无法静态判定,按动态命令处理
+      fields.push({ key: 'command', expr: inner });
+      continue;
+    }
+    const closeBrace = scanBalancedEnd(inner, 0, '{', '}');
+    const objBody = closeBrace > 0 ? inner.slice(1, closeBrace) : inner.slice(1);
+    // 按顶层逗号拆出属性(跳过嵌套引号/括号/花括号)
+    const props = [];
+    let segStart = 0;
+    let dParen = 0, dBrace = 0, dBrack = 0;
+    for (let i = 0; i < objBody.length; i += 1) {
+      const ch = objBody[i];
+      if (ch === "'" || ch === '"' || ch === '`') {
+        const q = ch; i += 1;
+        while (i < objBody.length) {
+          if (objBody[i] === '\\') { i += 2; continue; }
+          if (objBody[i] === q) break;
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === '(') dParen += 1;
+      else if (ch === ')') dParen = Math.max(0, dParen - 1);
+      else if (ch === '{') dBrace += 1;
+      else if (ch === '}') dBrace = Math.max(0, dBrace - 1);
+      else if (ch === '[') dBrack += 1;
+      else if (ch === ']') dBrack = Math.max(0, dBrack - 1);
+      else if (ch === ',' && dParen === 0 && dBrace === 0 && dBrack === 0) {
+        props.push(objBody.slice(segStart, i));
+        segStart = i + 1;
+      }
+    }
+    props.push(objBody.slice(segStart));
+    for (const rawProp of props) {
+      const p = rawProp.trim();
+      if (!p) continue;
+      const pm = /^(?:['"])?(command|cmd|script|script_path)(?:['"])?\s*:\s*([\s\S]+)$/.exec(p);
+      if (pm) fields.push({ key: pm[1], expr: pm[2].trim() });
+      else if (/^(?:command|cmd|script|script_path)$/.test(p)) fields.push({ key: p, expr: p });
+    }
+  }
+  return fields;
+}
+
+/** 剥离 JS 字符串字面量外层引号(含拼接段),区分静态字面量与动态表达式 */
+function unwrapCmdExpr(expr) {
+  const s = String(expr ?? '').trim();
+  const singleLit = /^(['"])((?:\\.|(?!\1)[\s\S])*)\1$/.exec(s);
+  if (singleLit) {
+    return { text: decodeJsEscapes(singleLit[2]), dynamic: false };
+  }
+  const tplLit = /^`((?:\\.|[^`])*)`$/.exec(s);
+  if (tplLit) {
+    const hasInterp = /(?:^|[^\\])\$\{/.test(tplLit[1]);
+    return { text: decodeJsEscapes(tplLit[1]), dynamic: hasInterp };
+  }
+  // 检查是否为纯字面量拼接('a' + 'b')还是混入动态变量('rm -rf ' + p / cmd)
+  const parts = [];
+  const litRe = /(['"`])((?:\\.|(?!\1)[\s\S])*)\1/g;
+  let hasInterp = false;
+  for (const sm of s.matchAll(litRe)) {
+    if (sm[1] === '`' && /(?:^|[^\\])\$\{/.test(sm[2])) hasInterp = true;
+    parts.push(decodeJsEscapes(sm[2]));
+  }
+  const remainder = s.replace(litRe, '').replace(/[+\s()]/g, '');
+  const dynamic = hasInterp || remainder.length > 0 || parts.length === 0;
+  return { text: parts.join(' '), dynamic };
+}
+
+function codeScan(code) {
   const { bare, noComments } = stripJsCodeNoise(code);
   const out = [];
+  const suspect = [];
   for (const [name, re] of CODE) {
     const hay = STRING_DEPENDENT.has(name) ? noComments : bare;
     if (!re.test(hay)) continue;
     out.push(name);
   }
-  for (const m of noComments.matchAll(CMD_FIELD)) if (shellHits(unwrapCmdExpr(m[1])).length) out.push('cmd-string');
-  for (const m of noComments.matchAll(EXEC_CALL)) if (shellHits(m[3]).length) out.push('exec-string');
+  for (const f of extractToolShellFields(noComments)) {
+    if (f.key === 'script_path') {
+      suspect.push('script_path');
+      continue;
+    }
+    const { text, dynamic } = unwrapCmdExpr(f.expr);
+    if (text && shellHits(text).length) {
+      out.push('cmd-string');
+    } else if (text && ENCODED_CMD.test(text)) {
+      suspect.push('encoded-command');
+    } else if (dynamic) {
+      suspect.push('dynamic-cmd');
+    }
+  }
+  for (const m of noComments.matchAll(EXEC_CALL)) {
+    const before = noComments.slice(Math.max(0, m.index - 24), m.index);
+    // 跳过正则字面量调用 /foo/.exec("...")
+    if (/\/[gimsuyd]*\s*\.\s*$/.test(before)) continue;
+    if (shellHits(decodeJsEscapes(m[3])).length) out.push('exec-string');
+  }
   for (const m of noComments.matchAll(EXEC_ARRAY_CALL)) {
     const bin = m[2];
     const items = [];
     for (const sm of m[3].matchAll(/(['"`])((?:\\.|(?!\1)[^\\])*)\1/g)) {
-      items.push(sm[2]);
+      items.push(decodeJsEscapes(sm[2]));
     }
     const joined = [bin, ...items.map((a) => (/\s/.test(a) ? '"' + a.replace(/"/g, '\\"') + '"' : a))].join(' ');
     if (shellHits(joined).length) out.push('exec-array');
   }
-  return [...new Set(out)];
+  return { write: [...new Set(out)], suspect: [...new Set(suspect)] };
 }
 
 // === 写入分类主入口 ===
@@ -265,8 +378,9 @@ export function classifyWrite(tool, rawArgs = {}) {
   }
   if (shortTn === 'run_code') {
     const code = String(args.code ?? '');
-    const hits = codeHits(code);
-    if (hits.length) return { verdict: 'write', hits };
+    const scanned = codeScan(code);
+    if (scanned.write.length) return { verdict: 'write', hits: scanned.write };
+    if (scanned.suspect.length) return { verdict: 'suspect', hits: scanned.suspect };
     if (opaqueScript(code)) return { verdict: 'suspect', hits: ['opaque-script'] };
     return { verdict: 'read', hits: [] };
   }

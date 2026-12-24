@@ -79,7 +79,7 @@ function findHit(exec) {
   // 跳过纯只读检索/打印命令(允许安全只读下游管道,防误杀含 SQL 关键词的日志查询),拒放 $()/<()/>()/; / &
   const READONLY_HEAD_RE = /^\s*(?:rg|grep|git(?:\.exe)?\s+(?:log|grep|show|diff)|Write-Output)\b/i;
   const DANGEROUS_READONLY_OPT_RE = /(?:--pre(?:-glob)?(?:\s|=|$)|--ext-diff\b|-c\s*["']?core\.(?:pager|fsmonitor|hooksPath|sshCommand|editor)\b)/i;
-  const SAFE_PIPE_SEG_RE = /^\s*(?:head|tail|wc|sort|uniq|Select-Object|Measure-Object)(?:\s|$)/i;
+  const SAFE_PIPE_SEG_RE = /^\s*(?:head|tail|wc|sort|uniq|Select-Object|Measure-Object|Select-String|sls)(?:\s|$)/i;
   if (READONLY_HEAD_RE.test(scan) && !/[;&`]|\$\(|[<>]\(/.test(scan) && !DANGEROUS_READONLY_OPT_RE.test(cleaned)) {
     const segs = scan.split('|');
     if (segs.length === 1 || segs.slice(1).every((seg) => SAFE_PIPE_SEG_RE.test(seg))) return null;

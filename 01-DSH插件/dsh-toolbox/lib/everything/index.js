@@ -94,7 +94,7 @@ function runEs(es, args, timeoutMs = TIMEOUT_MS) {
             return;
           }
           // es在无结果时退出码可能非 0，stdout为空即视为空结果
-          if (outEmpty) { resolve(''); return; }
+          if (outEmpty && !err.signal && typeof err.code !== 'string') { resolve(''); return; }
           reject(new Error(err.message || ('es exit ' + String(err.code ?? 'error'))));
           return;
         }

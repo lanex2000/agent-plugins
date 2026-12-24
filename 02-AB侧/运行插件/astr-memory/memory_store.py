@@ -690,27 +690,33 @@ def _compact_assertions(live_ids: set) -> tuple[int, int]:
             return 0, 0
         latest = {}
         order = []
+        changed = False
         for s in raw_lines:
             try:
                 rec = json.loads(s)
             except (ValueError, TypeError):
+                changed = True
                 continue
             if not isinstance(rec, dict):
+                changed = True
                 continue
             rid = str(rec.get("id") or "")
             if not rid or rid not in live_ids:
+                changed = True
                 continue
             rec = dict(rec)
             if rec.get("ev") == "supersede" and str(rec.get("supersedes") or "") not in live_ids:
                 rec["ev"] = "add"
                 rec.pop("supersedes", None)
                 rec.pop("old", None)
+                changed = True
             if rid in latest:
                 order.remove(rid)
+                changed = True
             latest[rid] = rec
             order.append(rid)
         kept_lines = [json.dumps(latest[rid], ensure_ascii=False) + "\n" for rid in order]
-        if len(kept_lines) != len(raw_lines):
+        if changed or len(kept_lines) != len(raw_lines):
             _atomic_write(ASSERTIONS, "".join(kept_lines))
             _SUPERSEDED_CACHE["stamp"] = None
             _SUPERSEDED_CACHE["ids"] = frozenset()

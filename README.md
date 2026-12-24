@@ -7,7 +7,7 @@
 ## 目录
 
 - `01-DSH插件/`：DSH 桌面端插件套件(`maid-agent-team-dsh` / `dsh-toolbox` / `bmpt-preset` / `_shared` / `_registry` / `google-proxy` / `scripts` / `spec`)
-  - `dsh-toolbox`：六件合一(`obs` / `guards` / `stream` / `everything` / `inbox` / `maid-lore`)，22 个组件文件、12 个测试套件(`test/*.cases.mjs`，含 `guard-matrix.cases.mjs`)与 `check.mjs`
+  - `dsh-toolbox`：六件合一(`obs` / `guards` / `stream` / `everything` / `inbox` / `maid-lore`)，22 个组件文件、11 个测试套件(`test/*.cases.mjs`)与 `check.mjs`
   - 核心护栏口径：`blocking-guard`(禁前台干睡 `>=3s` 或单独成句 `>=1s`、`sleep>=60s`)、`repo-guard`(禁重克隆与禁私仓)、`repeat-guard`(3 分钟内网络操作连续失败 2 次熔断)、`guards/index.js`(`STOP-RETRY` 同闸连续撞闸 ≥2 次熔断 + 脚本载荷前置检查 + `tamper-guard` 单调硬闸)、`gate-guard`(严格零本地检查，仅白名单 `gen-persona.mjs --write`)
   - `maid-agent-team-dsh`：桌面档 `cordis.patch.yml` 启用 `kernel.nativeSkillTool: true`(由原生 `dsh-tool-skill` 接管)，`antiEarlyExit: false` 默认关闭
 - `02-AB侧/`：AstrBot 运行插件(`astr-core` / `astr-memory` / `astr-pulse` / `astr-tools` / `astr-tts` / `scripts` / `工具/`)

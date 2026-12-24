@@ -10,6 +10,8 @@ import { realpathSync, statSync } from 'node:fs';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
 import {
   READ_TOOLS,
+  REMOVE_TOOLS,
+  SHELL_TOOLS,
   WRITE_INVALIDATE_TOOLS,
   extractWritePaths,
   hasOkFlag,
@@ -17,6 +19,8 @@ import {
   toolName,
   trimMap,
 } from './shared.js';
+
+const ALL_INVALIDATE_TOOLS = new Set([...WRITE_INVALIDATE_TOOLS, ...REMOVE_TOOLS, ...SHELL_TOOLS]);
 
 export { READ_TOOLS as READ_CACHE_TOOLS, WRITE_INVALIDATE_TOOLS, extractWritePaths };
 
@@ -91,12 +95,14 @@ function extraParamsHash(rawItem, topExtra = null) {
 
 function normPathKey(rawPath, base = '') {
   const resolved = resolveAnyPath(rawPath, base);
-  if (!resolved) return { resolved: '', norm: '' };
+  if (!resolved) return { resolved: '', norm: '', lexicalNorm: '' };
+  const lexicalNorm = resolved.replace(/\\/g, '/').toLowerCase();
   let real = resolved;
   try { real = realpathSync(resolved); } catch { /* 路径尚未落盘或无权限时退回词法路径 */ }
   return {
     resolved: real,
     norm: real.replace(/\\/g, '/').toLowerCase(),
+    lexicalNorm,
   };
 }
 
@@ -104,7 +110,7 @@ function normalizeSpecItem(rawItem, base, topExtra = null) {
   if (!rawItem || typeof rawItem !== 'object') return null;
   const rawPath = rawItem.path ?? rawItem.file_path ?? rawItem.filePath ?? rawItem.AbsolutePath ?? rawItem.target_file ?? '';
   if (typeof rawPath !== 'string' || !rawPath.trim()) return null;
-  const { resolved, norm } = normPathKey(rawPath.trim(), base);
+  const { resolved, norm, lexicalNorm } = normPathKey(rawPath.trim(), base);
   if (!norm) return null;
   const offsetRaw = rawItem.offset ?? rawItem.start_line ?? rawItem.startLine ?? rawItem.StartLine ?? '';
   const limitRaw = rawItem.limit ?? rawItem.lines ?? rawItem.line_count ?? rawItem.max_lines ?? rawItem.num_lines ?? '';
@@ -127,6 +133,7 @@ function normalizeSpecItem(rawItem, base, topExtra = null) {
     displayPath: rawPath.trim(),
     resolvedPath: resolved,
     normPath: norm,
+    lexicalNorm,
     offset,
     limit,
     view,
@@ -280,6 +287,7 @@ function recordMiss(bucket, turn, sp) {
   bucket.entries.delete(sp.key);
   bucket.entries.set(sp.key, {
     normPath: sp.normPath,
+    lexicalNorm: sp.lexicalNorm || sp.normPath,
     view: sp.view,
     revision: sp.revision,
     lastTurn: turn,
@@ -344,7 +352,10 @@ function evaluateCache({ sessionId, tool, exec, result, blocks, config = {}, all
   const partialHit = allowPartial && !allHit && hitCount > 0;
 
   if (allHit) {
+    const seenHitKeys = new Set();
     for (let i = 0; i < resolvedSpecs.length; i += 1) {
+      if (seenHitKeys.has(resolvedSpecs[i].key)) continue;
+      seenHitKeys.add(resolvedSpecs[i].key);
       recordHit(bucket, resolvedSpecs[i], itemMatches[i]);
     }
     return { hit: true, partialHit: false, tn, resolvedSpecs, itemHits: itemMatches.map(() => true) };
@@ -358,9 +369,15 @@ function evaluateCache({ sessionId, tool, exec, result, blocks, config = {}, all
       resolvedSpecs,
       itemHits: itemMatches.map(Boolean),
       commitPartial() {
+        const seenHitKeys = new Set();
         for (let i = 0; i < resolvedSpecs.length; i += 1) {
-          if (itemMatches[i]) recordHit(bucket, resolvedSpecs[i], itemMatches[i]);
-          else recordMiss(bucket, st.turn, resolvedSpecs[i]);
+          if (itemMatches[i]) {
+            if (seenHitKeys.has(resolvedSpecs[i].key)) continue;
+            seenHitKeys.add(resolvedSpecs[i].key);
+            recordHit(bucket, resolvedSpecs[i], itemMatches[i]);
+          } else {
+            recordMiss(bucket, st.turn, resolvedSpecs[i]);
+          }
         }
       },
       commitAllMiss() {
@@ -440,8 +457,8 @@ export function noteTopCall(sessionId) {
 
 /** 写盘后按路径精确失效;无法静态提取路径时全会话兜底失效防脏读 */
 export function invalidateWrite(sessionId, exec) {
-  const name = exec?._tool || toolName(exec);
-  if (!WRITE_INVALIDATE_TOOLS.has(name)) return 0;
+  const name = String(exec?._tool || toolName(exec) || '').toLowerCase();
+  if (!ALL_INVALIDATE_TOOLS.has(name)) return 0;
   const sid = String(sessionId || 'global');
   const st = SESSIONS.get(sid);
   if (!st) return 0;
@@ -468,7 +485,7 @@ export function invalidateWrite(sessionId, exec) {
       continue;
     }
     for (const [k, v] of bucket.entries.entries()) {
-      if (pathSet.has(v.normPath)) {
+      if (pathSet.has(v.normPath) || (v.lexicalNorm && pathSet.has(v.lexicalNorm))) {
         bucket.entries.delete(k);
         removed += 1;
       }

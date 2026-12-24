@@ -346,7 +346,10 @@ async def release_http_session() -> bool:
         for r_sess, r_loop in retired_to_close:
             _retire_session(r_sess, r_loop, cur_loop)
     if sess_to_close is not None:
-        await asyncio.shield(_safe_close_session(sess_to_close))
+        task = asyncio.create_task(_safe_close_session(sess_to_close))
+        _RETIRE_TASKS.add(task)
+        task.add_done_callback(_RETIRE_TASKS.discard)
+        await asyncio.shield(task)
         return True
     return False
 
@@ -358,23 +361,32 @@ async def close_http_session(force: bool = False) -> bool:
     except RuntimeError:
         cur_loop = None
     box = _state()
+    retired_to_close = []
     with box.lock:
-        if not force and int(getattr(box, "session_refs", 0)) > 0:
-            box.session_closing = True
-            return False
         sess = box.session
         sess_loop = box.session_loop
+        if sess is not None and sess_loop is not None and sess_loop is not cur_loop:
+            return False
+        if not force and int(getattr(box, "session_refs", 0)) > 0:
+            if sess is not None:
+                box.session_closing = True
+            return False
+        if force:
+            retired = getattr(box, "retired_sessions", None)
+            if isinstance(retired, list) and retired:
+                retired_to_close = list(retired)
+                retired.clear()
         if sess is None:
             box.session_closing = False
-            return False
-        if sess_loop is not None and sess_loop is not cur_loop:
-            return False
-        box.session = None
-        box.session_loop = None
-        box.session_refs = 0
-        box.session_closing = False
-    if getattr(sess, "closed", True):
-        return False
+        else:
+            box.session = None
+            box.session_loop = None
+            box.session_refs = 0
+            box.session_closing = False
+    for r_sess, r_loop in retired_to_close:
+        _retire_session(r_sess, r_loop, cur_loop)
+    if sess is None or getattr(sess, "closed", True):
+        return bool(retired_to_close)
     await _safe_close_session(sess)
     return True
 

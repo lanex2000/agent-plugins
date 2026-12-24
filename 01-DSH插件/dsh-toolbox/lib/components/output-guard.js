@@ -242,7 +242,7 @@ export function buildStructureIndex(text, opts = {}) {
     if (fenceLen > 0) continue;
     const md = TOC_MD_HEADING_RE.exec(line);
     if (md) {
-      raw.push({ line: i + 1, kind: "h" + md[1].length, title: md[2].trim().slice(0, 60) });
+      raw.push({ line: i + 1, kind: "h" + md[1].length, title: safeSliceHead(md[2].trim(), 60) });
       continue;
     }
     const trimmed = line.trim();
@@ -344,7 +344,7 @@ export function truncateText(text, meta = {}) {
     const mid = check.lines.slice(HEAD_LINES, check.lines.length - TAIL_LINES);
     const errHits = [];
     for (let i = 0; i < mid.length && errHits.length < 8; i += 1) {
-      if (ERR_LINE_RE.test(mid[i])) errHits.push('L' + (HEAD_LINES + i + 1) + ': ' + mid[i].slice(0, 160));
+      if (ERR_LINE_RE.test(mid[i])) errHits.push('L' + (HEAD_LINES + i + 1) + ': ' + safeSliceHead(mid[i], 160));
     }
     if (errHits.length > 0) {
       midErrBlock = '[中段关键错误行摘录]\n' + errHits.join('\n') + '\n---\n';
@@ -411,12 +411,14 @@ function allocateBudgets(entries, isCmd) {
   if (!overTotal || entries.length <= 1) return { overTotal, budgets, exceededBudget, precomputed };
   // 非命令工具 JSON 豁免槽按 item.len 预扣 remaining,可截断槽扣 min(item.len, effectiveShare) 防预算浪费
   let remaining = HARD_CAP;
+  let jsonCount = 0;
   const order = [];
   for (let idx = 0; idx < entries.length; idx += 1) {
     const t = entries[idx].text;
-    // 与 truncateText 保持一致:<=JSON_EXEMPT_MAX_CHARS 且装得下总预算 remaining 的 JSON 块才豁免
+    // 与 truncateText 保持一致:<=JSON_EXEMPT_MAX_CHARS 且扣除其余非豁免槽最低 SHORT_MARKER 预算后仍装得下才豁免
+    const nonJsonReserve = Math.max(0, entries.length - 1 - jsonCount) * SHORT_MARKER.length;
     let jsonHit = false;
-    if (!isCmd && t.length <= JSON_EXEMPT_MAX_CHARS && t.length <= remaining) {
+    if (!isCmd && t.length <= JSON_EXEMPT_MAX_CHARS && t.length <= (remaining - nonJsonReserve)) {
       const isJson = isValidJsonString(t);
       precomputed[idx].isJson = isJson;
       jsonHit = isJson;
@@ -424,6 +426,7 @@ function allocateBudgets(entries, isCmd) {
     if (jsonHit) {
       budgets[idx] = t.length;
       remaining -= t.length;
+      jsonCount += 1;
     } else {
       exceededBudget[idx] = true;
       order.push({ idx, len: t.length });

@@ -126,8 +126,8 @@ function classifyAnswerItem(a, isTeam = false) {
       .map(extractOptionText)
       .filter(Boolean);
     const customCls = classifyText(a.custom, true, isTeam);
-    // 兼容宿主卡片描述性按钮文案(如「同意开团(叫1女仆)」及编队选项): 仍保持否定词绝对优先
-    if (customCls === "no" || sel.some((v) => classifyText(v, true, isTeam) === "no")) return "no";
+    // 兼容宿主卡片描述性按钮文案(如「同意开团(叫1女仆)」及编队选项): 否定词与只看不改绝对优先
+    if (customCls === "no" || sel.some((v) => classifyText(v, true, isTeam) === "no") || isViewOnlyAnswer(a)) return "no";
     if (customCls === "yes" || sel.some((v) => classifyText(v, true, isTeam) === "yes")) return "yes";
     return "neutral";
   }
@@ -286,20 +286,19 @@ export function noteAskApproval(normExec, res, sid, savedPartial = null, emit = 
       || scopeOfKey(payload?.scope) === "team"
       || scopeOfKey(payload?.dedupeKey) === "team"
       || scopeOfKey(opened.dedupeKey) === "team";
-    const approved = (structured && structured !== "none")
+    const rawAnsEntries = (payload?.answers && typeof payload.answers === "object")
+      ? (Array.isArray(payload.answers)
+        ? payload.answers.map((a) => [String(a?.id || a?.question || a?.header || ""), a])
+        : Object.entries(payload.answers))
+      : null;
+    const hasRejectOrViewOnly = Boolean(rawAnsEntries && rawAnsEntries.some(([, v]) => classifyAnswerItem(v, isTeamCard) === "no" || isViewOnlyAnswer(v)));
+    const approved = !hasRejectOrViewOnly && ((structured && structured !== "none")
       ? structured === "approve"
-      : (payload?.answers !== undefined && parseAskApproval(payload.answers, isTeamCard));
+      : (payload?.answers !== undefined && parseAskApproval(payload.answers, isTeamCard)));
     if (!approved) {
-      if (structured === "deny" || structured === "reject") {
+      if (structured === "deny" || structured === "reject" || hasRejectOrViewOnly) {
         openedPanels.delete(key);
         gateGuard.clearAutonomous?.(realSid);
-      } else if (payload?.answers && typeof payload.answers === "object") {
-        const ansEntries = Array.isArray(payload.answers)
-          ? payload.answers.map((a) => [String(a?.id || ""), a])
-          : Object.entries(payload.answers);
-        if (ansEntries.some(([, v]) => classifyAnswerItem(v, isTeamCard) === "no" || isViewOnlyAnswer(v))) {
-          gateGuard.clearAutonomous?.(realSid);
-        }
       }
       return;
     }
@@ -310,10 +309,8 @@ export function noteAskApproval(normExec, res, sid, savedPartial = null, emit = 
     if (payload?.scope) scopes.add(scopeOfKey(payload.scope));
     if (payload?.dedupeKey) scopes.add(scopeOfKey(payload.dedupeKey));
     if (opened.dedupeKey) scopes.add(scopeOfKey(opened.dedupeKey));
-    if (payload?.answers && typeof payload.answers === "object") {
-      const ansEntries = Array.isArray(payload.answers)
-        ? payload.answers.map((a) => [String(a?.id || ""), a])
-        : Object.entries(payload.answers);
+    if (rawAnsEntries) {
+      const ansEntries = rawAnsEntries;
       for (const [k, v] of ansEntries) {
         const sc = scopeOfKey(k);
         if (classifyAnswerItem(v, isTeamCard || sc === "team") === "yes" && k) scopes.add(sc);

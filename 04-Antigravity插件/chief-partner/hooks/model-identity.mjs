@@ -416,19 +416,19 @@ function main() {
     const payload = stdinText.trim() ? JSON.parse(stdinText) : {};
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) return "{}";
     const cid = String(payload.conversationId || "").trim();
-    if (!cid) return "{}";
+    if (!cid || cid === "__proto__" || cid === "constructor" || cid === "prototype") return "{}";
     const fp = stateFile();
     const release = acquireStateLock(fp);
     const locked = release.acquired === true;
     try {
       const st = loadState(fp, locked);
-      const prev = normalizeEntry(st[cid]);
+      const prev = normalizeEntry(Object.hasOwn(st, cid) ? st[cid] : undefined);
       const prevCompactions = prev.compactions;
       const prevTxSnap = JSON.stringify([prev.txPath, prev.txSize, prev.txMtimeMs, prev.txCarry, prev.txModel, prev.compactions]);
       // 增量偏移持久化在会话条目的 tx* 字段, transcript 未变时 0 字节读直接复用 txModel/compactions
       const tx = inspectTranscript(prev, payload.transcriptPath);
       const txChanged = JSON.stringify([prev.txPath, prev.txSize, prev.txMtimeMs, prev.txCarry, prev.txModel, prev.compactions]) !== prevTxSnap;
-      let rawModel = String(payload.modelName || "").trim();
+      let rawModel = typeof payload.modelName === "string" ? payload.modelName.trim() : "";
       if (!rawModel || rawModel.toLowerCase() === "auto") rawModel = tx.model;
       const ident = parseIdentity(rawModel);
       if (!ident) {
@@ -444,7 +444,10 @@ function main() {
       // invocationNum门控: PreInvocation每轮多次触发,只有回合首步(invocationNum===0)/未传兼容离线探针/model或压缩变化needL1时才检查L2
       const invRaw = payload.invocationNum;
       const invProvided = invRaw !== undefined && invRaw !== null && invRaw !== "";
-      const invNum = invProvided ? Number(invRaw) : null;
+      const invStr = typeof invRaw === "string" ? invRaw.trim() : "";
+      const invNum = typeof invRaw === "number"
+        ? invRaw
+        : (typeof invRaw === "string" && /^\d+$/.test(invStr) ? Number(invStr) : NaN);
       const l2PhaseAllowed = !invProvided || invNum === 0 || needL1;
       const wantL2 = ident.shortName !== "Argon" && l2PhaseAllowed && shouldLoadL2(payload.lastUserInput);
       const sceneDoc = (!prev.l2 || needL1) && wantL2 ? readPersonaDoc(ident.shortName, "scene.md") : "";

@@ -426,10 +426,20 @@ function foldToolPayload(val, toolName, minChars, isError = false) {
     const ph = isError ? foldErrorPlaceholder(toolName, val, val.length) : foldPlaceholder(toolName, val.length)
     return { changed: true, savedChars: Math.max(0, val.length - ph.length), value: ph }
   }
-  // 数组形态(如Anthropic/MCP的tool_result.content块数组)折后保留块结构,不压成裸字符串
+  // 数组形态(如Anthropic/MCP的tool_result.content块数组)折后保留块结构,同时保留 image 等非文本块
   if (Array.isArray(val)) {
-    if (val.length === 1 && val[0]?.type === 'text' && typeof val[0].text === 'string' && val[0].text.startsWith('[ctx-compact已折旧|')) {
+    const nonText = val.filter((x) => !(x && x.type === 'text' && typeof x.text === 'string'))
+    const textBlocks = val.filter((x) => x && x.type === 'text' && typeof x.text === 'string')
+    if (textBlocks.length === 1 && textBlocks[0].text.startsWith('[ctx-compact已折旧|')) {
       return { changed: false, savedChars: 0, value: val }
+    }
+    if (nonText.length > 0) {
+      if (!textBlocks.length) return { changed: false, savedChars: 0, value: val }
+      const textLen = textBlocks.reduce((s, b) => s + b.text.length, 0)
+      if (textLen <= minChars) return { changed: false, savedChars: 0, value: val }
+      const rawText = isError ? textBlocks.map((b) => b.text).join('\n') : ''
+      const ph = isError ? foldErrorPlaceholder(toolName, rawText, textLen) : foldPlaceholder(toolName, textLen)
+      return { changed: true, savedChars: Math.max(0, textLen - ph.length), value: [{ type: 'text', text: ph }, ...nonText] }
     }
     const rawLen = estimateTextLen(val)
     if (rawLen <= minChars) return { changed: false, savedChars: 0, value: val }
@@ -494,7 +504,7 @@ function foldToolMessage(msg, nameMap, minChars) {
       const id = blockToolId(b) || String(msg.tool_call_id || '')
       const tName = b.toolName || nameMap.get(id) || fallbackName
       if (isCompactExemptTool(tName)) { nextContent.push(b); continue }
-      const field = 'output' in b ? 'output' : ('result' in b ? 'result' : ('content' in b ? 'content' : null))
+      const field = b.output !== undefined ? 'output' : (b.result !== undefined ? 'result' : (b.content !== undefined ? 'content' : null))
       if (!field) { nextContent.push(b); continue }
       const blkIsError = msgIsError || Boolean(b.isError || b.is_error)
       const r = foldToolPayload(b[field], tName, minChars, blkIsError)
@@ -680,6 +690,8 @@ export function compactHistory(messages, state = { foldedBefore: 0, foldedAnchor
       // 锚点因前裁丢失时按安全热窗边界重锚,绝不复用过期裸下标吞掉热窗结果
       state.foldedBefore = safeCandidate
       state.foldedAnchor = toolAnchorOf(messages[safeCandidate])
+      state.epochs = (state.epochs || 0) + 1
+      stats.epochAdvanced = true
     } else {
       state.foldedBefore = 0
       state.foldedAnchor = ''

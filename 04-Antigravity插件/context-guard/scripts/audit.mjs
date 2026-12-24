@@ -8,7 +8,7 @@
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 
 const args = process.argv.slice(2);
 // === 命令行参数与常量 ===
@@ -33,8 +33,9 @@ const BRAIN_DIR = getArg("--brain", join(homedir(), ".gemini", "antigravity", "b
 // === 会话日志审计分析 ===
 function normalizeAuditPath(p) {
   let s = String(p || "").trim().replace(/\\/g, "/");
-  if (s.startsWith("//")) s = "//" + s.slice(2).replace(/\/{2,}/g, "/");
-  else s = s.replace(/\/{2,}/g, "/");
+  if (!s) return "";
+  if (s.startsWith("//")) s = "//" + posix.normalize(s.slice(2)).replace(/^\/+/, "");
+  else s = posix.normalize(s);
   if (/^[A-Za-z]:\//.test(s)) s = s.toLowerCase();
   return s;
 }

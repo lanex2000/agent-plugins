@@ -227,7 +227,7 @@ export function trackInnerPostExecute(exec, rootKey, ownHints, state) {
   const innerSid = resolveSessionId(exec);
   const innerTool = toolName(exec);
   if (WRITE_INVALIDATE_TOOLS.has(innerTool)) {
-    const writeExec = { _tool: innerTool, arguments: exec?.arguments || {} };
+    const writeExec = { _tool: innerTool, arguments: exec?.arguments || {}, cwd: exec?.cwd };
     readCache.invalidateWrite(innerSid, writeExec);
     const sReads = state.ptcRecentReads.get(innerSid);
     if (sReads) {

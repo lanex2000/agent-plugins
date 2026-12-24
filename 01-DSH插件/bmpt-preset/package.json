@@ -13,7 +13,7 @@
     "./package.json": "./package.json"
   },
   "scripts": {
-    "check": "node -e \"console.log(JSON.parse(require('fs').readFileSync('package.json','utf8')).name)\""
+    "check": "node --input-type=module -e \"import { readFileSync, statSync } from 'node:fs'; const pkg = JSON.parse(readFileSync('package.json', 'utf8')); for (const f of pkg.files ?? []) { if (statSync(f).size === 0) throw new Error('empty file: ' + f); } const p = pkg.dsh?.bundle?.patch; if (!p || statSync(p).size === 0) throw new Error('missing bundle patch'); console.log('OK', pkg.name, pkg.version);\""
   },
   "dsh": {
     "bundle": {

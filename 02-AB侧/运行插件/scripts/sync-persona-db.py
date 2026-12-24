@@ -104,7 +104,7 @@ def main():
                 print("PERSONA_NOT_FOUND:", ",".join(missing))
                 return 2
             if not a.dry_run:
-                bak_ts = datetime.now(BJ_TZ).strftime("%Y%m%d_%H%M%S")
+                bak_ts = datetime.now(BJ_TZ).strftime("%Y%m%d_%H%M%S_%f")
                 bak_path = f"{db_path}.{bak_ts}.bak"
                 bak_con = sqlite3.connect(bak_path, timeout=5.0)
                 try:

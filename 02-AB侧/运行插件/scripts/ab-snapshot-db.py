@@ -85,6 +85,14 @@ def main():
             print("DB %s objects=%d" % (rel, n))
         except Exception as e:
             bad += 1
+            if d is not None:
+                d.close()
+                d = None
+            if os.path.exists(dst):
+                try:
+                    os.unlink(dst)
+                except OSError:
+                    pass
             print("DB-FAIL %s %s" % (rel, e))
         finally:
             if d is not None:

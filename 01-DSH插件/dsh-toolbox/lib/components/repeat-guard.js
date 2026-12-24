@@ -135,6 +135,14 @@ function tsOf(exec) {
   return typeof exec?._ts === 'number' && Number.isFinite(exec._ts) ? exec._ts : Date.now();
 }
 
+const ASSISTANT_ROLE_RE = /(?:^|[\s:/_-])assistant(?:$|[\s:/_-])|女仆助理/i;
+function isAssistantExec(exec) {
+  if (!exec || typeof exec !== 'object') return false;
+  const agent = exec.agent ?? (exec.scope && typeof exec.scope === 'object' ? exec.scope : null);
+  const fields = [agent?.preset, agent?.name, agent?.role, agent?.id, agent?.slug, exec.preset, exec.agentName, exec.role, exec.slug];
+  return fields.some((v) => v && ASSISTANT_ROLE_RE.test(String(v)));
+}
+
 /** 键序归一的JSON:同一份参数换个键序不该算不同,循环引用直接抛给调用方兜底 */
 function stableJson(v, seen = new WeakSet()) {
   if (v === null || typeof v !== 'object') return JSON.stringify(v) ?? 'null';
@@ -758,11 +766,14 @@ function checkTrackB(st, exec, name, turnId, now) {
     const nextCount = prev.count + 1;
     if (nextCount >= 3) {
       const merged = [...prev.cmds, rawCmd].slice(-3).join(' && ');
+      // 助理子格被 call-gate 禁止串联命令(&&),此处降级为 warn 避免与工序闸死锁
+      const assistant = isAssistantExec(exec);
+      const sev = assistant ? 'warn' : 'block';
       return trackBHit(
-        'block', 'cmd-fragment', name, nextCount,
-        'BLOCK cmd-fragment x' + nextCount,
-        '[重复闸]跨轮第' + nextCount + '次单发短只读命令;请合并为一条:' + merged + ';确需单发加REPEAT_OK=1',
-        { suggestion: merged, fixHint: '合并为单条只读命令执行: ' + merged },
+        sev, 'cmd-fragment', name, nextCount,
+        (assistant ? 'WARN' : 'BLOCK') + ' cmd-fragment x' + nextCount,
+        '[重复闸]跨轮第' + nextCount + '次单发短只读命令' + (assistant ? ';请精简只读查询次数' : ';请合并为一条:' + merged + ';确需单发加REPEAT_OK=1'),
+        { suggestion: merged, fixHint: assistant ? '精简单发只读命令次数' : ('合并为单条只读命令执行: ' + merged) },
       );
     }
     prev.count = nextCount;

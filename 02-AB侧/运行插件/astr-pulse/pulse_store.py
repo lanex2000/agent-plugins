@@ -754,7 +754,6 @@ class StoreMixin:
         today = now_dt.strftime("%Y-%m-%d")
         if getattr(self, "_last_prune_day", "") == today:
             return
-        self._last_prune_day = today
         cut_dt = now_dt - timedelta(days=90)
         cut_iso = cut_dt.isoformat(timespec="seconds")
         cut_day = cut_dt.strftime("%Y-%m-%d")
@@ -769,6 +768,7 @@ class StoreMixin:
             "AND COALESCE(NULLIF(suppressed_at, ''), NULLIF(claimed_at, ''), due) < ?",
             (cut_iso,),
         )
+        self._last_prune_day = today
 
     def _record(self, drives, mood=""):
         try:

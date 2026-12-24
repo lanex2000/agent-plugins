@@ -5,7 +5,7 @@
  * ① REMOVE_TOOLS 删 .git 目录(经 resolveAnyPath 消解后判定) ⇒ 硬拦
  * ② shell/run_code/script_path 命中危险 git 操作(push -f/+branch/--delete/:ref、reset --hard、clean -f、branch -D/--delete --force、checkout|restore .|./|:/、删 .git、diff --output= 非补丁文件、-c core.sshCommand/core.hooksPath/alias.*) ⇒ 硬拦
  * ③ [禁私仓闸] 严禁擅自创建私有仓库或将公开仓库改为私有(无独立逃生口);[禁重克隆闸] 禁往 dsh-scratch/TEMP/tmp 克隆、禁全量克隆、禁本地同名仓重克
- * 逃生口:env REPO_GUARD_OFF=1(关闭整个 repo-guard,含禁私仓闸;禁私仓闸无独立逃生口)
+ * 逃生口:env REPO_GUARD_OFF=1(关闭危险git/删.git/禁重克隆检查;禁私仓闸无任何逃生口,不受 REPO_GUARD_OFF 影响)
  * 判据:node --check;node test/guards.cases.mjs全PASS;红=危险git/私仓/重克隆漏拦或正常提交误拦
  * 变更:2026-12-12(Gemini 4 Neon): normalizeGit循环剥离通用git全局开关;纳run_code与script_path文件内容检测;子命令忽略大小写并补./与:/;ops_remove经resolveAnyPath解析后再判.git
  * 2026-12-14(Gemini 4 Neon): 删.git判定改用REMOVE_TOOLS,补拦宿主remove/delete_file/ops_delete_file
@@ -178,31 +178,10 @@ export function check(exec) {
       message: "[repo-guard]危险git：" + risky.why + "，" + risky.fix };
   }
   // [禁私仓闸] 仅对真实命令动词为 gh/curl/irm/iwr 的段判定,防 git commit -m 文案误伤
-  const uncommentedBody = stripComments(scanBody);
-  for (const rawSeg of commandSegments(uncommentedBody)) {
-    if (!PRIV_VERB_LEAD_RE.test(rawSeg)) continue;
-    const cleanSeg = stripGhTextFlags(rawSeg);
-    const isGhPriv = GH_REPO_PRIV_RE.test(cleanSeg);
-    let isApiPriv = false;
-    const gm = GH_API_CMD_RE.exec(cleanSeg);
-    if (gm) {
-      const endpoint = gm[1].replace(/^\/+/, '');
-      if (!NON_REPO_SUBRES_RE.test(endpoint) && PRIV_PAYLOAD_RE.test(cleanSeg)) {
-        isApiPriv = true;
-      }
-    } else if (HTTP_REPO_API_RE.test(cleanSeg) && PRIV_PAYLOAD_RE.test(cleanSeg)) {
-      isApiPriv = true;
-    }
-    if (isGhPriv || isApiPriv) {
-      return {
-        source: "repo-guard",
-        detail: "BLOCK private-repo " + rawSeg.replace(/\s+/g, ' ').slice(0, 150),
-        message: "[禁私仓闸] 严禁擅自创建私有仓库或将公开仓库改为私有(无任何逃生口),所有仓库默认保持公开,确需私有须由大人亲自操作",
-      };
-    }
-  }
+  const privHit = checkPrivateRepoFromScanBody(scanBody);
+  if (privHit) return privHit;
   // [禁重克隆闸] 经 stripSafeQuoted 去噪后检查临时目录、--depth 1 与本地同名仓库
-  const strippedBody = stripSafeQuoted(uncommentedBody);
+  const strippedBody = stripSafeQuoted(stripComments(scanBody));
   if (CLONE_RE.test(strippedBody)) {
     const hasDepth1 = /(?:^|[\s'"])--depth(?:=|\s+)1(?=\s|$|['"&|])/i.test(strippedBody);
     const inScratch = /dsh-scratch|%TEMP%|%temp%|\$env:TEMP\b|\$env:TMP\b|\$env:LOCALAPPDATA[\\/]Temp\b|AppData[\\/]Local[\\/]Temp|(?:^|[\s'"])(?:\/var)?\/tmp(?:\/|$|[\s'"])/i.test(strippedBody);
@@ -236,11 +215,60 @@ export function check(exec) {
   return null;
 }
 
+function checkPrivateRepoFromScanBody(scanBody) {
+  const uncommentedBody = stripComments(scanBody);
+  for (const rawSeg of commandSegments(uncommentedBody)) {
+    if (!PRIV_VERB_LEAD_RE.test(rawSeg)) continue;
+    const cleanSeg = stripGhTextFlags(rawSeg);
+    const isGhPriv = GH_REPO_PRIV_RE.test(cleanSeg);
+    let isApiPriv = false;
+    const gm = GH_API_CMD_RE.exec(cleanSeg);
+    if (gm) {
+      const endpoint = gm[1].replace(/^\/+/, '');
+      if (!NON_REPO_SUBRES_RE.test(endpoint) && PRIV_PAYLOAD_RE.test(cleanSeg)) {
+        isApiPriv = true;
+      }
+    } else if (HTTP_REPO_API_RE.test(cleanSeg) && PRIV_PAYLOAD_RE.test(cleanSeg)) {
+      isApiPriv = true;
+    }
+    if (isGhPriv || isApiPriv) {
+      return {
+        source: "repo-guard",
+        detail: "BLOCK private-repo " + rawSeg.replace(/\s+/g, ' ').slice(0, 150),
+        message: "[禁私仓闸] 严禁擅自创建私有仓库或将公开仓库改为私有(无任何逃生口),所有仓库默认保持公开,确需私有须由大人亲自操作",
+      };
+    }
+  }
+  return null;
+}
+
+function checkPrivateRepo(exec) {
+  if (!exec || typeof exec !== 'object') return null;
+  const key = exec._tool;
+  if (!SHELL_TOOLS.has(key)) return null;
+  const args = exec.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
+  let body = exec._cmd || "";
+  const sp = String(args.script_path ?? "").trim();
+  if (sp) {
+    const res = readScriptFile(sp, args);
+    if (res.ok) body = body ? (body + "\n" + res.content) : res.content;
+  }
+  if (!body) return null;
+  const scanBody = (key === 'run_code' || key === 'code')
+    ? [stripCodeLiterals(stripComments(body)), ...extractRunCodeShellPayloads(body)].filter(Boolean).join('\n')
+    : body;
+  return checkPrivateRepoFromScanBody(scanBody);
+}
+
 export function mount(chain, config = {}) {
   chain.push({
     name: "repo-guard",
-    enabled: config.enabled !== false && process.env.REPO_GUARD_OFF !== "1",
-    check,
+    enabled: config.enabled !== false,
+    check(exec) {
+      // 禁私仓闸无任何逃生口:即便设置 REPO_GUARD_OFF=1 仍强制执行
+      if (process.env.REPO_GUARD_OFF === "1") return checkPrivateRepo(exec);
+      return check(exec);
+    },
   });
   return chain;
 }

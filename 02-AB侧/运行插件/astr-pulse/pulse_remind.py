@@ -243,7 +243,7 @@ class RemindMixin:
                         continue
                     token = uuid.uuid4().hex
                     cur = c.execute("UPDATE pulse_reminders SET sending=1, claimed_at=?, claim_token=? "
-                                    "WHERE id=? AND done=0 AND sending=0 AND suppressed=0",
+                                    "WHERE id=? AND done=0 AND sending=0 AND uncertain=0 AND suppressed=0",
                                     (now_iso, token, rid))
                     if cur.rowcount:
                         out.append((rid, text, eff_umo, token))

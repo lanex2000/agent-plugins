@@ -116,17 +116,50 @@ await test('并发 queue 投递按会话维护 FIFO 队列,按 ID 摘除与无 I
 
 await test('server.listen 同步抛错早退时立即 clearInterval(sweepTimer) 无泄漏', async () => {
   const origClear = globalThis.clearInterval;
+  const origListen = http.Server.prototype.listen;
   let cleared = 0;
   globalThis.clearInterval = (...args) => {
     cleared += 1;
     return origClear(...args);
   };
+  http.Server.prototype.listen = () => {
+    throw new Error('sync listen boom');
+  };
   try {
-    const res = apply({ logger: { info() {}, warn() {} } }, { port: 999999 });
+    const res = apply({ logger: { info() {}, warn() {} } }, { port: 8799 });
     assert.equal(res, undefined);
     assert.ok(cleared >= 1, 'sweepTimer should be cleared when server.listen throws synchronously');
   } finally {
+    http.Server.prototype.listen = origListen;
     globalThis.clearInterval = origClear;
+  }
+});
+
+await test('NEW-05: 非法 port/dedupTtlMs/promptTimeoutMs 回退默认值', async () => {
+  const origListen = http.Server.prototype.listen;
+  const origSetInterval = globalThis.setInterval;
+  const seenPorts = [];
+  const seenIntervals = [];
+  const warns = [];
+  http.Server.prototype.listen = function mockListen(p) {
+    seenPorts.push(p);
+    return this;
+  };
+  globalThis.setInterval = (fn, ms, ...rest) => {
+    seenIntervals.push(ms);
+    return origSetInterval(fn, ms, ...rest);
+  };
+  try {
+    const h1 = apply({ logger: { info() {}, warn(m) { warns.push(m); } } }, { port: 999999, dedupTtlMs: -1, promptTimeoutMs: NaN });
+    h1?.dispose?.();
+    const h2 = apply({ logger: { info() {}, warn(m) { warns.push(m); } } }, { port: 1.5, dedupTtlMs: Infinity, promptTimeoutMs: 0 });
+    h2?.dispose?.();
+    assert.deepEqual(seenPorts, [8799, 8799]);
+    assert.deepEqual(seenIntervals, [60000, 60000]);
+    assert.equal(warns.filter((w) => w.includes('非法 port 配置')).length, 2);
+  } finally {
+    http.Server.prototype.listen = origListen;
+    globalThis.setInterval = origSetInterval;
   }
 });
 

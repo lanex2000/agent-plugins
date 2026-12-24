@@ -109,7 +109,8 @@ def resolve_bot_id() -> int:
         _resp = _call("/get_login_info", {}, timeout=3)
         _raw_data = _resp.get("data") if isinstance(_resp, dict) else None
         data = _raw_data if isinstance(_raw_data, dict) else {}
-        bid = int(data.get("user_id") or 0)
+        _uid_raw = data.get("user_id")
+        bid = 0 if isinstance(_uid_raw, bool) else int(_uid_raw or 0)
     except Exception as e:  # noqa: BLE001
         # 可吞:NapCat 未起或无 token 时这里必然失败，记一次负缓存，别每轮重打
         exc("napcat_api.resolve_bot_id", e)
@@ -172,7 +173,8 @@ async def aresolve_bot_id() -> int:
         _resp = await acall("/get_login_info", {}, timeout=3.0, retry_read=True)
         _raw_data = _resp.get("data") if isinstance(_resp, dict) else None
         data = _raw_data if isinstance(_raw_data, dict) else {}
-        bid = int(data.get("user_id") or 0)
+        _uid_raw = data.get("user_id")
+        bid = 0 if isinstance(_uid_raw, bool) else int(_uid_raw or 0)
     except Exception as e:  # noqa: BLE001
         exc("napcat_api.aresolve_bot_id", e)
         bid = 0

@@ -305,11 +305,17 @@ function readModeStoreRaw(dataRoot) {
   try {
     const raw = readFileSync(fp, 'utf8');
     const j = JSON.parse(raw);
-    if (j && typeof j === 'object' && j.sessions && typeof j.sessions === 'object') {
+    if (j && typeof j === 'object' && j.sessions && typeof j.sessions === 'object' && !Array.isArray(j.sessions)) {
       const sessions = Object.create(null);
       for (const [k, v] of Object.entries(j.sessions)) {
         const entry = normModeEntry(v);
-        if (entry) sessions[k] = entry;
+        if (!entry) {
+          console.warn?.('[maid-division] division.json 会话项非法，退回只读待命锁(fail-closed): ' + fp + '｜key=' + k);
+          const bad = Object.create(null);
+          bad[CORRUPT_MODE_FLAG] = 'division.json 会话项非法: ' + k;
+          return bad;
+        }
+        sessions[k] = entry;
       }
       return sessions;
     }
@@ -379,7 +385,7 @@ function patchModeState(dataRoot, patch = {}, sessionId = null) {
       mode,
       standby,
       autoProceed,
-      updatedAt: patch.preserveUpdatedAt === true ? cur.updatedAt : ('updatedAt' in patch ? patch.updatedAt : new Date().toISOString()),
+      updatedAt: (patch.preserveUpdatedAt === true && cur.updatedAt) ? cur.updatedAt : ('updatedAt' in patch ? patch.updatedAt : new Date().toISOString()),
       reason: 'reason' in patch ? String(patch.reason || '') : cur.reason,
       by: 'by' in patch ? String(patch.by || '') : cur.by,
       usedSlugs: 'usedSlugs' in patch ? normUsedSlugs(patch.usedSlugs) : normUsedSlugs(cur.usedSlugs),

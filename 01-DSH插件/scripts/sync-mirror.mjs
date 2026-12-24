@@ -14,21 +14,38 @@ const arg = (k, d = null) => { const i = argv.indexOf(k); return i >= 0 ? argv[i
 const repo = arg("--repo");
 const manifest = arg("--manifest");
 const message = arg("--message", "chore: 多文件原子同步");
-const ci = arg("--ci");
+const ciIdx = argv.indexOf("--ci");
+const ci = ciIdx >= 0 ? argv[ciIdx + 1] : null;
 const allowProtected = argv.includes("--allow-protected");
 if (!repo || !manifest) {
   console.error("用法: node scripts/sync-mirror.mjs --repo owner/name --manifest <json> [--message ...] [--ci checks.yml] [--allow-protected]");
   process.exit(2);
 }
+if (ciIdx >= 0 && (!ci || ci.startsWith("-") || !/^[A-Za-z0-9._-]+\.ya?ml$/.test(ci))) {
+  console.error("[sync-mirror] 非法 --ci 参数(仅允许明确传入不含路径的 workflow 文件名,如 checks.yml): " + String(ci ?? ""));
+  process.exit(2);
+}
 
-const normRemote = (p) => String(p ?? "").replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, "");
-const files = JSON.parse(readFileSync(manifest, "utf8")).map((f) => ({
-  ...f,
-  remote: normRemote(f?.remote),
-}));
+const normRemote = (p) => {
+  const s = String(p ?? "").replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, "");
+  if (s.split("/").includes("..")) {
+    throw new Error("禁止包含 .. 路径穿越段: " + s);
+  }
+  return s;
+};
+let files;
+try {
+  files = JSON.parse(readFileSync(manifest, "utf8")).map((f) => ({
+    ...f,
+    remote: normRemote(f?.remote),
+  }));
+} catch (e) {
+  console.error("[sync-mirror] 护栏拦截，已中止同步: " + String(e?.message || e));
+  process.exit(1);
+}
 
-// 同步前硬护栏，从源头杜绝误推日志/备份与误删受保护 CI 用例
-const FORBIDDEN_PUSH_RE = /(?:^|\/)_logs\/|\.bak(?:\.|$)|\.log$/i;
+// 同步前硬护栏，从源头杜绝误推日志/备份/敏感运行态产物与误删受保护 CI 用例
+const FORBIDDEN_PUSH_RE = /(?:^|\/)(?:_logs|state)\/|\.bak(?:\.|$)|\.(?:log|zstd|tmp|lock)$|(?:^|\/)\.env(?:\.[^/]+)?$/i;
 const PROTECTED_CASE_RE = /^01-DSH插件\/dsh-toolbox\/test\/[^/]+\.cases\.mjs$/;
 const guardErrors = [];
 for (const f of files) {
@@ -37,7 +54,7 @@ for (const f of files) {
     continue;
   }
   if (!f.delete && FORBIDDEN_PUSH_RE.test(f.remote)) {
-    guardErrors.push("禁止推送/修改日志或备份路径: " + f.remote);
+    guardErrors.push("禁止推送/修改日志、备份或敏感运行态路径: " + f.remote);
   }
   if (f.delete && PROTECTED_CASE_RE.test(f.remote) && !allowProtected) {
     guardErrors.push("禁止删除受保护 CI 用例(如需强制删除请传入 --allow-protected): " + f.remote);

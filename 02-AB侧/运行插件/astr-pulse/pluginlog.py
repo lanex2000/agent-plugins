@@ -17,7 +17,7 @@ LOG_ROOT = _DEFAULT_LOG_ROOT
 KEEP_DAYS = 14
 MAX_BYTES = 20 * 1024 * 1024
 _LOG_LOCK = threading.Lock()
-_last_cleanup_day = ''
+_last_cleanup_day = None
 _warned = False
 
 
@@ -38,14 +38,15 @@ def _plugin_name():
 
 def _cleanup(root, today):
     global _last_cleanup_day
-    if _last_cleanup_day == today:
+    cleanup_key = (os.path.abspath(root), today)
+    if _last_cleanup_day == cleanup_key:
         return
     try:
         names = os.listdir(root)
     except OSError:
         # 可吞:列目录失败(不存在/无权限)不影响写日志；此处不能再打日志(递归风险)
         return
-    _last_cleanup_day = today
+    _last_cleanup_day = cleanup_key
     cutoff = time.time() - KEEP_DAYS * 86400
     for fn in names:
         # LOG_ROOT 是五件共用的，只清自己命名空间下的日志
@@ -79,6 +80,9 @@ def _write(line):
                         if _i < 2:
                             time.sleep(0.05 * (_i + 1))
                         # 仍被占用则降级继续追加原文件，避免丢日志
+                    except OSError:
+                        # 其余轮转异常同样降级继续追加原文件，避免丢日志
+                        break
             with open(p, 'a', encoding='utf-8') as fh:
                 fh.write(line + '\n')
         except OSError as e:

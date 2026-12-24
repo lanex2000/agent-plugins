@@ -33,7 +33,7 @@ import * as repeatGuard from "../components/repeat-guard.js";
 import * as repoGuard from "../components/repo-guard.js";
 import * as residentProcessGuard from "../components/resident-process-guard.js";
 import * as searchGuard from "../components/search-guard.js";
-import { JOB_TOOLS, READ_TOOLS, SHELL_TOOLS, WRITE_INVALIDATE_TOOLS, cmdText, commandSegments, extractWritePaths, resolveAnyPath, toolName } from "../components/shared.js";
+import { JOB_TOOLS, READ_TOOLS, SHELL_TOOLS, WRITE_INVALIDATE_TOOLS, cmdText, commandSegments, extractWritePaths, resolveAnyPath, stripSafeQuoted, toolName } from "../components/shared.js";
 import * as teamGate from "../components/team-gate.js";
 import * as textGuard from "../components/text-guard.js";
 import * as waitAgentGuard from "../components/wait-agent-guard.js";
@@ -409,7 +409,7 @@ export function apply(ctx, config = {}) {
     const raw = String(cmd || "").trim();
     if (!raw || SHELL_SUBST_RE.test(raw)) return false;
     const stripped = stripBenignRedirects(raw);
-    if (SHELL_MUTATE_RE.test(stripped)) return false;
+    if (SHELL_MUTATE_RE.test(stripSafeQuoted(stripped))) return false;
     const segs = commandSegments(stripped);
     return segs.length > 0 && segs.every((seg) => READONLY_SHELL_RE.test(seg) || SAFE_GIT_INDEX_RE.test(seg) || PRINT_SHELL_RE.test(seg));
   };

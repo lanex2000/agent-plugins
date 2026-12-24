@@ -279,11 +279,14 @@ def _tool_call_id_of(*objs) -> str:
 
 
 def _prune_pending(now=None) -> None:
-    """淘汰超期未回执的待记账项，防 _PENDING 无限增长。"""
+    """淘汰超期未回执的待记账项并限容，防 _PENDING 无限增长。"""
     t = time.time() if now is None else now
     stale = [k for k, v in list(_PENDING.items()) if t - float((v or {}).get("ts", 0) or 0) > _PENDING_TTL_S]
     for k in stale:
         _PENDING.pop(k, None)
+    cap = _CACHE_MAX * 4
+    while len(_PENDING) > cap:
+        _PENDING.pop(next(iter(_PENDING)), None)
 
 
 def _squeeze_ws(t: str) -> str:
@@ -846,20 +849,24 @@ class OutputGuard:
         key = self._call_key(event, tool, tool_args)
         _prune_pending()
         cid = _tool_call_id_of(tool_result, tool, tool_args)
-        candidates = [key]
+        _sid_now = _sess_key(event)
+        _tname_now = self._tool_name(tool)
+        candidates = []
         if cid:
-            candidates.append(("toolcall", _sess_key(event), self._tool_name(tool), cid))
+            candidates.append(("toolcall", _sid_now, _tname_now, cid))
+        candidates.append(key)
         pending = None
         for _k in candidates:
             pending = _PENDING.pop(_k, None)
             if pending is not None:
                 break
         if pending is None:
-            # 宿主回传的 tool_args 是拷贝/被改写导致 JSON 键漂移时，按 tool_call_id 或同会话同工具最近一条兜底匹配
+            # 宿主回传的 tool_args 是拷贝/被改写导致 JSON 键漂移时，按同会话同工具 tool_call_id 或唯一在途项兜底匹配
             match_key = None
             if cid:
                 for _k, _v in list(_PENDING.items()):
-                    if isinstance(_v, dict) and _v.get("tool_call_id") == cid:
+                    if (isinstance(_v, dict) and _v.get("tool_call_id") == cid
+                            and _v.get("sid") == _sid_now and _v.get("name") == _tname_now):
                         match_key = _k
                         break
             if match_key is None:

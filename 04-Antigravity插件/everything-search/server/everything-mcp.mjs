@@ -318,6 +318,10 @@ function send(msg) { process.stdout.write(JSON.stringify(msg) + '\n'); }
 async function handle(req) {
   const { id, method, params } = req;
   if (method === 'notifications/initialized' || id === undefined) return;
+  if (typeof method !== 'string' || !method) {
+    send({ jsonrpc: '2.0', id, error: { code: -32600, message: 'Invalid Request' } });
+    return;
+  }
   if (method === 'initialize') {
     send({ jsonrpc: '2.0', id, result: { protocolVersion: params?.protocolVersion || '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'everything-search', version: '2.0.0' } } });
     return;
@@ -341,6 +345,13 @@ async function handle(req) {
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 let inFlight = 0;
 let stdinClosed = false;
+let exiting = false;
+function finishIfIdle() {
+  if (stdinClosed && inFlight === 0 && !exiting) {
+    exiting = true;
+    process.stdout.end(() => { process.exitCode = 0; });
+  }
+}
 rl.on('line', (line) => {
   const s = line.trim();
   if (!s) return;
@@ -360,10 +371,10 @@ rl.on('line', (line) => {
     if (req.id !== undefined) send({ jsonrpc: '2.0', id: req.id, error: { code: -32603, message: String(e?.message || e) } });
   }).finally(() => {
     inFlight -= 1;
-    if (stdinClosed && inFlight === 0) process.exit(0);
+    finishIfIdle();
   });
 });
 rl.on('close', () => {
   stdinClosed = true;
-  if (inFlight === 0) process.exit(0);
+  finishIfIdle();
 });

@@ -205,7 +205,8 @@ const CI_DISPATCH_RE = [
   new RegExp('(?:^|[\\s"\'`\\\\/])gh(?:\\.exe)?' + GH_FLAGS_PART + '\\s+api\\b[^\\n;&|]*\\/actions\\/workflows\\/[^\\s"\'`;&|]+\\/dispatches\\b', 'i'),
   new RegExp('(?:^|[\\s"\'`\\\\/])gh(?:\\.exe)?' + GH_FLAGS_PART + '\\s+api\\b[^\\n;&|]*\\/repos\\/[^\\s"\'`;&|/]+\\/[^\\s"\'`;&|/]+\\/dispatches\\b', 'i'),
   new RegExp('(?:^|[\\s"\'`\\\\/])gh(?:\\.exe)?' + GH_FLAGS_PART + '\\s+run\\s+watch\\b', 'i'),
-  new RegExp('(?:^|[\\s"\'`\\\\/])gh(?:\\.exe)?' + GH_FLAGS_PART + '\\s+run\\s+(?:list|view)\\b[^\\n;&|]*\\s(?:--watch|-w)\\b', 'i'),
+  new RegExp('(?:^|[\\s"\'`\\\\/])gh(?:\\.exe)?' + GH_FLAGS_PART + '\\s+run\\s+list\\b[^\\n;&|]*\\s--watch\\b', 'i'),
+  new RegExp('(?:^|[\\s"\'`\\\\/])gh(?:\\.exe)?' + GH_FLAGS_PART + '\\s+run\\s+view\\b[^\\n;&|]*\\s(?:--watch|-w)\\b', 'i'),
 ];
 
 /** 重门禁命中正则:命中总门禁/plugin-lint/textlint/包管理器check即归重门禁 */

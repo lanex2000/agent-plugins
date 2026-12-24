@@ -197,16 +197,26 @@ def _write_turn_injects_atomic(path: str, snap: list) -> None:
 
 
 def _flush_turn_injects_bg() -> None:
-    """后台防抖落盘（及退出兜底 flush）：锁内浅拷贝快照，锁外原子写盘。"""
+    """后台防抖落盘（及退出兜底 flush）：锁内浅拷贝快照，锁外按单调序号防旧快照覆写新快照。"""
     box = _pack_box()
     with _turn_injects_lock(box):
         box.turn_injects_timer = None
         if not getattr(box, "turn_injects_dirty", False):
             return
         box.turn_injects_dirty = False
+        seq = int(getattr(box, "turn_injects_flush_seq", 0)) + 1
+        box.turn_injects_flush_seq = seq
         path = _turn_injects_path()
         snap = list((getattr(box, "turn_injects", None) or ())[-128:])
-    _write_turn_injects_atomic(path, snap)
+        wlock = getattr(box, "turn_injects_write_lock", None)
+        if wlock is None:
+            wlock = threading.Lock()
+            box.turn_injects_write_lock = wlock
+    with wlock:
+        if seq < int(getattr(box, "turn_injects_written_seq", 0)):
+            return
+        _write_turn_injects_atomic(path, snap)
+        box.turn_injects_written_seq = seq
 
 
 def _save_turn_injects_locked(reg, box=None) -> None:
@@ -627,8 +637,9 @@ def archive_direct(umo, role, text, receipt="", src="ab-shared") -> str:
     con = None
     with lock:
         try:
+            need_init = (key not in ready) or (not os.path.exists(db))
             con = sqlite3.connect(db, timeout=5)
-            if key not in ready:
+            if need_init:
                 try:
                     con.execute("pragma journal_mode=wal")
                 except sqlite3.DatabaseError as e:

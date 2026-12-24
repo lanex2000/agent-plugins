@@ -141,8 +141,8 @@ function toPosInt(v) {
 }
 
 function isContinuationOffset(v) {
-  if (typeof v === "number") return Number.isFinite(v) && v > 0;
-  if (typeof v === "string") return /^[1-9]\d*$/.test(v.trim());
+  if (typeof v === "number") return Number.isInteger(v) && v > 0;
+  if (typeof v === "string") return /^0*[1-9]\d*$/.test(v.trim());
   return false;
 }
 
@@ -233,8 +233,14 @@ function main() {
 
   const spanLines = Math.max(1, effEnd - effStart + 1);
 
+  const buildOverwriteRes = () => ({
+    decision: "allow",
+    overwrite,
+    reason: `[Context Guard] 目标文件共 ${info.exact ? "" : "~"}${info.lines} 行（${Math.round(info.size / 1024)}KB），已自动收口为 ${effStart}-${effEnd} 行；如需后续段落请按行号分段读取`,
+  });
+
   const release = acquireStateLock(convId);
-  if (!release.acquired) return out(overwrite ? { decision: "allow", overwrite } : { decision: "allow" });
+  if (!release.acquired) return out(overwrite ? buildOverwriteRes() : { decision: "allow" });
   try {
     const state = loadState(convId);
     const prevCompactions = state.compactions;

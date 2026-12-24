@@ -300,7 +300,7 @@
     {
       "name": "dsh-plugins-shared-tools",
       "version": "",
-      "purpose": "DSH-Plugins仓内共享原语(_shared/core/{atomic-fs,dsh-paths,inject-sections,obs-writer,session-id}.mjs)与共用检查工具依赖位(不随插件发布:eslint+globals,供仓根eslint.config.mjs使用)",
+      "purpose": "DSH-Plugins仓内共享原语(_shared/core/{atomic-fs,auq-match,dsh-paths,inject-sections,obs-writer,session-id}.mjs)与共用检查工具依赖位(不随插件发布:eslint+globals,供仓根eslint.config.mjs使用)",
       "path": "<DSH_PLUGINS_ROOT>/_shared",
       "bundlePatch": null,
       "loadedIn": [],
@@ -310,6 +310,7 @@
       "tools": [],
       "sharedCore": [
         "atomic-fs.mjs",
+        "auq-match.mjs",
         "dsh-paths.mjs",
         "inject-sections.mjs",
         "obs-writer.mjs",

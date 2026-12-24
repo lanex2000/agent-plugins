@@ -72,6 +72,7 @@ def do_write(root):
                     with open(src, 'rb') as rf:
                         shutil.copyfileobj(rf, wf)
                     wf.flush()
+                    os.fsync(wf.fileno())
                 shutil.copymode(src, tmp_path)
                 os.replace(tmp_path, dst)
             except Exception:

@@ -315,8 +315,11 @@ def _msg_in_session(m, kind, target) -> bool:
 
 def _is_mine(m, bid: int) -> bool:
     """这条是不是本人发的；本人号或对方号读不出都算「不是」，堵死 0 与 0 相等即放行。"""
+    raw_uid = (m.get("sender") or {}).get("user_id") if isinstance(m, dict) else None
+    if isinstance(raw_uid, bool) or isinstance(bid, bool):
+        return False
     try:
-        uid = int((m.get("sender") or {}).get("user_id") or 0)
+        uid = int(raw_uid or 0)
     except (TypeError, ValueError):
         return False
     return bid > 0 and uid > 0 and uid == bid
@@ -325,19 +328,30 @@ def _is_mine(m, bid: int) -> bool:
 async def _refresh_one(mid, win, kind, target):
     """执行前重读一条(异步通道)：重算年龄、重核本人与会话，顺手留住原文。返回 ((age,mid,text), 原因)。"""
     now = int(time.time())
+    if isinstance(mid, bool):
+        return None, "消息 id 不合法"
+    try:
+        mid_i = int(mid)
+    except (TypeError, ValueError):
+        return None, "消息 id 不合法"
     bot_id = await aresolve_bot_id()
     try:
-        got = await acall("/get_msg", {"message_id": int(mid)}, timeout=DEL_TIMEOUT, retry_read=True)
+        got = await acall("/get_msg", {"message_id": mid_i}, timeout=DEL_TIMEOUT, retry_read=True)
     except Exception as e:
         exc("onebot_action._refresh_one.get_msg", e)
         return None, "读不到原消息：%s" % str(e)[:40]
+    if not _is_onebot_ok(got):
+        return None, "原消息接口响应异常"
     m = got.get("data") or {}
     if not _is_mine(m, bot_id):
         return None, "已不是本人发的"
     if not _msg_in_session(m, kind, target):
         return None, "不属于本会话"
+    raw_time = m.get("time")
+    if isinstance(raw_time, bool):
+        return None, "时间戳读不出"
     try:
-        age = now - int(m.get("time") or 0)
+        age = now - int(raw_time or 0)
     except (TypeError, ValueError):
         return None, "时间戳读不出"
     if age > win:
@@ -372,6 +386,8 @@ async def _read_guard(act, payload, umo, event, prefetched=None):
     if a in ("get_msg", "set_msg_emoji_like"):
         # 私聊也必须经过 get_msg 归属校验，_msg_in_session 已兼容私聊字段(Gemini 4 Neon)
         mid = payload.get("message_id")
+        if isinstance(mid, bool):
+            return "参数不合法：%s 需要整数 message_id" % a
         try:
             mid_i = int(mid)
         except (TypeError, ValueError):
@@ -381,6 +397,9 @@ async def _read_guard(act, payload, umo, event, prefetched=None):
         except Exception as e:
             exc("onebot_action.read_guard.get_msg", e)
             return "已拒绝（S4 读接口读不到原消息）：%s" % e
+        if not _is_onebot_ok(got):
+            warn("gate", rule="S4-read", action="reject_get_msg_bad_resp", umo=umo, act=a)
+            return "已拒绝（S4 读接口原消息响应异常）"
         if not _msg_in_session(got.get("data") or {}, kind, target):
             warn("gate", rule="S4-read", action="reject_scope", umo=umo, act=a)
             return "已拒绝（S4 读接口绑会话）：这条消息不属于当前会话"
@@ -736,6 +755,9 @@ async def onebot_action(self, event: AstrMessageEvent,
 
     if act == "delete_msg" and self._gate("recall_scope"):
         mid = payload.get("message_id")
+        if isinstance(mid, bool):
+            warn("tool", where="delete_msg", etype="bad_message_id")
+            return "参数不合法：delete_msg 需要整数 message_id"
         try:
             mid_i = int(mid)
         except (TypeError, ValueError):

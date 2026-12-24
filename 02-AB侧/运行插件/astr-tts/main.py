@@ -211,6 +211,24 @@ def _parse_retry_after(raw, default: float = 0.3, cap: float = 2.0) -> float:
     return _pkg_abnet._parse_retry_after(raw, default=default, cap=cap)
 
 
+_ERR_AUTH_BEARER_RE = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-+/=]+")
+_ERR_SECRET_KV_RE = re.compile(
+    r"(?i)([\"']?(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|authorization)[\"']?\s*[:=]\s*[\"']?)([^\"'\s&,;}]+)"
+)
+_ERR_SK_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}")
+
+
+def _redact_error_detail(raw: bytes, secret: str = "", limit: int = 200) -> str:
+    """脱敏 HTTP 错误响应体中的密钥/令牌/认证字段后再截断"""
+    text = bytes(raw or b"").decode("utf-8", "replace").replace("\r", " ").replace("\n", " ")
+    if secret:
+        text = text.replace(secret, "***")
+    text = _ERR_AUTH_BEARER_RE.sub(r"\1***", text)
+    text = _ERR_SECRET_KV_RE.sub(r"\1***", text)
+    text = _ERR_SK_KEY_RE.sub("sk-***", text)
+    return text[:limit]
+
+
 def http_hint(status) -> str:
     """错误分类短因：按状态码给一句短因，别让排障人翻整段响应。"""
     try:
@@ -283,7 +301,7 @@ class ProviderDeepSeekTTS(TTSProvider):
             max_chars=self.max_tts_chars,
             hard_skip=max(self.max_tts_chars, SOFT_TRUNCATE_MAX_CHARS),
         )
-        if not spoken or not re.search(r"[\u4e00-\u9fffA-Za-z0-9]", spoken):
+        if not spoken or not any(ch.isalnum() for ch in spoken):
             logger.info("astr-tts skip=empty_or_over_limit raw_len=%d", len(raw_text))
             return ""
         if not self.api_key:
@@ -360,7 +378,7 @@ class ProviderDeepSeekTTS(TTSProvider):
                             ) as resp:
                                 if resp.status != 200:
                                     raw = await _read_bounded(resp.content, MAX_ERROR_BYTES)
-                                    detail = bytes(raw[:200]).decode("utf-8", "replace").replace("\n", " ")
+                                    detail = _redact_error_detail(raw, secret=self.api_key, limit=200)
                                     logger.warning("astr-tts http_error status=%s detail=%s", resp.status, detail)
                                     if _attempt == 0 and (resp.status == 429 or resp.status >= 500):
                                         delay = 0.3

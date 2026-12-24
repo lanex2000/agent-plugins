@@ -30,9 +30,9 @@ const STANDBY_LEAD_WRITE_BLOCK_MSG = '[待命只读锁] 当前团队处于待命
 const ASSISTANT_NAME_RE = /(?:^|[\s:/_-])assistant(?:$|[\s:/_-])|女仆助理/i;
 const ASSISTANT_SRC_EXT_RE = /\.(?:js|mjs|cjs|ts|tsx|jsx|py|go|rs|java|cs|cpp|c|h|vue|svelte|css|scss|html|json|ya?ml|toml)(?=$|[\s"'`),;:|&>])/i;
 const ASSISTANT_CHAIN_CMD_RE = /[;&|\r\n`]|(?:\$\()/;
-// 拦截 git diff --output=pwn.js / -o / > / >> 等写文件输出参数与重定向(放行 2>&1)
-const ASSISTANT_WRITE_REDIRECT_RE = /(?:^|\s)(?:--output(?:=|\s+)|-o\s+)\S|(?:^|[^<>])>>?(?!\s*&)\s*\S/i;
-const GIT_GLOBAL_OPTS = '(?:\\s+(?:-[Cc]\\s+(?:"[^"]+"|\'[^\']+\'|\\S+)|--no-pager|--paginate|--bare|--git-dir=\\S+|--work-tree=\\S+))*';
+// 拦截 git diff --output=pwn.js / -o / --ext-diff / > / >> 等写文件或外部命令参数与重定向(放行 2>&1)
+const ASSISTANT_WRITE_REDIRECT_RE = /(?:^|\s)(?:--output(?:=|\s+)|-o\s+)\S|(?:^|\s)--ext-diff(?=$|\s|=)|(?:^|[^<>])>>?(?!\s*&)\s*\S/i;
+const GIT_GLOBAL_OPTS = '(?:\\s+(?:-C\\s+(?:"[^"]+"|\'[^\']+\'|\\S+)|--no-pager|--paginate|--bare|--git-dir=\\S+|--work-tree=\\S+))*';
 const GIT_BRANCH_READONLY = 'branch(?:\\s+(?:--show-current|--all|--remotes|--list|--verbose|--merged|--no-merged|--contains|--sort=\\S+|-[arlv]+))*\\s*$';
 const ASSISTANT_ALLOW_CMD_RE = new RegExp(
   '^(?:git(?:\\.exe)?' + GIT_GLOBAL_OPTS + '\\s+(?:(?:status|diff|log|show|rev-parse|describe|ls-files)(?:\\s|$)|' + GIT_BRANCH_READONLY + '))',
@@ -192,12 +192,13 @@ function hasActiveFlowTask() {
       return false;
     }
     const now = Date.now();
-    const files = readdirSync(dir).filter((f) => f.endsWith('.json') && f !== 'current.json').sort();
-    const sigParts = [String(statSync(dir).mtimeMs)];
+    const files = readdirSync(dir).filter((f) => /^task-\d+\.json$/.test(f)).sort();
+    const dirSt = statSync(dir, { bigint: true });
+    const sigParts = [String(dirSt.mtimeNs)];
     for (const f of files) {
       try {
-        const st = statSync(join(dir, f));
-        sigParts.push(`${f}:${st.mtimeMs}:${st.size}`);
+        const st = statSync(join(dir, f), { bigint: true });
+        sigParts.push(`${f}:${st.ino}:${st.mtimeNs}:${st.size}`);
       } catch {
         sigParts.push(`${f}:missing`);
       }
@@ -212,7 +213,8 @@ function hasActiveFlowTask() {
     }
     let active = false;
     for (const f of files) {
-      const rec = loadFlow(f.slice(0, -5));
+      let rec = null;
+      try { rec = loadFlow(f.slice(0, -5)); } catch { continue; }
       if (rec && ACTIVE_FLOW_VERDICTS.has(String(rec.verdict || ''))) {
         active = true;
         break;
@@ -238,6 +240,7 @@ function isPureLocalGitCommitCmd(cmd) {
   if (/[;&|`<>]|\$\(/.test(s)) return false;
   if (!PURE_LOCAL_GIT_COMMIT_RE.test(s)) return false;
   const noQuotes = s.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""');
+  if (/(?:^|\s)--ext-diff(?=$|\s|=)/i.test(noQuotes)) return false;
   if (/\b(?:push|reset|clean|rebase|checkout)\b/i.test(noQuotes)) return false;
   return true;
 }

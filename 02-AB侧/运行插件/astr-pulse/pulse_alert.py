@@ -23,6 +23,8 @@ def note(key, event, level="warn", **kv):
     if day != _LAST_PRUNE_DAY or len(_SEEN) >= 256:
         for k in [k for k, v in _SEEN.items() if not v or v[0] != day]:
             _SEEN.pop(k, None)
+        while len(_SEEN) >= 256:
+            _SEEN.pop(next(iter(_SEEN)), None)
         _LAST_PRUNE_DAY = day
     slot = _SEEN.get(key)
     if slot and slot[0] == day:
