@@ -1,11 +1,10 @@
 /**
- * 做什么:write-scan.js —— 写盘识别纯函数(只判不拦);F3写盘拦截已退役,现只供待命只读锁与助理轻分层判定
+ * 做什么:write-scan.js —— 工序闸 F3 的写盘识别(纯函数只判不拦,调用方决定拦/警告;依据 事项总账/方案/写盘识别规则.md)
  * 入口:classifyWrite(tool, args) → { verdict: 'write'|'suspect'|'read', hits: string[] }、_rules
  * 判据:node --check；rm/mkdir/fs.write 判 write,ls/echo "rm" 判 read,脚本执行(含 script_path)判 suspect；红＝node --check 失败或导出契约不符
  * 变更:2026-11-28(Gemini 4 Neon) 补 bash/pwsh_local/terminal_send 与 ops_*；2026-12-12(Gemini 4 Neon) 工具名取末段,补 maid_git/git.exe/node -e/heredoc 与 fs/promises 写规则
  *      2026-12-14 codeHits 先剥 JS 注释/静态字面量(保留模板插值)并移交纯 file-tool 判定给 call-gate；2026-12-17(Gemini 4 Neon) 补 execFile/spawn 数组参数与回调版 fs 规则
- *      2026-12-24 F3写盘拦截退役,去掉网络写规则,避免误拦只读查询与云端同步;删除call-gate中F3 block/warn分支
- * ⚠ 踩过:网络API写不是本地写盘,不能混进F3
+ * ⚠ 踩过:(暂无)
  */
 
 // === 写入特征规则 ===

@@ -459,6 +459,43 @@ export function mountCallGate(ctx, config, deps) {
               }
             }
           }
+          if (wr.verdict === 'write') {
+            const why = 'F3写盘：' + wr.hits.join(',');
+            const shortTnForWrite = String(tn || '').split(/[:/.]/).pop().toLowerCase();
+            // 仅当命中全部是纯文件工具(宿主file-tool或run_code内tools.write/edit)才免告警;混入fs-write等仍按writeGate warn/block
+            const isPureFileTool = wr.hits.length > 0 && wr.hits.every((h) => h === 'file-tool' || h === 'tools-write' || h === 'tools-write-bracket');
+            // 受控本地提交通道:已过上方 standby 与 assistant 硬闸的 maid_git(action=commit) 由 gitx.commitAll 负责分支保护、仓内归属与 B/D/E 过滤
+            const isControlledGitCommit = shortTnForWrite === 'maid_git'
+              && wr.hits.length > 0
+              && wr.hits.every((h) => h === 'maid-git-commit');
+            const isLocalFlowGitCommit = !isControlledGitCommit
+              && wr.hits.length > 0
+              && wr.hits.every((h) => h === 'git-write')
+              && isPureLocalGitCommitCmd(cmd)
+              && hasActiveFlowTask();
+            if (isControlledGitCommit || isLocalFlowGitCommit) {
+              safeNote(`工序闸｜allow｜${why}｜${isControlledGitCommit ? 'controlled-local-commit' : 'flow-local-git-commit'}`);
+              CALLS?.tool(tn, '放行', (isControlledGitCommit ? 'controlled-maid-git-commit ' : 'flow-local-git-commit ') + summarizeArgs(args));
+            } else if (!isPureFileTool) {
+              const wgPolicy = String(config?.writeGate || maidModes.writeGate || 'warn').toLowerCase();
+              if (wgPolicy !== 'off') {
+                safeNote(`工序闸｜${wgPolicy === 'block' ? 'block' : 'warn'}｜${why}｜cmdLen=${cmd.length}`);
+              }
+              if (wgPolicy === 'block') {
+                CALLS?.tool(tn, '拦下', why + ' ' + summarizeArgs(args));
+                const isCommitHit = wr.hits.some((h) => h === 'maid-git-commit');
+                const fixTip = isCommitHit
+                  ? '请改用受控工具 maid_git({ action: "commit", path, message }) 在非待命态提交，或先确认目标路径命中 maid_flow scopes'
+                  : '请改用宿主文件工具(write/edit/apply_patch)改盘，勿在命令里直接写文件';
+                throw new Error(`[工序闸·拦] ${why}｜命令：${procedure.clipCommand(String(cmd))}｜过闸方法：${fixTip}`);
+              }
+              if (wgPolicy !== 'off') LOGGER?.warn(`工序闸：${why}（writeGate=warn，只报不拦）`);
+            }
+          }
+          if (wr.verdict === 'suspect') {
+            safeNote(`工序闸｜warn｜F3-opaque｜${tn}`);
+            LOGGER?.warn(`工序闸：F3 脚本执行不可判是否写盘（${tn}），按 warn 放行`);
+          }
           if (isFileTool) {
             lfBefore = procedure.probeLineEnding(gatePath);
             beforeAll = new Map();

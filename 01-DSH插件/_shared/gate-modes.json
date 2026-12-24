@@ -21,6 +21,6 @@
     "approval-gate": "warn"
   },
   "maid-agent-team": {
-    "writeGate": "off"
+    "writeGate": "block"
   }
 }
