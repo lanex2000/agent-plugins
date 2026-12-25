@@ -6,6 +6,7 @@
  * 2026-12-12(Gemini 4 Neon): 改用统一 resolveSessionId/extractLastUser；合并 maid_change_scope→maid_review(verdict|scope) 与 maid_split→maid_team；offTurnAuth 跳过子格流、同 userTurnSeq 仅领票一次；_flow.apply 加 try/catch；diff-tree 加 -m --first-parent -z；ctx.effect 挂齐清理
  * 2026-12-17(Gemini 4 Neon): v10 子格命中 parentSt 时 modeSid=parentSid 统一传给 ensureNameSetIndex/renderSection；usedSlugsBySid 与 ticketGrantedTurn 限容并在 ctx.effect 清理
  * 2026-12-20(Gemini 4 Neon): P2-2.1 接入防早退钩子(默认关闭，antiEarlyExit:true 时挂 agent/turn-stopping)
+ * 2026-12-25(Gemini 4 Neon): offTurnAuth 命中短句急停指令(emergencyStop)时自动回锁 standby=true 物理冻结派单与子格写盘
  * ⚠ 踩过:v0.3.0→0.3.1 不写ctx属性(曾致装配中止)；日志不许先于事实说「已注册」；llm/stream 曾漏取 options?.agent?.session?.id
  */
 import { readFileSync } from 'node:fs';
@@ -266,7 +267,16 @@ export async function apply(ctx, config = {}) {
                   seenTurnSids.delete(oldest);
                 }
               }
-              division.noteUserTurn(sid, fp, utext);
+              const turnRes = division.noteUserTurn(sid, fp, utext);
+              if (turnRes.advanced && turnRes.emergencyStop) {
+                const curSt = division.readMode(DATA_ROOT, sid);
+                if (curSt.mode !== 'solo' && curSt.standby !== true) {
+                  division.setStandby(DATA_ROOT, true, sid);
+                  emitPromptChange();
+                  LOGGER.warn('emergency-stop auto-standby sid=' + sid + ' text=' + String(utext || '').replace(/\s+/g, ' ').slice(0, 32));
+                  try { RECORDER.note('待命只读锁｜auto-lock｜emergency-stop｜mode=' + curSt.mode); } catch { /* 可吞:打点失败不影响急停回锁 */ }
+                }
+              }
             }
           }
         }

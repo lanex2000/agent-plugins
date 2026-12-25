@@ -1,11 +1,12 @@
 /**
  * 做什么:division.js —— 桌面端(DSH 单会话档)女仆分工:模式状态 + 判据 + 注入段 + 两级轮次授权硬闸
- * 入口:NAME、MODES、MODE_NAMES、MAX_MEMBERS、DEFAULT_SLOTS、atomicWriteText、atomicWriteJson、readMode、ensureNameSetIndex、writeMode、setStandby、writeUsedSlugs、judge、renderSection、normalizeScope、scopesOverlap、firstOverlap、memberGate、writeMembers、readMemberCount、scopesGateEnabled、memberGateEnabled、TICKET_TTL_MS、readSpawnTickets、grantSpawnTickets、consumeSpawnTicket、refundSpawnTicket、extractLastUser、extractLastUserFp、extractLastUserText、getGrantLevel、isSpawnGrantText、getUserGrantLevel、getUserTurnSeq、isUserGranted、noteUserTurn、noteStructuredGrant、markSpawnBlocked、isSelfGrantLocked、resetTurnAuth、checkMaidModeGate
+ * 入口:NAME、MODES、MODE_NAMES、MAX_MEMBERS、DEFAULT_SLOTS、atomicWriteText、atomicWriteJson、readMode、ensureNameSetIndex、writeMode、setStandby、writeUsedSlugs、judge、renderSection、normalizeScope、scopesOverlap、firstOverlap、memberGate、writeMembers、readMemberCount、scopesGateEnabled、memberGateEnabled、TICKET_TTL_MS、readSpawnTickets、grantSpawnTickets、consumeSpawnTicket、refundSpawnTicket、extractLastUser、extractLastUserFp、extractLastUserText、getGrantLevel、isSpawnGrantText、isEmergencyStopText、getUserGrantLevel、getUserTurnSeq、isUserGranted、noteUserTurn、noteStructuredGrant、markSpawnBlocked、isSelfGrantLocked、resetTurnAuth、checkMaidModeGate
  * 判据:node --check 本文件；scripts/mode-gate-selftest.mjs 全绿；红＝语法错误或导出/授权契约不符
  * 变更:2026-11-04~12-09 H0 硬规则、默认自己动手、拉人票、usedSlugs/standby 持久化、轮次指纹与同回合锁
  *      2026-12-12(Gemini 4 Neon) 合并 patchModeState/extractLastUser；切 _shared/core/atomic-fs.mjs；授权拆 level 1/2 并先排否定词；拉人票按 sessionId 分桶加锁
  *      2026-12-14 WORK_GRANT_RE 移除「放开」「动手」过宽词,只认明确开工指令
  *      2026-12-22(Gemini 4 Neon) renderSection() 执行态提示段补读取预算与共享基线/变更单指针
+ *      2026-12-25(Gemini 4 Neon) 新增 isEmergencyStopText(短句<=40字+排否定与复盘引用)并在 noteUserTurn 透传急停信号；renderSection() 常驻补去重精修算改分离与情绪急停层级
  * ⚠ 踩过:单一布尔授权会让 level 1 在同回合先 duo(standby=true) 再 maid_mode({standby:false}) 绕过待命锁；未排否定词会把「别叫/不要开团/名叫」误判为授权
  */
 import { createHash } from 'node:crypto';
@@ -559,12 +560,14 @@ export function renderSection(state) {
     isTeam ? '· 硬规则H0(长不执行):女仆长不做大段写码/改配置/跑构建/批量替换/删文件;错别字/标点/明显语病和几字微调允许顺手预修省轮次,涉及情节走向/人物口吻/大段增删须退回执笔女仆重改,后续审阅把关流程照走不省' : '',
     isStandby ? '· [待命只读锁] standby=true(待命/分工期):物理禁主格派活与写盘/git提交、禁子格一切读写/执行工具,仅做纸面分工并报「人齐待命」;等大人下开工令并由女仆长调 `maid_mode({ standby: false })` 解锁后再派活' : '',
     (isTeam && !isStandby) ? '· [执行态禁早退] 子格吐纯文本即刻休眠;收到派单后把单内能修的项按范围改完并核 git diff(本地零检查,标「待 CI」)再汇报,严禁每改一点就写「下一步…」停步交权;女仆长见一次骂一次;派单限读取预算(基线1+终验1,中间只定点读/diff,禁「从头精读到末行」),多格共享基线与变更单,采用「锁旧节+派新节」减负、同轮并发派审+合并记账,等待审阅避免密集 `list_agents` 轮询,细则见 maid-brief' : '',
+    isTeam ? '· [去重/精修算改分离] 词频统计仅审校或脚本改前改后各跑1次,严禁把全文词频配额发给写手;写手只按行号逐处「打散/拆开/换写/去掉」循环,每处只拟1案读顺即过,禁列多候选权衡、禁全文机械替换、禁边改边数;每块退回<=1次,终读/终稿<=1轮即封口交卷' : '',
+    isTeam ? '· [情绪与急停层级] 大人发火、吐槽、追问原因属只读态,喊「全停/全部都停/停手」自动回锁 standby=true 物理冻结派单与写盘;无明确派单或新开工令,助理与子格一律禁动稿' : '',
     isTeam ? '· [授权直通与冒泡纪律] ' + (state.autoProceed ? '当前已继承授权直通(autoProceed=true):' : '') + '一旦大人明确拍板放手推进，本轮任务全程直通到底、不再因常规动作中途停步反复问人；常规推进尽量静默省字，仅三情况破例简短冒泡报一声：①卡顿偏久 ②刚完成自动压缩对账 ③审阅意见明显分歧' : '',
     isTeam ? '· [压缩后防倒带] 若刚经历自动压缩或续聊，**先核对实时 `maid_mode({})`、任务板(`team_task_list`)与进度树**再动作；压缩摘要可能滞后，严禁仅凭旧摘要重派/回滚/覆盖已完成项' : '',
     isTeam ? '· [宿主底层限制] 若见进度树空壳残留或空重复树直接忽略；`team_task_update` 遇乐观锁版本冲突时先调 `team_task_list` 取最新版本号再重试，不硬改宿主行为' : '',
     '· 叫人三判据(**同时**成立才叫):①可切互不依赖的块 ②每块都改盘 ③单人串行明显更慢;全体≤6,**同文件禁双写**,缺验收标准不派',
     '· 三级链路:长定计划与终审→助理进门钉3行口径(范围上限/明确不动区/完工判据)→女仆执行报账→助理出门初验打回或关悬空子卡(**不代落最终 `approved`**);女仆长紧急纠偏可直插点名叫停女仆',
-    '· 桌面分工:`spawn_teammate`由长调(固定4工位`maid1~4`,duo=长1+助理1+女仆1默认2票);`team_task_create`/`send_message`可由助理执行;任务板为唯一进度真源;助理禁写源码/禁重`pwsh`/禁高频轮询且不对用户开口',
+    '· 桌面分工:`spawn_teammate`由长调(固定4工位`maid1~4`,duo=长1+助理1+女仆1默认2票);`team_task_create`/`send_message`可由助理执行;任务板为唯一进度真源;助理全禁写盘改码或动正文稿件、禁重`pwsh`/禁高频轮询且不对用户开口',
     '· 本窗名册(name仅用英文slug,中文名号进任务描述,禁自造代号):' + rosterLine({ setIndex: state.nameSetIndex, sessionId: state.sessionId }) + '',
     '· 切换与拉人票:`maid_mode`(读=无参,写=带mode;切duo/team须`confirm=true`并默认进待命只读锁,开工调`maid_mode({ standby: false })`解锁;应急`MAID_NEW_SLOT=1`);可选:' + others + '',
     (state.reason || state.by === 'model') ? '· 切换说明:' + (state.reason || '已切换') + (state.by === 'model' ? '｜**本模式由模型自授,非大人点名**' : '') : '',
@@ -583,6 +586,10 @@ const STANDBY_HOLD_RE = /(?:仅|先)?待命|不准.{0,6}(?:工作|干活|动盘|
 // 2026-12-14: 删去过宽日常词「放开」「动手」(「权限放开有什么风险」「等会儿再动手」会误授L2写盘权),只留明确开工指令
 const WORK_GRANT_RE = /开工|上工令|解锁(?:写盘)?|解除待命|解除只读|准许动盘|可以动盘|开始写盘|准许写盘|放行写盘|解除锁|解开待命|开干|开始干活|放手(?:推进|去做|干|办)|全权(?:推进|处理|负责)|直接推进(?:到底)?|全程直通|一口气(?:做完|推到底)|直接做完/;
 const SPAWN_GRANT_RE = /叫(?:呗|吧|人|女仆|助理|[一二两三四五\d][格位名个]|个)|(?:叫|拉)(?:[A-Za-z0-9_-]{2,12}|[^\s，。！？、；,;]{1,4})(?:来|过来|出来|上来|进来|进团|帮忙|待命)|把(?:[A-Za-z0-9_-]{2,12}|[^\s，。！？、；,;]{1,4})(?:叫|拉)(?:来|过来|出来|上来|进来|进团)|(?:多|再)叫|点名|开(?!.{0,2}(?:发|支|车|机)票).{0,2}票|补票|领票|派(?:格|个|下去|女仆|助理)|开团|进团|建团|组团|切(?:到|成)?(?:小组|女仆组|\bduo\b|\bteam\b)|加一?格|拉(?:人|一格|个)/i;
+const EMERGENCY_STOP_MAX_LEN = 40;
+const STOP_NEG_RE = /(?:先别|别|不要|不用|不必|无需|无须|暂不|不许|禁止|严禁|不能|不可|没|未|并未|不再)[^\n，。！？、；,;]{0,3}(?:停手|全停|停下|停止|中止|收手|住手|停)|不停|没停/;
+const STOP_QUOTE_RE = /[「『"“][^「『"”]*(?:停|住手|收手)[^」』"”]*[」』"”]|(?:复盘|引用|比如|例如|测试|如果|要是|假设|当初|之前|那次|日志)/;
+const EMERGENCY_STOP_RE = /(?:全部(?:都)?停|全停|都停(?:下|了|手)?|立刻停手|马上停手|赶紧停手|先停手|全员停手|停止(?:一切|所有)?(?:派单|改稿|修改|写盘|执行)|(?:全部|全员|都)(?:住手|收手)|^停手[!！。.~～]*$|^停[!！。.~～]*$)/;
 
 function normSid(sessionId) {
   return String(sessionId || 'global').trim() || 'global';
@@ -691,6 +698,15 @@ export function isSpawnGrantText(text) {
   return getGrantLevel(text) >= 1;
 }
 
+/** 判定短句急停指令(整句<=40字、排除否定词与复盘引用、排除明确开工令),用于自动回锁待命 */
+export function isEmergencyStopText(text) {
+  const raw = stripInjectedTags(text).replace(/\s+/g, ' ').trim();
+  if (!raw || raw.length > EMERGENCY_STOP_MAX_LEN) return false;
+  if (STOP_NEG_RE.test(raw) || STOP_QUOTE_RE.test(raw)) return false;
+  if (WORK_GRANT_RE.test(raw.replace(GRANT_NEG_RE, ' '))) return false;
+  return EMERGENCY_STOP_RE.test(raw);
+}
+
 /** 本回合大人原话的授权等级(0/1/2) */
 export function getUserGrantLevel(sessionId) {
   const st = TURN_AUTH.get(normSid(sessionId));
@@ -708,19 +724,20 @@ export function isUserGranted(sessionId) {
   return getUserGrantLevel(sessionId) >= 1;
 }
 
-/** 记录真实用户消息到达:指纹变化(或无指纹显式递增)时推进 userTurnSeq,自动解除上回合被拦锁 */
+/** 记录真实用户消息到达:指纹变化(或无指纹显式递增)时推进 userTurnSeq,自动解除上回合被拦锁;命中短句急停指令时压零授权并回传 emergencyStop */
 export function noteUserTurn(sessionId, fp = '', text = '') {
   const st = getTurnAuth(sessionId);
   const cleanFp = String(fp || '').trim();
   if (!cleanFp || cleanFp !== st.userFp) {
     const cleanText = stripInjectedTags(text);
+    const emergencyStop = isEmergencyStopText(cleanText);
     st.userTurnSeq += 1;
     st.userFp = cleanFp || ('manual:' + st.userTurnSeq);
     st.lastUserText = cleanText.slice(0, 60);
-    st.grantLevel = getGrantLevel(cleanText);
-    return { advanced: true, userTurnSeq: st.userTurnSeq, userFp: st.userFp, grant: st.grantLevel >= 1, grantLevel: st.grantLevel };
+    st.grantLevel = emergencyStop ? 0 : getGrantLevel(cleanText);
+    return { advanced: true, userTurnSeq: st.userTurnSeq, userFp: st.userFp, grant: st.grantLevel >= 1, grantLevel: st.grantLevel, emergencyStop };
   }
-  return { advanced: false, userTurnSeq: st.userTurnSeq, userFp: st.userFp, grant: st.grantLevel >= 1, grantLevel: st.grantLevel };
+  return { advanced: false, userTurnSeq: st.userTurnSeq, userFp: st.userFp, grant: st.grantLevel >= 1, grantLevel: st.grantLevel, emergencyStop: false };
 }
 
 /** 结构化审批(ask_user_question / maid_ask 审批通过)直接授予本回合授权等级,不再强迫大人猜关键词 */

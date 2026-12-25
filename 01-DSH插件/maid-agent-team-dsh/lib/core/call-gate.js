@@ -4,6 +4,7 @@
  * 判据:node --check;桩ctx里tools/execute钩子仍在且事件名单不变;改一次文件后台账多一行
  * 变更:2026-12-20(Gemini 4 Neon) 收敛:AsyncLocalStorage消除TOUCHED_PATH并发竞态;调用日志脱敏只记argKeys/长度/类别;待命锁(standby=true)双端硬拦子格全工具与主格派活/非read写盘;全格硬拦通用子代理工具及子格spawn;spawn拉人票一次性硬扣减(已占slug先拒不耗票,isError/ok:false错误信封退票回滚slug,被拦锁定maid_mode自助授权);isMaidSubagent与isAssistantAgent兼容exec.scope对象并查subagents.namesOf;助理禁写源码/apply_patch/ops_batch/maid_git(commit)/终审approved/串联命令,白名单仅放行只读git并拦截--output/-o/文件重定向(放行2>&1);ASSISTANT_WARNED_ONCE有界Set随dispose清理
  *      2026-12-24 按方案 B 退役 F3 写盘拦截段与 suspect 警告段,保留 classifyWrite() 专供待命只读锁与助理轻分层,同步清理死代码与未用导入
+ *      2026-12-25(Gemini 4 Neon) 助理轻分层收紧为全禁写盘(含 .md/.txt 正文稿件与源码,移除后缀白名单缺口),保留只读查证、派单与初验退回
  * ⚠ 踩过:钩子里的日志/审计失败可以吞,但不许反过来拦活;只有「工序闸·拦」与「待命只读锁」向外抛
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -24,7 +25,6 @@ const STANDBY_BLOCK_MSG = '[待命只读锁] 当前团队处于待命/分工阶�
 const STANDBY_DISPATCH_BLOCK_MSG = '[待命只读锁] 当前团队处于待命/分工阶段(standby=true),严禁向子格派发任何任务(含只读摸底/盘点/改盘);请只做纸面分工并报「人齐待命」,等大人下开工令并由女仆长调 maid_mode({ standby: false }) 解锁后再派活';
 const STANDBY_LEAD_WRITE_BLOCK_MSG = '[待命只读锁] 当前团队处于待命/分工阶段(standby=true),严禁主格执行写盘/可疑脚本/git提交;请只做纸面分工并报「人齐待命」,等大人下开工令并由女仆长调 maid_mode({ standby: false }) 解锁后再动手';
 const ASSISTANT_NAME_RE = /(?:^|[\s:/_-])assistant(?:$|[\s:/_-])|女仆助理/i;
-const ASSISTANT_SRC_EXT_RE = /\.(?:js|mjs|cjs|ts|tsx|jsx|py|go|rs|java|cs|cpp|c|h|vue|svelte|css|scss|html|json|ya?ml|toml)(?=$|[\s"'`),;:|&>])/i;
 const ASSISTANT_CHAIN_CMD_RE = /[;&|\r\n`]|(?:\$\()/;
 // 拦截 git diff --output=pwn.js / -o / --ext-diff / > / >> 等写文件或外部命令参数与重定向(放行 2>&1)
 const ASSISTANT_WRITE_REDIRECT_RE = /(?:^|\s)(?:--output(?:=|\s+)|-o\s+)\S|(?:^|\s)--ext-diff(?=$|\s|=)|(?:^|[^<>])>>?(?!\s*&)\s*\S/i;
@@ -354,7 +354,7 @@ export function mountCallGate(ctx, config, deps) {
             CALLS?.tool(tn, '拦下', 'standby-' + kind + ' ' + summarizeArgs(args));
             throw new Error(msg);
           }
-          // assistant 轻分层与闭环:硬拦源码写入/apply_patch/ops_batch/maid_git(commit)/终审approved/串联命令;白名单仅放行只读 git
+          // assistant 轻分层与闭环:全禁写盘(含源码与 .md/.txt 正文稿件)/apply_patch/ops_batch/maid_git(commit)/终审approved/串联命令;白名单仅放行只读 git 与口径/派单/初验工具
           if (isAssistantAgent(exec, ctx)) {
             const shortTn = String(tn || '').split(/[:/.]/).pop().toLowerCase();
             const rawVerdict = String(args.verdict ?? '').trim().toLowerCase();
@@ -366,13 +366,13 @@ export function mountCallGate(ctx, config, deps) {
             const isForbiddenWriteTool = shortTn === 'apply_patch'
               || shortTn === 'ops_batch'
               || (shortTn === 'maid_git' && String(args.action ?? '').trim().toLowerCase() === 'commit');
-            const isSrcWrite = isForbiddenWriteTool
-              || (isFileTool && gatePaths.some((p) => ASSISTANT_SRC_EXT_RE.test(String(p))))
-              || (!isFileTool && getWriteClass().verdict === 'write' && ASSISTANT_SRC_EXT_RE.test(String(cmd || gatePath || '')));
-            if (isSrcWrite) {
-              safeNote(`工序闸｜block｜assistant-src-write｜${tn}`);
-              CALLS?.tool(tn, '拦下', 'assistant-src-write ' + summarizeArgs(args));
-              throw new Error('[工序闸·拦] 女仆助理禁写源码或提交代码｜过闸方法：请用 team_task_create / send_message 派女仆(maid1~4)在对应写域内修改');
+            const isAssistantWrite = isForbiddenWriteTool
+              || getWriteClass().verdict === 'write'
+              || (isFileTool && !/^team_task_/i.test(shortTn));
+            if (isAssistantWrite) {
+              safeNote(`工序闸｜block｜assistant-write｜${tn}`);
+              CALLS?.tool(tn, '拦下', 'assistant-write ' + summarizeArgs(args));
+              throw new Error('[工序闸·拦] 女仆助理为只读口径与初验官，严禁直接写盘改源码或正文稿件｜过闸方法：请用 team_task_create / send_message 派女仆(maid1~4)在对应写域内修改；初验发现问题请附 文件:行号 退回');
             }
             const trimmedCmd = String(cmd || '').trim();
             if (trimmedCmd && /(?:pwsh|bash|sh|exec|shell|command)/i.test(String(tn))) {
