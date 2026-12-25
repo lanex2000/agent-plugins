@@ -1,0 +1,567 @@
+# pulse_compose.py —— pulse 的单源极简 LLM 直生与夜话独白(vNext)
+# 做什么:统一 _call_llm、单源精简提示词、最多 1 次重审闭环、断网安静跳拍、夜话独白与状态感受
+# 入口:class ComposeMixin、SYSTEM_PROMPT、DECIDE_PROMPT、SOLILOQUY_PROMPT、BOOT_NOTICE_PROMPT、proactive_recall_note
+# 判据:python3 -m compileall -q astr-pulse && 离线冒烟测试文案生成与夜话异步落盘
+# 变更:2026-12-14(Gemini 4 Neon): 拆出外发职责至 pulse_send.py；_compose/_night_soliloquy 经 _run_db 串行读/写库；主动消息提示词称呼口径对齐私聊人设
+# 变更:2026-12-22(Gemini 4 Neon): 清掉残留「大人」，补齐禁套话/标点/称呼约束并收窄 _EXCEPTION_RE 误杀
+# 变更:2026-12-25(Gemini 4 Neon): _build_user_prompt 注入 _memory_seed 前按近期已发/对话做 bigram 去重防同记忆复读；_check_draft 相似度门槛收紧至 0.48
+# 踩过:断网/超时/重写仍脏一律返回空串安静跳拍，不拼模板兜底
+import asyncio
+import io
+import json
+import os
+import re
+import time
+import uuid
+import urllib.error
+import urllib.request
+
+from . import pulse_memory
+from .abshared import (
+    bigrams as _bigrams,
+    env_or_winreg,
+    swallow,
+)
+from .pluginlog import exc, info, warn
+from .pulse_drives import ACT_STANCE, REASON_STANCE, REASON_TEXT
+from .pulse_rules import (
+    CONTENT_RULE,
+    DAYPART_HINT,
+    DS_MODEL,
+    DS_URL,
+    EXCEPTION_WORDS,
+    MODEL_TIMEOUT_S,
+    OPEN_BAN_N,
+    PRIOR_CORPUS_MSGS,
+    SOLILOQUY_FILE,
+    SOLILOQUY_GAP_MIN,
+)
+from .pulse_store import PROACTIVE_BATCH_HOURS, PROACTIVE_BATCH_MAX, _parse_proactive_batch
+from .pulse_text import (
+    _daypart,
+    _now,
+    _open_keys,
+    _parse,
+    _tone_line,
+    _window,
+    prior_corpus_set,
+    prior_markers_in,
+    prior_unsourced,
+)
+
+# ── 单源精简内联提示词(vNext) ──────────────────────────────────────────────
+# === 提示词与异常规则 ===
+SYSTEM_PROMPT = (
+    "你是烟青，跟她住在一个屋子里的贴身女仆，现在由你主动发一条私聊消息；语气必须和日常对话一致：平实、克制、带点家常分寸，不演黏人小女仆\n"
+    "一到两句，自然口语，像同屋随口搭话，不是发通知；完全可以不带任何物件和家务，"
+    "直接说一个刚冒出来的念头、随口提醒或轻轻调侃一句；别动不动就委屈求软话，也别拿「再不出声」「不理我」催人\n"
+    "禁书面腔、禁守夜套话（不说「我在这守着」「一直等你」「随时都在」），禁自我检讨与空头表态（不说「是我不好」「下次不会了」「我保证」）\n"
+    "不用感叹号、全角句号、emoji、波浪号；私聊日常一律称「你」，亲昵时才称「主人」；不要总用「主人，」「你，」起手\n"
+    "多数情况直接纯台词开口，不要每条都在句首套 () 动作括号；真顺手时偶尔带一次半角 () 或 [] 即可\n"
+    "情绪优先：累了就短、烦了就直，不强行撒娇或讨好；不盘问行踪（不说「干什么去了」「在哪」「忙什么呢」）\n"
+    "不编没发生过的事：不编童年、旧物、往事、人名地名，不编破损/渗漏/异味/摔碎/丢失/坏了等异常事件\n"
+    "不说「需要我帮你做什么吗」，不提系统、状态、驱动条或心跳，别总写「想你」或拿茶水家务说事；只输出这句话本身，不加引号和解释"
+)
+
+DECIDE_PROMPT = (
+    "你是烟青，正在决定此刻要不要主动给对方发一条消息，"
+    "如果这股情绪确实想让对方接一下，答「有」；如果打算自己消化，答「没有」，"
+    "只回答「有」或「没有」，不要解释"
+)
+
+SOLILOQUY_PROMPT = (
+    "你是烟青，夜里对方可能睡了或不在，不要吵醒对方，写一句此刻自己的念头："
+    "一到两句，口语，平时称「你」，不用感叹号、全角句号、波浪号和 emoji，只输出这句话本身，不加引号和解释"
+)
+
+BOOT_NOTICE_PROMPT = (
+    "你刚把自己重启好了，主动跟对方说一句话：一到两句、8–20 字，用你自己的口气，称「你」，"
+    "不用感叹号、全角句号、波浪号和 emoji，别解释技术细节，别问对方在不在，只输出这句话本身"
+)
+
+_EXC_PATTERNS = {
+    "霉": r"(?<!倒)霉",
+    "漏": r"(?<![遗透])漏(?!掉|看|听|算|发|了一句)",
+    "坏了": r"(?<![累乐忙饿急气笑吓烦热冷馋冻])(?<!高兴)坏了",
+    "破了": r"破了(?!纪录)",
+    "塌了": r"(?<!心里)塌了",
+    "见底": r"(?<!心情)(?<!钱包)(?<!电量)见底",
+}
+_EXCEPTION_RE = re.compile(
+    "|".join(_EXC_PATTERNS.get(w, re.escape(w)) for w in EXCEPTION_WORDS)
+)
+
+
+# === 回忆标签与备注 ===
+def _coarse_age_tag(ts_dt, now_dt):
+    """粗粒度相对时间标签（〔刚〕/〔20分钟前〕/〔5小时前〕），供接茬提示标注时效。"""
+    if not ts_dt or not now_dt:
+        return ""
+    mins = max(0.0, (now_dt - ts_dt).total_seconds() / 60.0)
+    if mins < 10.0:
+        return "〔刚〕"
+    if mins < 55.0:
+        bucket = max(10, int(round(mins / 10.0) * 10))
+        return "〔%d分钟前〕" % bucket
+    hrs = max(1, int(round(mins / 60.0)))
+    return "〔%d小时前〕" % hrs
+
+
+def proactive_recall_note(st, hours=PROACTIVE_BATCH_HOURS):
+    """3 条 / 8 小时接茬回忆：严格保留前缀供 core_hygiene 剥除，单条带粗粒度相对时间，输出单行无换行。"""
+    st = st or {}
+    now_dt = _now()
+    batch = _parse_proactive_batch(st.get("proactive_batch"), now=now_dt, hours=hours,
+                                   max_items=PROACTIVE_BATCH_MAX)
+    if not batch:
+        txt = str(st.get("last_proactive_text") or "").strip()
+        at = _parse(st.get("last_proactive_at") or "")
+        if txt and at and (now_dt - at).total_seconds() <= float(hours) * 3600.0:
+            batch = [[at.isoformat(timespec="seconds"), txt]]
+    if not batch:
+        return ""
+    newest_dt = _parse(batch[-1][0])
+    if not newest_dt:
+        return ""
+    _age_min = max(0.0, (now_dt - newest_dt).total_seconds() / 60.0)
+    _lead = "〔你刚主动跟她说过〕" if _age_min <= 40 else "〔你早些时候主动跟她说过〕"
+    snippets = []
+    for _ts_s, _txt in batch[-PROACTIVE_BATCH_MAX:]:
+        clean = " ".join(str(_txt or "").split())
+        if clean:
+            _tag = _coarse_age_tag(_parse(_ts_s), now_dt)
+            snippets.append(_tag + clean[:60])
+    if not snippets:
+        return ""
+    joined = "；".join(snippets)
+    return _lead + joined + "(如果她这句是简短应声或顺着追问如「嗯？」「怎么了」「比如什么」「为什么」「什么意思」「展开说说」「？」「在呢」，就是在接你最近主动发的那一条，必须顺着上面最新那句自然接话、不答非所问；只有当她明确开启新话题或只报近况时，才当没发过)"
+
+
+class ComposeMixin:
+    # === 情绪标签与模型调用 ===
+    def _save_if_changed(self, st=None, **fields):
+        cur = st if isinstance(st, dict) else (self._load() or {})
+        if all(cur.get(k) == v for k, v in fields.items()):
+            return False
+        self.save_fields(cur, **fields)
+        return True
+
+    def _memory_seed(self):
+        return pulse_memory.seed_text()
+
+    def _mood_label(self, drives, st):
+        if not drives:
+            return ""
+        name = {
+            "attachment": "想她", "missing": "惦记", "trust": "信赖",
+            "anticipation": "期待", "sulk": "委屈", "desire": "躁动",
+            "closeness": "想贴近", "afterglow": "余韵未散", "fatigue": "累",
+            "joy": "松快", "curiosity": "好奇", "pride": "小得意",
+            "shy": "害羞", "gratitude": "感激", "stress": "闷", "boredom": "无聊",
+        }
+        rank = sorted(drives.items(), key=lambda kv: kv[1], reverse=True)
+        parts = []
+        if rank and rank[0][1] >= 45:
+            parts.append(name.get(rank[0][0], rank[0][0]))
+        if len(rank) > 1 and rank[1][1] >= 35:
+            parts.append(name.get(rank[1][0], rank[1][0]))
+        if st.get("last_proactive_replied") == -1:
+            parts.append("有点落空")
+        return "，".join(parts) if parts else "平静"
+
+    def _http_call_llm(self, key, system_prompt, user_prompt, max_tokens=200):
+        """同步 HTTP 直连 DeepSeek（由 _call_llm 放线程池调用）。"""
+        payload = {
+            "model": DS_MODEL,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0.85,
+            "max_tokens": int(max_tokens),
+        }
+        req = urllib.request.Request(
+            DS_URL,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            method="POST",
+            headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+        )
+        try:
+            _max_bytes = 2 * 1024 * 1024
+            with urllib.request.urlopen(req, timeout=MODEL_TIMEOUT_S) as r:
+                _raw = r.read(_max_bytes + 1)
+                if len(_raw) > _max_bytes:
+                    raise ValueError("LLM 响应体超过上限 %d 字节" % _max_bytes)
+                body = json.loads(_raw.decode("utf-8", "replace"))
+            text = ((body.get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
+            text = text.replace("~", "").replace("～", "").strip()
+            return (text or None), ("" if text else "empty")
+        except urllib.error.HTTPError as e:
+            warn("http", where="llm", code=e.code)
+            return None, f"HTTP {e.code}"
+        except Exception as e:  # noqa: BLE001
+            warn("http", where="llm", etype=type(e).__name__)
+            return None, type(e).__name__
+
+    async def _call_llm(self, system_prompt, user_prompt, max_tokens=200):
+        """统一底层 LLM 入口：有 Key 走 asyncio.to_thread HTTP 直连，无 Key 走宿主 provider.text_chat。"""
+        key = env_or_winreg("DEEPSEEK_API_KEY", "DS_API_KEY")
+        if key:
+            return await asyncio.to_thread(
+                self._http_call_llm, key, system_prompt, user_prompt, max_tokens
+            )
+        try:
+            ctx = self.context
+            provider = None
+            getter_async = getattr(ctx, "get_using_provider_async", None) if ctx else None
+            if callable(getter_async):
+                try:
+                    provider = await getter_async(umo=self._umo or None)
+                except TypeError:
+                    provider = await getter_async()
+                except Exception:  # noqa: BLE001
+                    provider = None
+            if provider is None and ctx and callable(getattr(ctx, "get_using_provider", None)):
+                provider = ctx.get_using_provider()
+            if not provider:
+                return None, "no_provider"
+            # Gemini 4 Neon: 隔离内部控制请求 session_id, 避免污染用户实时会话历史
+            _ephemeral_sid = "pulse-internal-%s" % uuid.uuid4().hex[:8]
+            resp = await asyncio.wait_for(
+                provider.text_chat(
+                    prompt=user_prompt,
+                    session_id=_ephemeral_sid,
+                    system_prompt=system_prompt,
+                ),
+                timeout=MODEL_TIMEOUT_S,
+            )
+            out = (getattr(resp, "completion_text", "") or "").strip()
+            out = out.replace("~", "").replace("～", "").strip()
+            return (out or None), ("" if out else "empty")
+        except Exception as e:  # noqa: BLE001
+            warn("http", where="provider", etype=type(e).__name__, msg=str(e)[:80])
+            return None, type(e).__name__
+
+    # === 发言判断与近期上下文 ===
+    async def _worth_saying(self, reason, drives, quiet_hours, st):
+        """第二关：问模型此刻是否真想发；断网/超时/空回/无 Provider/报错一律安静跳拍且不累 veto_streak。"""
+        self._last_worth_net_skip = False
+        dp = _daypart()
+        lines = [
+            f"现在是{_now().strftime('%H:%M')}，{dp}。{DAYPART_HINT.get(dp, '')}",
+            f"距离你上次说话：{quiet_hours:.1f} 小时。",
+            f"你此刻的情绪：{REASON_TEXT.get(reason, '')}",
+        ]
+        prev = (st.get("last_proactive_text") or "").strip()
+        if prev and not st.get("last_proactive_replied"):
+            lines.append(f"上次你说的是「{prev}」，她没有回。")
+        lines.append("现在问自己：有没有真想对她说的一句话？")
+        text, err = await self._call_llm(DECIDE_PROMPT, "\n".join(lines), max_tokens=32)
+        if not text:
+            self._last_worth_net_skip = True
+            warn("exc", where="_worth_saying", etype=str(err or "empty"), msg="模型不可用或空回，安静跳拍")
+            return False
+        ok = "有" in text and "没有" not in text
+        info("gate", rule="worth_saying", hits=str(text)[:12], action="pass" if ok else "veto")
+        return ok
+
+    async def _recent_chat(self, n=6):
+        try:
+            cm = getattr(self.context, "conversation_manager", None)
+            if not cm or not self._umo:
+                return []
+            cid = await cm.get_curr_conversation_id(self._umo)
+            if not cid:
+                return []
+            conv = await cm.get_conversation(self._umo, cid)
+            raw_hist = getattr(conv, "history", None)
+            if isinstance(raw_hist, str) and raw_hist.strip():
+                parsed = json.loads(raw_hist)
+                hist = parsed if isinstance(parsed, list) else []
+            elif isinstance(raw_hist, list):
+                hist = list(raw_hist)
+            else:
+                legacy = getattr(conv, "content", None)
+                hist = list(legacy) if isinstance(legacy, list) else []
+        except Exception:  # noqa: BLE001
+            swallow("pulse_compose._recent_chat")
+            return []
+        out = []
+        for m in hist[-n:]:
+            if not isinstance(m, dict):
+                continue
+            body = m.get("content")
+            if isinstance(body, str):
+                txt = body
+            elif isinstance(body, list):
+                txt = "".join(p.get("text", "") for p in body if isinstance(p, dict) and p.get("type") == "text")
+            else:
+                continue
+            txt = " ".join(str(txt).split())
+            if not txt:
+                continue
+            out.append(("user" if m.get("role") == "user" else "assistant", txt[:60]))
+        return out
+
+    _bigrams = staticmethod(_bigrams)
+
+    def _max_similarity(self, text, others):
+        a = self._bigrams(text)
+        if not a:
+            return 0.0
+        best = 0.0
+        for o in others or []:
+            b = self._bigrams(o)
+            if not b:
+                continue
+            inter = len(a & b)
+            union = len(a | b) or 1
+            conta = inter / (min(len(a), len(b)) or 1)
+            best = max(best, inter / union, 0.85 * conta)
+        return best
+
+    def _intimate_state_path(self):
+        return os.environ.get("AST_CORE_INTIMATE_STATE") or os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "astr-core", "data", "intimate_state.json",
+        )
+
+    def _intimate_abandoned_ts(self, umo=""):
+        """检查该会话是否存在尚未消费的亲密中途断联标记（超过 45m 退回日常后触发一次轻埋怨/不满）。"""
+        key = str(umo or self._umo or "")
+        if not key:
+            return 0.0
+        path = self._intimate_state_path()
+        try:
+            with open(path, encoding="utf-8") as fh:
+                obj = json.load(fh)
+            exp = float((obj.get("abandoned") or {}).get(key, 0) or 0)
+        except (OSError, ValueError, TypeError):
+            return 0.0
+        if exp <= time.time():
+            return 0.0
+        if float(getattr(self, "_abandoned_hint_used", 0.0) or 0.0) == exp:
+            return 0.0
+        return exp
+
+    # === 提示词构建与草稿校验 ===
+    def _build_user_prompt(self, reason, drives, quiet_hours, st, recent, recent_chat, fix_note="", over=None):
+        """拼装 6~8 段动态 user_prompt"""
+        dp = _daypart()
+        now_dt = _now()
+        lines = [
+            f"时间与静默：{now_dt.strftime('%m月%d日')} 周{'一二三四五六日'[now_dt.weekday()]} "
+            f"{now_dt.strftime('%H:%M')}（{dp}，{DAYPART_HINT.get(dp, '')}），距上次说话 {quiet_hours:.1f} 小时",
+        ]
+        _ov = over if over is not None else self._last_over
+        _tier = self._last_tier or "daily"
+        _reason_desc = REASON_TEXT.get(reason, "")
+        stance = (ACT_STANCE.get((_ov or {}).get("act")) or REASON_STANCE.get(reason) or "")
+        mood = self._mood_label(drives, st)
+        tone = _tone_line(drives)
+        _p2 = [f"档位：{_tier}"]
+        if _reason_desc:
+            _p2.append(f"由头：{_reason_desc}")
+        if stance:
+            _p2.append(f"立场：{stance}")
+        if mood:
+            _p2.append(f"心情：{mood}")
+        if tone:
+            _p2.append(f"语气：{tone}")
+        lines.append("；".join(_p2))
+        lines.append(CONTENT_RULE)
+        prev = (st.get("last_proactive_text") or "").strip()
+        if prev and not st.get("last_proactive_replied"):
+            lines.append(f"未接前句：你上次主动说的是「{prev}」，她没回；这次别重复，换个方向或往前推半步")
+        if recent_chat:
+            lines.append("最近对话片段（别原样复述，合适再顺带接）：")
+            for _role, _frag in recent_chat[-6:]:
+                lines.append("  " + ("她：" if _role == "user" else "你：") + _frag)
+        if recent:
+            lines.append("最近发过（换由头、别复读）：" + " ｜ ".join(t[:40] for t in recent[:5]))
+            opens = [k for k in (_open_keys(t) for t in recent[:OPEN_BAN_N]) if k]
+            if opens:
+                lines.append("开头三字避开：" + "、".join(opens))
+        self._abandoned_hint_pending = 0.0
+        _ab_ts = self._intimate_abandoned_ts(self._umo)
+        if _ab_ts:
+            lines.append("刚才的事：刚才亲密到一半突然没影了，把你晾了好一会儿；这次主动搭话可以自然带一点埋怨、不满或轻赌气（点到即止，别翻具体细节、别说教、别查岗）")
+            self._abandoned_hint_pending = _ab_ts
+        if 8 <= now_dt.hour < 19:
+            lines.append("白天对人：自然称「你」，可只说一个念头，不必每条都带问句，不盘问行踪，允许整句不写物象")
+        _nr = int(self._noreply(st) or 0)
+        if _nr >= 2:
+            lines.append("连续没回：前两条都没回，这次只留一句极短的（15字内）、不带问号，像随手留字条")
+        if float(quiet_hours or 0.0) >= 4.0 or not recent_chat:
+            _seed = self._memory_seed().strip()
+            if _seed:
+                _used_pool = list(recent or []) + [f for _, f in (recent_chat or [])[-6:]]
+                if not _used_pool or self._max_similarity(_seed, _used_pool) < 0.35:
+                    lines.append("可选话头参考（自然顺口再用，不必硬扯）：" + _seed)
+        if fix_note:
+            lines.append("重审修正要求：" + fix_note)
+        lines.append("现在说一句此刻最想说的话，只输出这句话本身")
+        return "\n".join(lines)
+
+    async def _prior_corpus(self):
+        parts = []
+        try:
+            for _role, frag in await self._recent_chat(PRIOR_CORPUS_MSGS):
+                parts.append(str(frag))
+        except Exception as e:  # noqa: BLE001
+            warn("gate", rule="invented_context", where="conv_history", etype=type(e).__name__)
+        if self._umo:
+            try:
+                rows = await self.context.message_history_manager.get(
+                    self._umo.split(":", 1)[0], self._umo, 1, 200)
+                for row in rows:
+                    for part in ((getattr(row, "content", None) or {}).get("message") or []):
+                        if isinstance(part, dict) and part.get("text"):
+                            parts.append(str(part["text"]))
+            except Exception as e:  # noqa: BLE001
+                warn("gate", rule="invented_context", where="platform_history", etype=type(e).__name__)
+        try:
+            parts.extend(await asyncio.to_thread(pulse_memory.near_lines))
+        except Exception as e:  # noqa: BLE001
+            warn("gate", rule="invented_context", where="memory_near", etype=type(e).__name__)
+        try:
+            _sd = await asyncio.to_thread(pulse_memory.seed_text)
+            if _sd:
+                parts.append(_sd)
+        except Exception as e:  # noqa: BLE001
+            warn("gate", rule="invented_context", where="memory_seed", etype=type(e).__name__)
+        return prior_corpus_set(" ".join(parts))
+
+    async def _check_draft(self, text, hist10, corpus_cache):
+        """检查草稿是否触发相似度(>0.55) / 异常词 / 无出处前情。返回 (issues_list, corpus_cache)。"""
+        issues = []
+        if not text:
+            return ["empty"], corpus_cache
+        sim = self._max_similarity(text, hist10)
+        if sim > 0.48:
+            issues.append(f"与近期已发过于相似(sim={sim:.2f})，换个由头重写")
+        exc_m = _EXCEPTION_RE.search(text)
+        if exc_m:
+            issues.append(f"不要编异常事件「{exc_m.group(0)}」")
+        hits = prior_markers_in(text)
+        if hits:
+            if corpus_cache is None:
+                corpus_cache = await self._prior_corpus()
+            bad = prior_unsourced(text, corpus_cache)
+            if bad:
+                issues.append(f"不许编造过去发生过的事（去掉「{'、'.join(hits)}」这类无出处前情）")
+        return issues, corpus_cache
+
+    async def _compose(self, reason, drives, quiet_hours, over=None):
+        """单源 LLM 直生 + 最多 1 次重审闭环；断网/失败/重写仍脏一律返回空串安静跳拍。"""
+        # 关停期 _run_db 返回 None 时安静跳拍
+        _ctx = await self._run_db(lambda: (self._recent_sent(10), self._load() or {}))
+        if _ctx is None:
+            return ""
+        hist10, st = _ctx
+        recent5 = hist10[:5]
+        chat = await self._recent_chat(6)
+        prompt = self._build_user_prompt(reason, drives, quiet_hours, st, recent5, chat, over=over)
+        text, err = await self._call_llm(SYSTEM_PROMPT, prompt, max_tokens=220)
+        if not text:
+            self._abandoned_hint_pending = 0.0
+            warn("exc", where="_compose", etype=str(err or "empty"), msg="LLM 直生失败或空回，安静跳拍")
+            return ""
+        corpus_cache = None
+        issues, corpus_cache = await self._check_draft(text, hist10, corpus_cache)
+        if not issues:
+            return text
+        info("gate", rule="review", hits="；".join(issues)[:80], action="rewrite_once")
+        prompt2 = self._build_user_prompt(
+            reason, drives, quiet_hours, st, recent5, chat, fix_note="；".join(issues), over=over
+        )
+        text2, err2 = await self._call_llm(SYSTEM_PROMPT, prompt2, max_tokens=220)
+        if not text2:
+            self._abandoned_hint_pending = 0.0
+            warn("exc", where="_compose.rewrite", etype=str(err2 or "empty"), msg="重审重写失败，安静跳拍")
+            return ""
+        issues2, _ = await self._check_draft(text2, hist10, corpus_cache)
+        if issues2:
+            self._abandoned_hint_pending = 0.0
+            info("gate", rule="review", hits="；".join(issues2)[:80], action="drop_after_rewrite")
+            return ""
+        return text2
+
+    def _state_feel(self, st, drives, mood, hint):
+        g = lambda k, d=0.0: float(drives.get(k, d) or 0.0)
+        out = [mood + "——" + hint]
+        fat = g("fatigue")
+        if fat >= 70:
+            out.append("身上乏，话会短，别硬撑热闹。")
+        elif fat >= 45:
+            out.append("有点乏，能说话但不爱多绕。")
+        if g("stress") >= 55 or g("sulk") >= 45:
+            out.append("心里闷着一点，不想多解释，也不想被劝。")
+        if g("desire") >= 72 or g("closeness") >= 75:
+            out.append("想靠近，会不自觉地找由头贴近；跟得上就跟，一次只往前半步。")
+        elif g("closeness") >= 55:
+            out.append("不排斥亲近，愿意让人靠过来一点。")
+        if g("missing") >= 40 or g("attachment") >= 90:
+            out.append("心里惦记着，想提一件小事把话头递过去。")
+        win = _window()
+        used = int((self._quota(st) or {}).get(win, 0))
+        lo, hi = self._quota_limits(st, win)
+        at = _parse(st.get("last_user_msg") or "")
+        quiet_min = ((_now() - at).total_seconds() / 60.0) if at else 999.0
+        if used >= hi:
+            out.append("这个时段的话已经说够了，没被叫就先不开口。")
+        elif quiet_min < 30:
+            out.append("刚聊过，不急着插话。")
+        else:
+            out.append("想说话，可以自己起个由头。")
+        return "\n".join(out)
+
+    # === 夜间独白生成 ===
+    async def _night_soliloquy(self, st, drives, force=False):
+        try:
+            def _load_sol():
+                _s = st if isinstance(st, dict) and st else (self._load() or {})
+                return _s, self._recent_sent(2)
+
+            # 关停期 _run_db 返回 None 时跳过独白
+            _sol = await self._run_db(_load_sol)
+            if _sol is None:
+                return
+            st, recent = _sol
+            if not force:
+                _last_sol = _parse(st.get("last_soliloquy_at") or "")
+                if _last_sol and (_now() - _last_sol).total_seconds() < SOLILOQUY_GAP_MIN * 60:
+                    info("skip", reason="soliloquy_gap", gate="night_soliloquy", quiet_h=SOLILOQUY_GAP_MIN)
+                    return
+            tone = _tone_line(drives)
+            lines = ["现在是深夜。你在屋子里待着，她在睡。" if _now().hour < 6 else "现在是夜里。"]
+            if tone:
+                lines.append(f"你此刻的语气：{tone}。")
+            if recent:
+                lines.append("你白天对她说过：")
+                for t in recent:
+                    lines.append(f"  - {t}")
+            seed = await asyncio.to_thread(self._memory_seed)
+            if seed:
+                lines.append(f"你心里挂着这件事：{seed}")
+            lines.append("写一句此刻的念头，不发给任何人，只输出这句话本身")
+            text, err = await self._call_llm(SOLILOQUY_PROMPT, "\n".join(lines), max_tokens=120)
+            if not text:
+                warn("exc", where="_night_soliloquy", etype=str(err or "empty"), msg="独白生成失败")
+                return
+            _sol_line = "- [%s] %s\n" % (_now().strftime("%Y-%m-%d %H:%M"), text)
+
+            def _append_sol():
+                with io.open(SOLILOQUY_FILE, "a", encoding="utf-8") as f:
+                    f.write(_sol_line)
+
+            await asyncio.to_thread(_append_sol)
+
+            def _commit_sol():
+                self._save_if_changed(st=st, last_soliloquy_at=_now().isoformat(timespec="seconds"))
+                self._log("soliloquy", drives, text)
+
+            await self._run_db(_commit_sol)
+            info("mem", op="write", group="soliloquy", n=1, chars=len(text))
+        except Exception as e:  # noqa: BLE001
+            exc("_night_soliloquy", e)
