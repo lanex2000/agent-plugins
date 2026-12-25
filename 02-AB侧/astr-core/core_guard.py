@@ -46,7 +46,7 @@ from .core_intimate import (
     phase as intimate_phase,
     sess_key as _sess_key,
 )
-from .pluginlog import exc, info
+from .pluginlog import exc, info, warn
 
 # ── 同回合去重与跨回合同内容闸 ────────────────────────────────────────
 # === 常量与正则规则 ===
