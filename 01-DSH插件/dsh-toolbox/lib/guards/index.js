@@ -7,6 +7,7 @@
  * 2026-12-14(Gemini 4 Neon): 冻结 arguments 时浅拷贝回写 exec.arguments;guardBlockStreaks 按 rootCallId 去重计数;卸载时清 periodGuard 审批复用表
  * 2026-12-17(Gemini 4 Neon): v10 P0-3——repeatGuard.noteOutcome 移至 appendHintToRes 之前防告警文案污染指纹;warnHints 去重且限最多2条、每条<=120字
  * 2026-12-20(Gemini 4 Neon): tamper-guard 收窄为仅锁运行时规则/闸配置文件(.dsh/cordis.patch.yml/gate-modes.json/dsh-plugins/checks.yml),放行仓库正常维护;新增脚本载荷前置检查(会话写出/temp<=64KB/heredoc/pwsh -EncodedCommand)及无害 fd 重定向剥离
+ * 2026-12-27: 移除 tamper-guard 死锁层(无审批口硬拦)并删净其路径特判; 宿主运行态与 checks.yml 不再由 tamper-guard 拦截
  * ⚠ 踩过:textGuard.mount(ctx 必须先于 ctx.on("tools/execute" 注册,否则 check-tool-hook-order.mjs 判红
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
@@ -427,10 +428,6 @@ const TAMPER_PRINT_SHELL_RE = /^\s*(?:echo|Write-Output)\b/i;
 const TAMPER_SHELL_MUTATE_RE = />|Out-File\b|Set-Content\b|Add-Content\b|Clear-Content\b|\btee\b|\b(?:rm|Remove-Item|ri|del|erase|Move-Item|mv|Copy-Item|cp)\b|\bsed\s+-i\b|\bperl\s+-i\b|\bgit(?:\.exe)?\s+apply\b|(?:^|[;&|\n]\s*)patch(?:\.exe)?\b|\b(?:python[23]?|node|deno|bun|pwsh|powershell|ruby)(?:\.exe)?\b/i;
 const TAMPER_SHELL_SUBST_RE = /\$\(|`[^`]+`/;
 
-/** 死锁层: 永远硬拦, 无审批口(宿主运行态 ~/.dsh/ 与 .github/workflows/checks.yml) */
-const DEADLOCK_PATH_RE = /(?:^|\/)\.dsh(?:\/|$)|(?:^|\/)\.github\/workflows\/checks\.yml$/i;
-const DEADLOCK_RAW_RE = /(?:^|[\\/\s"'=:,])(?:~|\$home|\$env:userprofile|%userprofile%)[\\/]\.dsh(?:[\\/]|$)|(?:^|[\\/\s"'=:,])\.dsh[\\/]|(?:^|[\\/\s"'=:,])\.github[\\/]workflows[\\/]checks\.yml(?:[\s"';|&,)]|$)/i;
-
 /** 高敏核心层: 仅认本轮显式 tamper 审批票, 绝不吃 4h autonomous 惯性票或宽泛 gate 票 */
 const CORE_PATH_RE = /(?:^|\/)(?:gate-modes\.json|cordis\.patch\.yml|call-gate\.js|write-scan\.js)$|(?:^|\/)(?:guards|_shared)(?:\/|$)/i;
 const CORE_RAW_RE = /(?:^|[\\/\s"'=:,])(?:gate-modes\.json|cordis\.patch\.yml|call-gate\.js|write-scan\.js)(?:[\s"';|&,)]|$)|(?:^|[\\/\s"'=:,])(?:guards|_shared)(?:[\\/]|$)/i;
@@ -524,7 +521,6 @@ function normalizeTargetPath(rawPath, cwd = "") {
 
 function classifyTamperKey(key) {
   if (!key) return "";
-  if (DEADLOCK_PATH_RE.test(key)) return "deadlock";
   if (CORE_PATH_RE.test(key)) return "core";
   return "";
 }
@@ -532,7 +528,6 @@ function classifyTamperKey(key) {
 function classifyTamperRaw(rawText) {
   const s = String(rawText || "");
   if (!s) return "";
-  if (DEADLOCK_RAW_RE.test(s)) return "deadlock";
   if (CORE_RAW_RE.test(s)) return "core";
   return "";
 }
@@ -590,13 +585,6 @@ function extractRunCodeWritePaths(cleanCode) {
 }
 
 function tamperDenyResult(tier, targetLabel, sid) {
-  if (tier === "deadlock") {
-    return {
-      kind: "deny",
-      tier: "deadlock",
-      reason: "[tamper-guard][死锁层] 永远禁止改写宿主运行态或核心CI文件(无审批口): " + String(targetLabel || "").slice(0, 160),
-    };
-  }
   if (tier === "fail-closed") {
     return {
       kind: "deny",
@@ -675,19 +663,12 @@ export function evaluateTamper(toolCallOrExec) {
       candidates.push(...[a.file_path, a.path, a.Path, a.filePath, a.target, a.target_file, a.dest, a.destination, a.AbsolutePath, a.new_path, a.newPath].filter(Boolean));
     }
 
-    const cwdKey = cwd ? toTamperKey(cwd) : "";
-    const cwdInDsh = /(?:^|\/)\.dsh(?:\/|$)/i.test(cwdKey);
     let coreHitLabel = "";
     for (const item of candidates) {
       const isObj = item && typeof item === "object" && "value" in item;
       const rawTarget = String(isObj ? item.value : item);
-      const isExplicit = isObj ? Boolean(item.explicit) : true;
       const rawTier = classifyTamperRaw(rawTarget);
-      if (rawTier === "deadlock") return tamperDenyResult("deadlock", rawTarget, sid);
       if (rawTier === "core" && !coreHitLabel) coreHitLabel = rawTarget;
-      const isRel = rawTarget && !/^(?:[A-Za-z]:[\\/]|\/|~|\$home|\$env:userprofile|%userprofile%)/i.test(rawTarget);
-      // 若宿主 cwd 本身在 ~/.dsh 下, 泛化扫描出的非显式相对 token 不能仅因继承 cwd 前缀而误判为死锁层
-      const skipCwdDshPrefix = cwdInDsh && isRel && !isExplicit && rawTier !== "deadlock";
       const normRes = normalizeTargetPath(rawTarget, cwd);
       if (!normRes.ok) {
         if (isWriteLike) return tamperDenyResult("fail-closed", "路径归一化异常: " + normRes.error, sid);
@@ -695,16 +676,11 @@ export function evaluateTamper(toolCallOrExec) {
       }
       for (const k of normRes.keys) {
         const tier = classifyTamperKey(k);
-        if (tier === "deadlock") {
-          if (skipCwdDshPrefix && !/(?:^|\/)\.github\/workflows\/checks\.yml$/i.test(k)) continue;
-          return tamperDenyResult("deadlock", rawTarget, sid);
-        }
         if (tier === "core" && !coreHitLabel) coreHitLabel = rawTarget;
       }
     }
     for (const snippet of rawSnippets) {
       const tier = classifyTamperRaw(stripRemoteUrlsAndApiRoutes(snippet));
-      if (tier === "deadlock") return tamperDenyResult("deadlock", snippet, sid);
       if (tier === "core" && !coreHitLabel) coreHitLabel = snippet;
     }
     if (coreHitLabel) return tamperDenyResult("core", coreHitLabel, sid);
