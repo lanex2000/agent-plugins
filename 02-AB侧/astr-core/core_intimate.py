@@ -5,6 +5,7 @@
 # 变更:2026-12-22(Gemini 4 Neon): 移除已下岗的 mark() 与全部正则/词表启发式，完全交由 core_intent.py 单次语义分类驱动
 # 变更:2026-12-22(Gemini 4 Neon): 修 off 误清 abandoned 死链、损坏 JSON 重复读盘、删死字段 quiet_turns/glow_turns、抽单一 _expire_rec
 # 变更:2026-12-25(Gemini 4 Neon): apply_classified 禁止 off 直接跃迁至 afterglow(仅允许从 intimate/afterglow 进入或延续)，杜绝余韵永动死循环
+# 变更:2026-12-26(Gemini 4 Neon): 引入显式转移白名单 _ALLOWED_TRANSITIONS、余韵 15 分/4 轮双顶与只读 snapshot()，为状态机减法重构铺轨
 # 依赖:标准库 atexit/contextlib/json/os/threading/time/uuid
 # 被谁用:core_intent(入站写入三态)、core_guard(出口取状态与会话键)、core_inject(段内注入亲密块)
 # 不许做:不写库、不发消息、不判业务对错；仅落本地 intimate_state.json
@@ -21,20 +22,27 @@ from .abshared import replace_retry
 
 # === 窗口常量与持久化状态 ===
 _WIN = 20 * 60                  # 点亮后二十分钟内仍算在段内：段里那句「嗯」不该熄灯
-_AFTERGLOW_WIN = 25 * 60        # 熄灯后转余韵25分钟，避免硬切回日常口径
+_AFTERGLOW_WIN = 15 * 60        # 熄灯后转余韵15分钟（配轮次硬顶防长驻，后续切两态可直接置0下线）
+_AFTERGLOW_MAX_TURNS = 4        # 余韵最多持续 4 轮，超出自动自然收口回 off
 _ABANDON_WIN = 6 * 3600         # 亲密中途静音断联标记，供 45m 后主动搭话带轻埋怨/不满(6h 有效)
+_ALLOWED_TRANSITIONS = {
+    "off": ("off", "intimate"),
+    "intimate": ("intimate", "afterglow", "off"),
+    "afterglow": ("afterglow", "intimate", "off"),
+}
 _ACTIVE_FIELDS = ("state", "start", "role")
-_GLOW_FIELDS = ("afterglow",)
+_GLOW_FIELDS = ("afterglow", "glow_turns")
 _STATE_PATH = os.environ.get("AST_CORE_INTIMATE_STATE") or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "data", "intimate_state.json")
 _PERSIST_FIELDS = (
     ("state", float),
     ("start", float),
     ("afterglow", float),
+    ("glow_turns", int),
     ("abandoned", float),
     ("role", str),
 )
-# 单状态 dict: 会话键 -> {"state": exp, "start": ts, "afterglow": exp, "abandoned": exp, "role": "dom"|"default"}
+# 单状态 dict: 会话键 -> {"state": exp, "start": ts, "afterglow": exp, "glow_turns": n, "abandoned": exp, "role": "dom"|"default"}
 _sessions: dict[str, dict] = {}
 _loaded = False
 _STATE_LOCK = threading.RLock()
@@ -68,6 +76,7 @@ def _expire_rec(rec: dict, key: str, now: float, stamp_abandoned: bool = True) -
         rec.pop("role", None)
     if rec.get("afterglow", 0) <= now:
         rec.pop("afterglow", None)
+        rec.pop("glow_turns", None)
     if rec.get("abandoned", 0) <= now:
         rec.pop("abandoned", None)
     return changed
@@ -293,6 +302,12 @@ def apply_classified(key: str, new_phase: str, new_role: str = "default") -> str
             old_phase = "afterglow"
         else:
             old_phase = "off"
+        if target not in _ALLOWED_TRANSITIONS.get(old_phase, ("off",)):
+            target = "off"
+        if target == "afterglow":
+            next_glow = (int(rec.get("glow_turns", 0)) + 1) if (rec and old_phase == "afterglow") else 1
+            if _AFTERGLOW_MAX_TURNS <= 0 or next_glow > _AFTERGLOW_MAX_TURNS:
+                target = "off"
         if target == "intimate":
             if rec is None:
                 rec = {}
@@ -303,12 +318,14 @@ def apply_classified(key: str, new_phase: str, new_role: str = "default") -> str
             rec["role"] = role_val
             _clear_fields(rec, (*_GLOW_FIELDS, "abandoned"))
             _save()
-        elif target == "afterglow" and old_phase in ("intimate", "afterglow"):
+        elif target == "afterglow":
             if rec is None:
                 rec = {}
                 _sessions[key] = rec
+            prev_glow = int(rec.get("glow_turns", 0)) if old_phase == "afterglow" else 0
             _clear_fields(rec, (*_ACTIVE_FIELDS, "abandoned"))
             rec["afterglow"] = now + _AFTERGLOW_WIN
+            rec["glow_turns"] = prev_glow + 1
             _save()
         else:
             # 切 off 时保留未消费的 abandoned 标记，供后续 consume_abandoned 一次性衔接
@@ -381,3 +398,35 @@ def consume_abandoned(key: str) -> bool:
 def active(key: str) -> bool:
     """该会话此刻是否在亲密段内(余韵不算，粗话不放行)"""
     return phase(key) == "intimate"
+
+
+def snapshot(key: str) -> dict:
+    """返回当前会话只读状态快照（供分类器与后续状态机减法重构统一消费）。"""
+    now = time.time()
+    with _STATE_LOCK:
+        _load()
+        rec = _sessions.get(key)
+        if rec and _expire_rec(rec, key, now, stamp_abandoned=True):
+            _save()
+        if rec is not None and not rec:
+            _sessions.pop(key, None)
+            rec = None
+        if rec and rec.get("state", 0) > now:
+            cur_phase = "intimate"
+            cur_role = rec.get("role", "default")
+            glow_turns = 0
+        elif rec and rec.get("afterglow", 0) > now:
+            cur_phase = "afterglow"
+            cur_role = "default"
+            glow_turns = int(rec.get("glow_turns", 0))
+        else:
+            cur_phase = "off"
+            cur_role = "default"
+            glow_turns = 0
+        return {
+            "phase": cur_phase,
+            "role": cur_role,
+            "in_intimate": cur_phase == "intimate",
+            "glow_turns": glow_turns,
+            "glow_max_turns": _AFTERGLOW_MAX_TURNS,
+        }

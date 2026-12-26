@@ -12,6 +12,7 @@
 
 # 变更:2026-12-22(Gemini 4 Neon): _req_seq/_applied_seq 改 OrderedDict 真 LRU、纯多图/混合占位符过滤、is_private_safe 传轻错误日志
 # 变更:2026-12-26(Gemini 4 Neon): 分类器输入补当前北京时间与距上一条对话间隔(gap_min)，防止长间隔后凭旧历史把短叹词误判为 intimate
+# 变更:2026-12-26(Gemini 4 Neon): 消费 core_intimate.snapshot() 透传余韵轮次；收紧 afterglow→intimate 门槛防索抱误开二轮，明确 intimate 喊停/澄清误会切 afterglow
 import json
 import re
 import time
@@ -21,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from .abnet import ahttp_post
 from .abshared import env_or_winreg
 from .core_const import is_private_safe
-from .core_intimate import apply_classified, phase as get_phase, sess_key
+from .core_intimate import apply_classified, phase as get_phase, sess_key, snapshot as get_snapshot
 from .pluginlog import info, warn
 
 # === 模型与提示词 ===
@@ -43,8 +44,9 @@ _SYS_PROMPT = (
     '   - "intimate"：双方正在或明确要进入亲密、暧昧、身体接触或主导交付场景'
     '（包含含蓄说法，如“你来呗”“交给她发挥”“关灯”“我不动”“先推下去”“凑近”“摩擦”“想不想”等）；'
     '若 cur_phase 已是 intimate 且对方仍在回应、推进、调侃、配合或短暂沉默（如“...”“嗯”），保持 intimate；'
+    '若 cur_phase="afterglow"（刚收尾安顿阶段），贴贴、索抱、嫌毯子薄或撒娇说“我要你”“抱我”“陪我”均属温存余韵，保持 afterglow，切勿误切回 intimate——只有用户明确提出再来一轮、继续做或发起具体性动作时才切回 intimate；'
     '若 cur_phase="off" 且距上一条对话已超过 30 分钟，旧历史已过时，严禁凭旧历史把短叹词（如“啊...”“嗯”“唔”“哦”）判成 intimate，须最新用户消息自身明确含亲密意图才切 intimate\n'
-    '   - "afterglow"：刚从 intimate 收尾，转入温存、缓口气、收拾或余韵（硬约束：仅当 cur_phase 为 intimate 或 afterglow 时才允许输出 "afterglow"；若 cur_phase 为 "off"，严禁输出 "afterglow"）\n'
+    '   - "afterglow"：刚从 intimate 收尾，转入温存、缓口气、收拾、穿衣或余韵（包括在 intimate 中用户明确喊停、澄清误会或表示累了只想抱抱，如“不是又想要了”“别动了，抱我就好”“做不动了”）；硬约束：仅当 cur_phase 为 intimate 或 afterglow 时才允许输出 "afterglow"，若 cur_phase 为 "off" 严禁输出 "afterglow"；若余韵已持续多轮且转入闲聊/日常，切回 "off"\n'
     '   - "off"：普通日常闲聊、吃饭做饭、干活、查报错/改代码/跑脚本/重启后端，或纯睡眠道别（“关灯睡觉/晚安”，无暧昧氛围）；以及冷拒/退场/收口（“行了/不用了/不需要/别管了/你自己待着/留什么灯/关门”），即使 cur_phase=intimate 也必须切 "off"\n'
     '2. role：仅当 phase=intimate 且用户明确要求对方主导/管教/当主人/当m时为 "dom"，其余一律 "default"\n'
     "3. move（只判断“用户自己”此刻的去留动作）：\n"
@@ -286,14 +288,19 @@ async def classify_and_apply(event, context):
         warn("intent_clf", why="missing DEEPSEEK_API_KEY")
         return None
 
-    cur_phase = get_phase(key)
+    snap = get_snapshot(key)
+    cur_phase = snap["phase"]
     now_ts = time.time()
     prev_mem_ts = _touch_last_ts(key, now_ts)
     recent, conv_ts = await _recent_snippet(context, key)
     ref_ts = prev_mem_ts if prev_mem_ts is not None else conv_ts
     gap_min = max(0.0, (now_ts - ref_ts) / 60.0) if ref_ts is not None else None
     now_str = datetime.fromtimestamp(now_ts, _BJ_TZ).strftime("%Y-%m-%d %H:%M")
-    user_parts = [f"cur_phase={cur_phase}｜当前时间={now_str}｜距上一条对话={_fmt_gap(gap_min)}"]
+    head = f"cur_phase={cur_phase}"
+    if cur_phase == "afterglow" and snap.get("glow_turns", 0) > 0:
+        head += f"｜余韵已第{snap['glow_turns']}/{snap['glow_max_turns']}轮"
+    head += f"｜当前时间={now_str}｜距上一条对话={_fmt_gap(gap_min)}"
+    user_parts = [head]
     if recent:
         user_parts.append("最近对话：\n" + recent)
     user_parts.append("最新用户消息：" + text[-_USER_CLIP:])
@@ -353,15 +360,17 @@ async def classify_and_apply(event, context):
 
     new_phase, move, new_role, tones, ack, repeat_ask = verdict
     old_phase = apply_classified(key, new_phase, new_role)
+    actual_phase = get_phase(key)
     setattr(event, "_ab_intent_move", move)
     setattr(event, "_ab_intent_tone", tones)
     setattr(event, "_ab_intent_ack", ack)
     setattr(event, "_ab_intent_repeat_ask", repeat_ask)
-    if old_phase != new_phase or move != "none" or tones != ("neutral",) or ack or repeat_ask:
+    if old_phase != actual_phase or new_phase != actual_phase or move != "none" or tones != ("neutral",) or ack or repeat_ask:
         info(
             "intent_clf",
             prev=old_phase,
-            phase=new_phase,
+            phase=actual_phase,
+            raw_phase=new_phase if new_phase != actual_phase else "",
             move=move,
             role=new_role,
             tone=",".join(tones),
@@ -369,7 +378,7 @@ async def classify_and_apply(event, context):
             repeat_ask=repeat_ask,
         )
     return {
-        "phase": new_phase,
+        "phase": actual_phase,
         "move": move,
         "role": new_role,
         "tone": list(tones),

@@ -5,6 +5,7 @@
 # 变更:2026-12-12(Gemini 4 Neon): 合并亲密/日常避让逻辑至 _rhythm_nudges；check_state/inject_mood 经 _run_db 串行读/写库
 # 变更:2026-12-22(Gemini 4 Neon): 收窄 has_bie 排除非祈使词；复用 pulse_text_guards._strip_lead_action 去掉重复正则
 # 变更:2026-12-25(Gemini 4 Neon): inject_mood 在 afterglow 态下若存在近期主动消息回忆(_proactive_recall_note)，一并补推防主动消息失忆
+# 变更:2026-12-26(Gemini 4 Neon): 抽单一 _consume_recall_note 统一日常/余韵主动回声消费(进入 intimate 清零旧回声)；亲密双括号改为单轮超标即刻避让
 # 踩过:首版把三行@filter装饰器一起带过来导致重复注册钩子；装饰器只留main
 # 依赖:与main同源的包内导入；不import main避免环
 # 被谁用:main.AstrPulse 的三个方法转调
@@ -61,6 +62,7 @@ _LEAD_PUNCT_RE = re.compile(r"^[\s，。！？、；：…—～·\"'‘’“�
 _BIE_IMPERATIVE_RE = re.compile(
     r"(?<![特分区告离个识送道判差类性级])别(?![致人样处墅扭针名称院家离])[\u4e00-\u9fff]{1,4}"
 )
+_INTIMATE_PET_RE = re.compile(r"湿软|热软|指腹|往里送|那处|碾")
 _ACT_POS_CN = {"lead": "句首", "mid": "句中", "tail": "句末"}
 
 
@@ -107,14 +109,19 @@ def _shape_of(drives, *, late_night=False):
 
 def _rhythm_nudges(recent_hist, *, intimate=False):
     """合并亲密/日常的连轮括号位置、连问与起手字避让逻辑。"""
-    if len(recent_hist) < 2:
+    if not recent_hist:
         return []
-    a, b = recent_hist[-2], recent_hist[-1]
+    b = recent_hist[-1]
+    if len(recent_hist) < 2:
+        if intimate and int(b.get("parens", 0)) >= 2:
+            return ["上一轮写了多处动作括号，这轮直接纯台词说，不写括号"]
+        return []
+    a = recent_hist[-2]
     pa = a.get("act_pos") or ("lead" if a.get("act_lead") else "none")
     pb = b.get("act_pos") or ("lead" if b.get("act_lead") else "none")
     nudge = []
-    if intimate and int(a.get("parens", 0)) >= 2 and int(b.get("parens", 0)) >= 2:
-        nudge.append("连两轮双动作括号，这轮直接纯台词说，不写括号")
+    if intimate and int(b.get("parens", 0)) >= 2:
+        nudge.append("上一轮写了多处动作括号，这轮直接纯台词说，不写括号")
     elif pa != "none" and pa == pb:
         pos_cn = _ACT_POS_CN.get(pb, pb)
         nudge.append(
@@ -127,6 +134,15 @@ def _rhythm_nudges(recent_hist, *, intimate=False):
     if a.get("ask_end") and b.get("ask_end"):
         nudge.append("连两轮末尾发问，这轮直接把话说完收住" if intimate
                      else "上两轮都在末尾发问，这轮直接把话说完收住")
+    if intimate:
+        _int_cnt = {}
+        for _h in recent_hist[-3:]:
+            for _iw in (_h.get("int_pet_hits") or ()):
+                _int_cnt[_iw] = _int_cnt.get(_iw, 0) + 1
+        for _iw, _cn in _int_cnt.items():
+            if _cn >= 2:
+                nudge.append("近两轮重复用了「%s」，这轮换别的手法、手位或声息推进" % _iw)
+                break
     if not intimate:
         l1_a, l1_b = str(a.get("lead1") or ""), str(b.get("lead1") or "")
         if l1_a and l1_a == l1_b:
@@ -228,6 +244,56 @@ async def check_state(self, event: AstrMessageEvent, mode: str = "feel"):
         return "状态条这会儿读不出来（内部错：%s）" % type(e).__name__
 
 
+def _mark_recall_exhausted(self, st, umo_cur: str) -> None:
+    """进入亲密段时清空当前主动消息回声余量，防止收尾余韵里翻出几小时前的旧主动闲聊。"""
+    _pro_at = str((st or {}).get("last_proactive_at") or "")
+    if not _pro_at:
+        return
+    _cmap = self._recall_consumed_map
+    _cmap.pop(umo_cur, None)
+    _cmap[umo_cur] = (_pro_at, -1)
+    if len(_cmap) > 64:
+        _cmap.pop(next(iter(_cmap)), None)
+    _act_map = getattr(self, "_recall_active_turn", None)
+    if isinstance(_act_map, dict):
+        _act_map.pop(umo_cur, None)
+
+
+def _consume_recall_note(self, st, umo_cur: str, *, is_task: bool = False) -> str:
+    """统一日常与余韵的主动回声消费管道（最多提醒 2 轮且随回复扣减，杜绝余韵里旧回声永动）。"""
+    if is_task:
+        return ""
+    _pro_at = str((st or {}).get("last_proactive_at") or "")
+    if not _pro_at:
+        return ""
+    _replied = int((st or {}).get("last_proactive_replied") or 0)
+    _cmap = self._recall_consumed_map
+    _rec = _cmap.get(umo_cur)
+    if isinstance(_rec, str):
+        _rec = (_rec, 0)
+    if not isinstance(_rec, tuple) or len(_rec) < 2 or _rec[0] != _pro_at:
+        _left = 2
+        _cmap.pop(umo_cur, None)
+        _cmap[umo_cur] = (_pro_at, _left)
+        if len(_cmap) > 64:
+            _cmap.pop(next(iter(_cmap)), None)
+    else:
+        _left = int(_rec[1])
+    if _left < 0 or (_replied == 1 and _left <= 0):
+        return ""
+    _rcl = _proactive_recall_note(st)
+    if _rcl:
+        _act_map = getattr(self, "_recall_active_turn", None)
+        if not isinstance(_act_map, dict):
+            _act_map = {}
+            self._recall_active_turn = _act_map
+        _act_map.pop(umo_cur, None)
+        _act_map[umo_cur] = _pro_at
+        if len(_act_map) > 64:
+            _act_map.pop(next(iter(_act_map)), None)
+    return _rcl
+
+
 # === 情绪注入钩子 ===
 async def inject_mood(self, event: AstrMessageEvent, req) -> None:
     """【此刻】＋四组状态＋心情与做法；不只决定说不说，也决定怎么说。"""
@@ -255,8 +321,10 @@ async def inject_mood(self, event: AstrMessageEvent, req) -> None:
         _int_nudge = _rhythm_nudges(_recent_hist, intimate=True)
         if _int_nudge:
             _int_parts.append("【本轮节奏避让】" + "；".join(_int_nudge))
-        if _phase == "afterglow":
-            _rcl_ag = _proactive_recall_note(st)
+        if _phase == "intimate":
+            _mark_recall_exhausted(self, st, _umo_cur)
+        else:
+            _rcl_ag = _consume_recall_note(self, st, _umo_cur)
             if _rcl_ag:
                 _int_parts.append(_rcl_ag)
         if _int_parts:
@@ -335,34 +403,7 @@ async def inject_mood(self, event: AstrMessageEvent, req) -> None:
     else:
         _clock_rule = ""
 
-    _rcl = ""
-    if not _is_task:
-        _pro_at = str(st.get("last_proactive_at") or "")
-        _replied = int(st.get("last_proactive_replied") or 0)
-        _cmap = self._recall_consumed_map
-        _rec = _cmap.get(_umo_cur)
-        if isinstance(_rec, str):
-            _rec = (_rec, 0)
-        if _pro_at:
-            if not isinstance(_rec, tuple) or len(_rec) < 2 or _rec[0] != _pro_at:
-                _left = 2
-                _cmap.pop(_umo_cur, None)
-                _cmap[_umo_cur] = (_pro_at, _left)
-                if len(_cmap) > 64:
-                    _cmap.pop(next(iter(_cmap)), None)
-            else:
-                _left = int(_rec[1])
-            if _replied != 1 or _left > 0:
-                _rcl = _proactive_recall_note(st)
-                if _rcl:
-                    _act_map = getattr(self, "_recall_active_turn", None)
-                    if not isinstance(_act_map, dict):
-                        _act_map = {}
-                        self._recall_active_turn = _act_map
-                    _act_map.pop(_umo_cur, None)
-                    _act_map[_umo_cur] = _pro_at
-                    if len(_act_map) > 64:
-                        _act_map.pop(next(iter(_act_map)), None)
+    _rcl = _consume_recall_note(self, st, _umo_cur, is_task=_is_task)
 
     _talk_rule = "接话：接住她的意思或情绪往前顺半步，不复读她刚用过的动词当起手，字面短时先顺感觉搭话不硬编剧情"
     if _rcl:
@@ -444,6 +485,7 @@ async def scene_shape_on_reply(self, event: AstrMessageEvent, response) -> None:
             "你倒是" if w in ("您倒是", "你倒是") else w
             for w in re.findall(r"受用|我不客气|您倒是|你倒是|说归说|看归看", _ts)
         )),
+        "int_pet_hits": list(dict.fromkeys(_INTIMATE_PET_RE.findall(_ts))) if _ph_r == "intimate" else [],
     }
     _hist = list(_shapes.get(_umo_r) or [])
     _hist.append(_rec)
