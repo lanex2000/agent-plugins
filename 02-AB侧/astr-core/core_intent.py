@@ -1,18 +1,18 @@
 # core_intent.py —— 入站私聊语境与意图轻分类器（deepseek-chat JSON）
-# 做什么:替代亲密/去留/情绪态度正则词表，单次小请求同时判 phase(intimate|afterglow|off)、move(away|return|none)、role(dom|default)、tone(标签数组)
+# 做什么:替代亲密/去留/情绪态度正则词表，单次小请求同时判 phase(intimate|off)、move(away|return|none)、role(dom|default)、tone(标签数组)
 # 入口:classify_and_apply(event, context)
 # 判据:python3 -m compileall -q astr-core 通过；云端 CI(scope=ab) 绿；私聊入站实测切换 phase/move/tone 无正则误杀
 # 变更:2026-12-22(Gemini 4 Neon): 扩充单次 JSON 返回 tone 字段并透传 event._ab_intent_tone，接管 astr-pulse 8 条情绪/态度正则
 # 变更:2026-12-22(Gemini 4 Neon): 新增 ack 与 repeat_ask 布尔字段并透传 event._ab_intent_ack / event._ab_intent_repeat_ask，max_tokens 放宽至 128
 # 变更:2026-12-22(Gemini 4 Neon): 按会话维护单调递增 _req_seq/_applied_seq 防止并发回包乱序覆盖状态
 # 踩过:正则永远追不上含蓄推进(如「你来呗」「交给她发挥」「关灯我不动」)、动补误伤(如「话放出去了」)及反讽玩笑(如「不想理你了，哈哈」)
-# 依赖:abnet(ahttp_post)、abshared(env_or_winreg)、core_const(is_private_safe)、core_intimate(apply_classified/phase/sess_key)、pluginlog
+# 依赖:abnet(ahttp_post)、abshared(env_or_winreg)、core_const(is_private_safe)、core_intimate(apply_classified/phase/sess_key/snapshot)、pluginlog
 # 被谁用:astr-core/main.py(on_msg priority=10)；产出 event._ab_intent_move / _ab_intent_tone / _ab_intent_ack / _ab_intent_repeat_ask 供 astr-pulse 与 core_guard 直接消费
 # 不许做:不对群聊/命令/自身回显发请求；失败或超时绝不拦主回复，保持原 phase、move=none、tone=("neutral",)、ack=False、repeat_ask=False
 
 # 变更:2026-12-22(Gemini 4 Neon): _req_seq/_applied_seq 改 OrderedDict 真 LRU、纯多图/混合占位符过滤、is_private_safe 传轻错误日志
 # 变更:2026-12-26(Gemini 4 Neon): 分类器输入补当前北京时间与距上一条对话间隔(gap_min)，防止长间隔后凭旧历史把短叹词误判为 intimate
-# 变更:2026-12-26(Gemini 4 Neon): 消费 core_intimate.snapshot() 透传余韵轮次；收紧 afterglow→intimate 门槛防索抱误开二轮，明确 intimate 喊停/澄清误会切 afterglow
+# 变更:2026-12-26(Gemini 4 Neon): 实施方案 A 裁除 afterglow 枚举，退回极简两态 intimate|off；高潮刚完仍在贴身缓气保持 intimate，明确收尾/穿衣/冲澡/喊停直切 off
 import json
 import re
 import time
@@ -36,18 +36,17 @@ _PLACEHOLDER_ITEM_RE = re.compile(r"\[(?:图片|表情|语音|视频|文件|非�
 
 _SYS_PROMPT = (
     '你是私聊语境与意图分类器，只输出严格 JSON：'
-    '{"phase":"intimate|afterglow|off","move":"away|return|none","role":"dom|default",'
+    '{"phase":"intimate|off","move":"away|return|none","role":"dom|default",'
     '"tone":["warm|praise|coax|distress|joke|cold_filler|cold_reject|neutral"],'
     '"ack":false,"repeat_ask":false}\n'
     "规则：\n"
-    "1. phase（结合 cur_phase、当前时间、距上一条对话间隔与最近对话判断当前整体所处阶段）：\n"
+    "1. phase（结合 cur_phase、当前时间、距上一条对话间隔与最近对话判断当前整体所处阶段，仅两态）：\n"
     '   - "intimate"：双方正在或明确要进入亲密、暧昧、身体接触或主导交付场景'
     '（包含含蓄说法，如“你来呗”“交给她发挥”“关灯”“我不动”“先推下去”“凑近”“摩擦”“想不想”等）；'
-    '若 cur_phase 已是 intimate 且对方仍在回应、推进、调侃、配合或短暂沉默（如“...”“嗯”），保持 intimate；'
-    '若 cur_phase="afterglow"（刚收尾安顿阶段），贴贴、索抱、嫌毯子薄或撒娇说“我要你”“抱我”“陪我”均属温存余韵，保持 afterglow，切勿误切回 intimate——只有用户明确提出再来一轮、继续做或发起具体性动作时才切回 intimate；'
-    '若 cur_phase="off" 且距上一条对话已超过 30 分钟，旧历史已过时，严禁凭旧历史把短叹词（如“啊...”“嗯”“唔”“哦”）判成 intimate，须最新用户消息自身明确含亲密意图才切 intimate\n'
-    '   - "afterglow"：刚从 intimate 收尾，转入温存、缓口气、收拾、穿衣或余韵（包括在 intimate 中用户明确喊停、澄清误会或表示累了只想抱抱，如“不是又想要了”“别动了，抱我就好”“做不动了”）；硬约束：仅当 cur_phase 为 intimate 或 afterglow 时才允许输出 "afterglow"，若 cur_phase 为 "off" 严禁输出 "afterglow"；若余韵已持续多轮且转入闲聊/日常，切回 "off"\n'
-    '   - "off"：普通日常闲聊、吃饭做饭、干活、查报错/改代码/跑脚本/重启后端，或纯睡眠道别（“关灯睡觉/晚安”，无暧昧氛围）；以及冷拒/退场/收口（“行了/不用了/不需要/别管了/你自己待着/留什么灯/关门”），即使 cur_phase=intimate 也必须切 "off"\n'
+    '若 cur_phase 已是 intimate 且对方仍在回应、推进、调侃、配合、刚高潮还在贴身缓气/未撤场或短暂沉默（如“...”“嗯”“别急着拔”），保持 intimate；'
+    '若 cur_phase="off" 且距上一条对话已超过 30 分钟，旧历史已过时，严禁凭旧历史把短叹词（如“啊...”“嗯”“唔”“哦”）判成 intimate，须最新用户消息自身明确含亲密意图才切 intimate；'
+    '若 cur_phase="off" 且对方刚结束亲密在日常温存/穿衣/冲澡/索抱取暖（如“冷，抱我”“不要毯子，我要你抱着暖暖”），保持 off，不要仅凭索抱切回 intimate\n'
+    '   - "off"：普通日常闲聊、吃饭做饭、干活、查报错/改代码/跑脚本/重启后端；以及亲密明确结束转入穿衣、冲澡、吹头发、躺着聊天、睡眠道别（“够了/累了/歇着吧/冲澡去/帮我穿衣服/晚安”），或明确喊停、澄清误会、冷拒退场（“不是又想要了/停下，抱我就好/行了/不用了/别管了/你自己待着”），即使 cur_phase=intimate 也必须切 "off"\n'
     '2. role：仅当 phase=intimate 且用户明确要求对方主导/管教/当主人/当m时为 "dom"，其余一律 "default"\n'
     "3. move（只判断“用户自己”此刻的去留动作）：\n"
     '   - "away"：用户自己明确要去忙、出门、开会、洗澡、睡觉、回房间/自己待着/各自睡（希望暂停主动打扰）；'
@@ -67,7 +66,7 @@ _SYS_PROMPT = (
     '6. repeat_ask（布尔）：用户表示没看清/没听懂/让重复说一遍（如“没看清/没听清/再说一遍/重发/啥意思/你说啥”）时为 true，否则 false'
 )
 
-_VALID_PHASES = ("intimate", "afterglow", "off")
+_VALID_PHASES = ("intimate", "off")
 _VALID_MOVES = ("away", "return", "none")
 _VALID_ROLES = ("dom", "default")
 _VALID_TONES = (
@@ -296,10 +295,7 @@ async def classify_and_apply(event, context):
     ref_ts = prev_mem_ts if prev_mem_ts is not None else conv_ts
     gap_min = max(0.0, (now_ts - ref_ts) / 60.0) if ref_ts is not None else None
     now_str = datetime.fromtimestamp(now_ts, _BJ_TZ).strftime("%Y-%m-%d %H:%M")
-    head = f"cur_phase={cur_phase}"
-    if cur_phase == "afterglow" and snap.get("glow_turns", 0) > 0:
-        head += f"｜余韵已第{snap['glow_turns']}/{snap['glow_max_turns']}轮"
-    head += f"｜当前时间={now_str}｜距上一条对话={_fmt_gap(gap_min)}"
+    head = f"cur_phase={cur_phase}｜当前时间={now_str}｜距上一条对话={_fmt_gap(gap_min)}"
     user_parts = [head]
     if recent:
         user_parts.append("最近对话：\n" + recent)

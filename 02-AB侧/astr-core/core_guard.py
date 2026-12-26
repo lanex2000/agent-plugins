@@ -176,11 +176,14 @@ _SP_AFTER_BRK_RE = re.compile(
 )
 _MULTI_SP_RE = re.compile(r"[ \t]{2,}")
 _EMPTY_MARKER_RE = re.compile(r"(?im)^[ \t]*(?:end|END|草稿[:：]|最终回复[:：]|回复[:：])[ \t]*$")
-# 剥除模型溢出进正文的括号内自检元指令(如「(不行——本轮纯台词,不能括号)」)，不误伤正常动作括号
+# 剥除模型溢出进正文的括号内自检元指令(如「(不行——本轮纯台词,不能括号)」「(单括号最多一处，这里干脆不带)」)，不误伤正常动作括号
 _META_LEAK_PAREN_RE = re.compile(
-    r"[（(][^()（）\n]{0,8}(?:不行|注意|不对|等等|忘[了掉]|别写|不能|不要|不许)[^()（）\n]{0,14}"
-    r"(?:纯台词|不能括号|不用括号|别用括号|不写括号|不要括号|动作括号|本轮|改纯台词|换句式|少用括号)[^()（）\n]{0,10}[）)]"
+    r"[（(][^()（）\n]{0,16}"
+    r"(?:单括号|纯台词|不能括号|不用括号|别用括号|不写括号|不要括号|动作括号|最多一处|不带括号|改纯台词|换句式|少用括号)"
+    r"[^()（）\n]{0,16}[）)]"
 )
+# 剥除中文非代码/非 URL 正文里模型偶发吐出的孤立双斜杠(如「(气贴着你的锁骨)//嗯」)
+_STRAY_DSLASH_RE = re.compile(r"(?<![A-Za-z0-9:/\\])//(?![A-Za-z0-9/\\])")
 
 
 # === 泄漏与重复判定 ===
@@ -578,6 +581,9 @@ def normalize(text: str, intimate: bool = False) -> tuple[str, list[str]]:
     if "（" in body or "）" in body:
         hits.append("全角括号")
     body = body.replace("／", "/").replace("（", "(").replace("）", ")")
+    body, n_ds = _STRAY_DSLASH_RE.subn("", body)
+    if n_ds:
+        hits.append("孤立双斜杠")
     _n_pg = 0
 
     def _strip_paren_garble(m: re.Match) -> str:
@@ -753,7 +759,7 @@ class OutputGuard:
         """直发安全层：按目标会话独立判闸执行 normalize + reply_guard；异常或删空一律 suppress，绝不回原文。"""
         box = self._box(ev, target_umo=target_umo)
         try:
-            norm, hits = normalize(src)
+            norm, hits = normalize(src, intimate=box["intimate"])
         except Exception as e:  # noqa: BLE001
             exc("OutputGuard._safe_direct_text.normalize", e)
             info("gate", rule="output", detail="直发规范化异常，原文已拦下不发送")
@@ -969,8 +975,6 @@ class OutputGuard:
                 return
             get_extra = getattr(event, "get_extra", None)
             if callable(get_extra):
-                if get_extra("_ab_tool_sent_in_turn", False):
-                    return
                 direct_sent = get_extra("_send_message_to_user_current_session_plain_texts", None)
                 if isinstance(direct_sent, list) and any(str(x or "").strip() for x in direct_sent):
                     return

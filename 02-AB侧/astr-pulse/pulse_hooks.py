@@ -4,8 +4,7 @@
 # 判据:python3 -m compileall -q astr-pulse；钩子顺序与三态分流行为一致
 # 变更:2026-12-12(Gemini 4 Neon): 合并亲密/日常避让逻辑至 _rhythm_nudges；check_state/inject_mood 经 _run_db 串行读/写库
 # 变更:2026-12-22(Gemini 4 Neon): 收窄 has_bie 排除非祈使词；复用 pulse_text_guards._strip_lead_action 去掉重复正则
-# 变更:2026-12-25(Gemini 4 Neon): inject_mood 在 afterglow 态下若存在近期主动消息回忆(_proactive_recall_note)，一并补推防主动消息失忆
-# 变更:2026-12-26(Gemini 4 Neon): 抽单一 _consume_recall_note 统一日常/余韵主动回声消费(进入 intimate 清零旧回声)；亲密双括号改为单轮超标即刻避让
+# 变更:2026-12-26(Gemini 4 Neon): 抽单一 _consume_recall_note 统一主动回声消费(进入 intimate 清零旧回声)；亲密双括号改为单轮超标即刻避让；实施方案 A 移除 afterglow 特判分支
 # 踩过:首版把三行@filter装饰器一起带过来导致重复注册钩子；装饰器只留main
 # 依赖:与main同源的包内导入；不import main避免环
 # 被谁用:main.AstrPulse 的三个方法转调
@@ -316,17 +315,12 @@ async def inject_mood(self, event: AstrMessageEvent, req) -> None:
     _umo_cur = str(getattr(event, "unified_msg_origin", "") or "")
     _phase = intimate_phase(_umo_cur)
     _recent_hist = self._reply_shapes.get(_umo_cur) or []
-    if _phase in ("intimate", "afterglow"):
+    if _phase == "intimate":
         _int_parts = []
         _int_nudge = _rhythm_nudges(_recent_hist, intimate=True)
         if _int_nudge:
             _int_parts.append("【本轮节奏避让】" + "；".join(_int_nudge))
-        if _phase == "intimate":
-            _mark_recall_exhausted(self, st, _umo_cur)
-        else:
-            _rcl_ag = _consume_recall_note(self, st, _umo_cur)
-            if _rcl_ag:
-                _int_parts.append(_rcl_ag)
+        _mark_recall_exhausted(self, st, _umo_cur)
         if _int_parts:
             try:
                 push_turn(req, "\n".join(_int_parts), umo=_umo_cur)
