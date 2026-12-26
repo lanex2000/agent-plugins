@@ -13,7 +13,7 @@
 - 全量门禁: GitHub Actions `lanex2000/agent-plugins` 的 `.github/workflows/checks.yml`（需审批触发）
 - 严禁在本地跑 AB / DSH / 反重力的任何语法/Lint/类型/干跑/测试、用例或门禁脚本（含 `node --check`，无任何逃生口，仅唯一白名单 `gen-persona.mjs --write`；全量门禁走云端获批 CI）
 - 人设: `node maid-agent-team-dsh/scripts/gen-persona.mjs --write` 生成
-- 纪律真源: `_shared/core/rules/*.md`（2 件：`code-maid.rules.md`、`dev-sop.rules.md`）；改后由云端 CI 校验，不另抄一份
+- 纪律真源: `_shared/core/rules/*.md`（6 件：`code-maid.quality.md`、`code-maid.rules.md`、`code-maid.testing.md`、`dev-sop.answer.md`、`dev-sop.report.md`、`dev-sop.rules.md`）；改后由云端 CI 校验，不另抄一份
 - 源码四件走 profile `link:` 直连，改源码即改运行态，需重启桌面端生效；完成定义包含同步回灌本机现役目录（未回灌禁报完成）
 
 ## 合并调用与卫生
