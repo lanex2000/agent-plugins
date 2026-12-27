@@ -21,10 +21,8 @@
         order: 5
         plugins:
           # ── 呈现：PTC(需宿主已组合ptc-runtime)──
-          - id: tool-presentation
-            name: '@deepseek-ai/dsh-agent-tool-presentation'
-            config:
-              mode: ptc
+          - id: tool-registry-ptc
+            name: '@deepseek-ai/dsh-tool-registry-ptc'
 
           # ── 指令与环境 ──
           - id: agent-instructions
@@ -109,12 +107,12 @@
                 config:
                   thresholdRatio: 0.7
                   retainRatio: 0.16
+                  retainTail: true
                   # 匹配 128K(131072) 窗口在 thresholdRatio=0.7 下的剩余空间(避免 65536 余量把实际触发点提前压到 0.5)
                   headroomTokens: 24576
                   maxTokens: 8192
                   summarizationProvider: deepseek-account
                   summarizationModel: deepseek-flash
-                  compactionRetries: 2
                   maxOverflowRetries: 2
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
