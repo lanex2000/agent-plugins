@@ -315,7 +315,7 @@ create index if not exists idx_umo_ts on messages(umo, ts);
 """
 
 # ── 注入预算(只量不裁)──────────────────────────────────────────────
-_INJ_TOTAL_BUDGET = 6100
-_INJ_CAPS = {"persona": 4600, "memory": 900, "pulse": 600}
+_INJ_TOTAL_BUDGET = 7500
+_INJ_CAPS = {"persona": 6000, "memory": 900, "pulse": 600}
 _INJ_BUFFER = 200
 _INJ_WARN_GAP_S = 60.0
