@@ -5,6 +5,7 @@
 # 变更:2026-12-12(Gemini 4 Neon): 合并亲密/日常避让逻辑至 _rhythm_nudges；check_state/inject_mood 经 _run_db 串行读/写库
 # 变更:2026-12-22(Gemini 4 Neon): 收窄 has_bie 排除非祈使词；复用 pulse_text_guards._strip_lead_action 去掉重复正则
 # 变更:2026-12-26(Gemini 4 Neon): 抽单一 _consume_recall_note 统一主动回声消费(进入 intimate 清零旧回声)；亲密双括号改为单轮超标即刻避让；实施方案 A 移除 afterglow 特判分支
+# 变更:2026-12-28: 记录用户叫停信号与场景道具命中，纳入 _rhythm_nudges 动态避让
 # 踩过:首版把三行@filter装饰器一起带过来导致重复注册钩子；装饰器只留main
 # 依赖:与main同源的包内导入；不import main避免环
 # 被谁用:main.AstrPulse 的三个方法转调
@@ -62,6 +63,8 @@ _BIE_IMPERATIVE_RE = re.compile(
     r"(?<![特分区告离个识送道判差类性级话])别(?![致人样处墅扭针名称院家离]|具一格|开生面|有洞天|出心裁|来无恙)[\u4e00-\u9fff]{1,4}"
 )
 _INTIMATE_PET_RE = re.compile(r"湿软|热软|指腹|往里送|那处|碾")
+_USER_STOP_RE = re.compile(r"行了吧|别念叨|别再提|不用再提|不要一直|别问了|别追问|别催|安静一点|安静点|别吵|算了|随便你|随便吧|别管了")
+_PROP_RE = re.compile(r"松饼|薯条|汉堡|甜筒|咖啡|围巾|烤红薯|灶台|碗|面条|那碗面|这碗面|一碗面|吃面|煮面|面下|捞面|面吃完")
 _ACT_POS_CN = {"lead": "句首", "mid": "句中", "tail": "句末"}
 
 
@@ -106,19 +109,23 @@ def _shape_of(drives, *, late_night=False):
     return _SELF_SHAPE_DEFAULT
 
 
-def _rhythm_nudges(recent_hist, *, intimate=False):
+def _rhythm_nudges(recent_hist, *, intimate=False, user_text=""):
     """合并亲密/日常的连轮括号位置、连问与起手字避让逻辑。"""
     if not recent_hist:
+        if _USER_STOP_RE.search(user_text or ""):
+            return ["她刚叫停或已经不耐烦，这轮只接住收口，不追问，也别再提上一轮的物件或提议"]
         return []
     b = recent_hist[-1]
+    nudge = []
+    if _USER_STOP_RE.search(user_text or "") or any(h.get("user_stop") for h in recent_hist[-3:]):
+        nudge.append("她刚叫停或已经不耐烦，这轮只接住收口，不追问，也别再提上一轮的物件或提议")
     if len(recent_hist) < 2:
         if intimate and int(b.get("parens", 0)) >= 2:
-            return ["上一轮写了多处动作括号，这轮直接纯台词说，不写括号"]
-        return []
+            nudge.append("上一轮写了多处动作括号，这轮直接纯台词说，不写括号")
+        return nudge[:2]
     a = recent_hist[-2]
     pa = a.get("act_pos") or ("lead" if a.get("act_lead") else "none")
     pb = b.get("act_pos") or ("lead" if b.get("act_lead") else "none")
-    nudge = []
     if intimate and int(b.get("parens", 0)) >= 2:
         nudge.append("上一轮写了多处动作括号，这轮直接纯台词说，不写括号")
     elif pa != "none" and pa == pb:
@@ -160,6 +167,14 @@ def _rhythm_nudges(recent_hist, *, intimate=False):
             if _cn >= 2:
                 nudge.append("近几轮重复用了「%s」，这轮换个说法" % _pw)
                 break
+    _prop_cnt = {}
+    for _h in recent_hist[-3:]:
+        for _pw in (_h.get("prop_hits") or ()):
+            _prop_cnt[_pw] = _prop_cnt.get(_pw, 0) + 1
+    for _pw, _cn in _prop_cnt.items():
+        if _cn >= 2:
+            nudge.append("近几轮重复用了「%s」，这轮换个动作或话题" % _pw)
+            break
     return nudge[:2]
 
 
@@ -313,11 +328,12 @@ async def inject_mood(self, event: AstrMessageEvent, req) -> None:
     if not drives:
         return
     _umo_cur = str(getattr(event, "unified_msg_origin", "") or "")
+    _usr_raw = str(getattr(event, "message_str", "") or "")
     _phase = intimate_phase(_umo_cur)
     _recent_hist = self._reply_shapes.get(_umo_cur) or []
     if _phase == "intimate":
         _int_parts = []
-        _int_nudge = _rhythm_nudges(_recent_hist, intimate=True)
+        _int_nudge = _rhythm_nudges(_recent_hist, intimate=True, user_text=_usr_raw)
         if _int_nudge:
             _int_parts.append("【本轮节奏避让】" + "；".join(_int_nudge))
         _mark_recall_exhausted(self, st, _umo_cur)
@@ -338,7 +354,6 @@ async def inject_mood(self, event: AstrMessageEvent, req) -> None:
             elif _bd == "中":
                 _mid_items.append("略带" + name)
     _feel_line = ("体感：" + "，".join((_hi_items + _mid_items)[:5])) if (_hi_items or _mid_items) else ""
-    _usr_raw = str(getattr(event, "message_str", "") or "")
     _is_task = ("【条件口径】" in _sys_p) or ("【条件口径】" in _usr_p) or bool(_LIGHT_WORK_RE.search(_usr_raw))
     try:
         if _is_task:
@@ -381,7 +396,7 @@ async def inject_mood(self, event: AstrMessageEvent, req) -> None:
             if len(_idx_map) > 64:
                 _idx_map.pop(next(iter(_idx_map)), None)
             style = _safe_styles[_sidx % len(_safe_styles)]
-            _nudge = _rhythm_nudges(_recent_hist, intimate=False)
+            _nudge = _rhythm_nudges(_recent_hist, intimate=False, user_text=_usr_raw)
             if _nudge:
                 shape = shape + "；" + "；".join(_nudge)
             if _late_night:
@@ -480,6 +495,8 @@ async def scene_shape_on_reply(self, event: AstrMessageEvent, response) -> None:
             for w in re.findall(r"受用|我不客气|您倒是|你倒是|说归说|看归看", _ts)
         )),
         "int_pet_hits": list(dict.fromkeys(_INTIMATE_PET_RE.findall(_ts))) if _ph_r == "intimate" else [],
+        "user_stop": bool(_USER_STOP_RE.search(str(getattr(event, "message_str", "") or ""))),
+        "prop_hits": list(dict.fromkeys(_PROP_RE.findall(_ts))),
     }
     _hist = list(_shapes.get(_umo_r) or [])
     _hist.append(_rec)
