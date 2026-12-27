@@ -10,9 +10,9 @@
  * 2026-12-27: 整个 tamper-guard 已移除(死锁层与高敏核心层都不再存在); 仓库与宿主文件改动不再走防篡改审批
  * ⚠ 踩过:textGuard.mount(ctx 必须先于 ctx.on("tools/execute" 注册,否则 check-tool-hook-order.mjs 判红
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bjTimestamp, resolveRootCallId, runWithRootCallId, sanitizeFixHint } from "../../../_shared/core/obs-writer.mjs";
 import { resolveSessionId } from "../../../_shared/core/session-id.mjs";
