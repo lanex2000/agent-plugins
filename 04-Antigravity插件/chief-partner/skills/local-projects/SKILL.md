@@ -22,7 +22,7 @@ description: LANE 本机核心工程资产速查卡（DSH 插件正本、AB 插�
 
 ## 二、绝对禁碰红线
 
-1. **`dsh-ops/`**：已退役上游件，不再随 `lanex2000/agent-plugins` 携带(`ops_glob`/`ops_grep` 停用，DSH 侧文件检索统一走 `dsh_find`)，本地如残留目录严禁改写
+1. **`dsh-ops/`**：上游件，不随 `lanex2000/agent-plugins` 携带，现由 profile 装 npm 0.5.11(`ops_glob`/`ops_grep` 不提供，DSH 侧文件检索统一走 `dsh_find`)，上游源码严禁改写
 2. **`bmpt-preset/cordis.patch.yml`**：压缩触发比例（`thresholdRatio: 0.7`、`tool-result-pruner: 8192`）严禁随意调低，保全 `99.6%+` Prefix Cache
 3. **根 `docs/归档/`**：只读归档目录，未经用户明示不改动、不同步覆盖
 4. **AstrBot 运行期 `data/` 与数据库**：改 AB 插件只碰 `astr-*` 源码，不动 `data/`、`*.db`、`*.sqlite*` 与运行时数据
@@ -35,7 +35,7 @@ description: LANE 本机核心工程资产速查卡（DSH 插件正本、AB 插�
 - **CI 覆盖清单**：
   - `guard-regression`：禁入库 `05-DSH会话导出/`、`*.zstd`/`*.db`/`*.sqlite*` 与本机用户名路径残留
   - `dsh`：`node --check`、`dsh-toolbox/check.mjs` 与 `dsh-toolbox/test/*.cases.mjs`（注：`maid-agent-team-dsh` 8 项脚本当前未接入 `.github/workflows/checks.yml`）
-  - `ab`：`python3 -m compileall -q '02-AB侧'`
+  - `ab`：`python3 -m compileall -q '02-AB侧'`、`02-AB侧/运行插件/scripts/shared-sync.py --check`、`02-AB侧/运行插件/scripts/ab-smoke.py` 与 `python3 -m flake8 --config '02-AB侧/.flake8' '02-AB侧'`（F821）
   - `agy`：`node 04-Antigravity插件/verify-agy-plugins.mjs`
 - **本地不留测试件**：`dsh-toolbox/test/*.cases.mjs` 与 `*selftest*.mjs` 只留云端仓，本地不要新建或恢复
 - **共享件口径**：AB 侧 `abshared.py`/`pluginlog.py`/`abnet.py` 为五件同源，改动时直接同步编辑各包源码，不依赖本地检查脚本

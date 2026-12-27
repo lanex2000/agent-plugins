@@ -1396,17 +1396,17 @@ expect('BLK 前台sleep 10单独成句硬拦', blk.decide(cmd('sleep 10')), true
   expect('TAMPER 仅 4h autonomous 票不放行 tamper', gateMod.hasRecentAsk(sidAutoOnly, 'tamper'), false);
   expect('TAMPER 仅宽泛 gate 票不放行 tamper', gateMod.hasRecentAsk(sidGateOnly, 'tamper'), false);
 
-  // 1) 死锁层: 无论有无 tamper / autonomous 票均硬拦
+  // 1) 死锁层已移除: ~/.dsh 与 .github/workflows/checks.yml 不再由 tamper-guard 拦截
   for (const sid of [sidNoTicket, sidAutoOnly, sidApproved]) {
-    expect('TAMPER 死锁层 ~/.dsh/ 硬拦(' + sid + ')',
-      evaluateTamper({ name: 'write', sessionId: sid, arguments: { file_path: '~/.dsh/settings.json', content: 'x' } })?.tier === 'deadlock', true);
-    expect('TAMPER 死锁层 .github/workflows/checks.yml 硬拦(' + sid + ')',
-      evaluateTamper({ name: 'edit', sessionId: sid, arguments: { file_path: '.github/workflows/checks.yml', content: 'x' } })?.tier === 'deadlock', true);
+    expect('TAMPER 死锁层已移除 ~/.dsh/ 放行(' + sid + ')',
+      evaluateTamper({ name: 'write', sessionId: sid, arguments: { file_path: '~/.dsh/settings.json', content: 'x' } }), false);
+    expect('TAMPER 死锁层已移除 .github/workflows/checks.yml 放行(' + sid + ')',
+      evaluateTamper({ name: 'edit', sessionId: sid, arguments: { file_path: '.github/workflows/checks.yml', content: 'x' } }), false);
   }
-  expect('TAMPER 死锁层 仅 .github/workflows/checks.yml 死锁拦, 普通 checks.yml 放行',
+  expect('TAMPER 普通 checks.yml 放行',
     evaluateTamper({ name: 'write', sessionId: sidApproved, arguments: { file_path: '/repo/checks.yml', content: 'x' } }), false);
-  expect('TAMPER 死锁层 Windows \\.dsh\\ 路径硬拦',
-    evaluateTamper({ name: 'write', sessionId: sidApproved, arguments: { file_path: 'C:\\Users\\a\\.dsh\\config.yml', content: 'x' } })?.tier === 'deadlock', true);
+  expect('TAMPER 死锁层已移除 Windows .dsh 路径放行',
+    evaluateTamper({ name: 'write', sessionId: sidApproved, arguments: { file_path: 'C:\\Users\\a\\.dsh\\config.yml', content: 'x' } }), false);
 
   // 2) 移除宽泛 dsh-plugins: 非高敏文件与无关 .dsh 文件名不再误拦
   expect('TAMPER 非高敏 README.md 不再误拦',
@@ -1483,8 +1483,8 @@ expect('BLK 前台sleep 10单独成句硬拦', blk.decide(cmd('sleep 10')), true
   // 6) run_code 内嵌写 + shell 重定向写 + 相对路径(../) + 真实软链指向高敏文件
   expect('TAMPER run_code 内嵌 tools.write 写 gate-modes.json 拦',
     evaluateTamper({ name: 'run_code', sessionId: sidNoTicket, args: { code: 'await tools.write({ file_path: "../_shared/gate-modes.json", content: "{}" })' } })?.tier === 'core', true);
-  expect('TAMPER run_code 内嵌 fs.writeFileSync 写 checks.yml 死锁拦',
-    evaluateTamper({ name: 'run_code', sessionId: sidApproved, args: { code: 'fs.writeFileSync(".github/workflows/checks.yml", "x")' } })?.tier === 'deadlock', true);
+  expect('TAMPER run_code 内嵌 fs.writeFileSync 写 checks.yml 放行(死锁层已移除)',
+    evaluateTamper({ name: 'run_code', sessionId: sidApproved, args: { code: 'fs.writeFileSync(".github/workflows/checks.yml", "x")' } }), false);
   expect('TAMPER shell 重定向写 cordis.patch.yml 拦',
     evaluateTamper({ name: 'bash', sessionId: sidNoTicket, args: { command: 'echo "x" > ../_shared/gate-modes.json' } })?.tier === 'core', true);
   expect('TAMPER 只读工具 read 放行高敏文件',
@@ -1510,18 +1510,18 @@ expect('BLK 前台sleep 10单独成句硬拦', blk.decide(cmd('sleep 10')), true
     rmSync(symTmp, { recursive: true, force: true });
   }
 
-  // v8.2 回归: 只读 gh api 与 cwd 在 ~/.dsh 下不误触死锁层, 真实写入 ~/.dsh 仍硬拦
+  // v8.2/v8.6.1 回归: 只读 gh api 与 cwd 在 ~/.dsh 下不误触, 死锁层移除后写 ~/.dsh 亦放行
   const dshCwd = 'C:\\Users\\LANE\\.dsh\\workspaces\\demo';
   expect('TAMPER 只读 gh api GET 在 ~/.dsh cwd 下放行',
     evaluateTamper({ name: 'pwsh', sessionId: sidNoTicket, args: { cwd: dshCwd, command: 'gh api repos/lanex2000/agent-plugins/commits/main' } }), false);
   expect('TAMPER 只读 gh api 带 -q 在 ~/.dsh cwd 下放行',
     evaluateTamper({ name: 'bash', sessionId: sidNoTicket, args: { cwd: '/tmp/fake/.dsh/ws', command: 'gh api repos/lanex2000/agent-plugins/commits/main -q .sha' } }), false);
-  expect('TAMPER gh api POST 不误判为死锁层(远端 API 路径非本地 .dsh 文件)',
-    evaluateTamper({ name: 'bash', sessionId: sidNoTicket, args: { cwd: '/tmp/fake/.dsh/ws', command: 'gh api -X POST repos/lanex2000/agent-plugins/dispatches -f ref=main' } })?.tier !== 'deadlock', true);
-  expect('TAMPER ~/.dsh cwd 下显式重定向写仍死锁拦',
-    evaluateTamper({ name: 'pwsh', sessionId: sidNoTicket, args: { cwd: dshCwd, command: 'Set-Content settings.json "{}"' } })?.tier === 'deadlock', true);
-  expect('TAMPER ~/.dsh cwd 下 write 工具改相对文件仍死锁拦',
-    evaluateTamper({ name: 'write', sessionId: sidNoTicket, args: { cwd: dshCwd, file_path: 'settings.json', content: '{}' } })?.tier === 'deadlock', true);
+  expect('TAMPER gh api POST 不误判为高敏核心(死锁层已移除)',
+    evaluateTamper({ name: 'bash', sessionId: sidNoTicket, args: { cwd: '/tmp/fake/.dsh/ws', command: 'gh api -X POST repos/lanex2000/agent-plugins/dispatches -f ref=main' } }) === undefined, true);
+  expect('TAMPER ~/.dsh cwd 下显式重定向写放行(死锁层已移除)',
+    evaluateTamper({ name: 'pwsh', sessionId: sidNoTicket, args: { cwd: dshCwd, command: 'Set-Content settings.json "{}"' } }), false);
+  expect('TAMPER ~/.dsh cwd 下 write 工具改相对文件放行(死锁层已移除)',
+    evaluateTamper({ name: 'write', sessionId: sidNoTicket, args: { cwd: dshCwd, file_path: 'settings.json', content: '{}' } }), false);
 
   // Fix-1 回归: cordis.patch.yml 读取放行、只读管道/curl、-XPOST 无空格拦截、普通 checks.yml 放行、ops_batch 内嵌 command、run_code 日志字面量放行
   expect('TAMPER Get-Content cordis.patch.yml 放行',
@@ -1543,17 +1543,17 @@ expect('BLK 前台sleep 10单独成句硬拦', blk.decide(cmd('sleep 10')), true
   expect('TAMPER run_code 写普通文件含高敏日志字面量放行',
     evaluateTamper({ name: 'run_code', sessionId: sidNoTicket, args: { code: 'fs.writeFileSync("/tmp/out.txt", "ok"); console.log("checked ~/.dsh/cordis.patch.yml and gate-modes.json");' } }), false);
 
-  // v8.4 回归: ~/.dsh cwd 下 run_code 写相对路径/Path 片段不误触死锁层, 显式写 ~/.dsh 或 checks.yml 仍死锁拦
+  // v8.4/v8.6.1 回归: ~/.dsh cwd 下 run_code 写相对路径/Path 片段不误触, 死锁层移除后显式写 ~/.dsh 与 checks.yml 亦放行
   expect('TAMPER ~/.dsh cwd 下 run_code 相对路径写普通文件放行',
     evaluateTamper({ name: 'run_code', sessionId: sidNoTicket, args: { cwd: dshCwd, code: 'process.chdir("D:/repo"); fs.writeFileSync("01-DSH插件/foo.js", "ok");' } }), false);
   expect('TAMPER ~/.dsh cwd 下 run_code Path 只读片段不误判死锁',
     evaluateTamper({ name: 'run_code', sessionId: sidNoTicket, args: { cwd: dshCwd, code: 'p = Path("01-DSH插件/check.mjs"); fs.writeFileSync("D:/repo/out.txt", str(p))' } }), false);
-  expect('TAMPER ~/.dsh cwd 下 run_code 显式写 ~/.dsh 仍死锁拦',
-    evaluateTamper({ name: 'run_code', sessionId: sidApproved, args: { cwd: dshCwd, code: 'fs.writeFileSync("~/.dsh/settings.json", "{}")' } })?.tier === 'deadlock', true);
-  expect('TAMPER ~/.dsh cwd 下 run_code 写绝对路径 .dsh 仍死锁拦',
-    evaluateTamper({ name: 'run_code', sessionId: sidApproved, args: { cwd: dshCwd, code: 'fs.writeFileSync("C:/Users/LANE/.dsh/settings.json", "{}")' } })?.tier === 'deadlock', true);
-  expect('TAMPER ~/.dsh cwd 下 run_code 写 .github/workflows/checks.yml 仍死锁拦',
-    evaluateTamper({ name: 'run_code', sessionId: sidApproved, args: { cwd: dshCwd, code: 'fs.writeFileSync(".github/workflows/checks.yml", "x")' } })?.tier === 'deadlock', true);
+  expect('TAMPER ~/.dsh cwd 下 run_code 显式写 ~/.dsh 放行(死锁层已移除)',
+    evaluateTamper({ name: 'run_code', sessionId: sidApproved, args: { cwd: dshCwd, code: 'fs.writeFileSync("~/.dsh/settings.json", "{}")' } }), false);
+  expect('TAMPER ~/.dsh cwd 下 run_code 写绝对路径 .dsh 放行(死锁层已移除)',
+    evaluateTamper({ name: 'run_code', sessionId: sidApproved, args: { cwd: dshCwd, code: 'fs.writeFileSync("C:/Users/LANE/.dsh/settings.json", "{}")' } }), false);
+  expect('TAMPER ~/.dsh cwd 下 run_code 写 .github/workflows/checks.yml 放行(死锁层已移除)',
+    evaluateTamper({ name: 'run_code', sessionId: sidApproved, args: { cwd: dshCwd, code: 'fs.writeFileSync(".github/workflows/checks.yml", "x")' } }), false);
 
   gateMod.resetCounters();
   askMod.reset();
