@@ -268,7 +268,7 @@ export function clearAutonomous(sid) {
 }
 
 const AUTONOMOUS_ALLOWED_SCOPES = new Set(['gate', 'team', 'period', 'blocking', 'hash']);
-const NO_GATE_FALLBACK_SCOPES = new Set(['team', 'gate', 'irreversible', 'archive', 'tamper']);
+const NO_GATE_FALLBACK_SCOPES = new Set(['team', 'gate', 'irreversible', 'archive']);
 
 function findTicketKey(sid, scope = 'gate', now = Date.now()) {
   const s = validSid(sid);

@@ -526,18 +526,18 @@ def test_intimate_paren_and_pulse_hooks() -> None:
     out_g, _ = cg.normalize("(library手在围裙那把结上搭着)")
     assert out_g == "(手在围裙那把结上搭着)", out_g
 
-    # 语义分类解析与三态写入（core_intent + core_intimate.apply_classified）
+    # 语义分类解析与两态写入（core_intent + core_intimate.apply_classified）
     cint = importlib.import_module("_sm_int_core.core_intent")
     v1 = cint._parse_verdict('{"phase":"intimate","move":"none","role":"dom","tone":["warm","coax"]}')
     assert v1 == ("intimate", "none", "dom", ("warm", "coax"), False, False), v1
     v2 = cint._parse_verdict('{"phase":"off","move":"none","role":"default","tone":["joke","cold_reject"]}')
     assert v2 == ("off", "none", "default", ("joke", "cold_reject"), False, False), v2
     v3 = cint._parse_verdict('{"phase":"afterglow","move":"return","role":"default"}')
-    assert v3 == ("afterglow", "return", "default", ("neutral",), False, False), v3
+    assert v3 is None, v3
     assert ci.apply_classified("pos_u1", "intimate", "dom") == "off" and ci.phase("pos_u1") == "intimate"
     assert ci.role("pos_u1") == "dom"
-    assert ci.apply_classified("pos_u1", "afterglow", "default") == "intimate" and ci.phase("pos_u1") == "afterglow"
-    assert ci.apply_classified("pos_u1", "off", "default") == "afterglow" and ci.phase("pos_u1") == "off"
+    assert ci.apply_classified("pos_u1", "off", "default") == "intimate" and ci.phase("pos_u1") == "off"
+    assert ci.apply_classified("pos_u1", "intimate", "default") == "off" and ci.phase("pos_u1") == "intimate"
 
     # 单条多处中文短动作括号确定性清洗（保第一处、剥第 2 处及以上，护说明括号与英文/代码）
     out_b1, h_b1 = cg.normalize("(隔着门应一声，声音不硬)知道了，那我熄灯睡我的 (顿了顿)你要是翻来覆去")
