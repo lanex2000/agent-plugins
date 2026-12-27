@@ -418,7 +418,7 @@ function normalizeJobArgs(exec, normExec) {
   try { if (!exec || exec.arguments !== patched) Object.assign(rawArgs, patch); } catch { /* 可吞:两层都只读则只能尽力而为 */ }
 }
 
-// === 两层防篡改闸(tamper-guard) ===
+// === 高敏核心层防篡改闸(tamper-guard) ===
 const TAMPER_READONLY_TOOLS = new Set(["read", "dsh_find", "read_file", "view_file", "search_content", "ops_read_file", "ops_read_files", "ops_inspect_local_file"]);
 const TAMPER_SHELL_NAMES = new Set(["pwsh", "bash", "shell", "run_command", "pwsh_local", "ops_bash", "cmd", "exec", "terminal_send"]);
 const TAMPER_READONLY_SHELL_RE = /^\s*(?:git(?:\.exe)?\s+(?:status|log|diff|show|branch|rev-parse|ls-files|grep)\b|Get-Content\b|gc\b|cat\b|head\b|tail\b|ls\b|dir\b|rg\b|grep\b|Select-String\b|sls\b|jq\b|wc\b|sort\b|uniq\b)/i;
