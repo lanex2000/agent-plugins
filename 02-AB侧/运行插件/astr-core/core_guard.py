@@ -3,6 +3,7 @@
 # 入口:class OutputGuard、normalize/fix_punct/_protect/_restore/_is_dup_send/_close_bracket_has_cjk
 # 判据:python3 -m compileall -q astr-core 通过；仅在 guard 跑单次 normalize，代码块与行内码完好
 # 变更:2026-12-22(Gemini 4 Neon): 移除重问语义正则，改读 event._ab_intent_repeat_ask; 修复 _is_dup_send/_URL_RE/_XML_THINK_TAG_RE 并保护 Markdown 链接免受动作括号剥除
+# 变更:2026-12-27: 正文出现写作计划/候选旁白（如「就一句话，短。可以说…之类」）时截留第一版并告警
 # 踩过:polish_response 与 guard 双跑 normalize 会剥掉围栏并破坏代码块 # 注释；fix_punct 扫整段前缀会误改代码标点
 # 依赖:core_const、core_intimate、core_reply_guard(reply_guard)、abshared(last_user_text/remember_user_text/archive_direct)、pluginlog、标准库
 # 被谁用:main
@@ -121,6 +122,11 @@ _XML_THINK_TAG_RE = re.compile(
 _SYS_BLOCK_LINE_RE = re.compile(
     r"(?m)^[ \t]*[【\[](?:运营口径|场景设定|此刻相关的设定|条件口径|亲密段|"
     r"余韵|衔接|强制载入|本轮节奏避让|此刻状态|你还记得)[】\]][^\n]*\n?"
+)
+# 模型把写作计划/候选自检混进正文:从该行到末尾是重写稿，只保留它之前的第一版
+_PROSE_DRAFT_META_RE = re.compile(
+    r"(?m)^[ \t]*(?:就一句话|短一点|短句|篇幅|字数)[，,。.:：\s][^\n]{0,60}?"
+    r"(?:可以说|之类|别用|别复读|不超|开头|括号)[^\n]*(?:\n|$)"
 )
 _CODE_SAFE_SECRET_NAMES = frozenset(("进程号", "端口号", "进程号-中文语境"))
 # 优先保护含中文/参数 URL，避免 ?/, 被改全角或前后空格粘连；排除尾部 ASCII 括号与标点
@@ -261,6 +267,19 @@ def _strip_leaked_tags(text: str) -> tuple[str, list[str]]:
     return _unmask_fences(work, fences), hits
 
 
+def _strip_draft_meta(text: str) -> tuple[str, list[str]]:
+    """正文混入写作计划/候选旁白时，从该行起截断，只留第一版已完整的正文。"""
+    if not isinstance(text, str) or not text:
+        return text, []
+    m = _PROSE_DRAFT_META_RE.search(text)
+    if not m:
+        return text, []
+    prefix = text[:m.start()].rstrip()
+    if not prefix:
+        return text, []
+    return prefix, ["正文草稿旁白泄漏"]
+
+
 def _tool_call_id_of(*objs) -> str:
     """从tool/tool_result/args等尽力取宿主tool_call_id(兼容dict与对象;不取裸id避免误把工具自身id当调用id)。"""
     keys = ("tool_call_id", "toolCallId", "call_id", "callId")
@@ -310,6 +329,9 @@ def _strip_leak(event, txt: str, label: str) -> tuple[str, bool]:
         event.set_extra("astr_think_blob", True)
         return "", True
     cleaned, thits = _strip_leaked_tags(txt)
+    cleaned, dhits = _strip_draft_meta(cleaned)
+    if dhits:
+        thits = list(thits) + dhits
     if not thits:
         return txt, False
     new = cleaned.strip()
