@@ -137,15 +137,6 @@ async def aprobe_transport(timeout: float = PROBE_TIMEOUT_S) -> bool:
     return _probe_cache_set(ok)
 
 
-def probe_transport(timeout=PROBE_TIMEOUT_S):
-    """只读探活 NapCat：`get_login_info` 有效才 True（带 30 秒缓存）。"""
-    cached = _probe_cache_get()
-    if cached is not None:
-        return cached
-    ok = napcat_login_ok(timeout=float(timeout))
-    return _probe_cache_set(ok)
-
-
 # === 熔断器与启动闸门 ===
 def breaker_active(st, now):
     """熔断期内返回 True；到期或时间戳读不出返回 False（到期即恢复）。"""

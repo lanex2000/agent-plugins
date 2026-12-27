@@ -304,7 +304,7 @@
           "registered": "静态:lib里有register调用(**运行时是否成功无记录**)"
         }
       ],
-      "tests": 9
+      "tests": 4
     },
     {
       "name": "dsh-plugins-shared-tools",
@@ -321,6 +321,9 @@
         "atomic-fs.mjs",
         "auq-match.mjs",
         "dsh-paths.mjs",
+        "fold-fallback.mjs",
+        "gate-modes.json",
+        "gate-modes.mjs",
         "inject-sections.mjs",
         "obs-writer.mjs",
         "session-id.mjs"

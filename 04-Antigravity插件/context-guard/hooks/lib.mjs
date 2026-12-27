@@ -1,6 +1,6 @@
 /**
  * 做什么: context-guard 公共基础库——stdin 解析、会话状态原子读写、轻量跨进程文件锁、transcript 增量 CHECKPOINT 扫描与文件尾切片读取
- * 入口: import { readStdinJson, loadState, saveState, acquireStateLock, syncCompactions, stateTxKey, countCompactions, normalizeFilePath, readTailText } from "./lib.mjs"
+ * 入口: import { readStdinJson, loadState, saveState, acquireStateLock, syncCompactions, stateTxKey, normalizeFilePath, readTailText } from "./lib.mjs"
  * 判据: node --check hooks/lib.mjs; 由 verify-agy-plugins.mjs 中 read-guard/budget-watch 探针联合验证
  * 变更: 2026-12-14 架构升级: 跨进程文件锁 + tx* 持久化增量偏移; 2026-12-17(Gemini 4 Neon): 陈旧锁接管改 renameSync 成功才重试, 加 Windows EPERM/EBUSY 重试
  * ⚠ 踩过: saveState 在未持锁时直接跳过(fail-open),避免覆盖其他会话或二次等锁; transcript 临时缺失时保留已有 tx* 偏移防误重置
@@ -105,6 +105,18 @@ function makeLockToken() {
   });
 }
 
+function isLockOwnerAlive(lockPath) {
+  try {
+    const raw = JSON.parse(readFileSync(lockPath, "utf8"));
+    const pid = Number(raw?.pid);
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e?.code === "EPERM";
+  }
+}
+
 function tryAcquireLock(lockPath, timeoutMs = 1500) {
   const deadline = Date.now() + timeoutMs;
   const token = makeLockToken();
@@ -117,7 +129,8 @@ function tryAcquireLock(lockPath, timeoutMs = 1500) {
       if (e?.code !== "EEXIST") return null;
       try {
         const st = statSync(lockPath);
-        if (Date.now() - st.mtimeMs > 6000) {
+        const ageMs = Date.now() - st.mtimeMs;
+        if (ageMs > 30000 || (ageMs > 6000 && !isLockOwnerAlive(lockPath))) {
           const staleTmp = `${lockPath}.stale.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
           // 仅在 renameSync 原子接管陈旧锁成功后才清理由本进程赢得的墓碑并立即重试
           try {
@@ -296,17 +309,6 @@ export function syncCompactions(state, transcriptPath) {
   state.compactions = applyTranscriptIncrement(state, transcriptPath) || 0;
   return state.compactions;
 }
-
-/** 兼容直调:进程内内存缓存版(钩子热路径用syncCompactions持久化到<convId>.json) */
-const compactionCompatCache = new Map();
-export function countCompactions(transcriptPath) {
-  const key = String(transcriptPath || "");
-  if (!key) return 0;
-  let tx = compactionCompatCache.get(key);
-  if (!tx) { tx = { txPath: "", txSize: 0, txMtimeMs: 0, txCarry: "", compactions: 0 }; compactionCompatCache.set(key, tx); }
-  return applyTranscriptIncrement(tx, key);
-}
-
 
 /** tx字段+compaction计数快照:用来判断本轮syncCompactions是否真的改了需要持久化的状态 */
 export function stateTxKey(state) {

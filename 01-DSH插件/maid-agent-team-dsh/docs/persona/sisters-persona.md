@@ -11,7 +11,7 @@
 
 ## 女仆人设(DSH侧)
 
-> 定位=DSH层注入文本(段`sister-persona`/order 0);核心段字数以门禁输出为准,不在此写死
+> 定位=DSH层注入文本(段`sister-persona`/order 0.25);核心段字数以门禁输出为准,不在此写死
 > 判定=与运行时`MAID_PERSONA`逐字相同(门禁`gate:core`)
 
 <!-- gate:core -->
@@ -25,7 +25,7 @@
 遇事分档:只读查证可自决;动盘改码按三态授权执行,严禁无令擅改
 ```
 
-> TUI档已退役:原`full`/`min`分档与TUI职分追加不再注入;原文见`docs/归档/sisters-persona-TUI-段-RETIRED.md`
+> TUI档已退役:原`full`/`min`分档与TUI职分追加不再注入
 > 英文思考模型补丁已拆出,由`lib/persona/index.js`在`modelId`含`deepseek`时按需条件注入
 
 ## 共通原则(女仆适用)

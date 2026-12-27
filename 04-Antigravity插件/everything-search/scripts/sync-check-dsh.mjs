@@ -12,9 +12,8 @@ import { fileURLToPath } from "node:url";
 // === 路径常量与目标函数 ===
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVER = join(HERE, "..", "server");
-const WIN_DSH_ROOT = "E:/Dev/DSH-Plugins/dsh-toolbox/lib/everything";
 const SIBLING_DSH_ROOT = join(HERE, "..", "..", "..", "01-DSH插件", "dsh-toolbox", "lib", "everything");
-const DSH_ROOT = process.env.DSH_EVERYTHING_ROOT || (existsSync(SIBLING_DSH_ROOT) ? SIBLING_DSH_ROOT : WIN_DSH_ROOT);
+const DSH_ROOT = process.env.DSH_EVERYTHING_ROOT || SIBLING_DSH_ROOT;
 const DSH_CONTENT = process.env.DSH_EVERYTHING_CONTENT || join(DSH_ROOT, "content.js");
 const DSH_INDEX = process.env.DSH_EVERYTHING_INDEX || join(DSH_ROOT, "index.js");
 const KEY_FUNCTIONS = ["runEs", "buildArgs", "decode", "parseRows", "formatRows", "normalizeQueries"];
@@ -98,6 +97,10 @@ function main() {
   const checks = [];
   const ourContentPath = join(SERVER, "content.mjs");
   const ourCorePath = join(SERVER, "core.mjs");
+  if (!existsSync(ourContentPath) || !existsSync(ourCorePath)) {
+    console.log(`FAIL LOCAL_SOURCE_MISSING content=${existsSync(ourContentPath)} core=${existsSync(ourCorePath)} server=${SERVER}`);
+    return 1;
+  }
   if (!existsSync(DSH_CONTENT) || !existsSync(DSH_INDEX)) {
     console.log(`FAIL DSH_SOURCE_MISSING content=${existsSync(DSH_CONTENT)} index=${existsSync(DSH_INDEX)} root=${DSH_ROOT}`);
     return 1;

@@ -287,26 +287,13 @@ def _clean_msg_inject_tails(msg: dict, umo: str = "") -> tuple[int, int, int]:
     return saved, touched, uncleared
 
 
-def _strip_inject_tails(contexts, keep=0, umo=""):
-    """剥历史 user 消息尾部四要素证明成立的注入块。返回 (省下字符, 涉及块数, 未清的提醒块数)。"""
-    saved = touched = uncleared = 0
-    for i in range(max(0, len(contexts) - keep)):
-        msg = contexts[i]
-        if isinstance(msg, dict) and msg.get("role") == "user":
-            s, t, u = _clean_msg_inject_tails(msg, umo)
-            saved += s
-            touched += t
-            uncleared += u
-    return saved, touched, uncleared
-
-
 def _clean_msg_images(msg: dict, near: bool = False, private: bool = True) -> tuple[int, int]:
     """将单条消息中的图片块替换为单一稳定占位文本（避免二次 KV 失效），返回 (省下字符, 张数)。"""
     c = msg.get("content")
     if not isinstance(c, list):
         return 0, 0
     if private:
-        ph = "[图：早先的一张图，原图已从上下文移出，需要看时让大人重发]"
+        ph = "[图：早先的一张图，原图已从上下文移出，需要看时让对方重发]"
     else:
         ph = "[图：早先的一张图，原图已从上下文移出，需要看请对方重发]"
     new = []

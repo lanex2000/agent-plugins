@@ -1511,7 +1511,7 @@ expect('BLK 前台sleep 10单独成句硬拦', blk.decide(cmd('sleep 10')), true
   }
 
   // v8.2/v8.6.1 回归: 只读 gh api 与 cwd 在 ~/.dsh 下不误触, 死锁层移除后写 ~/.dsh 亦放行
-  const dshCwd = 'C:\\Users\\LANE\\.dsh\\workspaces\\demo';
+  const dshCwd = 'C:\\Users\\TESTUSER\\.dsh\\workspaces\\demo';
   expect('TAMPER 只读 gh api GET 在 ~/.dsh cwd 下放行',
     evaluateTamper({ name: 'pwsh', sessionId: sidNoTicket, args: { cwd: dshCwd, command: 'gh api repos/lanex2000/agent-plugins/commits/main' } }), false);
   expect('TAMPER 只读 gh api 带 -q 在 ~/.dsh cwd 下放行',
@@ -1551,7 +1551,7 @@ expect('BLK 前台sleep 10单独成句硬拦', blk.decide(cmd('sleep 10')), true
   expect('TAMPER ~/.dsh cwd 下 run_code 显式写 ~/.dsh 放行(死锁层已移除)',
     evaluateTamper({ name: 'run_code', sessionId: sidApproved, args: { cwd: dshCwd, code: 'fs.writeFileSync("~/.dsh/settings.json", "{}")' } }), false);
   expect('TAMPER ~/.dsh cwd 下 run_code 写绝对路径 .dsh 放行(死锁层已移除)',
-    evaluateTamper({ name: 'run_code', sessionId: sidApproved, args: { cwd: dshCwd, code: 'fs.writeFileSync("C:/Users/LANE/.dsh/settings.json", "{}")' } }), false);
+    evaluateTamper({ name: 'run_code', sessionId: sidApproved, args: { cwd: dshCwd, code: 'fs.writeFileSync("C:/Users/TESTUSER/.dsh/settings.json", "{}")' } }), false);
   expect('TAMPER ~/.dsh cwd 下 run_code 写 .github/workflows/checks.yml 放行(死锁层已移除)',
     evaluateTamper({ name: 'run_code', sessionId: sidApproved, args: { cwd: dshCwd, code: 'fs.writeFileSync(".github/workflows/checks.yml", "x")' } }), false);
 

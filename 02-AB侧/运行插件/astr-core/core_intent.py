@@ -1,24 +1,28 @@
 # core_intent.py —— 入站私聊语境与意图轻分类器（deepseek-chat JSON）
-# 做什么:替代亲密/去留/情绪态度正则词表，单次小请求同时判 phase(intimate|afterglow|off)、move(away|return|none)、role(dom|default)、tone(标签数组)
+# 做什么:替代亲密/去留/情绪态度正则词表，单次小请求同时判 phase(intimate|off)、move(away|return|none)、role(dom|default)、tone(标签数组)
 # 入口:classify_and_apply(event, context)
 # 判据:python3 -m compileall -q astr-core 通过；云端 CI(scope=ab) 绿；私聊入站实测切换 phase/move/tone 无正则误杀
 # 变更:2026-12-22(Gemini 4 Neon): 扩充单次 JSON 返回 tone 字段并透传 event._ab_intent_tone，接管 astr-pulse 8 条情绪/态度正则
 # 变更:2026-12-22(Gemini 4 Neon): 新增 ack 与 repeat_ask 布尔字段并透传 event._ab_intent_ack / event._ab_intent_repeat_ask，max_tokens 放宽至 128
 # 变更:2026-12-22(Gemini 4 Neon): 按会话维护单调递增 _req_seq/_applied_seq 防止并发回包乱序覆盖状态
 # 踩过:正则永远追不上含蓄推进(如「你来呗」「交给她发挥」「关灯我不动」)、动补误伤(如「话放出去了」)及反讽玩笑(如「不想理你了，哈哈」)
-# 依赖:abnet(ahttp_post)、abshared(env_or_winreg)、core_const(is_private_safe)、core_intimate(apply_classified/phase/sess_key)、pluginlog
+# 依赖:abnet(ahttp_post)、abshared(env_or_winreg)、core_const(is_private_safe)、core_intimate(apply_classified/phase/sess_key/snapshot)、pluginlog
 # 被谁用:astr-core/main.py(on_msg priority=10)；产出 event._ab_intent_move / _ab_intent_tone / _ab_intent_ack / _ab_intent_repeat_ask 供 astr-pulse 与 core_guard 直接消费
 # 不许做:不对群聊/命令/自身回显发请求；失败或超时绝不拦主回复，保持原 phase、move=none、tone=("neutral",)、ack=False、repeat_ask=False
 
 # 变更:2026-12-22(Gemini 4 Neon): _req_seq/_applied_seq 改 OrderedDict 真 LRU、纯多图/混合占位符过滤、is_private_safe 传轻错误日志
+# 变更:2026-12-26(Gemini 4 Neon): 分类器输入补当前北京时间与距上一条对话间隔(gap_min)，防止长间隔后凭旧历史把短叹词误判为 intimate
+# 变更:2026-12-26(Gemini 4 Neon): 实施方案 A 裁除 afterglow 枚举，退回极简两态 intimate|off；高潮刚完仍在贴身缓气保持 intimate，明确收尾/穿衣/冲澡/喊停直切 off
 import json
 import re
+import time
 from collections import OrderedDict
+from datetime import datetime, timedelta, timezone
 
 from .abnet import ahttp_post
 from .abshared import env_or_winreg
 from .core_const import is_private_safe
-from .core_intimate import apply_classified, phase as get_phase, sess_key
+from .core_intimate import apply_classified, phase as get_phase, sess_key, snapshot as get_snapshot
 from .pluginlog import info, warn
 
 # === 模型与提示词 ===
@@ -32,16 +36,17 @@ _PLACEHOLDER_ITEM_RE = re.compile(r"\[(?:图片|表情|语音|视频|文件|非�
 
 _SYS_PROMPT = (
     '你是私聊语境与意图分类器，只输出严格 JSON：'
-    '{"phase":"intimate|afterglow|off","move":"away|return|none","role":"dom|default",'
+    '{"phase":"intimate|off","move":"away|return|none","role":"dom|default",'
     '"tone":["warm|praise|coax|distress|joke|cold_filler|cold_reject|neutral"],'
     '"ack":false,"repeat_ask":false}\n'
     "规则：\n"
-    "1. phase（结合 cur_phase 与最近对话判断当前整体所处阶段）：\n"
+    "1. phase（结合 cur_phase、当前时间、距上一条对话间隔与最近对话判断当前整体所处阶段，仅两态）：\n"
     '   - "intimate"：双方正在或明确要进入亲密、暧昧、身体接触或主导交付场景'
-    '（包含含蓄说法，如“你来呗”“交给她发挥”“关灯”“我不动”“先推下去”“凑近”“摩擦”“想不想”等）；'
-    '若 cur_phase 已是 intimate 且对方仍在回应、推进、调侃、配合或短暂沉默（如“...”“嗯”），保持 intimate\n'
-    '   - "afterglow"：刚从 intimate 收尾，转入温存、缓口气、收拾或余韵\n'
-    '   - "off"：普通日常闲聊、吃饭做饭、干活、查报错/改代码/跑脚本/重启后端，或纯睡眠道别（“关灯睡觉/晚安”，无暧昧氛围）；以及冷拒/退场/收口（“行了/不用了/不需要/别管了/你自己待着/留什么灯/关门”），即使 cur_phase=intimate 也必须切 "off"\n'
+    '（包含含蓄说法，如“你来呗”“交给你发挥”“关灯”“我不动”“先推下去”“凑近”“摩擦”“想不想”等）；'
+    '若 cur_phase 已是 intimate 且对方仍在回应、推进、调侃、配合、刚高潮还在贴身缓气/未撤场或短暂沉默（如“...”“嗯”“别急着拔”），保持 intimate；'
+    '若 cur_phase="off" 且距上一条对话已超过 30 分钟，旧历史已过时，严禁凭旧历史把短叹词（如“啊...”“嗯”“唔”“哦”）判成 intimate，须最新用户消息自身明确含亲密意图才切 intimate；'
+    '若 cur_phase="off" 且对方刚结束亲密在日常温存/穿衣/冲澡/索抱取暖（如“冷，抱我”“不要毯子，我要你抱着暖暖”），保持 off，不要仅凭索抱切回 intimate\n'
+    '   - "off"：普通日常闲聊、吃饭做饭、干活、查报错/改代码/跑脚本/重启后端；以及亲密明确结束转入穿衣、冲澡、吹头发、躺着聊天、睡眠道别（“够了/累了/歇着吧/冲澡去/帮我穿衣服/晚安”），或明确喊停、澄清误会、冷拒退场（“不是又想要了/停下，抱我就好/行了/不用了/别管了/你自己待着”），即使 cur_phase=intimate 也必须切 "off"\n'
     '2. role：仅当 phase=intimate 且用户明确要求对方主导/管教/当主人/当m时为 "dom"，其余一律 "default"\n'
     "3. move（只判断“用户自己”此刻的去留动作）：\n"
     '   - "away"：用户自己明确要去忙、出门、开会、洗澡、睡觉、回房间/自己待着/各自睡（希望暂停主动打扰）；'
@@ -61,7 +66,7 @@ _SYS_PROMPT = (
     '6. repeat_ask（布尔）：用户表示没看清/没听懂/让重复说一遍（如“没看清/没听清/再说一遍/重发/啥意思/你说啥”）时为 true，否则 false'
 )
 
-_VALID_PHASES = ("intimate", "afterglow", "off")
+_VALID_PHASES = ("intimate", "off")
 _VALID_MOVES = ("away", "return", "none")
 _VALID_ROLES = ("dom", "default")
 _VALID_TONES = (
@@ -77,9 +82,52 @@ _VALID_TONES = (
 
 
 # === 并发回包序号(真 LRU) ===
+_BJ_TZ = timezone(timedelta(hours=8))
 _SEQ_LIMIT = 512
 _req_seq: OrderedDict[str, int] = OrderedDict()
 _applied_seq: OrderedDict[str, int] = OrderedDict()
+_last_msg_ts: OrderedDict[str, float] = OrderedDict()
+
+
+def _parse_ts(val) -> float | None:
+    """宽容解析 conv.updated_at（datetime / ISO 串 / Unix 时间戳）为秒级时间戳。"""
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val) if val > 0 else None
+    if isinstance(val, datetime):
+        dt = val if val.tzinfo else val.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _fmt_gap(gap_min: float | None) -> str:
+    if gap_min is None or gap_min < 0:
+        return "未知"
+    if gap_min < 1.0:
+        return "不到1分钟"
+    if gap_min < 60.0:
+        return "%d分钟" % int(round(gap_min))
+    return "%.1f小时" % (gap_min / 60.0)
+
+
+def _touch_last_ts(key: str, now_ts: float) -> float | None:
+    """记录本轮时间戳并返回上一轮时间戳(秒)。"""
+    prev = _last_msg_ts.get(key)
+    _last_msg_ts[key] = now_ts
+    _last_msg_ts.move_to_end(key)
+    while len(_last_msg_ts) > _SEQ_LIMIT:
+        _last_msg_ts.popitem(last=False)
+    return prev
 
 
 def _next_req_seq(key: str) -> int:
@@ -95,16 +143,18 @@ def _next_req_seq(key: str) -> int:
 
 
 # === 上下文提取与解析 ===
-async def _recent_snippet(context, umo: str) -> str:
-    """只读最近几条对话（解析 Conversation.history JSON），失败返回空串。"""
+async def _recent_snippet(context, umo: str) -> tuple[str, float | None]:
+    """只读最近几条对话（解析 Conversation.history JSON）及会话最后更新时间，失败返回 ("", None)。"""
+    conv_ts = None
     try:
         cm = getattr(context, "conversation_manager", None)
         if not cm or not umo:
-            return ""
+            return "", None
         cid = await cm.get_curr_conversation_id(umo)
         if not cid:
-            return ""
+            return "", None
         conv = await cm.get_conversation(umo, cid)
+        conv_ts = _parse_ts(getattr(conv, "updated_at", None))
         raw_hist = getattr(conv, "history", None)
         if isinstance(raw_hist, str) and raw_hist.strip():
             hist = json.loads(raw_hist)
@@ -114,9 +164,9 @@ async def _recent_snippet(context, umo: str) -> str:
             legacy = getattr(conv, "content", None)
             hist = legacy if isinstance(legacy, list) else []
         if not isinstance(hist, list):
-            return ""
+            return "", conv_ts
     except Exception:  # noqa: BLE001
-        return ""
+        return "", None
     lines = []
     for m in hist[-_MAX_HIST_MSGS:]:
         if not isinstance(m, dict):
@@ -137,7 +187,7 @@ async def _recent_snippet(context, umo: str) -> str:
         txt = " ".join(txt.split())[:_MSG_CLIP]
         if txt:
             lines.append(("用户" if role == "user" else "烟青") + "：" + txt)
-    return "\n".join(lines)
+    return "\n".join(lines), conv_ts
 
 
 def _norm_tones(raw) -> tuple[str, ...]:
@@ -237,9 +287,16 @@ async def classify_and_apply(event, context):
         warn("intent_clf", why="missing DEEPSEEK_API_KEY")
         return None
 
-    cur_phase = get_phase(key)
-    recent = await _recent_snippet(context, key)
-    user_parts = [f"cur_phase={cur_phase}"]
+    snap = get_snapshot(key)
+    cur_phase = snap["phase"]
+    now_ts = time.time()
+    prev_mem_ts = _touch_last_ts(key, now_ts)
+    recent, conv_ts = await _recent_snippet(context, key)
+    ref_ts = prev_mem_ts if prev_mem_ts is not None else conv_ts
+    gap_min = max(0.0, (now_ts - ref_ts) / 60.0) if ref_ts is not None else None
+    now_str = datetime.fromtimestamp(now_ts, _BJ_TZ).strftime("%Y-%m-%d %H:%M")
+    head = f"cur_phase={cur_phase}｜当前时间={now_str}｜距上一条对话={_fmt_gap(gap_min)}"
+    user_parts = [head]
     if recent:
         user_parts.append("最近对话：\n" + recent)
     user_parts.append("最新用户消息：" + text[-_USER_CLIP:])
@@ -299,15 +356,17 @@ async def classify_and_apply(event, context):
 
     new_phase, move, new_role, tones, ack, repeat_ask = verdict
     old_phase = apply_classified(key, new_phase, new_role)
+    actual_phase = get_phase(key)
     setattr(event, "_ab_intent_move", move)
     setattr(event, "_ab_intent_tone", tones)
     setattr(event, "_ab_intent_ack", ack)
     setattr(event, "_ab_intent_repeat_ask", repeat_ask)
-    if old_phase != new_phase or move != "none" or tones != ("neutral",) or ack or repeat_ask:
+    if old_phase != actual_phase or new_phase != actual_phase or move != "none" or tones != ("neutral",) or ack or repeat_ask:
         info(
             "intent_clf",
             prev=old_phase,
-            phase=new_phase,
+            phase=actual_phase,
+            raw_phase=new_phase if new_phase != actual_phase else "",
             move=move,
             role=new_role,
             tone=",".join(tones),
@@ -315,7 +374,7 @@ async def classify_and_apply(event, context):
             repeat_ask=repeat_ask,
         )
     return {
-        "phase": new_phase,
+        "phase": actual_phase,
         "move": move,
         "role": new_role,
         "tone": list(tones),

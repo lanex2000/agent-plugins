@@ -1,5 +1,5 @@
 # core_inject.py —— 注入通道:稳态 system_prompt(RULES_CORE/GROUP + BASE_SCENE) + 轮次易变段(push_turn)
-# 做什么:往 req.system_prompt 仅注入稳定的运营口径与私聊基础场景，轮次易变的亲密/余韵/衔接/条件口径改经 push_turn 追加至 req.prompt 尾部保护 KV Prefix Cache
+# 做什么:往 req.system_prompt 仅注入稳定的运营口径与私聊基础场景，轮次易变的亲密/衔接/条件口径改经 push_turn 追加至 req.prompt 尾部保护 KV Prefix Cache
 # 入口:push_system / class Inject(inject_rules_tail / inject_detail / inject_cond)
 # 判据:python3 -m compileall -q astr-core 通过；群聊绝不注入私域 BASE_SCENE 与亲密段；system_prompt 前缀稳定
 # 踩过:群/私聊判定异常一律 fail-closed(_priv=False)，防止私域设定漏进群聊；purge_marks 必传 never=_NEVER_PURGE
@@ -19,7 +19,6 @@ from .core_const import (
     RULES_COND_GROUP,
     RULES_CORE,
     RULES_CORE_亲密,
-    RULES_CORE_余韵,
     RULES_GROUP,
     _NEVER_PURGE,
     _SCENE_CAP,
@@ -137,7 +136,7 @@ class Inject:
             exc("Inject.inject_detail", e)
 
     async def inject_cond(self, event: AstrMessageEvent, req) -> None:
-        """末段(priority=-10)将轮次易变的亲密/余韵/衔接与条件口径经 push_turn 追加至 req.prompt 尾部。"""
+        """末段(priority=-10)将轮次易变的亲密/衔接与条件口径经 push_turn 追加至 req.prompt 尾部"""
         try:
             ctxs = getattr(req, "contexts", None)
             _purge_ctx(ctxs, (_SYS_MARK_COND,), never=_NEVER_PURGE)
@@ -152,16 +151,9 @@ class Inject:
                 if intimate_role(key) == "dom":
                     body += "\n" + _DOM_LOCK_LINE
                 _push_turn(req, body, max(_SYS_CAP_INTIMATE, len(body) + 2), umo=umo)
-            elif int_phase == "afterglow":
-                _push_turn(
-                    req,
-                    _SYS_MARK_INTIMATE + "\n" + RULES_CORE_余韵,
-                    len(_SYS_MARK_INTIMATE) + len(RULES_CORE_余韵) + 2,
-                    umo=umo,
-                )
             elif priv and consume_abandoned(key):
                 _push_turn(req, _ABANDON_BRIDGE_LINE, len(_ABANDON_BRIDGE_LINE) + 2, umo=umo)
-            triggers = _HARD_OPS_TRIGGERS if int_phase in ("intimate", "afterglow") else COND_TRIGGERS
+            triggers = _HARD_OPS_TRIGGERS if int_phase == "intimate" else COND_TRIGGERS
             if not any(w in txt for w in triggers):
                 return
             if any(w in txt for w in _VENT_EMO_WORDS) and not any(w in txt for w in _EXPLICIT_CMD_WORDS):

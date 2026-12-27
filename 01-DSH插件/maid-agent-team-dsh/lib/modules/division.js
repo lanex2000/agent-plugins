@@ -1,6 +1,6 @@
 /**
  * 做什么:division.js —— 桌面端(DSH 单会话档)女仆分工:模式状态 + 判据 + 注入段 + 两级轮次授权硬闸
- * 入口:NAME、MODES、MODE_NAMES、MAX_MEMBERS、DEFAULT_SLOTS、atomicWriteText、atomicWriteJson、readMode、ensureNameSetIndex、writeMode、setStandby、writeUsedSlugs、judge、renderSection、normalizeScope、scopesOverlap、firstOverlap、memberGate、writeMembers、readMemberCount、scopesGateEnabled、memberGateEnabled、TICKET_TTL_MS、readSpawnTickets、grantSpawnTickets、consumeSpawnTicket、refundSpawnTicket、extractLastUser、extractLastUserFp、extractLastUserText、getGrantLevel、isSpawnGrantText、isEmergencyStopText、getUserGrantLevel、getUserTurnSeq、isUserGranted、noteUserTurn、noteStructuredGrant、markSpawnBlocked、isSelfGrantLocked、resetTurnAuth、checkMaidModeGate
+ * 入口:NAME、MODES、MODE_NAMES、MAX_MEMBERS、DEFAULT_SLOTS、atomicWriteText、atomicWriteJson、readMode、ensureNameSetIndex、writeMode、setStandby、writeUsedSlugs、judge、renderSection、normalizeScope、scopesOverlap、firstOverlap、memberGate、writeMembers、readMemberCount、scopesGateEnabled、memberGateEnabled、TICKET_TTL_MS、readSpawnTickets、grantSpawnTickets、consumeSpawnTicket、refundSpawnTicket、extractLastUser、extractLastUserFp、getGrantLevel、isSpawnGrantText、isEmergencyStopText、getUserGrantLevel、getUserTurnSeq、noteUserTurn、noteStructuredGrant、markSpawnBlocked、isSelfGrantLocked、resetTurnAuth、checkMaidModeGate
  * 判据:node --check 本文件；scripts/mode-gate-selftest.mjs 全绿；红＝语法错误或导出/授权契约不符
  * 变更:2026-11-04~12-09 H0 硬规则、默认自己动手、拉人票、usedSlugs/standby 持久化、轮次指纹与同回合锁
  *      2026-12-12(Gemini 4 Neon) 合并 patchModeState/extractLastUser；切 _shared/core/atomic-fs.mjs；授权拆 level 1/2 并先排否定词；拉人票按 sessionId 分桶加锁
@@ -394,7 +394,7 @@ function patchModeState(dataRoot, patch = {}, sessionId = null) {
       updatedAt: (patch.preserveUpdatedAt === true && cur.updatedAt) ? cur.updatedAt : ('updatedAt' in patch ? patch.updatedAt : new Date().toISOString()),
       reason: 'reason' in patch ? String(patch.reason || '') : cur.reason,
       by: 'by' in patch ? String(patch.by || '') : cur.by,
-      usedSlugs: 'usedSlugs' in patch ? normUsedSlugs(patch.usedSlugs) : normUsedSlugs(cur.usedSlugs),
+      usedSlugs: 'usedSlugs' in patch ? normUsedSlugs(patch.mergeUsedSlugs ? [...(Array.isArray(cur.usedSlugs) ? cur.usedSlugs : []), ...(Array.isArray(patch.usedSlugs) ? patch.usedSlugs : [])] : patch.usedSlugs) : cur.usedSlugs,
       nameSetIndex,
     };
     sessions[key] = nextEntry;
@@ -424,9 +424,9 @@ export function setStandby(dataRoot, flag, sessionId = null) {
   return patchModeState(dataRoot, { standby: Boolean(flag) }, sessionId);
 }
 
-/** 更新 division.json 中对应会话的已占 slug 列表,保留现行 mode 与元数据 */
-export function writeUsedSlugs(dataRoot, usedSlugs, sessionId = null) {
-  return patchModeState(dataRoot, { usedSlugs, preserveUpdatedAt: true }, sessionId);
+/** 更新 division.json 中对应会话的已占 slug 列表,保留现行 mode 与元数据;merge=true 时在锁内合并磁盘现值防并发覆盖 */
+export function writeUsedSlugs(dataRoot, usedSlugs, sessionId = null, { merge = false } = {}) {
+  return patchModeState(dataRoot, { usedSlugs, mergeUsedSlugs: merge, preserveUpdatedAt: true }, sessionId);
 }
 
 /** 写作用域归一:反斜杠→斜杠、小写、去尾斜杠、去 ./ 前缀;仓根 "."/"/" 归一为 "." */
@@ -613,9 +613,7 @@ function getTurnAuth(sessionId) {
 }
 
 function isToolResultOnlyUserMsg(msg) {
-  if (!msg || typeof msg !== 'object') return false;
-  if (!Array.isArray(msg.content)) return false;
-  if (msg.content.length === 0) return true;
+  if (!msg || typeof msg !== 'object' || msg.role !== 'user' || !Array.isArray(msg.content) || msg.content.length === 0) return false;
   return msg.content.every((b) => b && typeof b === 'object' && (b.type === 'tool_result' || b.type === 'tool-result'));
 }
 
@@ -678,10 +676,6 @@ export function extractLastUserFp(messages) {
   return extractLastUser(messages).fp;
 }
 
-export function extractLastUserText(messages) {
-  return extractLastUser(messages).text;
-}
-
 /** 判定用户原话的授权等级: 0=无授权, 1=进团待命/开票, 2=开工写盘(含1) */
 export function getGrantLevel(text) {
   const raw = stripInjectedTags(text);
@@ -717,11 +711,6 @@ export function getUserGrantLevel(sessionId) {
 export function getUserTurnSeq(sessionId) {
   const st = TURN_AUTH.get(normSid(sessionId));
   return st ? Number(st.userTurnSeq || 0) : 0;
-}
-
-/** 本回合大人原话是否含至少 level 1 授权词 */
-export function isUserGranted(sessionId) {
-  return getUserGrantLevel(sessionId) >= 1;
 }
 
 /** 记录真实用户消息到达:指纹变化(或无指纹显式递增)时推进 userTurnSeq,自动解除上回合被拦锁;命中短句急停指令时压零授权并回传 emergencyStop */

@@ -166,8 +166,8 @@ function msgTextOf(msg) {
 }
 
 function isToolResultOnlyUserMsg(msg) {
-  if (!msg || msg.role !== 'user' || !Array.isArray(msg.content) || msg.content.length === 0) return false
-  return msg.content.some((part) => part && (part.type === 'tool_result' || part.type === 'tool-result'))
+  if (!msg || typeof msg !== 'object' || msg.role !== 'user' || !Array.isArray(msg.content) || msg.content.length === 0) return false
+  return msg.content.every((part) => part && typeof part === 'object' && (part.type === 'tool_result' || part.type === 'tool-result'))
 }
 
 function normalizeRoleSlug(raw) {

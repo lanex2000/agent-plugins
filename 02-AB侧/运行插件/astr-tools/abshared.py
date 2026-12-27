@@ -382,15 +382,6 @@ def swallow(where):
     logging.getLogger("abshared").debug("swallow %s #%d", where, SWALLOWED[where])
 
 
-def clear_swallowed(prefix=""):
-    """清理 SWALLOWED 记账表：空前缀全清，否则按前缀清理"""
-    if not prefix:
-        SWALLOWED.clear()
-        return
-    for _k in [k for k in SWALLOWED if str(k).startswith(prefix)]:
-        SWALLOWED.pop(_k, None)
-
-
 # ── NapCat 直发(仅标准库，不依赖各插件 const)─────────────────────────
 # === NapCat发送接口 ===
 _DEFAULT_NAPCAT_BASE = "http://127.0.0.1:3000"
@@ -843,22 +834,22 @@ def _put_bounded(attr: str, key: str, value, cap: int, *, box=None, locked: bool
 
 
 def register_intimate_phase_checker(fn) -> bool:
-    """注册亲密三态查询回调：返回 'intimate'|'afterglow'|'off'；传 None 注销。"""
+    """注册亲密两态查询回调：返回 'intimate'|'off'；传 None 注销"""
     return _register_slot("intimate_phase_checker", fn)
 
 
 def intimate_phase(umo="") -> str:
-    """统一查询亲密三态：intimate / afterglow / off；未注册或异常一律 fail-closed 返回 'off'。"""
+    """统一查询亲密两态：intimate / off；未注册或异常一律 fail-closed 返回 'off'"""
     box = _pack_box()
     pfn = getattr(box, "intimate_phase_checker", None)
     if callable(pfn):
         try:
             v = str(pfn(umo) or "off")
-            return v if v in ("intimate", "afterglow", "off") else "off"
+            return v if v in ("intimate", "off") else "off"
         except TypeError:
             try:
                 v = str(pfn() or "off")
-                return v if v in ("intimate", "afterglow", "off") else "off"
+                return v if v in ("intimate", "off") else "off"
             except Exception:  # noqa: BLE001
                 swallow("abshared.intimate_phase")
                 return "off"

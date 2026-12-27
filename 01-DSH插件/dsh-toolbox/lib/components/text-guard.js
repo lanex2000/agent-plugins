@@ -28,7 +28,7 @@ const ARCHIVE = [
   /[\\/]05-历史存档[\\/]/,
 ];
 /** 备份副本一律不许写(含.bak.<时间戳>与带日期bak;收紧避免误伤 app.js.bak-notes.md) */
-const BACKUP = /\.(bak|backup|old|orig|rej|swp)$|\.bak[.-]\d+[\w.-]*$|(^|[\\/])副本/i;
+const BACKUP = /\.(bak|backup|old|orig|rej|swp)$|\.bak[.-]\d+[\w.-]*$|(^|[\\/])副本(?:$|[^\u4e00-\u9fa5])/i;
 const SYS_TMP_KEY = (() => {
   try { return String(tmpdir() || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase(); }
   catch { return ''; }

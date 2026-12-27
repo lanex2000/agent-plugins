@@ -1,8 +1,8 @@
 /**
  * 做什么:components/output-guard.js —— 超长工具输出写时落盘截断护栏(保Prefix Cache不二次改写历史)
- * 入口:NAME、MARKER、LIMITS、isExemptTool、isCommandTool、truncateText、guardResult、cleanupSpills、startCleanupTimer
+ * 入口:NAME、MARKER、isExemptTool、isCommandTool、truncateText、guardResult、cleanupSpills、startCleanupTimer
  * 判据:node --check;node test/output-guard.cases.mjs末行CASES PASS;红=超长未截/短输出误截/破代理对/改写豁免工具/清理误删
- * 变更:2026-12-20(Gemini 4 Neon) 收敛:写时单次截断<=6800字(低于tool-result-pruner 8192)+落盘+TTL/LRU双上限清理;行数截断增加8KB字节下限(MIN_LINE_TRUNC_BYTES=8192);兼容MCP content数组、多槽总长预算分摊HARD_CAP(非命令JSON<=6800字免截对齐预算)、结构化横幅(改指宿主read并兼容旧ops_read_file)与首行FULL_OUTPUT_OK;中段关键错误行最多摘录8行;导出LIMITS供post-execute复用
+ * 变更:2026-12-20(Gemini 4 Neon) 收敛:写时单次截断<=6800字(低于tool-result-pruner 8192)+落盘+TTL/LRU双上限清理;行数截断增加8KB字节下限(MIN_LINE_TRUNC_BYTES=8192);兼容MCP content数组、多槽总长预算分摊HARD_CAP(非命令JSON<=6800字免截对齐预算)、结构化横幅(改指宿主read并兼容旧ops_read_file)与首行FULL_OUTPUT_OK;中段关键错误行最多摘录8行
  * ⚠ 踩过:只可在tools/execute返回瞬间写时截断,绝不在llm/stream改写历史;嵌套PTC须靠结构化横幅防二次截断
  */
 import { createHash } from "node:crypto";
@@ -31,9 +31,6 @@ const TAIL_LINES = 35;
 const TAIL_MAX_CHARS = 2000;
 const HARD_CAP = 6800;
 const JSON_EXEMPT_MAX_CHARS = 6800;
-
-// 供 tools/post-execute 复用同一套截断口径,避免两处阈值漂移
-export const LIMITS = { max: MAX_CHARS, head: HEAD_MAX_CHARS, tail: TAIL_MAX_CHARS, hardCap: HARD_CAP };
 
 const DEFAULT_MAX_SPILL_BYTES = 200 * 1024 * 1024;
 const DEFAULT_MAX_SPILL_FILES = 500;

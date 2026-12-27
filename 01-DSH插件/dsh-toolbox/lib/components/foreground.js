@@ -1,6 +1,6 @@
 /**
  * 做什么:components/foreground.js —— 前台长耗时禁令:拦包安装/容器构建/长驻server/watch等明显长耗时命令,引导走后台作业
- * 入口:isForegroundShell、LONG_RUNNING、decideForegroundCommand、check、mount
+ * 入口:NAME、isForegroundShell、LONG_RUNNING、decideForegroundCommand、check、mount
  * 判据:node --check;node test/guards.cases.mjs 全PASS(常见短命令放行,长耗时命令引导去后台)
  * 变更:2026-12-20(Gemini 4 Neon): 收敛现役实现——复用COMMAND_TOOLS;黑名单制全部约束在命令位(含.cmd/.exe后缀);经stripDocHeredoc->stripComments->stripSafeQuoted净化并剥离段首环境变量/壳包装器递归判定;ops_bash提示统一指宿主pwsh后台作业;留痕写仓根_logs/fg-ban.log且仅记首词与长度
  * ⚠ 踩过:严苛只读白名单会挡住node/npm test/pytest/2>&1等正常短命令;裸词黑名单会误杀cat vite.config.js与cat nodemon.json
@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { COMMAND_TOOLS, commandSegments, stripComments, stripDocHeredoc, stripSafeQuoted, shortName } from "./shared.js";
 
 // === 常量与规则表 ===
+export const NAME = "foreground";
 // 复用 shared.js 的 COMMAND_TOOLS(含 terminal_send)
 const FG_SHELL = new Set(COMMAND_TOOLS);
 
@@ -118,7 +119,7 @@ function logLine(verdict, tn, cmd, why) {
 }
 
 /** 纯判定:返回null或 { source, detail, message } */
-export function check(exec) {
+export function check(exec, mode = "block") {
   const tn = exec.name ?? exec.tool?.name ?? exec._tool;
   const args = exec.arguments;
   const hit = isForegroundShell(exec._tool, args);
@@ -129,10 +130,12 @@ export function check(exec) {
     logLine("ALLOW", tn, rawCmd, "ok");
     return null;
   }
-  logLine("BLOCK", tn, rawCmd, d.why);
+  const m = String(mode || "block").toLowerCase();
+  const verdict = (m === "warn" || m === "warn-once") ? "WARN" : "BLOCK";
+  logLine(verdict, tn, rawCmd, d.why);
   return {
-    source: "foreground",
-    detail: "BLOCK " + tn + " " + JSON.stringify(args).slice(0, 200) + " why=" + d.why,
+    source: NAME,
+    detail: verdict + " " + tn + " " + JSON.stringify(args).slice(0, 200) + " why=" + d.why,
     message: "[后台闸]" + tn + "｜" + (HINT[hit] || "长耗时命令请改用后台作业"),
   };
 }
@@ -140,7 +143,7 @@ export function check(exec) {
 /** 把自己接进拦截链。enabled由config与逃生口共同决定 */
 export function mount(chain, config = {}) {
   chain.push({
-    name: "foreground",
+    name: NAME,
     enabled: config.enabled !== false && process.env.FG_BAN_OFF !== "1",
     check,
   });

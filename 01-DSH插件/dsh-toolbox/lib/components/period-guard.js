@@ -25,7 +25,7 @@ const TARGET_EXT_RE = /\.(?:md|txt)$/i;
 const EXEMPT_PATH_RE = /(?:^|\/)(?:docs\/归档|01-创作|第三方|dsh-ops|test|spec)(?:\/|$)/i;
 // 收紧归档名正则边界,防止 transcript-analysis.md 等分析文档被子串静默豁免
 const EXEMPT_CHAT_ARCHIVE_RE = /(?:^|\/)(?:(?:私聊会话|会话导出|聊天记录|对话导出)(?:[\/._-]|$)|(?:chat[-_]?log|chat[-_]?export|transcript)(?:s?)(?:\.(?:md|txt)|[-_]\d{4,}(?:\.(?:md|txt))?$|\/))/i;
-const URL_RE = /https?:\/\/[^\s)>"'`\]]+/gi;
+const URL_RE = /https?:\/\/(?:[^\s>"'`\]()]|\((?:[^\s>"'`\]()]|\([^\s>"'`\]()]*\))*\))+/gi;
 const PERIOD = '\u3002';
 
 // === 路径豁免与文本净化 ===

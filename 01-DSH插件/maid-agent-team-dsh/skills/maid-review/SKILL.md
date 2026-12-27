@@ -23,7 +23,7 @@ description: 任务级裁决(对应GitHub PR Review)——审什么、怎么写�
 5. 文档去重 / 精修口径：词频统计仅由审校或脚本改前改后各跑 1 次，**严禁把全文词频配额表回传写手**；发现全文机械替换造成的坏句时，按 `文件:行号` 一次性打回（每块最多退回 1 次、全局终读最多 1 轮即封口），不拆碎多轮拉扯
 
 ## 判据
-- `review-selftest.mjs`由 CI 校验，不在本地运行
+- 严格本地零检查，`review-selftest.mjs` 等脚本不在本地运行
 - 本地零检查；完整流程对齐仓根`.github/workflows/checks.yml`三侧命令(由大人批准手动触发,禁轮询 CI)
 - `maid_flow`/`maid_review`均禁写者自审(`writer !== reviewer`)；approved可空notes；changes_requested至少 1 条带行号
 

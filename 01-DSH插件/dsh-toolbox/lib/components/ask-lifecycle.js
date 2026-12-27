@@ -9,7 +9,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DSH_SCRATCH } from "../../../_shared/core/dsh-paths.mjs";
 import { bjTimestamp } from "../../../_shared/core/obs-writer.mjs";
-import { AUQ_TEAM_YES_RE, AUQ_TEAM_Q_RE, AUQ_VIEW_ONLY_RE, classifyAuthMode } from "../../../_shared/core/auq-match.mjs";
+import { AUQ_TEAM_YES_RE, AUQ_TEAM_Q_RE, classifyAuthMode } from "../../../_shared/core/auq-match.mjs";
 import * as gateGuard from "./gate-guard.js";
 import { trimMap } from "./shared.js";
 // Gemini 4 Neon: 顶层 await 可选加载 division.getUserTurnSeq, 既防脱离女仆插件崩溃又消除首轮异步竞态

@@ -79,35 +79,3 @@ def weekly_text(lines):
     return "这周你说过这些：" + body
 
 
-# === 周期触发调度 ===
-_EMPTY_RETRY_COOLDOWN_S = 1800.0
-_empty_retry_at: dict[str, float] = {}
-
-
-def weekly_tick(pulse):
-    """每周跑一次：仅在存在非空私聊 _umo_private 时执行，emit 成功后落 weekly_key；空结果冷却 30 分钟防空转。"""
-    umo = str(getattr(pulse, "_umo_private", "") or "").strip()
-    if not umo:
-        return False
-    st = pulse._load() or {}
-    key = now_bj().strftime("%G-W%V")
-    if str(st.get("weekly_key") or "") == key:
-        return False
-    now_m = time.monotonic()
-    retry_key = f"{umo}|{key}"
-    last_empty = _empty_retry_at.get(retry_key)
-    if last_empty is not None and (now_m - last_empty) < _EMPTY_RETRY_COOLDOWN_S:
-        return False
-    lines = build_weekly(umo=umo)
-    text = weekly_text(lines)
-    if not text:
-        for _rk in [k for k, ts in _empty_retry_at.items() if (now_m - ts) >= _EMPTY_RETRY_COOLDOWN_S]:
-            _empty_retry_at.pop(_rk, None)
-        if len(_empty_retry_at) >= 64:
-            _oldest = min(_empty_retry_at, key=_empty_retry_at.get)
-            _empty_retry_at.pop(_oldest, None)
-        _empty_retry_at[retry_key] = now_m
-        return False
-    _empty_retry_at.pop(retry_key, None)
-    emit("weekly", {"text": text, "lines": lines[:7], "week": key}, WEEKLY_STATE_PATH)
-    return bool(pulse.save_fields(st, weekly_key=key))

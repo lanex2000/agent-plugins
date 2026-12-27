@@ -22,7 +22,6 @@ from .abshared import (
     _napcat_token,
     archive_direct,
     intimate_phase,
-    last_napcat_sent_text,
     outgoing_text,
     swallow,
 )
@@ -76,23 +75,6 @@ _RELIEF_MAP = {
 
 
 # === 消息撤回接口 ===
-def napcat_delete(message_id, timeout=8):
-    """撤回一条私聊消息（同步兼容版）：返回 True；失败 raise。"""
-    mid = str(message_id or "").strip()
-    if not mid.isdigit():
-        raise ValueError("napcat_delete: message_id 必须是数字（拿到的是 %r）" % (message_id,))
-    tok = _napcat_token()
-    try:
-        payload = _napcat_post("/delete_msg", {"message_id": int(mid)}, timeout=timeout, token=tok)
-    except Exception as e:
-        _log.error("napcat_delete 失败 mid=%s err=%s: %s", mid, type(e).__name__, e)
-        raise RuntimeError("napcat_delete 失败：%s: %s" % (type(e).__name__, e))
-    if str(payload.get("status") or "").lower() != "ok" or int(payload.get("retcode") or 0) != 0:
-        raise RuntimeError("napcat_delete 被拒：%r" % (payload,))
-    _log.info("napcat_delete ok message_id=%s", mid)
-    return True
-
-
 async def anapcat_delete(message_id, timeout: float = 8.0) -> bool:
     """异步撤回一条私聊消息（写操作 retry_read=False，绝不重试）：返回 True；失败 raise。"""
     mid = str(message_id or "").strip()
@@ -684,10 +666,6 @@ class SendMixin:
                     _sent_ok = True
                     _msg_id = _mid
                     _via_context = _mid is None
-                    if _mid is not None:
-                        _actual = last_napcat_sent_text(_mid)
-                        if _actual:
-                            text = _actual
                     if getattr(self, "_last_sent_text", ""):
                         text = self._last_sent_text
                     self._last_sent_text = text
@@ -700,63 +678,19 @@ class SendMixin:
                     await self._run_db(_on_nap_sup)
                     return SEND_SUPPRESS
                 elif _napcat_not_ready(_why):
-                    warn("send", via="napcat_not_ready", why=_why, umo=target_umo)
+                    warn("send", via="context_not_ready", why=_why, umo=target_umo)
                     await self._run_db(self._release_quota, _reserved)
                     return SEND_FAIL
                 elif _napcat_unknown(_why):
                     _uncertain = True
                     _sent_ok = True
-                    _unknown_chan = "napcat"
+                    _unknown_chan = "context"
                     self._last_sent_text = text
-                    warn("send", via="napcat_unknown", why=_why, umo=target_umo)
+                    warn("send", via="context_unknown", why=_why, umo=target_umo)
                 else:
-                    warn("send", via="napcat", why=_why, umo=target_umo)
-                    _same_onebot = any(k in str(target_umo) for k in ("FriendMessage", "GroupMessage", "aiocqhttp"))
-                    _conn_dead = any(k in str(_why) for k in ("Cannot connect", "ConnectionRefused", "ClientConnectorError", "CircuitOpenError"))
-                    if _same_onebot and _conn_dead:
-                        await self._run_db(_record_send_fail)
-                        return SEND_FAIL
-                    _ctx_in_flight = False
-                    try:
-                        _fb_text = outgoing_text(str(text), umo_kind=_kind, umo=target_umo)
-                        _in_flight = "context"
-                        _ctx_in_flight = True
-                        await self.context.send_message(target_umo, MessageChain([Plain(_fb_text)]))
-                        _sent_ok = True
-                        _via_context = True
-                        _in_flight = ""
-                        _ctx_in_flight = False
-                        text = _fb_text
-                        self._last_sent_text = text
-                        info("send", via="context_fallback", umo=target_umo, chars=len(text))
-                    except Exception as _e2:  # noqa: BLE001
-                        _in_flight = ""
-                        _okind2 = _outgoing_err_kind(_e2)
-                        if _sent_ok:
-                            exc("_send.context_bookkeeping", _e2)
-                        elif _okind2 == "suppress":
-                            info("skip", reason="outgoing_suppress", gate="outgoing_text",
-                                 why=str(_e2)[:120], umo=target_umo)
-                            def _on_ctx_sup():
-                                self._log_decision(reason, _cur_tier, target_umo, "outgoing_suppress", text, drives)
-                                self._release_quota(_reserved)
-                            await self._run_db(_on_ctx_sup)
-                            return SEND_SUPPRESS
-                        elif _okind2 == "not_ready":
-                            warn("send", via="context_not_ready", why=str(_e2)[:120], umo=target_umo)
-                            await self._run_db(self._release_quota, _reserved)
-                            return SEND_FAIL
-                        elif _ctx_in_flight and _is_ctx_in_flight_unknown(_e2):
-                            _uncertain = True
-                            _sent_ok = True
-                            _unknown_chan = "context"
-                            self._last_sent_text = text
-                            warn("send", via="context_unknown", err=type(_e2).__name__, umo=target_umo)
-                        else:
-                            warn("send", via="context_fallback", err=type(_e2).__name__,
-                                 msg=str(_e2)[:120], umo=target_umo)
-                            await self._run_db(_record_send_fail)
-                            return SEND_FAIL
+                    warn("send", via="context_fail", why=_why, umo=target_umo)
+                    await self._run_db(_record_send_fail)
+                    return SEND_FAIL
 
                 _eff_reserved = _reserved
 
@@ -776,7 +710,7 @@ class SendMixin:
                         await asyncio.to_thread(
                             archive_direct, target_umo, "assistant", str(text),
                             receipt=str(_msg_id) if _msg_id is not None else "",
-                            src="ab-pulse-direct" if _msg_id is not None else "ab-pulse-fallback",
+                            src="ab-pulse-direct" if _msg_id is not None else "ab-pulse-context",
                         )
                     except Exception as _e_ar:  # noqa: BLE001
                         exc("_send.archive", _e_ar)

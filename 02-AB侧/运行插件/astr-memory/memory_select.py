@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # memory_select.py —— 按关键词挑记忆并组注入块(Layer 2)
-# 做什么:按关键词命中挑记忆，去重并按预算拼成不超过 200 字的注入块挂当轮消息末尾；亲密/余韵期停注
+# 做什么:按关键词命中挑记忆，去重并按预算拼成不超过 200 字的注入块挂当轮消息末尾；亲密期停注
 # 入口:sha12 purge_injected_turns MemoCache _keys _memo_sig pick_memo_block _pick_memo_block _memo_block seed_block apply_inject _memo_cache
 # 判据:python3 -m compileall -q astr-memory
 # 踩过:_gseen 若在 MAX_CHARS 预算前递增会导致超长被跳条目误占同组 2 条配额

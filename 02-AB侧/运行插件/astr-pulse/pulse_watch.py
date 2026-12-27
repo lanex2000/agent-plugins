@@ -254,12 +254,6 @@ def _hint_from_rec(rec: dict, window_min: int = HINT_WINDOW_MIN) -> str:
             % (int(mins), str(rec.get("line") or "")[:40]))
 
 
-def note_offline() -> str:
-    """探一次日志；命中就记日志事件行的离线时刻（同一行不重复记）。返回该时刻或空串。"""
-    rec = _refresh_state()
-    return str(rec.get("last_offline_at") or "")
-
-
 def offline_hint(window_min: int = HINT_WINDOW_MIN) -> str:
     """掉线窗口内给一行注入提示；否则回空串。"""
     return _hint_from_rec(load_state(), window_min=window_min)

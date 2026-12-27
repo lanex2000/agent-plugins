@@ -51,18 +51,24 @@ function main(argv) {
   const file = arg(argv, "--file") || join(LOG_DIR, `budget-${arg(argv, "--date") || dayStamp()}.jsonl`);
   if (!existsSync(file)) { console.error("没有这个日志文件：" + file); return 2; }
   const rows = [];
+  let skippedLines = 0;
   for (const line of readFileSync(file, "utf8").split("\n")) {
     const s = line.trim(); if (!s) continue;
-    try { rows.push(JSON.parse(s)); } catch { /* 可吞：进程被杀留下的半行跳过，不为一行废掉整日报表 */ }
+    try { rows.push(JSON.parse(s)); } catch { skippedLines += 1; }
   }
   const s = summarize(rows);
   // 2026-12-20: --assert 预算断言(首轮 prompt.first 超阈值或 cache 比值异常返回非 0)
   const assertOn = argv.includes("--assert");
-  const maxFirst = (() => { const i = argv.indexOf("--max-first"); return i >= 0 ? Number(argv[i + 1]) : 0 })();
+  const maxFirstIdx = argv.indexOf("--max-first");
+  const maxFirst = maxFirstIdx >= 0 ? Number(argv[maxFirstIdx + 1]) : 0;
+  if (maxFirstIdx >= 0 && (!Number.isFinite(maxFirst) || maxFirst < 0)) {
+    console.error("非法的 --max-first 值：" + argv[maxFirstIdx + 1]);
+    return 2;
+  }
   const assertFail = assertOn && ((maxFirst > 0 && s.prompt.first > maxFirst) || (s.calls > 0 && s.cache.ratio < 0.8))
-  if (argv.includes("--json")) { console.log(JSON.stringify(assertOn ? { ...s, assert: { ok: !assertFail, maxFirst } } : s, null, 2)); return assertFail ? 1 : 0; }
+  if (argv.includes("--json")) { console.log(JSON.stringify(assertOn ? { ...s, skippedLines, assert: { ok: !assertFail, maxFirst } } : { ...s, skippedLines }, null, 2)); return assertFail ? 1 : 0; }
   console.log("文件：" + file);
-  console.log(`① 调用次数：${s.calls}`);
+  console.log(`① 调用次数：${s.calls}${skippedLines > 0 ? `（跳过坏行 ${skippedLines}）` : ""}`);
   console.log(`② prompt：first=${s.prompt.first}  p50=${s.prompt.p50}  p90=${s.prompt.p90}  max=${s.prompt.max}`);
   console.log(`③ cacheRead/prompt：${s.cache.ratio}（cache 合计 ${s.cache.sum}）`);
   console.log(`④ completion 均值：${s.completion.mean}｜delta：涨 ${s.delta.up}/${s.delta.n}  均值 ${s.delta.mean}  最大 ${s.delta.max}  末次 ${s.delta.last}`);

@@ -1,6 +1,6 @@
 /**
  * 做什么:components/read-cache.js —— 顶层直调与PTC内层重复读短路缓存(P0降噪保窗,防与dedupe折旧撞车)
- * 入口:NAME、READ_CACHE_META、READ_CACHE_TOOLS、WRITE_INVALIDATE_TOOLS、DEFAULT_HOT_WINDOW、noteTopCall、invalidateWrite、invalidateSession、maybeShortCircuit、maybeInnerShortCircuit、reset、clear、extractWritePaths
+ * 入口:NAME、READ_CACHE_META、READ_CACHE_TOOLS、WRITE_INVALIDATE_TOOLS、DEFAULT_HOT_WINDOW、noteTopCall、invalidateWrite、maybeShortCircuit、maybeInnerShortCircuit、reset、clear、extractWritePaths
  * 判据:node --check本文件;node test/read-cache.cases.mjs末行CASES PASS;红=同revision未短路/写后未失效/超热窗误短路/二次逃生失效/破坏PTC内层value契约
  * 变更:2026-12-20(Gemini 4 Neon) 收敛:顶层热窗18(<dedupe 24)、写盘失效、escapeHits默认1(短路1次后第2次命中放行,可配)及REPEAT_OK=1逃生;复用shared.js工具表与路径提取;ops_read_files支持逐项部分短路;内层PTC严守value契约并通过不可枚举Symbol(READ_CACHE_META)旁路挂载元数据,不向res.value注入未声明字段;安全区间包含fail-closed(<8192无截断才标真full)
  * ⚠ 踩过:顶层post-execute返回可读短提示,PTC内层execute严禁替换res.value剥离data/items[].content或注入额外字段;短路时不刷新lastTurn,保证原文出热窗后必放行重读
@@ -491,10 +491,6 @@ export function invalidateWrite(sessionId, exec) {
     }
   }
   return removed;
-}
-
-export function invalidateSession(sessionId) {
-  SESSIONS.delete(String(sessionId || 'global'));
 }
 
 /**

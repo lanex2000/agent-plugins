@@ -1,6 +1,6 @@
 /**
  * 做什么:模块anchors —— **改件自动留痕**(本插件的核心补充，女仆插件没有)
- * 入口:sha16、buildTouchRecord、makeLedger、describeTouch
+ * 入口:sha16、buildTouchRecord、makeLedger
  * 判据:node --check本文件；红＝node --check失败或导出契约不符
  * 变更:2026-10-28 样式梳理(task-28);2026-12-12 makeLedger 改为 append 内按本机当前日期动态拼接台账文件名
  * ⚠ 踩过:见文内带 ⚠ 的段落(逐条都在注释里)
@@ -72,13 +72,4 @@ export function makeLedger(pluginRoot) {
     get file() { return ledgerFile(dir); },
     append,
   };
-}
-
-/** 一行式人读摘要(日志/通知用) */
-// === 触达摘要格式 ===
-export function describeTouch(rec) {
-  if (!rec) return '（未变更·未落痕）';
-  const arrow = `${rec.anchorBefore ?? '∅'}→${rec.anchorAfter ?? '∅'}`;
-  const eol = rec.eolBroke ? ` ⚠行尾 ${rec.eolBefore}→${rec.eolAfter}` : '';
-  return `${rec.kind}｜${rec.path}｜${arrow}${eol}`;
 }

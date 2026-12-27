@@ -867,15 +867,6 @@ async def onebot_action(self, event: AstrMessageEvent,
     return out[:TOOL_OUT_MSG_MAX] + ("…（已截断）" if len(out) > TOOL_OUT_MSG_MAX else "")
 
 
-async def qq_get_msg(self, event: AstrMessageEvent, message_id: str) -> str:
-    """按 message_id 查当前会话内的单条消息（复用 S4 会话绑定与 5s 投影缓存）"""
-    try:
-        mid_i = int(str(message_id).strip())
-    except (TypeError, ValueError):
-        return "参数不合法：message_id 必须是整数"
-    return await onebot_action(self, event, "get_msg", json.dumps({"message_id": mid_i}))
-
-
 async def qq_get_history(self, event: AstrMessageEvent, count: int = 15) -> str:
     """拉取当前会话最近 count 条消息历史（强制绑定当前 UMO，防越权查别群）"""
     n = safe_int(count, 15, lo=1, hi=50, zero_as_default=True)

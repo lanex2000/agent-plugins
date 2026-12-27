@@ -1,6 +1,6 @@
 /**
  * 做什么:components/repo-guard.js —— 仓库守卫(原repo-guard-dsh,2026-10-27 并入dsh-guards)
- * 入口:classifyShell、check、mount
+ * 入口:NAME、classifyShell、check、mount
  * 规则:
  * ① REMOVE_TOOLS 删 .git 目录(经 resolveAnyPath 消解后判定) ⇒ 硬拦
  * ② shell/run_code/script_path 命中危险 git 操作(push -f/+branch/--delete/:ref、reset --hard、clean -f、branch -D/--delete --force、checkout|restore .|./|:/、删 .git、diff --output= 非补丁文件、-c core.sshCommand/core.hooksPath/alias.*) ⇒ 硬拦
@@ -19,6 +19,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { SHELL_TOOLS, REMOVE_TOOLS, commandSegments, extractRunCodeShellPayloads, resolveAnyPath, stripCodeLiterals, stripComments, stripSafeQuoted } from './shared.js';
 
 // === 常量与规则表 ===
+export const NAME = 'repo-guard';
 const WHOLE_TREE_TARGET = `(?:--\\s+)?["']?(?:\\.|\\.[\\\\/]|:\\/)["']?(?=\\s|$|;|&&|\\|\\|)`;
 
 const RISKY = [

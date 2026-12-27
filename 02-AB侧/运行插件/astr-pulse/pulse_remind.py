@@ -161,12 +161,6 @@ async def extract_reminder(text: str, now: datetime | None = None):
     return _parse_remind_json(content, ref_now)
 
 
-async def parse_reminder_time(text: str, now: datetime):
-    """兼容导出：异步抽取提醒时刻，仅返回 datetime 或 None"""
-    res = await extract_reminder(text, now)
-    return res[0] if res is not None else None
-
-
 class RemindMixin:
     # === 提醒入库与到期查询 ===
     def _add_reminder(self, due, text, umo=""):

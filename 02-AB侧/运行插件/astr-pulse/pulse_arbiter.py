@@ -117,11 +117,6 @@ def _tier_base(over=None, line=""):
 
 
 # === 深度与群聊判定 ===
-def deep_ok_table(drives, in_scene, ask_today, deep_in_week, line="", stage=None, hour=None):
-    """deep 档已退役：恒 False（保留签名兼容旧调用与夹具）。"""
-    return False
-
-
 def _umo_is_group(umo):
     """umo 形如 <adapter>:<Kind>:<id>；第二段含 group/temp 即群（判段，不判子串）。"""
     _parts = str(umo or "").split(":")

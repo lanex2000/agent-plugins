@@ -82,7 +82,6 @@ _INJECT_RE = re.compile(
 )
 
 _MEMO_WIN = 600         # seconds：召回窗口(10 分钟一格)
-MATCH_RULE = "one_specific"
 
 _KEYS_STOP_EXTRA = {
     "子的", "人的", "我的", "更多", "平时", "自己", "这样", "那样",

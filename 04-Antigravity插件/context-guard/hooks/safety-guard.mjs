@@ -21,13 +21,13 @@ const PRINT_COMMANDS = new Set([
   "write-verbose", "write-debug", "write-information",
 ]);
 // 对齐 gate-guard 三仓特征与门禁脚本清单，区分三仓专属脚本与通用命名门禁脚本
-const THREE_REPO_RE = /(?:dsh-ab-plugins|agent-plugins|DSH-Plugins|dsh-toolbox|maid-agent-team-dsh|AstrBot|\.astrbot|Antigravity|01-DSH插件|02-AB侧|04-Antigravity插件|chief-partner|context-guard|everything-search)/i;
+const THREE_REPO_RE = /(?:^|[\\/])(?:dsh-ab-plugins|agent-plugins|DSH-Plugins|dsh-toolbox|maid-agent-team-dsh|AstrBot|\.astrbot|Antigravity|01-DSH插件|02-AB侧|04-Antigravity插件|chief-partner|context-guard|everything-search)(?:$|[\\/])/i;
 const PWSH_CMD_FLAG_RE = /^-(?:c|cm|cmd|co|com|comm|comma|comman|command)$/i;
 const PWSH_ENC_FLAG_RE = /^-(?:e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand|ec)$/i;
 const PWSH_VAL_FLAG_RE = /^-(?:executionpolicy|ep|inputformat|if|outputformat|of|windowstyle|w|workingdirectory|wd|configurationname|settingsfile|custompipename|version|v)$/i;
 const NODE_VAL_FLAG_RE = /^(?:-r|--require|--import|--loader|--experimental-loader|-C|--conditions|--env-file|--env-file-if-exists|--title|--input-type|--test-reporter|--test-name-pattern)$/i;
 const REPO_UNIQUE_GATE_SCRIPT_RE = /(?:^|[\\/])(?:verify-agy-plugins\.mjs|verify-sister-persona\.mjs|maid-check\.mjs|sync-check-dsh\.mjs|dsh-toolbox[\\/]check\.mjs|check-(?:surface|chain-pointer|section-owners|tool-hook-order)\.mjs)$/i;
-const REPO_GATE_SCRIPT_RE = /(?:^|[\\/])(?:[^\\/]+\.cases\.mjs|[^\\/]+-selftest\.mjs|check-[^\\/]+\.mjs|check\.mjs)$/i;
+const REPO_GATE_SCRIPT_RE = /^(?!.*(?:^|[\\/])dsh-toolbox[\\/]check\.mjs$).*(?:^|[\\/])(?:[^\\/]+\.cases\.mjs|[^\\/]+-selftest\.mjs|check-(?!(?:surface|chain-pointer|section-owners|tool-hook-order)\.mjs$)[^\\/]+\.mjs|check\.mjs)$/i;
 
 /** 只剥注释(引号内#与<#不误当注释),引号与参数值原样保留给引号感知分词 */
 // === Shell词法切分与剥离 ===
@@ -415,8 +415,14 @@ function checkLocalTestBlock(bare, tokens, inThreeRepos, cwd = "") {
         i += 1;
       }
     }
-    // 仅当 --check/-c 作为 Node 前置标志出现在脚本名之前（且无 preload/eval）才放行
-    if (sawCheckFlag && !sawPreload && !sawEval) return null;
+    // 2026-12-26 Wave 1: 对齐三仓零本地检查红线，三仓内或命中三仓专属脚本时拦截 node --check
+    if (sawCheckFlag && !sawPreload && !sawEval) {
+      const targetArg = scriptIdx >= 0 && scriptIdx < args.length ? args[scriptIdx] : "";
+      if (inThreeRepos || REPO_UNIQUE_GATE_SCRIPT_RE.test(targetArg)) {
+        return { action: "deny", reason: "[Safety Guard] 三仓严禁本地跑 node --check，请在 GitHub Actions 手动触发 checks 门禁" };
+      }
+      return null;
+    }
     if (sawTestFlag && inThreeRepos) {
       return { action: "deny", reason: "[Safety Guard] 三仓严禁本地跑 node --test，请在 GitHub Actions 手动触发 checks 门禁" };
     }
@@ -444,9 +450,17 @@ function checkLocalTestBlock(bare, tokens, inThreeRepos, cwd = "") {
     }
     return null;
   }
-  if (bare === "pytest") {
+  if (bare === "pytest" || bare === "eslint" || bare === "vitest" || bare === "jest" || bare === "flake8") {
     if (inThreeRepos) {
-      return { action: "deny", reason: "[Safety Guard] 三仓严禁本地跑 pytest，请在 GitHub Actions 手动触发 checks 门禁" };
+      return { action: "deny", reason: `[Safety Guard] 三仓严禁本地跑 ${bare}，请在 GitHub Actions 手动触发 checks 门禁` };
+    }
+    return null;
+  }
+  if (bare === "gh") {
+    const sub = String(args.find((a) => !a.startsWith("-")) || "").toLowerCase();
+    const joined = args.join(" ");
+    if ((sub === "workflow" && /\brun\b/i.test(joined)) || (sub === "run" && /\bwatch\b|--watch|-w\b/i.test(joined))) {
+      return { action: "deny", reason: "[Safety Guard] 严禁自动触发或轮询 GitHub Actions CI，请等待大人手动触发" };
     }
     return null;
   }
@@ -464,8 +478,13 @@ function checkLocalTestBlock(bare, tokens, inThreeRepos, cwd = "") {
       pyScriptIdx = i;
       break;
     }
-    // 仅当 -m py_compile 作为 Python 前置标志出现在脚本名之前才放行
-    if (pyModule === "py_compile") return null;
+    // 2026-12-26 Wave 1: 对齐三仓零本地检查红线，三仓内拦截 py_compile / compileall / flake8
+    if (pyModule === "py_compile" || pyModule === "compileall" || pyModule === "flake8") {
+      if (inThreeRepos) {
+        return { action: "deny", reason: `[Safety Guard] 三仓严禁本地跑 python -m ${pyModule}，请在 GitHub Actions 手动触发 checks 门禁` };
+      }
+      return null;
+    }
     if ((pyModule === "pytest" || pyModule === "unittest") && inThreeRepos) {
       return { action: "deny", reason: `[Safety Guard] 三仓严禁本地跑 ${pyModule}，请在 GitHub Actions 手动触发 checks 门禁` };
     }
@@ -574,6 +593,7 @@ function checkCommand(rawCmd, depth, cwd = "") {
     if (sub?.action === "deny") return sub;
     if (sub?.action === "ask" && !sawAsk) sawAsk = sub;
   }
+  let effCwd = String(cwd || "");
   for (const pipeline of pipelines) {
     const hasPipe = pipeline.length > 1;
     let sawDotGitUpstream = false;
@@ -624,8 +644,12 @@ function checkCommand(rawCmd, depth, cwd = "") {
       if (hasPipe && rawHasDotGit) sawDotGitUpstream = true;
       continue;
     }
-    const inThreeRepos = THREE_REPO_RE.test(String(cwd || "")) || tokens.some((t) => THREE_REPO_RE.test(String(t)));
-    const testBlock = checkLocalTestBlock(bare, tokens, inThreeRepos, cwd);
+    if (bare === "cd" || bare === "chdir" || bare === "set-location" || bare === "sl" || bare === "pushd") {
+      const targetDir = tokens.slice(1).find((t) => t && !t.startsWith("-"));
+      if (targetDir) effCwd = targetDir;
+    }
+    const inThreeRepos = THREE_REPO_RE.test(effCwd) || tokens.some((t) => THREE_REPO_RE.test(String(t)));
+    const testBlock = checkLocalTestBlock(bare, tokens, inThreeRepos, effCwd);
     if (testBlock) return testBlock;
     if (bare === "git") {
       let i = 1;

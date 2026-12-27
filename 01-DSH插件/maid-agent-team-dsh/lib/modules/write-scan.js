@@ -1,6 +1,6 @@
 /**
  * 做什么:write-scan.js —— 写盘分类识别(纯函数只判不拦,仅服务于待命只读锁与助理轻分层,不再承担 F3 写盘拦截;依据 事项总账/方案/写盘识别规则.md)
- * 入口:classifyWrite(tool, args) → { verdict: 'write'|'suspect'|'read', hits: string[] }、_rules
+ * 入口:classifyWrite(tool, args) → { verdict: 'write'|'suspect'|'read', hits: string[] }
  * 判据:node --check；rm/mkdir/fs.write 判 write,ls/echo "rm" 判 read,脚本执行(含 script_path)判 suspect；红＝node --check 失败或导出契约不符
  * 变更:2026-11-28(Gemini 4 Neon) 补 bash/pwsh_local/terminal_send 与 ops_*；2026-12-12(Gemini 4 Neon) 工具名取末段,补 maid_git/git.exe/node -e/heredoc 与 fs/promises 写规则
  *      2026-12-14 codeHits 先剥 JS 注释/静态字面量(保留模板插值)并移交纯 file-tool 判定给 call-gate；2026-12-17(Gemini 4 Neon) 补 execFile/spawn 数组参数与回调版 fs 规则
@@ -35,7 +35,7 @@ const CODE = [
   ['fs-promise-write', /\b(?:fs\.promises|fsp)\.(writeFile|appendFile|mkdir|rm|rmdir|unlink|rename|copyFile|cp|truncate|chmod|chown|symlink|link|open)\s*\(/],
   ['fs-promises-fn', /['"](?:node:)?fs\/promises['"][\s\S]{0,2000}?\b(?:writeFile|appendFile|mkdir|rm|rmdir|unlink|rename|copyFile|cp|truncate|chmod|chown|symlink|link|open)\b/],
   ['open-write', /\bopenSync\s*\([^)]*['"][wa]/],
-  ['python-write', /\b(open\s*\([^)]*['"][wax]|write_text|write_bytes|json\.dump|pickle\.dump|shutil\.(copy|move|rmtree)|os\.(remove|unlink|rename|mkdir|makedirs|rmdir|system)|subprocess\.(?:run|Popen|call|check_call|check_output)\s*\(|sqlite3\.connect\s*\((?![^)]*mode=ro))|\.commit\s*\(|\.unlink\s*\(/],
+  ['python-write', /\b(open\s*\([^,)]*,\s*(?:mode\s*=\s*)?['"][wax]|write_text|write_bytes|json\.dump|pickle\.dump|shutil\.(copy|move|rmtree)|os\.(remove|unlink|rename|mkdir|makedirs|rmdir|system)|subprocess\.(?:run|Popen|call|check_call|check_output)\s*\(|sqlite3\.connect\s*\((?![^)]*mode=ro))|\.commit\s*\(|\.unlink\s*\(/],
   ['db-write', /\b(INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|CREATE\s+TABLE|DROP\s+TABLE|ALTER\s+TABLE)\b/i],
   ['sqlite-api', /\b\w+\.(run|exec)\s*\(\s*['"]\s*(INSERT|UPDATE|DELETE|CREATE|DROP|ALTER)/i],
   // 覆盖 ops_write_file/ops_edit_file/ops_remove/apply_patch; tools.pwsh/bash 由 CMD_FIELD 拆壳后按实际命令判写,不无条件拦只读命令
@@ -392,5 +392,3 @@ export function classifyWrite(tool, rawArgs = {}) {
   if (FILE_WRITE_TOOLS.has(shortTn)) return { verdict: 'write', hits: ['file-tool'] };
   return { verdict: 'read', hits: [] };
 }
-
-export const _rules = { SHELL, CODE };

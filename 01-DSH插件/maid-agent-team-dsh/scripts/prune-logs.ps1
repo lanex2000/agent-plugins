@@ -52,8 +52,10 @@ if (-not (Test-Path -LiteralPath $DataRoot)) {
   Write-Host "prune-logs: 数据根不存在（$DataRoot）⇒ 未归档，exit 2"
   exit 2
 }
-if ($RetainDays -lt 1) { $RetainDays = 7 }
-if ($DeleteDays -lt 1) { $DeleteDays = 14 }
+if ($RetainDays -lt 1 -or $DeleteDays -lt 1) {
+  Write-Host "prune-logs: 非法天数（RetainDays=$RetainDays DeleteDays=$DeleteDays）⇒ 须 >= 1，exit 2"
+  exit 2
+}
 
 $today = (Get-Date).Date
 $re = '^(audit|calls|load)-(\d{8})\.(jsonl|log)$'
@@ -121,10 +123,16 @@ if (-not $NoTempSweep) {
 
 # ⑤ 留 7、7-14 归档、超 14 删(2026-10-12 大人令)：按**文件自身日期**判，不看批次年龄
 $deleted = 0
+$errors = @()
 Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction SilentlyContinue
 foreach ($f in @($agedDeleted)) {
   if ($DryRun) { $deleted++ } else {
-    try { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($f.FullName, 'OnlyErrorDialogs', 'SendToRecycleBin'); $deleted++ } catch {}
+    try { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($f.FullName, 'OnlyErrorDialogs', 'SendToRecycleBin'); $deleted++ }
+    catch {
+      $msg = "删除超龄日志失败（$($f.FullName)）：$($_.Exception.Message)"
+      $errors += $msg
+      Write-Warning "prune-logs: $msg"
+    }
   }
 }
 $archRoot = Join-Path $logsDir '归档'
@@ -136,17 +144,31 @@ if (Test-Path -LiteralPath $archRoot) {
     try { $da = [datetime]::ParseExact($ma.Groups[2].Value, 'yyyyMMdd', $null) } catch { continue }
     if (($today - $da.Date).Days -le $DeleteDays) { continue }
     if ($DryRun) { $deleted++ } else {
-      try { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($af.FullName, 'OnlyErrorDialogs', 'SendToRecycleBin'); $deleted++ } catch {}
+      try { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($af.FullName, 'OnlyErrorDialogs', 'SendToRecycleBin'); $deleted++ }
+      catch {
+        $msg = "删除归档文件失败（$($af.FullName)）：$($_.Exception.Message)"
+        $errors += $msg
+        Write-Warning "prune-logs: $msg"
+      }
     }
   }
   if (-not $DryRun) {
     foreach ($bd in @(Get-ChildItem -LiteralPath $archRoot -Directory -ErrorAction SilentlyContinue)) {
       if (@(Get-ChildItem -LiteralPath $bd.FullName -Recurse -Force -ErrorAction SilentlyContinue).Count -eq 0) {
-        try { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($bd.FullName, 'OnlyErrorDialogs', 'SendToRecycleBin') } catch {}
+        try { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($bd.FullName, 'OnlyErrorDialogs', 'SendToRecycleBin') }
+        catch {
+          $msg = "删除空归档目录失败（$($bd.FullName)）：$($_.Exception.Message)"
+          $errors += $msg
+          Write-Warning "prune-logs: $msg"
+        }
       }
     }
   }
 }
 $destText = if ($all.Count -gt 0) { $dest } else { '—' }
-Write-Output ("归档 " + $all.Count + " 件（旧位 " + $oldMoved.Count + "/超龄 " + $agedMoved.Count + "/删 " + $deleted + "）｜保留 " + $kept + " 件｜移入 " + $destText + "｜tmp空目录 清 " + $tmpSwept + "/留 " + $tmpKept + $(if ($DryRun) { '｜DRY' } else { '' }))
+Write-Output ("归档 " + $all.Count + " 件（旧位 " + $oldMoved.Count + "/超龄 " + $agedMoved.Count + "/删 " + $deleted + "）｜保留 " + $kept + " 件｜移入 " + $destText + "｜tmp空目录 清 " + $tmpSwept + "/留 " + $tmpKept + $(if ($errors.Count -gt 0) { "｜错误 " + $errors.Count } else { '' }) + $(if ($DryRun) { '｜DRY' } else { '' }))
+if ($errors.Count -gt 0) {
+  Write-Host ("prune-logs: 汇总失败 " + $errors.Count + " 项")
+  exit 1
+}
 exit 0

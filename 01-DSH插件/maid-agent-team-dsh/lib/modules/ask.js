@@ -1,6 +1,6 @@
 /**
  * 做什么:ask.js —— 不阻塞的选项题面板(替代宿主 ask_user_question 在 run_code 里超时且不回交已答项)
- * 入口:TOOL_NAME、openAsk / answerAsk / skipAsk / statusAsk / closeAsk / prune / renderAsk / readEvents / isTeamPanel / summarizeApproval / noteReject / makeDedupeKey
+ * 入口:openAsk / answerAsk / skipAsk / statusAsk / closeAsk / prune / renderAsk / readEvents / isTeamPanel / summarizeApproval / noteReject
  * 判据:node --check；scripts/ask-selftest.mjs 印 ASK SELFTEST PASS；红＝取不回已答项、多选越限、事件断流
  * 变更:2026-11-25~12-02 建面板/原子写/七日清理/五题型/事件流/CAS写/dedupeKey；2026-12-03~07(Gemini 4 Neon) approval Y/N/D 快捷映射、dedupeKey 加锁与孤立侧车清理
  *      2026-12-12(Gemini 4 Neon) 切 _shared/core/atomic-fs.mjs 并同步截断 _events.jsonl；落盘 sessionId/openedTurnSeq 与跨轮校验；_index.json 损坏重建
@@ -16,7 +16,6 @@ import { withLock } from '../flow/lock.js';
 import { atomicWriteJson, atomicWriteText } from '../../../_shared/core/atomic-fs.mjs';
 
 // === 常量与路径定义 ===
-export const TOOL_NAME = 'maid_ask';
 const KEEP_MS = 7 * 24 * 3600 * 1000;
 const MAX_EVENTS = 500;
 const KINDS = new Set(['approval', 'single', 'multi', 'fill', 'choice_extra']);
@@ -525,10 +524,4 @@ export function noteReject(panelId, reason) {
   const id = String(panelId || '');
   if (!id) return null;
   return emit('reject', { id, rev: 0 }, [String(reason || '')]);
-}
-
-/** 审批去重键:同类动作同一目标只留一张卡 */
-export function makeDedupeKey(kind, scope, cmdHash = '') {
-  const raw = [kind, scope && scope.kind, scope && scope.target, cmdHash].join('|');
-  return createHash('sha1').update(raw).digest('hex').slice(0, 12);
 }

@@ -17,8 +17,10 @@ from .abshared import last_time_tell_ts, mark_time_tell
 # === 词表与正则常量 ===
 _GUARD_ON = os.environ.get("AB_GUARD_OFF", "") != "1"
 
-# 群内主仆词：排除「女主人设/女主人公/主人房/主人翁/主人公/东道主人/女仆团」
-_ROLE_RE = re.compile(r"女主人(?!设|公|房|翁)|(?<!女)(?<!男)(?<!东道)主人(?!公|房|翁)|女仆(?!装|咖啡|店|团)")
+# 群内主仆词：排除「女主人设/女主人公/主人房/主人翁/主人公/东道主人/小主人/新主人/旧主人/女仆团/女仆长」
+_ROLE_RE = re.compile(
+    r"女主人(?!设|公|房|翁)|(?<!女)(?<!男)(?<!东道)(?<!小)(?<!新)(?<!旧)主人(?!公|房|翁)|女仆(?!装|咖啡|店|团|长)"
+)
 _PERSON_KEEP = (
     "她妈", "她们", "她家", "她自己", "她的朋友", "她公司", "她单位", "她那边的人",
     "她姐", "她妹", "她哥", "她弟", "她爸", "她同事", "她老板", "她领导", "她老师",
@@ -59,9 +61,10 @@ STOCK_PHRASES = (
     "比之前沉", "比之前重", "比之前稳", "比之前轻",
     "比刚才沉", "比刚才轻", "比刚才重", "比刚才平", "比刚才稳",
 )
-# 括号颜文字排除省略号、单标点(?/!)与正常 emoji；英文颜文字加字母数字下划线边界防误伤代码与词中子串
+# 括号颜文字排除省略号、单标点(?/!)、常见符号括号与正常 emoji；英文颜文字加字母数字下划线边界防误伤代码与词中子串
 _KAOMOJI_RE = re.compile(
-    r"[（(](?!\.{2,}[）)]|…+[）)]|[?!？！]+[）)])[^（）()A-Za-z0-9\u4e00-\u9fff\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]{2,12}[）)][╯ﾉノシ]*"
+    r"[（(](?!\.{2,}[）)]|…+[）)]|[?!？！]+[）)]|—+[）)]|(?:->|>=|<=|==|\+\+|--)[）)]|[\[\]{}]+[）)])"
+    r"[^（）()A-Za-z0-9\u4e00-\u9fff\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]{2,12}[）)][╯ﾉノシ]*"
     r"|(?<![A-Za-z0-9_])(?:orz|OTZ|QwQ|qwq|QAQ|TAT|T_T)(?![A-Za-z0-9_])"
     r"|>_<|\^_\^|\^\^|￣▽￣|￣︶￣"
     r"|[｡･ωﾟ‿◕ㅂㅅㅇㅋ]+|[✧♡♥ღ]"
@@ -77,6 +80,12 @@ _RG_FENCE_RE = re.compile(r"```[\s\S]*?```")
 _RG_FENCE_OPEN_RE = re.compile(r"```[\s\S]*$")
 _RG_INLINE_CODE_RE = re.compile(r"`[^`]*`")
 _RG_PLACEHOLDER_RE = re.compile(r"\x00RGFENCE\d+\x00")
+# 剥除模型溢出进正文的括号内自检元指令，供 core_guard.py 共享
+_META_LEAK_PAREN_RE = re.compile(
+    r"[（(][^()（）\n]{0,16}"
+    r"(?:单括号|纯台词|不能括号|不用括号|别用括号|不写括号|不要括号|动作括号|最多一处|不带括号|改纯台词|换句式|少用括号)"
+    r"[^()（）\n]{0,16}[）)]"
+)
 
 
 # === 语境与分句工具 ===
@@ -172,6 +181,9 @@ def reply_guard(text, ctx=None):
     if kind in ("group", "friend") and "您" in src:
         marks.append("respect:you")
         src = src.replace("您", "你")
+    if _META_LEAK_PAREN_RE.search(src):
+        src = _META_LEAK_PAREN_RE.sub("", src)
+        marks.append("meta_leak")
 
     clauses = _split_clauses(src)
 

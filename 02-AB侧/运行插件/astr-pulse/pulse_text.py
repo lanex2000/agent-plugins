@@ -30,14 +30,7 @@ from .pulse_rules import (
     NIGHT_START_HOUR,
     TZ,
 )
-from .pulse_text_guards import (  # noqa: F401
-    _debt_step,
-    _scene_only_guard,
-    _strip_lead_action,
-    prior_corpus_set,
-    prior_markers_in,
-    prior_unsourced,
-)
+from .pulse_text_guards import _strip_lead_action
 
 # === 峰值与增益文案 ===
 _PUNCT = "，。、！？：；,.!?:;…·—-\"'“”‘’()（）[]【】 \t\n"
@@ -151,15 +144,6 @@ def _now():
 MIN_INTERVAL_S = FLOOR_MIN_GAP_SEC
 
 
-def min_interval_ok(last_send_iso, now=None, need=MIN_INTERVAL_S):
-    """距上次发送是否已满 need 秒。返回 (ok, gap_seconds)。"""
-    at = _parse(last_send_iso) if last_send_iso else None
-    if not at:
-        return True, float("inf")
-    gap = ((now or _now()) - at).total_seconds()
-    return gap >= need, gap
-
-
 # === 场景解析与拼装 ===
 def _parse(ts):
     """把库里的时间串解析成带时区的 datetime。"""
@@ -212,7 +196,7 @@ def _scene(st, drives, desc_ok=False) -> str:
         body = "刚醒" if 6 <= h < 9 else "还行"
     tr = float((drives or {}).get("trust", 10.0) or 10.0)
     if tr >= 22.0 and quiet <= 4:
-        bond = "贴着"
+        bond = "贴着" if (h >= 22 or h < 7) else "亲近"
     elif tr <= 9.0 or quiet >= 24:
         bond = "隔着"
     else:

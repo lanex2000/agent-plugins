@@ -345,19 +345,6 @@ def _arch_out_receipt(event) -> str:
     return ""
 
 
-def note_receipt(event, mid) -> bool:
-    """把平台真回执写入 event extra 的 ab_receipt_id，绝不抛异常。"""
-    try:
-        mid = str(mid or "").strip()
-        if not mid:
-            return False
-        event.set_extra("ab_receipt_id", mid)
-        return True
-    except Exception as e:  # noqa: BLE001
-        exc("note_receipt", e)
-        return False
-
-
 def _arch_write(umo: str, role: str, text: str, msg_id: str = "", sender: str = "",
                 media: list | None = None, src: str = "ab-live", receipt_id: str = "") -> int | None:
     """把一条消息写入统一归档库（支持 11 列及 9 列老库降级），返回插入行 id。"""

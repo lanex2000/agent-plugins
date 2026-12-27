@@ -193,22 +193,6 @@ def _rewrite_node(
     return node
 
 
-def _rewrite_value(
-    container: dict,
-    key: str,
-    blocked: str,
-    rewritten: list[str],
-    depth: int = 0,
-    prefix: str = "",
-) -> None:
-    """兼容入口: 转调 _rewrite_node 就地改写 container[key]"""
-    tag = f"{prefix}.{key}" if prefix else str(key)
-    v = container.get(key)
-    nv = _rewrite_node(v, blocked, rewritten, depth + 1, tag, only_cmd=False)
-    if nv is not v:
-        container[key] = nv
-
-
 # === 工具守卫入口 ===
 class ToolGuard:
     def __init__(self, context: star.Context) -> None:

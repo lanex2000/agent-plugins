@@ -1,6 +1,6 @@
 /**
  * 做什么:按窗格序定职分/抽名号/配色层；非纯函数层(读 env 并写游标文件 name-set-cursor.json)，纯函数部分为 resolvePost/assignName/formatLabel/resolveRole
- * 入口:resolvePost、assignName、formatLabel、resolveRole、ROLE_VOICE_CARDS、voiceCardFor、TEAM_SLUGS、rosterForWindow、rosterLine
+ * 入口:resolvePost、assignName、formatLabel、resolveRole、ROLE_VOICE_CARDS、voiceCardFor、rosterForWindow、rosterLine
  * 判据:node --check；verify-sister-persona.mjs；check-chain-pointer.mjs；红＝任一脚本非零退出
  * 变更:2026-10-28 自 index.js 拆出；2026-11-28~12-08(Gemini 4 Neon): 内置 8 张 <=25 字职分语态卡(克制语态、清零全角句号)，游标文件改原子写并限容 100 条，修 headSolo 大小写匹配
  * 2026-12-17(Gemini 4 Neon): v10 drawSetIndex 优先使用传入 sessionId 而非 WEZTERM_UNIX_SOCKET，消除花名 pid- 回退与跨会话撞套
@@ -228,9 +228,6 @@ export function voiceCardFor(role) {
   if (/^maid([5-9]|\d{2,})$/.test(key)) return ROLE_VOICE_CARDS.support
   return ROLE_VOICE_CARDS.maid1
 }
-
-/** 2026-12-03(Gemini 4 Neon):桌面端spawn_teammate合法slug与本窗中文名号对照(name只用slug,中文名放显示/prompt层) */
-export const TEAM_SLUGS = Object.freeze(['assistant', 'maid1', 'maid2', 'maid3', 'maid4'])
 
 export function rosterForWindow(input = {}) {
   const nm = assignName({ ...input, seq: 0 })

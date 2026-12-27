@@ -6,16 +6,24 @@
 # ⚠ 2026-11-01 实测：直接 7z 打 data_v4.db／pulse.db 会被活着的后端锁住，rc=1 ⇒ 库必须走 backup API
 param(
   [Parameter(Mandatory = $true)][ValidateSet("week", "month")][string]$Kind,
-  [string]$OutRoot = "E:/Dev/Backup/AB",
-  [string]$SevenZip = "D:/Modern 7-Zip/7z.exe",
-  [string]$Py = "E:/Dev/Python/Python314/python.exe"
+  [string]$OutRoot = "",
+  [string]$SevenZip = "",
+  [string]$Py = ""
 )
 
 $ErrorActionPreference = "Stop"
+if (-not $OutRoot) { $OutRoot = if ($env:AB_BACKUP_ROOT) { $env:AB_BACKUP_ROOT } else { Join-Path $env:USERPROFILE "Backup\AB" } }
+if (-not $SevenZip) {
+  $SevenZip = if ($env:AB_7Z_PATH) { $env:AB_7Z_PATH } else { (Get-Command 7z -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source) }
+}
+if (-not $Py) {
+  $Py = if ($env:AB_PYTHON_PATH) { $env:AB_PYTHON_PATH } else { (Get-Command python -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source) }
+}
 $Data = if ($env:AB_DATA_DIR) { $env:AB_DATA_DIR } else { Join-Path $env:USERPROFILE ".astrbot\data" }
 $Plug = Join-Path $Data "plugins"
 
-if (-not (Test-Path -LiteralPath $SevenZip)) { Write-Output ("MISS-7Z " + $SevenZip); exit 1 }
+if (-not $SevenZip -or -not (Test-Path -LiteralPath $SevenZip)) { Write-Output ("MISS-7Z " + $SevenZip); exit 1 }
+if (-not $Py -or -not (Test-Path -LiteralPath $Py)) { Write-Output ("MISS-PY " + $Py); exit 1 }
 if (-not (Test-Path -LiteralPath $Plug)) { Write-Output ("MISS-SRC " + $Plug); exit 2 }
 
 New-Item -ItemType Directory -Force -Path $OutRoot | Out-Null

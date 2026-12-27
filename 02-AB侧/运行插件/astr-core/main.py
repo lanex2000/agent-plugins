@@ -26,7 +26,6 @@ from .core_hygiene import Hygiene
 from .core_inject import Inject
 from .core_intimate import (
     consume_abandoned as intimate_consume_abandoned,
-    flush_sync as intimate_flush_sync,
     phase as intimate_phase,
     stop_sync as intimate_stop_sync,
 )

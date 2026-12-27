@@ -1,6 +1,6 @@
 /**
  * 做什么:G1 flow↔board迁移开关与状态映射(窗口期只许一侧写)
- * 入口:MODES、MARKER、FLOW_BOARD_MAP、getMode、setMode、state、assertFlowWritable
+ * 入口:MODES、MARKER、FLOW_BOARD_MAP、getMode、state、assertFlowWritable
  * 判据:mode=board-only时flow写入口抛错；check-flow-window对mtime与映射做红绿判定
  * 变更:2026-11-02 补头；2026-11-06 删未用映射；2026-12-12 MARKER 改为动态解析 MAID_FLOW_DIR 并改用 atomicWriteJson
  * ⚠ 踩过:getMode先读env FLOW_MIGRATION再读migration.json，落盘改了mode仍被env盖住 ⇒ 排查先看env
@@ -36,12 +36,6 @@ export function getMode() {
   try { m = JSON.parse(raw).mode; } catch (e) { throw new Error('migration.json 损坏，未按 off 继续：' + e.message); }
   if (!MODES.includes(m)) throw new Error('migration.json 的 mode 非法：' + String(m));
   return m;
-}
-
-export function setMode(mode, by = 'maid-flow') {
-  const m = String(mode || '').trim().toLowerCase();
-  if (!MODES.includes(m)) throw new Error('mode 只能是 ' + MODES.join(' / '));
-  return atomicWriteJson(MARKER(), { mode: m, at: new Date().toISOString(), by }, 2);
 }
 
 export function state() {

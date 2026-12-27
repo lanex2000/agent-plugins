@@ -170,7 +170,13 @@ export async function apply(ctx, config = {}) {
       return { ok: true, consumed: true, remaining: res.remaining };
     },
     commit(_toolName = '', sessionId = null) {
-      try { division.writeUsedSlugs(DATA_ROOT, getSessionSlugs(sessionId), sessionId); } catch { /* 可吞:回写已占slug失败不影响刷新 */ }
+      try {
+        const next = division.writeUsedSlugs(DATA_ROOT, getSessionSlugs(sessionId), sessionId, { merge: true });
+        if (next && Array.isArray(next.usedSlugs)) {
+          const list = getSessionSlugs(sessionId);
+          list.splice(0, list.length, ...next.usedSlugs);
+        }
+      } catch { /* 可吞:回写已占slug失败不影响刷新 */ }
       emitPromptChange();
     },
     refund(toolName, sessionId = null) {

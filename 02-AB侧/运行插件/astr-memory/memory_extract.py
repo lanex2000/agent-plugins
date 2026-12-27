@@ -17,7 +17,7 @@ from .memory_const import (
     _INJECT_RE, _SENSITIVE_RE, extract_terms, umo_hash,
 )
 from .memory_store import (
-    _load_sections, _route, _usage, _worth_recording, commit_facts, mid, superseded_ids,
+    _load_sections, _route, _worth_recording, commit_facts, mid, superseded_ids,
 )
 
 

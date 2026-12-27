@@ -72,55 +72,9 @@ def _scan_cfgs() -> list:
     return found
 
 
-def _cfg_path() -> str:
-    """定位 onebot11_*.json / onebot_*.json：优先复用 abshared.napcat_cfg_path()，扫不到明确抛错。"""
-    cfg_p = napcat_cfg_path()
-    if cfg_p and os.path.isfile(cfg_p):
-        return cfg_p
-    found = _scan_cfgs()
-    if found:
-        return found[0][1]
-    raise FileNotFoundError(
-        "NapCat/SnowLuma 配置未找到：cfg=%r，目录=%r 下无 onebot11_*.json / onebot_*.json" % (cfg_p, _cfg_dir()))
-
-
 def _token() -> str:
     """复用 abshared._napcat_token() 读取 HTTP token。"""
     return _napcat_token()
-
-
-def resolve_bot_id() -> int:
-    """本人 QQ 号三层兜底：环境变量 → 扫 onebot11_<qq>.json → /get_login_info + 60s 负缓存。"""
-    raw = (os.environ.get("AB_BOT_ID") or os.environ.get("BOT_ID") or "").strip()
-    if raw.isdigit() and int(raw) > 0:
-        return int(raw)
-    now = time.monotonic()
-    with _BOT_LOCK:
-        if _BOT_CACHE["id"] > 0:
-            return _BOT_CACHE["id"]
-        if _BOT_CACHE["miss_at"] and now - _BOT_CACHE["miss_at"] < _BOT_MISS_TTL:
-            return 0
-    for bid, _path in _scan_cfgs():
-        if bid > 0:
-            with _BOT_LOCK:
-                _BOT_CACHE["id"] = bid
-            return bid
-    try:
-        _resp = _call("/get_login_info", {}, timeout=3)
-        _raw_data = _resp.get("data") if isinstance(_resp, dict) else None
-        data = _raw_data if isinstance(_raw_data, dict) else {}
-        _uid_raw = data.get("user_id")
-        bid = 0 if isinstance(_uid_raw, bool) else int(_uid_raw or 0)
-    except Exception as e:  # noqa: BLE001
-        # 可吞:NapCat 未起或无 token 时这里必然失败，记一次负缓存，别每轮重打
-        exc("napcat_api.resolve_bot_id", e)
-        bid = 0
-    with _BOT_LOCK:
-        if bid > 0:
-            _BOT_CACHE["id"] = bid
-        else:
-            _BOT_CACHE["miss_at"] = time.monotonic()
-    return bid
 
 
 # === OneBot调用接口 ===
@@ -215,12 +169,6 @@ def _ctx(event):
         if not ok:
             raise ValueError("非私聊或群私判定异常")
     return "friend", str(event.get_sender_id())
-
-
-def _pull(kind: str, target: str, count: int):
-    if kind == "group":
-        return _call("/get_group_msg_history", {"group_id": int(target), "count": int(count)})
-    return _call("/get_friend_msg_history", {"user_id": int(target), "count": int(count)})
 
 
 async def apull(kind: str, target: str, count: int, timeout: float = 8.0) -> dict:

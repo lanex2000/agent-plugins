@@ -1,6 +1,6 @@
 /**
  * 做什么:任务流记录(本机版Issue＋Review状态)；一条任务一个JSON，裁决追加jsonl，存放 ~/.dsh/flow/<task>.json 与 <task>.reviews.jsonl、current.json；不动git、不动任务板、不判代码对错
- * 入口:FLOW_DIR、load、save、rebuildReviews、open、resubmit、review、addCommit、status、VERDICTS
+ * 入口:load、save、rebuildReviews、open、resubmit、review、addCommit、status、VERDICTS
  * 判据:node --check；状态机只允许 pending→in_review→approved|changes_requested→(回 in_review)；红＝node --check失败或状态机断言不符
  * 变更:2026-11-28 增加 resubmit、禁覆写 approved；2026-12-01 inquiry 改可选；2026-12-12 原子落盘复用 atomic-fs、缺 writer 拒裁决、approved 禁 addCommit
  * ⚠ 踩过:状态机只允许 pending→in_review→approved|changes_requested(退回须带「文件:行号」)；task id 必须是 task-<数字>
@@ -14,7 +14,6 @@ import { assertFlowWritable } from './migration.js';
 import { withLock } from './lock.js';
 
 // === 目录与路径辅助 ===
-export const FLOW_DIR = process.env.MAID_FLOW_DIR || join(getDshHome(), 'flow');
 function activeFlowDir() { return process.env.MAID_FLOW_DIR || join(getDshHome(), 'flow'); }
 const VERDICTS = new Set(['pending', 'in_review', 'approved', 'changes_requested']);
 

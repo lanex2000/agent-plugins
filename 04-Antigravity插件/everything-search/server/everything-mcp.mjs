@@ -3,7 +3,7 @@
  * 做什么: everything-search —— Antigravity 侧 MCP 服务端，将 DSH dsh_find 检索能力移植过来(只读)
  * 入口: node everything-mcp.mjs (stdio MCP); content.mjs 与 DSH 同源，core.mjs 基于 DSH 裁剪并扩展熔断/自拉互斥/deadline
  * 判据: node --check server/everything-mcp.mjs; tools/call query 或 ext 回 ok:true; content 检索带 path 或 paths 回命中; es 缺失回 reason=es-missing
- * 变更: 2026-12-04 初始同步补全参数; 2026-12-14 终审返工: 同步 core/content、补 depth、多目录逐目录分页、path 忽略 desc、OUT_MAX 置 truncated; 2026-12-17 P0-9(Gemini 4 Neon): deadline 透传、批量去重键 path#line、允许 ext-only、补时间预算/匹配上限 schema 与 es-circuit-open 映射
+ * 变更: 2026-12-04 初始同步补全参数; 2026-12-14 终审返工: 同步 core/content、补 depth、多目录逐目录分页、OUT_MAX 置 truncated; 2026-12-17 P0-9(Gemini 4 Neon): deadline 透传、批量去重键 path#line、允许 ext-only、补时间预算/匹配上限 schema 与 es-circuit-open 映射
  */
 import { existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
@@ -44,7 +44,7 @@ const TOOL_DEF = {
       literal: { type: 'boolean', description: '内容检索按定串匹配，默认是；false 走正则' },
       depth: { type: 'integer', description: '内容检索目录递归深度，默认 8，上限 32' },
       // 显式声明时间预算与内容匹配上限入参，避免 additionalProperties:false 拒收
-      timeBudgetMs: { type: 'integer', description: `单次检索时间预算（毫秒），默认 ${TIMEOUT_MS}，上限 30000` },
+      timeBudgetMs: { type: 'integer', description: `单次检索时间预算（毫秒），默认 ${TIMEOUT_MS}，上限 30000（单次 es.exe 调用上限 ${TIMEOUT_MS}）` },
       maxMatchesPerFile: { type: 'integer', description: '内容检索单文件最多返回命中行数，默认 50，上限 200' },
       maxMatchesChars: { type: 'integer', description: '内容检索所有命中预览总字符上限，默认 16000，上限 64000' },
     },

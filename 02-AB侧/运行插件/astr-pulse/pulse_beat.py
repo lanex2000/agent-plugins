@@ -79,14 +79,13 @@ from .pulse_send import (
     send_gap_ok,
 )
 from .pulse_text import (
-    _debt_step,
     _now,
     _parse,
-    _scene_only_guard,
     _window,
     boost_after,
     taste_peak_counts,
 )
+from .pulse_text_guards import _debt_step, _scene_only_guard
 from .pulse_tick import balance_table, daily_bias, eff_need, limit_step
 
 # === 常量与截止判定 ===
@@ -964,11 +963,11 @@ class BeatMixin:
         _need_min = (min(PRESENCE_MINUTES, int(ASK_QUIET_IN_SCENE * 60)) if relax_presence
                      else PRESENCE_MINUTES)
         if quiet_hours * 3600 < _need_min * 60:
-            return False, "大人刚说过话，不打扰"
+            return False, "对方刚说过话，不打扰"
         _now_dt = _now()
         _aw = _parse(st.get("away_until") or "")
         if _deadline_active(_aw, _now_dt, 12 * 3600):
-            return False, "大人交代在忙，离开静默中"
+            return False, "对方交代在忙，离开静默中"
         win = _window()
         q = self._quota(st)
         lo, hi = self._quota_limits(st, win)

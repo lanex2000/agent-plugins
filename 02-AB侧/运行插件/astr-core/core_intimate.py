@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-# 做什么:亲密段状态三态持久化——intimate(点亮续窗)/afterglow(熄灯后余韵25分)/off；出口据此决定粗话放不放行
-# 入口:sess_key(event)/apply_classified(key,new_phase,new_role)/phase(key)/active(key)/role(key)/consume_abandoned(key)/flush_sync()
-# 判据:compile OK；apply_classified 正确切换三态与角色锁；静音超时直转 off 并记 abandoned；重启后状态仍在
+# 做什么:亲密段两态持久化——intimate(点亮续窗20分)/off；出口据此决定粗话放不放行
+# 入口:sess_key(event)/apply_classified(key,new_phase,new_role)/phase(key)/active(key)/role(key)/snapshot(key)/consume_abandoned(key)/flush_sync()
+# 判据:compile OK；apply_classified 正确切换两态与角色锁；静音超时直转 off 并记 abandoned；重启后状态仍在
 # 变更:2026-12-22(Gemini 4 Neon): 移除已下岗的 mark() 与全部正则/词表启发式，完全交由 core_intent.py 单次语义分类驱动
 # 变更:2026-12-22(Gemini 4 Neon): 修 off 误清 abandoned 死链、损坏 JSON 重复读盘、删死字段 quiet_turns/glow_turns、抽单一 _expire_rec
+# 变更:2026-12-26(Gemini 4 Neon): 实施方案 A 架构减法——彻底移除 afterglow 中间态，退回极简两态(off ⇄ intimate)并保留只读 snapshot() 与旧 JSON 平滑兼容
 # 依赖:标准库 atexit/contextlib/json/os/threading/time/uuid
-# 被谁用:core_intent(入站写入三态)、core_guard(出口取状态与会话键)、core_inject(段内注入亲密块)
+# 被谁用:core_intent(入站写入两态)、core_guard(出口取状态与会话键)、core_inject(段内注入亲密块)
 # 不许做:不写库、不发消息、不判业务对错；仅落本地 intimate_state.json
 import atexit
 import contextlib
@@ -20,20 +21,21 @@ from .abshared import replace_retry
 
 # === 窗口常量与持久化状态 ===
 _WIN = 20 * 60                  # 点亮后二十分钟内仍算在段内：段里那句「嗯」不该熄灯
-_AFTERGLOW_WIN = 25 * 60        # 熄灯后转余韵25分钟，避免硬切回日常口径
 _ABANDON_WIN = 6 * 3600         # 亲密中途静音断联标记，供 45m 后主动搭话带轻埋怨/不满(6h 有效)
+_ALLOWED_TRANSITIONS = {
+    "off": ("off", "intimate"),
+    "intimate": ("intimate", "off"),
+}
 _ACTIVE_FIELDS = ("state", "start", "role")
-_GLOW_FIELDS = ("afterglow",)
 _STATE_PATH = os.environ.get("AST_CORE_INTIMATE_STATE") or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "data", "intimate_state.json")
 _PERSIST_FIELDS = (
     ("state", float),
     ("start", float),
-    ("afterglow", float),
     ("abandoned", float),
     ("role", str),
 )
-# 单状态 dict: 会话键 -> {"state": exp, "start": ts, "afterglow": exp, "abandoned": exp, "role": "dom"|"default"}
+# 单状态 dict: 会话键 -> {"state": exp, "start": ts, "abandoned": exp, "role": "dom"|"default"}
 _sessions: dict[str, dict] = {}
 _loaded = False
 _STATE_LOCK = threading.RLock()
@@ -65,15 +67,13 @@ def _expire_rec(rec: dict, key: str, now: float, stamp_abandoned: bool = True) -
     if "state" not in rec:
         rec.pop("start", None)
         rec.pop("role", None)
-    if rec.get("afterglow", 0) <= now:
-        rec.pop("afterglow", None)
     if rec.get("abandoned", 0) <= now:
         rec.pop("abandoned", None)
     return changed
 
 
 def _load() -> None:
-    """进程首访从盘恢复未过期三态(兼容列式主格式与旧版行式；损坏按空表启动并置 _loaded 防止重复读盘)"""
+    """进程首访从盘恢复未过期亲密态(兼容列式主格式与旧版行式；损坏按空表启动并置 _loaded 防止重复读盘)"""
     global _loaded
     if _loaded:
         return
@@ -135,7 +135,7 @@ def _load() -> None:
 
 
 def _prune_locked(now: float) -> None:
-    """落盘前清脏键:静音超时直转 off 并记 abandoned(不补 afterglow)，清孤儿 start/role 与 anon"""
+    """落盘前清脏键:静音超时直转 off 并记 abandoned，清孤儿 start/role 与 anon"""
     for k, rec in list(_sessions.items()):
         if k.startswith("anon:"):
             _sessions.pop(k, None)
@@ -257,7 +257,7 @@ def stop_sync(timeout: float = 2.0) -> None:
 atexit.register(flush_sync)
 
 
-# === 会话键与三态读写 ===
+# === 会话键与两态读写 ===
 def sess_key(event) -> str:
     """会话键：与出口闸同一把，umo 取不到退 session_id。"""
     for attr in ("unified_msg_origin", "session_id"):
@@ -273,9 +273,9 @@ def _clear_fields(rec: dict, fields) -> None:
 
 
 def apply_classified(key: str, new_phase: str, new_role: str = "default") -> str:
-    """由语义分类器直接写入三态(intimate/afterglow/off)与角色锁，返回切换前旧态"""
+    """由语义分类器直接写入两态(intimate/off)与角色锁，返回切换前旧态"""
     now = time.time()
-    target = new_phase if new_phase in ("intimate", "afterglow", "off") else "off"
+    target = "intimate" if new_phase == "intimate" else "off"
     role_val = "dom" if new_role == "dom" else "default"
     with _STATE_LOCK:
         _load()
@@ -286,12 +286,9 @@ def apply_classified(key: str, new_phase: str, new_role: str = "default") -> str
             if not rec:
                 _sessions.pop(key, None)
                 rec = None
-        if rec and rec.get("state", 0) > now:
-            old_phase = "intimate"
-        elif rec and rec.get("afterglow", 0) > now:
-            old_phase = "afterglow"
-        else:
-            old_phase = "off"
+        old_phase = "intimate" if (rec and rec.get("state", 0) > now) else "off"
+        if target not in _ALLOWED_TRANSITIONS.get(old_phase, ("off",)):
+            target = "off"
         if target == "intimate":
             if rec is None:
                 rec = {}
@@ -300,21 +297,14 @@ def apply_classified(key: str, new_phase: str, new_role: str = "default") -> str
                 rec["start"] = now
             rec["state"] = now + _WIN
             rec["role"] = role_val
-            _clear_fields(rec, (*_GLOW_FIELDS, "abandoned"))
-            _save()
-        elif target == "afterglow":
-            if rec is None:
-                rec = {}
-                _sessions[key] = rec
-            _clear_fields(rec, (*_ACTIVE_FIELDS, "abandoned"))
-            rec["afterglow"] = now + _AFTERGLOW_WIN
+            _clear_fields(rec, ("abandoned",))
             _save()
         else:
             # 切 off 时保留未消费的 abandoned 标记，供后续 consume_abandoned 一次性衔接
             dirty = abandoned_stamped
             if rec is not None:
                 before = set(rec.keys())
-                _clear_fields(rec, (*_ACTIVE_FIELDS, *_GLOW_FIELDS))
+                _clear_fields(rec, _ACTIVE_FIELDS)
                 if set(rec.keys()) != before:
                     dirty = True
                 if not rec:
@@ -325,7 +315,7 @@ def apply_classified(key: str, new_phase: str, new_role: str = "default") -> str
 
 
 def phase(key: str) -> str:
-    """三态:intimate / afterglow / off；静音超时不再补转余韵，直接退 off 并写 abandoned"""
+    """两态:intimate / off；静音超时退 off 并写 abandoned"""
     now = time.time()
     with _STATE_LOCK:
         _load()
@@ -337,11 +327,7 @@ def phase(key: str) -> str:
         if not rec:
             _sessions.pop(key, None)
             return "off"
-        if rec.get("state", 0) > now:
-            return "intimate"
-        if rec.get("afterglow", 0) > now:
-            return "afterglow"
-        return "off"
+        return "intimate" if rec.get("state", 0) > now else "off"
 
 
 def role(key: str) -> str:
@@ -378,5 +364,29 @@ def consume_abandoned(key: str) -> bool:
 
 
 def active(key: str) -> bool:
-    """该会话此刻是否在亲密段内(余韵不算，粗话不放行)"""
+    """该会话此刻是否在亲密段内(粗话仅在 intimate 放行)"""
     return phase(key) == "intimate"
+
+
+def snapshot(key: str) -> dict:
+    """返回当前会话只读状态快照（供分类器与跨模块统一消费）。"""
+    now = time.time()
+    with _STATE_LOCK:
+        _load()
+        rec = _sessions.get(key)
+        if rec and _expire_rec(rec, key, now, stamp_abandoned=True):
+            _save()
+        if rec is not None and not rec:
+            _sessions.pop(key, None)
+            rec = None
+        if rec and rec.get("state", 0) > now:
+            cur_phase = "intimate"
+            cur_role = rec.get("role", "default")
+        else:
+            cur_phase = "off"
+            cur_role = "default"
+        return {
+            "phase": cur_phase,
+            "role": cur_role,
+            "in_intimate": cur_phase == "intimate",
+        }

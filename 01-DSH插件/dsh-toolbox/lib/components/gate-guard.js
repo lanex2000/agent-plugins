@@ -1,6 +1,6 @@
 /**
  * 做什么:components/gate-guard.js —— 重门禁硬闸与一次性提问审批票据库:禁绝AB/DSH/反重力本地测试与门禁(无逃生口)、禁本地语法/lint/单测检查(仅白名单 gen-persona.mjs --write)、CI手动触发/轮询硬拦(无逃生口)、重门禁主格审批核销并写jsonl留痕
- * 入口:NAME、defaultMode、SUBAGENT_BLOCK_LIMIT、markAskApproved、hasRecentAsk、consumeAskApproved、isSubagent、isWhitelisted、decide、check、mount、logDir、resetCounters、getSubagentCount
+ * 入口:NAME、defaultMode、markAskApproved、hasRecentAsk、consumeAskApproved、isSubagent、isWhitelisted、decide、check、mount、logDir、resetCounters
  * 判据:node --check;node test/gate-guard.cases.mjs末行CASES PASS;红=三仓本地测试或CI触发漏拦/可绕过、白名单误杀、子格逃生、裸填暗号放行或未留痕
  * 变更:2026-12-03(Gemini 4 Neon): 新建DSH重Gate硬闸
  * 2026-12-12(Gemini 4 Neon): 票据缺失真实sid fail-closed;gate票一次性消费;isWhitelisted拒命令替换;_requireAskTicket默认true;移除子格超限fail-open;补yarn/bun
@@ -19,7 +19,6 @@ import { SHELL_TOOLS, commandSegments, extractRunCodeShellPayloads, stripCodeLit
 // === 常量与规则表 ===
 export const NAME = 'gate-guard';
 export const defaultMode = 'block';
-export const SUBAGENT_BLOCK_LIMIT = 999;
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PLUGINS_ROOT = join(HERE, '..', '..', '..');
@@ -224,7 +223,7 @@ const WHITELIST_RE = [
 ];
 
 /** 女仆子格特征:命中preset/name/role关键词或isSubagent标志 */
-const SUBAGENT_NAME_RE = /(?:^|[\s:/_-])(?:assistant|maid[-_]?\d+|subagent|worker)(?:$|[\s:/_-])|女仆助理|女仆\d+|支援\d+/i;
+const SUBAGENT_NAME_RE = /^(?:assistant|subagent|worker[-_]?\d+|maid[-_]?\d+)$|(?:^|[\s:/_-])(?:subagent|maid[-_]?\d+|worker[-_]?\d+)(?:$|[\s:/_-])|女仆助理|女仆\d+|支援\d+/i;
 
 // === 审批票据与状态 ===
 const subagentCounts = new Map();
@@ -364,10 +363,6 @@ export function resetCounters() {
 }
 export const clear = resetCounters;
 export const reset = resetCounters;
-
-export function getSubagentCount(sid = 'global') {
-  return subagentCounts.get(String(sid || 'global')) || 0;
-}
 
 /** 识别女仆子格(非主格) */
 export function isSubagent(exec) {
@@ -526,11 +521,10 @@ export function decide(exec) {
   }
 
   // 移除环境变量逃生口,仅认审批票
-  const envOk = false;
   const inlineOk = /(?:^|[\s;&|(])(?:\$env:)?GATE_RUN_OK\s*=\s*["']?1["']?(?=$|[\s;&|)])/.test(uncommented);
   const requireTicket = exec?._requireAskTicket !== false;
-  const okToken = envOk || (inlineOk && (!requireTicket || hasRecentAsk(sid, 'gate')));
-  return { tool: tn, matched, kind, noBypass: false, subagent: sub, okToken, envOk, requireTicket, sid };
+  const okToken = inlineOk && (!requireTicket || hasRecentAsk(sid, 'gate'));
+  return { tool: tn, matched, kind, noBypass: false, subagent: sub, okToken, envOk: false, requireTicket, sid };
 }
 
 // === 留痕检查与挂载 ===
@@ -615,7 +609,7 @@ export function check(exec, mode = defaultMode) {
   }
 
   const rid = resolveRootCallId(exec);
-  if (hit.okToken && (hit.envOk || !hit.requireTicket || consumeTicketForExec(exec, hit.sid, 'gate', rid))) {
+  if (hit.okToken && (!hit.requireTicket || consumeTicketForExec(exec, hit.sid, 'gate', rid))) {
     record({ tool: hit.tool, role: 'lead', sid: hit.sid, kind: hit.kind, matched: hit.matched, okToken: true, decision: 'allow' });
     return null;
   }

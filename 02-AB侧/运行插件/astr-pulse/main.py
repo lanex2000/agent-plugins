@@ -4,12 +4,14 @@
 # 判据:python3 -m compileall -q astr-pulse && 离线冒烟测试单线程异步与优雅退出
 # 变更:2026-12-12(Gemini 4 Neon): 承接 is_intimate；Mixin 链扩充至 5 件；__init__ 显式保存 self.config 并释放主线程连接；terminate 优雅关闭 DB 池；_MainModule 补 pulse_send/pulse_remind
 # 变更:2026-12-22(Gemini 4 Neon): away_until 满 3 轮自动解除时同步回调 next_allowed；_last_touch_mid 加固为短窗 (mid, text_hash) 去重
+# 变更:2026-12-25(Gemini 4 Neon): _on_msg 补 _BUSY_HOLD_RE 兜底，明确交代「先自己待着/别催/等我自己找你」时同步进 away_until 静默
 # 踩过:卸载钩子必须是类体内的 async def terminate(self)；__init__ 须显式设 self.config = config
 from datetime import timedelta
 import asyncio
 import hashlib
 import json
 import os
+import re
 import sys as _sys
 import time
 import types as _types
@@ -40,8 +42,13 @@ from .pulse_text import _now, _parse, _scene
 
 
 # === 辅助工具函数 ===
+_BUSY_HOLD_RE = re.compile(
+    r"别催|别打扰|先自己待着|等我自己找你|等我忙完再?找你|忙完再找你|先别找我|有事情[^\n]{0,8}先[^\n]{0,4}待着"
+)
+
+
 def is_intimate(umo="") -> bool:
-    """统一查询当前是否处于亲密态（余韵期不算）；未注册或异常一律 fail-closed 返回 False。"""
+    """统一查询当前是否处于亲密态；未注册或异常一律 fail-closed 返回 False"""
     return intimate_phase(umo) == "intimate"
 
 
@@ -199,7 +206,7 @@ Args:
     # === 消息事件处理 ===
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def _on_msg(self, event: AstrMessageEvent):
-        """大人说话＝一次触碰：驱动条往松的方向走，保留 proactive_batch 不清、仅置 last_proactive_replied=1。"""
+        """对方说话＝一次触碰：驱动条往松的方向走，保留 proactive_batch 不清、仅置 last_proactive_replied=1"""
         _txt = str(getattr(event, "message_str", "") or "")
         if _txt.lstrip().startswith("/"):
             return
@@ -359,7 +366,7 @@ Args:
             _na = _parse(st.get("next_allowed") or "")
             _move = str(getattr(event, "_ab_intent_move", "") or "").lower()
             _is_return = _move == "return"
-            _is_away = _move == "away"
+            _is_away = (_move == "away") or (not _is_return and bool(_BUSY_HOLD_RE.search(_t_strip)))
             if _is_away:
                 _away_until = _now_m + timedelta(hours=AWAY_SILENT_HOURS)
                 if not _na or _na < _away_until:

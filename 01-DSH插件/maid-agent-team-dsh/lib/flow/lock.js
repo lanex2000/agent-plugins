@@ -1,6 +1,6 @@
 /**
  * 做什么:同进程＋跨进程按key串行的临界区锁,供flow store/ask/plan/review共用
- * 入口:withLock(key,fn)、isLocked(key)
+ * 入口:withLock(key,fn)
  * 判据:node --check本件;并发用例见scripts/ask-selftest.mjs与scripts/review-selftest.mjs
  * ⚠ 踩过:同进程Map与跨进程wx文件锁必须双层互斥,进程异常退出留下的陈旧锁按PID存活+超时回收
  * 变更:2026-11-27新建;2026-12-12 补齐基于 openSync('wx') 的跨进程文件锁、进程存活探测与陈旧锁回收
@@ -119,5 +119,3 @@ export function withLock(key, fn) {
     releaseFileLock(lp, token);
   }
 }
-
-export function isLocked(key) { return held.has(String(key)); }

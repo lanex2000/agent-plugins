@@ -1,6 +1,6 @@
 # scripts/sync-persona-db.py —— 将 人格/*.md 安全回灌 data_v4.db 的 personas 表
-# 做什么:支持 --personas 或自动扫 *.md 更新 system_prompt 与 updated_at；支持 --dry-run；人格目录按 显式参数 > 环境变量 > 私有正本 > 公开镜像兜底 解析，全缺时报错退出 1
-# 判据:--dry-run 只打印 old_len->new_len 末行 DRY_RUN_OK 不落盘；缺 人格/ 打印 PERSONA_DIR_NOT_FOUND 返 1；缺库/缺指定 md 返 2
+# 做什么:支持 --personas 或自动扫 *.md 更新 system_prompt 与 updated_at；支持 --dry-run；人格目录按 显式参数 > 环境变量 > 公开镜像兜底 解析，全缺或空目录时报错退出 1
+# 判据:--dry-run 只打印 old_len->new_len 末行 DRY_RUN_OK 不落盘；缺 人格/ 打印 PERSONA_DIR_NOT_FOUND 返 1；空目录打印 NO_PERSONA_MD 返 1；缺库/缺指定 md 返 2
 # 踩过:显式 --persona-dir 传空串视为未指定，回落到默认查找链；环境变量一旦设置即覆写默认链，不静默改读别的目录
 # 依赖:仅标准库
 import argparse
@@ -13,11 +13,10 @@ import sys
 BJ_TZ = timezone(timedelta(hours=8))
 DEFAULT_DB = os.path.expanduser("~/.astrbot/data/data_v4.db")
 PUBLIC_PDIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "人格"))
-PRIVATE_PDIR = r"E:\Dev\文档\04-数据与媒体\AB存档\人格"
 
 
 def _resolve_persona_dir(explicit=""):
-    """显式参数最高优先；其次 PERSONA_DIR/AB_PERSONA_DIR 覆写；再次私有正本(存在才用)；最后旧公开镜像兜底"""
+    """显式参数最高优先；其次 PERSONA_DIR/AB_PERSONA_DIR 覆写；最后公开镜像兜底"""
     explicit = explicit.strip()
     if explicit:
         return explicit
@@ -25,8 +24,6 @@ def _resolve_persona_dir(explicit=""):
         v = os.environ.get(k, "").strip()
         if v:
             return v
-    if os.path.isdir(PRIVATE_PDIR):
-        return PRIVATE_PDIR
     return PUBLIC_PDIR
 
 
@@ -46,7 +43,7 @@ def _resolve_db():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default="")
-    ap.add_argument("--persona-dir", default="", help="人格 md 目录；省略时按 环境变量 > 私有正本 > 公开镜像 查找")
+    ap.add_argument("--persona-dir", default="", help="人格 md 目录；省略时按 环境变量 > 公开镜像 查找")
     ap.add_argument("--personas", default="", help="逗号分隔的人格名（不含 .md）；留空自动扫目录下 *.md")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
@@ -69,8 +66,8 @@ def main():
             if fn.endswith(".md") and os.path.isfile(os.path.join(a.persona_dir, fn))
         ]
         if not pids:
-            print("NO_PERSONA_MD (目录无 *.md，已跳过):", a.persona_dir)
-            return 0
+            print("NO_PERSONA_MD (目录无 *.md):", a.persona_dir)
+            return 1
 
     targets = {}
     for pid in pids:

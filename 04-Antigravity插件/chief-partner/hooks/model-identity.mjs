@@ -274,6 +274,18 @@ function makeLockToken() {
   });
 }
 
+function isLockOwnerAlive(lockPath) {
+  try {
+    const raw = JSON.parse(readFileSync(lockPath, "utf8"));
+    const pid = Number(raw?.pid);
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e?.code === "EPERM";
+  }
+}
+
 function tryAcquireStateLock(lockPath, timeoutMs = 1500) {
   const deadline = Date.now() + timeoutMs;
   const token = makeLockToken();
@@ -286,7 +298,8 @@ function tryAcquireStateLock(lockPath, timeoutMs = 1500) {
       if (e?.code !== "EEXIST") return null;
       try {
         const st = statSync(lockPath);
-        if (Date.now() - st.mtimeMs > 6000) {
+        const ageMs = Date.now() - st.mtimeMs;
+        if (ageMs > 30000 || (ageMs > 6000 && !isLockOwnerAlive(lockPath))) {
           const staleTmp = `${lockPath}.stale.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
           // 仅在 renameSync 原子接管陈旧锁成功后才清理由本进程赢得的墓碑并立即重试
           try {

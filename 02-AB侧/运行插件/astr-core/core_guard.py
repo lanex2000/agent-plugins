@@ -25,7 +25,7 @@ from .abshared import (
     last_user_text,
     remember_user_text,
 )
-from .core_reply_guard import reply_guard
+from .core_reply_guard import _META_LEAK_PAREN_RE, reply_guard
 from .core_const import (
     OG_MAX_LEN,
     SECRETS,
@@ -46,7 +46,7 @@ from .core_intimate import (
     phase as intimate_phase,
     sess_key as _sess_key,
 )
-from .pluginlog import exc, info
+from .pluginlog import exc, info, warn
 
 # ── 同回合去重与跨回合同内容闸 ────────────────────────────────────────
 # === 常量与正则规则 ===
@@ -119,8 +119,8 @@ _XML_THINK_TAG_RE = re.compile(
     re.I,
 )
 _SYS_BLOCK_LINE_RE = re.compile(
-    r"(?m)^[ \t]*(?:【运营口径】|【场景设定】|【此刻相关的设定】|【条件口径】|【亲密段】|"
-    r"【余韵】|【衔接】|【强制载入】|【本轮节奏避让】|【此刻状态】|【你还记得】)[^\n]*\n?"
+    r"(?m)^[ \t]*[【\[](?:运营口径|场景设定|此刻相关的设定|条件口径|亲密段|"
+    r"余韵|衔接|强制载入|本轮节奏避让|此刻状态|你还记得)[】\]][^\n]*\n?"
 )
 _CODE_SAFE_SECRET_NAMES = frozenset(("进程号", "端口号", "进程号-中文语境"))
 # 优先保护含中文/参数 URL，避免 ?/, 被改全角或前后空格粘连；排除尾部 ASCII 括号与标点
@@ -176,6 +176,8 @@ _SP_AFTER_BRK_RE = re.compile(
 )
 _MULTI_SP_RE = re.compile(r"[ \t]{2,}")
 _EMPTY_MARKER_RE = re.compile(r"(?im)^[ \t]*(?:end|END|草稿[:：]|最终回复[:：]|回复[:：])[ \t]*$")
+# 剥除中文非代码/非 URL 正文里模型偶发吐出的孤立双斜杠(如「(气贴着你的锁骨)//嗯」)
+_STRAY_DSLASH_RE = re.compile(r"(?<![A-Za-z0-9:/\\])//(?![A-Za-z0-9/\\])")
 
 
 # === 泄漏与重复判定 ===
@@ -244,6 +246,9 @@ def _strip_leaked_tags_raw(work: str) -> tuple[str, list[str]]:
     work, n = _SYS_BLOCK_LINE_RE.subn("", work)
     if n:
         hits.append("系统块标记")
+    work, n = _META_LEAK_PAREN_RE.subn("", work)
+    if n:
+        hits.append("元指令括号泄漏")
     return work, hits
 
 
@@ -536,9 +541,34 @@ def normalize(text: str, intimate: bool = False) -> tuple[str, list[str]]:
     cur_len = len(masked) + sum(len(fb) - len("\x00FENCE%d\x00" % i) for i, fb in enumerate(fences))
     is_long = cur_len > OG_MAX_LEN
 
+    if is_long:
+        for name, rx in SECRETS:
+            masked, n = rx.subn("【已打码】", masked)
+            matched = bool(n)
+            if name not in _CODE_SAFE_SECRET_NAMES and fences:
+                for idx, fb in enumerate(fences):
+                    new_fb, fn = rx.subn("【已打码】", fb)
+                    if fn:
+                        fences[idx] = new_fb
+                        matched = True
+            if matched:
+                hits.append(name)
+        out = _unmask_fences(masked, fences)
+        hits.append("超长跳过正则（%d 字符）" % len(out))
+        return out.replace("／", "/"), hits
+
+    body, holds = _protect(masked)
     for name, rx in SECRETS:
-        masked, n = rx.subn("【已打码】", masked)
+        body, n = rx.subn("【已打码】", body)
         matched = bool(n)
+        if holds:
+            for idx, hb in enumerate(holds):
+                if name in _CODE_SAFE_SECRET_NAMES and hb.startswith("`"):
+                    continue
+                new_hb, hn = rx.subn("【已打码】", hb)
+                if hn:
+                    holds[idx] = new_hb
+                    matched = True
         if name not in _CODE_SAFE_SECRET_NAMES and fences:
             for idx, fb in enumerate(fences):
                 new_fb, fn = rx.subn("【已打码】", fb)
@@ -547,13 +577,6 @@ def normalize(text: str, intimate: bool = False) -> tuple[str, list[str]]:
                     matched = True
         if matched:
             hits.append(name)
-
-    if is_long:
-        out = _unmask_fences(masked, fences)
-        hits.append("超长跳过正则（%d 字符）" % len(out))
-        return out.replace("／", "/"), hits
-
-    body, holds = _protect(masked)
     md = _MD_HIT_RE.search(body)
     if md:
         hits.append("Markdown记号:" + repr(md.group(0))[:20])
@@ -570,6 +593,9 @@ def normalize(text: str, intimate: bool = False) -> tuple[str, list[str]]:
     if "（" in body or "）" in body:
         hits.append("全角括号")
     body = body.replace("／", "/").replace("（", "(").replace("）", ")")
+    body, n_ds = _STRAY_DSLASH_RE.subn("", body)
+    if n_ds:
+        hits.append("孤立双斜杠")
     _n_pg = 0
 
     def _strip_paren_garble(m: re.Match) -> str:
@@ -745,7 +771,7 @@ class OutputGuard:
         """直发安全层：按目标会话独立判闸执行 normalize + reply_guard；异常或删空一律 suppress，绝不回原文。"""
         box = self._box(ev, target_umo=target_umo)
         try:
-            norm, hits = normalize(src)
+            norm, hits = normalize(src, intimate=box["intimate"])
         except Exception as e:  # noqa: BLE001
             exc("OutputGuard._safe_direct_text.normalize", e)
             info("gate", rule="output", detail="直发规范化异常，原文已拦下不发送")
@@ -961,8 +987,6 @@ class OutputGuard:
                 return
             get_extra = getattr(event, "get_extra", None)
             if callable(get_extra):
-                if get_extra("_ab_tool_sent_in_turn", False):
-                    return
                 direct_sent = get_extra("_send_message_to_user_current_session_plain_texts", None)
                 if isinstance(direct_sent, list) and any(str(x or "").strip() for x in direct_sent):
                     return
