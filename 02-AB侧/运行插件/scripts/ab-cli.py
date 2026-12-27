@@ -672,6 +672,7 @@ async def _case5_abnet_hardening_and_tts(tmp_dir: str) -> None:
 
             # 归零释放后共享池正确关闭
             assert await abnet.release_http_session() is True
+            await asyncio.sleep(0)
             assert s1.closed is True
         finally:
             _purge_pkg("_ab_st_tts5")
