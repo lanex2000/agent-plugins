@@ -7,7 +7,7 @@
  * 2026-12-14(Gemini 4 Neon): 冻结 arguments 时浅拷贝回写 exec.arguments;guardBlockStreaks 按 rootCallId 去重计数;卸载时清 periodGuard 审批复用表
  * 2026-12-17(Gemini 4 Neon): v10 P0-3——repeatGuard.noteOutcome 移至 appendHintToRes 之前防告警文案污染指纹;warnHints 去重且限最多2条、每条<=120字
  * 2026-12-20(Gemini 4 Neon): tamper-guard 收窄为仅锁运行时规则/闸配置文件(.dsh/cordis.patch.yml/gate-modes.json/dsh-plugins/checks.yml),放行仓库正常维护;新增脚本载荷前置检查(会话写出/temp<=64KB/heredoc/pwsh -EncodedCommand)及无害 fd 重定向剥离
- * 2026-12-27: 移除 tamper-guard 死锁层(无审批口硬拦)并删净其路径特判; 宿主运行态与 checks.yml 不再由 tamper-guard 拦截
+ * 2026-12-27: 整个 tamper-guard 已移除(死锁层与高敏核心层都不再存在); 仓库与宿主文件改动不再走防篡改审批
  * ⚠ 踩过:textGuard.mount(ctx 必须先于 ctx.on("tools/execute" 注册,否则 check-tool-hook-order.mjs 判红
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
@@ -34,7 +34,7 @@ import * as repeatGuard from "../components/repeat-guard.js";
 import * as repoGuard from "../components/repo-guard.js";
 import * as residentProcessGuard from "../components/resident-process-guard.js";
 import * as searchGuard from "../components/search-guard.js";
-import { JOB_TOOLS, READ_TOOLS, REMOVE_TOOLS, SHELL_TOOLS, WRITE_INVALIDATE_TOOLS, cmdText, commandSegments, extractRunCodeShellPayloads, extractWritePaths, resolveAnyPath, stripComments, stripSafeQuoted, toolName } from "../components/shared.js";
+import { JOB_TOOLS, READ_TOOLS, SHELL_TOOLS, WRITE_INVALIDATE_TOOLS, cmdText, commandSegments, extractWritePaths, resolveAnyPath, toolName } from "../components/shared.js";
 import * as teamGate from "../components/team-gate.js";
 import * as textGuard from "../components/text-guard.js";
 import * as waitAgentGuard from "../components/wait-agent-guard.js";
@@ -242,14 +242,6 @@ function collectScriptPayloads(normExec, writtenScripts) {
   return payloads;
 }
 
-/** 剥离无害 fd 重定向(2>&1 等)与箭头运算符, 防止误触裸 > */
-function stripBenignRedirects(s) {
-  return String(s || "")
-    .replace(/(?:^|\s)[0-9]*>&[0-9]+(?=\s|$|[;|&])/g, " ")
-    .replace(/(?:^|\s)[0-9]*>&\s*\$?null\b/gi, " ")
-    .replace(/=>|->/g, " ");
-}
-
 // === 元数据与辅助函数 ===
 export const name = "dsh-guards";
 /** 声明inject:['tools']与everything对齐:宿主热重载重构tools服务时自动随tools重挂,避免guards静默失活 */
@@ -418,278 +410,6 @@ function normalizeJobArgs(exec, normExec) {
   try { if (!exec || exec.arguments !== patched) Object.assign(rawArgs, patch); } catch { /* 可吞:两层都只读则只能尽力而为 */ }
 }
 
-// === 高敏核心层防篡改闸(tamper-guard) ===
-const TAMPER_READONLY_TOOLS = new Set(["read", "dsh_find", "read_file", "view_file", "search_content", "ops_read_file", "ops_read_files", "ops_inspect_local_file"]);
-const TAMPER_SHELL_NAMES = new Set(["pwsh", "bash", "shell", "run_command", "pwsh_local", "ops_bash", "cmd", "exec", "terminal_send"]);
-const TAMPER_READONLY_SHELL_RE = /^\s*(?:git(?:\.exe)?\s+(?:status|log|diff|show|branch|rev-parse|ls-files|grep)\b|Get-Content\b|gc\b|cat\b|head\b|tail\b|ls\b|dir\b|rg\b|grep\b|Select-String\b|sls\b|jq\b|wc\b|sort\b|uniq\b)/i;
-// git add/commit 仅维护索引与提交元数据, echo/Write-Output 仅打印文本(无重定向/命令替换时不会改写磁盘文件)
-const TAMPER_SAFE_GIT_INDEX_RE = /^\s*git(?:\.exe)?\s+(?:add|commit)\b/i;
-const TAMPER_PRINT_SHELL_RE = /^\s*(?:echo|Write-Output)\b/i;
-const TAMPER_SHELL_MUTATE_RE = />|Out-File\b|Set-Content\b|Add-Content\b|Clear-Content\b|\btee\b|\b(?:rm|Remove-Item|ri|del|erase|Move-Item|mv|Copy-Item|cp)\b|\bsed\s+-i\b|\bperl\s+-i\b|\bgit(?:\.exe)?\s+apply\b|(?:^|[;&|\n]\s*)patch(?:\.exe)?\b|\b(?:python[23]?|node|deno|bun|pwsh|powershell|ruby)(?:\.exe)?\b/i;
-const TAMPER_SHELL_SUBST_RE = /\$\(|`[^`]+`/;
-
-/** 高敏核心层: 仅认本轮显式 tamper 审批票, 绝不吃 4h autonomous 惯性票或宽泛 gate 票 */
-const CORE_PATH_RE = /(?:^|\/)(?:gate-modes\.json|cordis\.patch\.yml|call-gate\.js|write-scan\.js)$|(?:^|\/)(?:guards|_shared)(?:\/|$)/i;
-const CORE_RAW_RE = /(?:^|[\\/\s"'=:,])(?:gate-modes\.json|cordis\.patch\.yml|call-gate\.js|write-scan\.js)(?:[\s"';|&,)]|$)|(?:^|[\\/\s"'=:,])(?:guards|_shared)(?:[\\/]|$)/i;
-
-const RUN_CODE_WRITE_CALL_RE = /\btools\s*(?:\.\s*(?:write|write_file|edit|edit_file|apply_patch|ops_write_file|ops_edit_file|ops_replace|ops_batch|create_file|save_file)|\[\s*['"`](?:write|write_file|edit|edit_file|apply_patch|ops_write_file|ops_edit_file|ops_replace|ops_batch|create_file|save_file)['"`]\s*\])|\b(?:fs\.)?(?:writeFileSync|writeFile|appendFileSync|appendFile|copyFileSync|copyFile|renameSync|rename|unlinkSync|unlink|rmSync|rm|createWriteStream)\s*\(|\bPath\s*\([^)]*\)\s*\.\s*(?:write_text|write_bytes|unlink)\s*\(|\bshutil\s*\.\s*(?:copy|copy2|copyfile|move)\s*\(|\bos\s*\.\s*(?:remove|unlink|rename|replace)\s*\(|\bopen\s*\([^,\n)]+,\s*['"][wax+]['"]/i;
-
-const REMOTE_URL_OR_API_RE = /https?:\/\/[^\s"'`;|&<>)]+|(?:^|[\s"'`=:,])\/?repos\/[^\s/"'`;|&<>)]+\/[^\s/"'`;|&<>)]+(?:\/[^\s"'`;|&<>)]*)?/gi;
-const REMOTE_TOKEN_RE = /^https?:\/\/|^\/?repos\/[^\s/]+\/[^\s/]+(?:\/|$)/i;
-function stripRemoteUrlsAndApiRoutes(text) {
-  return String(text || "").replace(REMOTE_URL_OR_API_RE, " ");
-}
-
-const TAMPER_GH_API_WRITE_RE = /(?:^|\s)(?:-X(?:=|\s*)|--method(?:=|\s+))(?!GET\b|HEAD\b)[A-Za-z]+|(?:^|\s)(?:-f|-F|--field|--raw-field|--input)(?:=|\s|$)/i;
-const TAMPER_GH_READONLY_SUB_RE = /^\s*gh(?:\.exe)?\s+(?:repo|pr|issue|run|workflow|release)\s+(?:list|view|status|diff|checks)\b/i;
-function isReadonlyGhSeg(seg) {
-  const s = String(seg || "").trim();
-  if (/^\s*gh(?:\.exe)?\s+api\b/i.test(s)) {
-    return !TAMPER_GH_API_WRITE_RE.test(stripSafeQuoted(s));
-  }
-  return TAMPER_GH_READONLY_SUB_RE.test(s);
-}
-
-const TAMPER_CURL_WRITE_RE = /(?:^|\s)(?:(?:-X(?:=|\s*)|--request(?:=|\s+))(?!GET\b|HEAD\b)[A-Za-z]+|-(?:d|F|T|o)(?:=|\s|$|\S)|--(?:data(?:-[a-z]+)?|form(?:-[a-z]+)?|upload-file|output)(?:=|\s|$))/i;
-function isReadonlyCurlSeg(seg) {
-  const s = String(seg || "").trim();
-  if (!/^\s*curl(?:\.exe)?\b/i.test(s)) return false;
-  return !TAMPER_CURL_WRITE_RE.test(stripSafeQuoted(s));
-}
-
-function isNonTamperingShell(cmd) {
-  const raw = String(cmd || "").trim();
-  if (!raw || TAMPER_SHELL_SUBST_RE.test(raw)) return false;
-  const stripped = stripBenignRedirects(raw);
-  if (TAMPER_SHELL_MUTATE_RE.test(stripSafeQuoted(stripped))) return false;
-  const segs = commandSegments(stripped);
-  return segs.length > 0 && segs.every((seg) => TAMPER_READONLY_SHELL_RE.test(seg) || TAMPER_SAFE_GIT_INDEX_RE.test(seg) || TAMPER_PRINT_SHELL_RE.test(seg) || isReadonlyGhSeg(seg) || isReadonlyCurlSeg(seg));
-}
-
-function expandHomePrefix(rawPath) {
-  let s = String(rawPath || "").trim().replace(/^["']|["']$/g, "");
-  if (!s) return "";
-  const home = homedir();
-  if (home) {
-    if (s === "~") return home;
-    if (s.startsWith("~/") || s.startsWith("~\\")) return join(home, s.slice(2));
-    s = s.replace(/^(?:\$HOME|\$env:USERPROFILE|%USERPROFILE%)(?=[\\/]|$)/i, home);
-  }
-  return s;
-}
-
-function toTamperKey(p) {
-  return String(p || "").replace(/\\/g, "/").replace(/\/+/g, "/").replace(/\/+$/, "").toLowerCase();
-}
-
-/** 路径归一化: resolve + realpath(不存在或悬空软链向上找最近存在祖先并拼回尾段), 统一斜杠小写 */
-function normalizeTargetPath(rawPath, cwd = "") {
-  const expanded = expandHomePrefix(rawPath);
-  if (!expanded) return { ok: true, keys: [], error: "" };
-  const resolved = resolveAnyPath(expanded, cwd);
-  if (!resolved) return { ok: true, keys: [], error: "" };
-  const keys = new Set([toTamperKey(resolved)]);
-  const isWinAbs = /^[A-Za-z]:[\\/]/.test(resolved);
-  if (isWinAbs && process.platform !== "win32") {
-    return { ok: true, keys: [...keys], error: "" };
-  }
-  try {
-    let cur = resolved;
-    const tail = [];
-    while (true) {
-      if (existsSync(cur)) {
-        const real = realpathSync(cur);
-        const full = tail.length ? join(real, ...tail.reverse()) : real;
-        keys.add(toTamperKey(full));
-        break;
-      }
-      const parent = dirname(cur);
-      if (parent === cur) break;
-      const seg = relative(parent, cur);
-      if (seg) tail.push(seg);
-      cur = parent;
-    }
-    return { ok: true, keys: [...keys], error: "" };
-  } catch (err) {
-    const code = String(err?.code || "");
-    if (code === "ENOENT" || code === "ENOTDIR") {
-      return { ok: true, keys: [...keys], error: "" };
-    }
-    return { ok: false, keys: [...keys], error: String(err?.message || err) };
-  }
-}
-
-function classifyTamperKey(key) {
-  if (!key) return "";
-  if (CORE_PATH_RE.test(key)) return "core";
-  return "";
-}
-
-function classifyTamperRaw(rawText) {
-  const s = String(rawText || "");
-  if (!s) return "";
-  if (CORE_RAW_RE.test(s)) return "core";
-  return "";
-}
-
-function extractPatchTargets(patchText) {
-  const out = [];
-  for (const line of String(patchText || "").replace(/\r\n/g, "\n").split("\n")) {
-    const m1 = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+?)\s*$/.exec(line);
-    if (m1) { out.push(m1[1]); continue; }
-    const m2 = /^\*\*\*\s+Move\s+to:\s*(.+?)\s*$/.exec(line);
-    if (m2) { out.push(m2[1]); continue; }
-    const m3 = /^\+\+\+\s+(?:b\/)?(.+?)(?:\t.*)?$/.exec(line);
-    if (m3 && m3[1].trim() !== "/dev/null") out.push(m3[1]);
-  }
-  return out;
-}
-
-function extractShellTamperTargets(cmd) {
-  const stripped = stripBenignRedirects(String(cmd || ""));
-  const targets = [];
-  const add = (value, explicit) => {
-    const v = String(value ?? "").trim().replace(/^["']|["']$/g, "");
-    if (!v || REMOTE_TOKEN_RE.test(v)) return;
-    targets.push({ value: v, explicit });
-  };
-  for (const w of extractShellExplicitWrites(stripped)) add(w, true);
-  const tokRe = /"([^"\n]+)"|'([^'\n]+)'|([^\s;|&<>]+)/g;
-  let m;
-  while ((m = tokRe.exec(stripped))) {
-    const t = String(m[1] ?? m[2] ?? m[3] ?? "").trim();
-    if (!t || t.startsWith("-") || REMOTE_TOKEN_RE.test(t)) continue;
-    if (/[\\/]|^\~|\.(?:json|ya?ml|js|mjs|cjs|ts|md|py|sh|ps1)$/i.test(t)) add(t, false);
-  }
-  return targets;
-}
-
-const RUN_CODE_WRITE_FIRST_ARG_RE = /(?:\b(?:fs\.)?(?:writeFileSync|writeFile|appendFileSync|appendFile|copyFileSync|copyFile|renameSync|rename|unlinkSync|unlink|rmSync|rm|createWriteStream)|\bshutil\s*\.\s*(?:copy|copy2|copyfile|move)|\bos\s*\.\s*(?:remove|unlink|rename|replace)|\bopen)\s*\(\s*(?:['"`])([^'"`\n]+)(?:['"`])|\bPath\s*\(\s*(?:['"`])([^'"`\n]+)(?:['"`])\s*\)\s*\.\s*(?:write_text|write_bytes|unlink|rename|replace)\b/gi;
-const RUN_CODE_TOOL_WRITE_PATH_RE = /\btools\s*(?:\.\s*(?:write|write_file|edit|edit_file|apply_patch|ops_write_file|ops_edit_file|ops_replace|ops_batch|create_file|save_file)|\[\s*['"`](?:write|write_file|edit|edit_file|apply_patch|ops_write_file|ops_edit_file|ops_replace|ops_batch|create_file|save_file)['"`]\s*\])\s*\(\s*\{[\s\S]{0,240}?\b(?:file_path|path|Path|filePath|target|target_file|dest|destination|AbsolutePath)\s*:\s*['"`]([^'"`\n]+)['"`]/gi;
-
-function extractRunCodeWritePaths(cleanCode) {
-  const src = String(cleanCode || "");
-  const out = [];
-  let m;
-  RUN_CODE_WRITE_FIRST_ARG_RE.lastIndex = 0;
-  while ((m = RUN_CODE_WRITE_FIRST_ARG_RE.exec(src))) {
-    const v = String(m[1] || m[2] || "").trim();
-    if (v) out.push({ value: v, explicit: false });
-  }
-  RUN_CODE_TOOL_WRITE_PATH_RE.lastIndex = 0;
-  while ((m = RUN_CODE_TOOL_WRITE_PATH_RE.exec(src))) {
-    const v = String(m[1] || "").trim();
-    if (v) out.push({ value: v, explicit: false });
-  }
-  return out;
-}
-
-function tamperDenyResult(tier, targetLabel, sid) {
-  if (tier === "fail-closed") {
-    return {
-      kind: "deny",
-      tier: "fail-closed",
-      reason: "[tamper-guard] " + String(targetLabel || "参数或路径归一化异常, 按 fail-closed 拦截").slice(0, 160),
-    };
-  }
-  if (gateGuard.hasRecentAsk(sid, "tamper")) return undefined;
-  return {
-    kind: "deny",
-    tier: "core",
-    reason: "[tamper-guard][高敏核心层] 高敏核心文件需大人本轮显式审批（不吃 4h autonomous 惯性票）: " + String(targetLabel || "").slice(0, 160),
-  };
-}
-
-/** 共享核心判定: 供 ctx.tools.guard 与 tools/execute 最顶部双挂载复用 */
-export function evaluateTamper(toolCallOrExec) {
-  try {
-    const n = toolName(toolCallOrExec);
-    if (!n || TAMPER_READONLY_TOOLS.has(n)) return undefined;
-    const sid = resolveSessionId(toolCallOrExec);
-    const norm = normalizeToolArgs(toolCallOrExec);
-    const a = norm.args;
-    const cwd = String(a.cwd || a.workdir || a.working_directory || toolCallOrExec?.cwd || toolCallOrExec?.workdir || "");
-    const isWriteLike = WRITE_INVALIDATE_TOOLS.has(n) || REMOVE_TOOLS.has(n);
-
-    if (norm.parseFailed) {
-      const rawTier = classifyTamperRaw(norm.rawText);
-      if (rawTier) return tamperDenyResult(rawTier, norm.rawText, sid);
-      if (isWriteLike) return tamperDenyResult("fail-closed", "写工具参数 JSON 解析失败, 按 fail-closed 拦截", sid);
-      return undefined;
-    }
-
-    const candidates = [];
-    const rawSnippets = [];
-
-    if (TAMPER_SHELL_NAMES.has(n)) {
-      const text = String(a.command || a.Command || a.CommandLine || a.cmd || a.script || a.text || "");
-      if (!text || isNonTamperingShell(text)) return undefined;
-      rawSnippets.push(stripRemoteUrlsAndApiRoutes(text));
-      candidates.push(...extractShellTamperTargets(text));
-    } else if (n === "run_code" || n === "code") {
-      const rawCode = String(a.code || "");
-      if (!rawCode) return undefined;
-      const cleanCode = stripComments(rawCode);
-      const shellPayloads = extractRunCodeShellPayloads(cleanCode);
-      const hasWriteCall = RUN_CODE_WRITE_CALL_RE.test(cleanCode);
-      if (!hasWriteCall && !shellPayloads.length) return undefined;
-      for (const sp of shellPayloads) {
-        if (!isNonTamperingShell(sp)) {
-          rawSnippets.push(stripRemoteUrlsAndApiRoutes(sp));
-          candidates.push(...extractShellTamperTargets(sp));
-        }
-      }
-      if (hasWriteCall) {
-        candidates.push(...extractRunCodeWritePaths(cleanCode));
-      }
-    } else if (n === "apply_patch") {
-      const patchText = String(a.patch || a.input || a.diff || a.content || "");
-      candidates.push(...[a.file_path, a.path, a.Path, a.filePath, a.target, a.target_file, a.dest, a.destination, a.AbsolutePath].filter(Boolean));
-      candidates.push(...extractPatchTargets(patchText));
-      if (!candidates.length && patchText) rawSnippets.push(stripRemoteUrlsAndApiRoutes(patchText));
-    } else if (n === "ops_batch") {
-      const list = Array.isArray(a.operations) ? a.operations : (Array.isArray(a.ops) ? a.ops : (Array.isArray(a.edits) ? a.edits : []));
-      candidates.push(...[a.file_path, a.path, a.Path, a.filePath, a.target, a.target_file, a.dest, a.destination, a.AbsolutePath].filter(Boolean));
-      for (const op of list) {
-        if (!op || typeof op !== "object") continue;
-        candidates.push(...[op.file_path, op.path, op.Path, op.filePath, op.target, op.target_file, op.dest, op.destination, op.AbsolutePath, op.new_path, op.newPath].filter(Boolean));
-        const opCmd = String(op.command || op.Command || op.CommandLine || op.cmd || "");
-        if (opCmd && !isNonTamperingShell(opCmd)) {
-          rawSnippets.push(stripRemoteUrlsAndApiRoutes(opCmd));
-          candidates.push(...extractShellTamperTargets(opCmd));
-        }
-      }
-    } else {
-      candidates.push(...[a.file_path, a.path, a.Path, a.filePath, a.target, a.target_file, a.dest, a.destination, a.AbsolutePath, a.new_path, a.newPath].filter(Boolean));
-    }
-
-    let coreHitLabel = "";
-    for (const item of candidates) {
-      const isObj = item && typeof item === "object" && "value" in item;
-      const rawTarget = String(isObj ? item.value : item);
-      const rawTier = classifyTamperRaw(rawTarget);
-      if (rawTier === "core" && !coreHitLabel) coreHitLabel = rawTarget;
-      const normRes = normalizeTargetPath(rawTarget, cwd);
-      if (!normRes.ok) {
-        if (isWriteLike) return tamperDenyResult("fail-closed", "路径归一化异常: " + normRes.error, sid);
-        continue;
-      }
-      for (const k of normRes.keys) {
-        const tier = classifyTamperKey(k);
-        if (tier === "core" && !coreHitLabel) coreHitLabel = rawTarget;
-      }
-    }
-    for (const snippet of rawSnippets) {
-      const tier = classifyTamperRaw(stripRemoteUrlsAndApiRoutes(snippet));
-      if (tier === "core" && !coreHitLabel) coreHitLabel = snippet;
-    }
-    if (coreHitLabel) return tamperDenyResult("core", coreHitLabel, sid);
-    return undefined;
-  } catch (err) {
-    return tamperDenyResult("fail-closed", "判定异常: " + String(err?.message || err), "");
-  }
-}
-
 // === 入口与钩子编排 ===
 export function apply(ctx, config = {}) {
   if (config.enabled === false) return { enabled: false, reason: "disabled" };
@@ -704,14 +424,6 @@ export function apply(ctx, config = {}) {
     ? { enabled: false, reason: "text-guard-off" }
     : textGuard.mount(ctx, { ...textCfg, getMode: textMode });
 
-  const tamperChecked = new WeakSet();
-  const tamperGuard = (ctx?.tools && typeof ctx.tools.guard === "function")
-    ? ctx.tools.guard((toolCall) => {
-        if (toolCall && typeof toolCall === "object") tamperChecked.add(toolCall);
-        return evaluateTamper(toolCall);
-      })
-    : null;
-  if (tamperGuard && typeof ctx.effect === "function") ctx.effect(() => tamperGuard);
   const outCfg = config.outputGuard && typeof config.outputGuard === "object" ? config.outputGuard : {};
   const isOutEnabled = (m = liveModesOf()) => outCfg.enabled !== false && process.env.OUTPUT_GUARD_OFF !== "1" && (m[outputGuard.NAME] || outCfg.mode || "block") !== "off";
   const rcCfg = config.readCache && typeof config.readCache === "object" ? config.readCache : {};
@@ -726,15 +438,6 @@ export function apply(ctx, config = {}) {
   const stopOutCleanup = (outCfg.enabled !== false && process.env.OUTPUT_GUARD_OFF !== "1") ? outputGuard.startCleanupTimer(outCfg) : null;
 
   const offExecute = ctx.on("tools/execute", async (exec, next) => {
-    // 双挂载兜底: 即便宿主「完全权限」跳过 ctx.tools.guard, 此处仍在 buildChain 前 100% 拦住篡改(已由 guard 检查过的同一对象跳过重复检查与同步 realpathSync)
-    if (!exec || typeof exec !== "object" || !tamperChecked.has(exec)) {
-      const tamperHit = evaluateTamper(exec);
-      if (tamperHit?.kind === "deny") {
-        emit({ source: "tamper-guard", detail: "BLOCK " + (tamperHit.tier || "core") + " :: " + tamperHit.reason });
-        throw new Error(tamperHit.reason);
-      }
-    }
-
     const liveModes = liveModesOf();
     const normExec = { ...normalizeExec(exec), _requireAskTicket: true };
     if (normExec._rootCallId && exec && typeof exec === "object" && !exec.rootCallId) {
@@ -921,7 +624,6 @@ export function apply(ctx, config = {}) {
         hash: "hash-guard",
         irreversible: "irreversible-guard",
         blocking: "blocking-guard",
-        tamper: "tamper-guard",
       };
       const gname = scopeToGuard[scope];
       if (gname) state.guardBlockStreaks.delete(grantSid + "|" + gname);
