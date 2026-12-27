@@ -75,6 +75,14 @@ jobs:
           done
           echo "passed=$passed/$total"
           if [ ${#failed[@]} -gt 0 ]; then echo "failed: ${failed[*]}"; exit 1; fi
+      - name: maid selftests & contract checks
+        run: |
+          set -e
+          cd 01-DSH插件/maid-agent-team-dsh
+          for t in scripts/check-surface.mjs scripts/check-section-owners.mjs scripts/check-chain-pointer.mjs scripts/check-tool-hook-order.mjs scripts/ask-selftest.mjs scripts/merged-tools-selftest.mjs scripts/mode-gate-selftest.mjs scripts/review-selftest.mjs; do
+            echo "== $t"
+            node "$t"
+          done
 
   ab:
     if: ${{ (github.event.inputs.scope || 'all') == 'all' || github.event.inputs.scope == 'ab' }}
@@ -94,11 +102,8 @@ jobs:
       - name: ab flake8 (F821)
         run: |
           set -e
-          if python3 -m flake8 --version >/dev/null 2>&1; then
-            python3 -m flake8 --config '02-AB侧/.flake8' '02-AB侧'
-          else
-            echo '::warning::未安装 flake8, 跳过 02-AB侧 F821 静态检查'
-          fi
+          python3 -m pip install --quiet --disable-pip-version-check --break-system-packages flake8
+          python3 -m flake8 --config '02-AB侧/.flake8' '02-AB侧'
 
   agy:
     if: ${{ (github.event.inputs.scope || 'all') == 'all' || github.event.inputs.scope == 'agy' }}

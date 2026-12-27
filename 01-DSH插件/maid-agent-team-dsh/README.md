@@ -38,7 +38,7 @@
 
 本地零检查(禁一切语法/Lint/类型/干跑/单测),改完直接推仓走 CI;仅人设生成 `node scripts/gen-persona.mjs --write` 保留
 
-全量门禁由仓根 `.github/workflows/checks.yml`(`workflow_dispatch` 仅获大人批准后手动触发,禁自动触发或轮询 CI,`scope=dsh` 或 `all`)统一执行,覆盖 `guard-regression`、`node --check` 与 `dsh-toolbox` 检查及用例集;以下本包脚本为按需专项校验(未纳入默认 `checks.yml`,且严格遵守本地零检查红线):
+全量门禁由仓根 `.github/workflows/checks.yml`(`workflow_dispatch` 仅获大人批准后手动触发,禁自动触发或轮询 CI,`scope=dsh` 或 `all`)统一执行,覆盖 `guard-regression`、`node --check` 与 `dsh-toolbox` 检查及用例集;以下本包脚本已接入 `checks.yml` 的 `dsh` job 统一执行(本地仍零检查):
 
 - 结构与契约:`check-surface.mjs`(`npm run check`)、`check-section-owners.mjs`、`check-chain-pointer.mjs`、`verify-sister-persona.mjs`、`check-tool-hook-order.mjs`(依赖本机 `~/.dsh`)
 - 业务自检:`ask-selftest.mjs`、`merged-tools-selftest.mjs`、`mode-gate-selftest.mjs`、`review-selftest.mjs`
@@ -116,7 +116,7 @@
 
 ## 自检
 
-改件后本地不做任何检查(改人设真源补跑 `node scripts/gen-persona.mjs --write`),推送后标「待 CI」,仅获大人批准后才在 GitHub Actions 手动触发 `checks.yml`(`scope=dsh` 或 `all`,严禁自动触发或轮询 CI),由 CI 统一运行 `guard-regression`、`node --check` 与 `dsh-toolbox` 校验套件(名单见上文「判据」)
+改件后本地不做任何检查(改人设真源补跑 `node scripts/gen-persona.mjs --write`),推送后标「待 CI」,仅获大人批准后才在 GitHub Actions 手动触发 `checks.yml`(`scope=dsh` 或 `all`,严禁自动触发或轮询 CI),由 CI 统一运行 `guard-regression`、`node --check`、`dsh-toolbox` 校验套件与本包 8 个 selftest/check 脚本(名单见上文「判据」)
 
 ## 链路指针
 

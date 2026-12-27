@@ -185,7 +185,7 @@ def health_report(now=None):
     }
 
 
-_WARNED_BAD_USAGE: set[str] = set()
+_WARNED_BAD_USAGE: dict[str, None] = {}
 
 
 def _trim_usage_if_needed() -> None:
@@ -444,9 +444,9 @@ def _scan_today() -> int:
             except Exception as e:  # noqa: BLE001
                 _sig = s[:64]
                 if _sig not in _WARNED_BAD_USAGE:
-                    if len(_WARNED_BAD_USAGE) >= 256:
-                        _WARNED_BAD_USAGE.clear()
-                    _WARNED_BAD_USAGE.add(_sig)
+                    while len(_WARNED_BAD_USAGE) >= 256:
+                        _WARNED_BAD_USAGE.pop(next(iter(_WARNED_BAD_USAGE)))
+                    _WARNED_BAD_USAGE[_sig] = None
                     warn("usage.bad_line", etype=type(e).__name__, preview=s[:40])
                 continue
     return n
