@@ -6,6 +6,7 @@
 # 变更:2026-12-22(Gemini 4 Neon): 收窄 has_bie 排除非祈使词；复用 pulse_text_guards._strip_lead_action 去掉重复正则
 # 变更:2026-12-26(Gemini 4 Neon): 抽单一 _consume_recall_note 统一主动回声消费(进入 intimate 清零旧回声)；亲密双括号改为单轮超标即刻避让；实施方案 A 移除 afterglow 特判分支
 # 变更:2026-12-28: 记录用户叫停信号与场景道具命中，纳入 _rhythm_nudges 动态避让
+# 变更:2026-12-29: 叫停避让提示改为只应一句或停住，不复述自己会怎么做
 # 踩过:首版把三行@filter装饰器一起带过来导致重复注册钩子；装饰器只留main
 # 依赖:与main同源的包内导入；不import main避免环
 # 被谁用:main.AstrPulse 的三个方法转调
@@ -113,12 +114,12 @@ def _rhythm_nudges(recent_hist, *, intimate=False, user_text=""):
     """合并亲密/日常的连轮括号位置、连问与起手字避让逻辑。"""
     if not recent_hist:
         if _USER_STOP_RE.search(user_text or ""):
-            return ["她刚叫停或已经不耐烦，这轮只接住收口，不追问，也别再提上一轮的物件或提议"]
+            return ["她刚叫停或已经不耐烦，这轮只顺着她的话应一句或停住，不复述自己会怎么做，也别再提上一轮的物件或提议"]
         return []
     b = recent_hist[-1]
     nudge = []
     if _USER_STOP_RE.search(user_text or "") or any(h.get("user_stop") for h in recent_hist[-3:]):
-        nudge.append("她刚叫停或已经不耐烦，这轮只接住收口，不追问，也别再提上一轮的物件或提议")
+        nudge.append("她刚叫停或已经不耐烦，这轮只顺着她的话应一句或停住，不复述自己会怎么做，也别再提上一轮的物件或提议")
     if len(recent_hist) < 2:
         if intimate and int(b.get("parens", 0)) >= 2:
             nudge.append("上一轮写了多处动作括号，这轮直接纯台词说，不写括号")

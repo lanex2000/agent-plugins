@@ -3,6 +3,7 @@
 # 入口:reply_guard / GROUP_ROLE_WORDS / DIRTY_WORDS / STOCK_PHRASES
 # 判据:python3 -m compileall -q astr-core 与离线冒烟测试通过
 # 变更:2026-12-22(Gemini 4 Neon): 去掉 STOCK_PHRASES 无条件首删、剔除 _KAOMOJI_RE 误删星级音符、防护非 dict ctx 并统一 _safe_float
+# 变更:2026-12-29: 删否定式防御表态整分句(没挪/没使劲/我不问了/我这边不催你), 保留括号骨架并清空括号
 # 踩过:_ROLE_RE 须防「女主人设」被二分支改坏；_TIME_RE 须覆盖「十一点」且不误伤「暖和/走快一点了」
 # 依赖:abshared(last_time_tell_ts/mark_time_tell)、标准库(os/re/time)
 # 被谁用:core_guard、main(注册至 abshared.register_reply_guard)
@@ -60,6 +61,14 @@ STOCK_PHRASES = (
     "但比刚才稳", "这句话稳", "这话我留着", "认得实",
     "比之前沉", "比之前重", "比之前稳", "比之前轻",
     "比刚才沉", "比刚才轻", "比刚才重", "比刚才平", "比刚才稳",
+)
+# 否定式防御表态：整分句只写「我没X/我不X」替自己辩白时删掉（没挪/没使劲/我不问了/我这边不催你）
+_DEFENSE_TRIM = " \t\n，。；！？、.()（）[]"
+_DEFENSE_CLAUSE_RE = re.compile(
+    r"^(?:(?:我(?:的)?(?:手|指|胳膊|身子|嘴|腿|这边)?|我这边|手|指|胳膊|身子|人|嘴|腿)(?:也|就|先|还|现在|真|反正)*)?"
+    r"(?:没|不)(?:再)?(?:挪|动|躲|躲开|挣|抽身|抽手|抽走|退|退开|松开|松手|使(?:上)?劲|用力|推|推开|让|让开|拦|问(?:你)?|追问|催(?:你)?|啰嗦|念叨|多嘴|多说|多问|出声|开口|解释|碰(?:你)?|管(?:你)?|急|吵|闹)"
+    r"(?:了|啦|喽|呀|啊|着|过)?$"
+    r"|^(?:我|我这边)(?:也|就|先|还|现在|真|反正)*(?:不|没)(?:问|催|管)(?:你)?[^，。；！？]{0,12}$"
 )
 # 括号颜文字排除省略号、单标点(?/!)、常见符号括号与正常 emoji；英文颜文字加字母数字下划线边界防误伤代码与词中子串
 _KAOMOJI_RE = re.compile(
@@ -133,6 +142,8 @@ def _tidy(s):
     for _ in range(3):
         s = s.replace("，，", "，").replace("。。", "。").replace("；；", "；")
     s = re.sub(r"[，；]([。！？；.])", r"\1", s)
+    s = re.sub(r"[，；、]+([)\]）])", r"\1", s)
+    s = re.sub(r"([(\[（])[，；、]*([)\]）])", "", s)
     s = re.sub(r"^[，；。]+", "", s)
     s = re.sub(r"^\.(?!\.)", "", s)
     s = re.sub(r"[，；、]+$", "", s)
@@ -294,6 +305,19 @@ def reply_guard(text, ctx=None):
     if _hits:
         clauses = _kept or ["我在"]
         marks.append("ban:" + ",".join(sorted(set(_hits))))
+
+    # 否定式防御表态：整分句只写「我没X/我不X」替自己辩白时删掉，保留括号与换行骨架
+    _def_kept, _def_n = [], 0
+    for c in clauses:
+        _core = c.strip(_DEFENSE_TRIM)
+        if _core and _DEFENSE_CLAUSE_RE.match(_core):
+            _def_n += 1
+            _def_kept.append("".join(ch for ch in c if ch in "()[]（）\n"))
+            continue
+        _def_kept.append(c)
+    if _def_n:
+        clauses = _def_kept
+        marks.append("defense:%d" % _def_n)
 
     out = _tidy("".join(clauses))
     if not out.strip():
