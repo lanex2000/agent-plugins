@@ -69,6 +69,7 @@ _DEFENSE_CLAUSE_RE = re.compile(
     r"(?:没|不)(?:再)?(?:挪|动|躲|躲开|挣|抽身|抽手|抽走|退|退开|松开|松手|使(?:上)?劲|用力|推|推开|让|让开|拦|问(?:你)?|追问|催(?:你)?|啰嗦|念叨|多嘴|多说|多问|出声|开口|解释|碰(?:你)?|管(?:你)?|急|吵|闹)"
     r"(?:了|啦|喽|呀|啊|着|过)?$"
     r"|^(?:我|我这边)(?:也|就|先|还|现在|真|反正)*(?:不|没)(?:问|催|管)(?:你)?[^，。；！？]{0,12}$"
+    r"|^(?:(?:行行?|好|听见了|知道了|那|那我?|那就)[,，]?)?(?:我)?(?:就|这就|先)?(?:把嘴(?:闭紧|收起来|闭上)|嘴闭紧|闭嘴|不出声|不吱声|不说了|不多说了|不啰嗦了|不问了|不催了)(?:了|吧|啦)?$"
 )
 # 括号颜文字排除省略号、单标点(?/!)、常见符号括号与正常 emoji；英文颜文字加字母数字下划线边界防误伤代码与词中子串
 _KAOMOJI_RE = re.compile(
@@ -306,15 +307,23 @@ def reply_guard(text, ctx=None):
         clauses = _kept or ["我在"]
         marks.append("ban:" + ",".join(sorted(set(_hits))))
 
-    # 否定式防御表态：整分句只写「我没X/我不X」替自己辩白时删掉，保留括号与换行骨架
+    # 否定式防御表态：整分句只写「我没X/我不X」替自己辩白时删掉，保留括号；按换行分段切，行末句号已被 normalize 去掉时也能命中
     _def_kept, _def_n = [], 0
     for c in clauses:
-        _core = c.strip(_DEFENSE_TRIM)
-        if _core and _DEFENSE_CLAUSE_RE.match(_core):
-            _def_n += 1
-            _def_kept.append("".join(ch for ch in c if ch in "()[]（）\n"))
-            continue
-        _def_kept.append(c)
+        _seg_out = []
+        for _seg in re.split(r"(\n+)", c):
+            if not _seg:
+                continue
+            if _seg.startswith("\n"):
+                _seg_out.append(_seg)
+                continue
+            _core = _seg.strip(_DEFENSE_TRIM)
+            if _core and _DEFENSE_CLAUSE_RE.match(_core):
+                _def_n += 1
+                _seg_out.append("".join(ch for ch in _seg if ch in "()[]（）"))
+                continue
+            _seg_out.append(_seg)
+        _def_kept.append("".join(_seg_out))
     if _def_n:
         clauses = _def_kept
         marks.append("defense:%d" % _def_n)

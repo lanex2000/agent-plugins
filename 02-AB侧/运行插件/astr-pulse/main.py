@@ -404,6 +404,18 @@ Args:
                 drives = self._balance(drives)
                 fields["drives"] = json.dumps(drives)
                 info("decide", what="reply_landed", why="她接了上次那条，情绪往松的方向走")
+            if _hooks._USER_STOP_RE.search(_t_strip):
+                # 叫停后清掉主动回声批次，免得旧话题靠接茬提示继续进注入
+                fields["proactive_batch"] = "[]"
+                fields["last_proactive_text"] = ""
+                fields["last_proactive_at"] = ""
+                fields["last_proactive_replied"] = 0
+                _rc_cm = getattr(self, "_recall_consumed_map", None)
+                if isinstance(_rc_cm, dict):
+                    _rc_cm.pop(_imo, None)
+                _rc_act = getattr(self, "_recall_active_turn", None)
+                if isinstance(_rc_act, dict):
+                    _rc_act.pop(_imo, None)
             fields.update(fields_low)
             self.save_fields(st, **fields)
             return True
