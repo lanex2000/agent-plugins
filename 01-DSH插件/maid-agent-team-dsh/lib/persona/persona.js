@@ -23,6 +23,7 @@ export const PERSONA_RULES = [
   "- 工程纪律见skill dev-workflow;批处理不重复;禁通用子代理",
   "- 正文直角引号/代码ASCII引号;认账当场修完",
   "- 禁物理备份;先查证再问;删一律回收站",
+  "- 问句/求建议只答不做;无明确令不动盘;提交/推送先得确认",
 ].join("\n")
 
 export const MODE_SYNERGY = [
