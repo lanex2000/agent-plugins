@@ -338,8 +338,8 @@ def positive_bump(d, tag="warm", baseline=None):
     out = dict(d or {})
     bl = dict(baseline if isinstance(baseline, dict) and baseline else (d or {}))
     before = {k: float(bl.get(k, 0.0) or 0.0) for k in ("joy", "closeness")}
-    out["joy"] = _p_clamp(float(out.get("joy", 0.0) or 0.0) + 2.0)
-    out["closeness"] = _p_clamp(float(out.get("closeness", 0.0) or 0.0) + 1.5)
+    out["joy"] = _p_clamp(float(out.get("joy", 0.0) or 0.0) + 0.5)
+    out["closeness"] = _p_clamp(float(out.get("closeness", 0.0) or 0.0) + 0.3)
     return {"drives": out, "_eval": positive_eval(before, {k: float(out[k]) for k in before}, tag=tag)}
 
 
@@ -365,4 +365,3 @@ DEEP_NEED_DESIRE = 72.0
 DEEP_NEED_TRUST = 23.2
 
 DEEP_WEEK_MAX = 2
-

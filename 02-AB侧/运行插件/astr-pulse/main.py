@@ -395,11 +395,11 @@ Args:
                         fields["away_chat_n"] = _acn
             if (bool(st.get("last_proactive_text")) or bool(_parse_proactive_batch(st.get("proactive_batch")))) and st.get("last_proactive_replied") in (0, -1):
                 fields["last_proactive_replied"] = 1
-                drives["joy"] = self._clamp(drives.get("joy", 0) + 6.0 * TOUCH_GAIN)
-                drives["stress"] = self._clamp(drives.get("stress", 0) - 4.0)
-                drives["attachment"] = self._clamp(drives.get("attachment", 0) + 3.0 * TOUCH_GAIN)
-                drives["trust"] = self._clamp(drives.get("trust", 10.0) + 1.5 * TOUCH_GAIN)
-                drives["sulk"] = self._clamp(drives.get("sulk", 5.9091) - 8.0)
+                drives["joy"] = self._clamp(drives.get("joy", 0) + 2.0 * TOUCH_GAIN)
+                drives["stress"] = self._clamp(drives.get("stress", 0) - 2.0)
+                drives["attachment"] = self._clamp(drives.get("attachment", 0) + 1.0 * TOUCH_GAIN)
+                drives["trust"] = self._clamp(drives.get("trust", 10.0) + 0.5 * TOUCH_GAIN)
+                drives["sulk"] = self._clamp(drives.get("sulk", 5.9091) - 4.0)
                 fields["noreply"] = 0
                 drives = self._balance(drives)
                 fields["drives"] = json.dumps(drives)
