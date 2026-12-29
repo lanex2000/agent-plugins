@@ -24,7 +24,7 @@ description: Use when a decision from the user is needed — use ask_user_questi
 4. 中途可用 `status` 查未答项，全结后调 `close` 收口
 
 ## 分工一句话
-- **短平快确认 / 开团与拉人审批** → `ask_user_question`（弹窗直签）
+- **短平快确认 / 开团与拉人审批 / plan 模式(只读)** → `ask_user_question`（弹窗直签，不落盘）
 - **多题 / 断点续答 / 需落盘留痕的非开团审批** → `maid_ask`（`open` 后贴题面、`answer` 回填）
 
 ## 判据
