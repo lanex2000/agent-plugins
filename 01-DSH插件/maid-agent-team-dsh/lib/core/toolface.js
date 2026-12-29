@@ -152,7 +152,7 @@ export async function registerToolFace(ctx, { LOGGER, DATA_ROOT, config }) {
       };
       const offAsk = ctx.tools.register(defineTool(toolSpec(
         'maid_ask',
-        '纯文本落盘问答台账(无Web GUI弹窗/按钮):单题快捷确认与开团审批优先用宿主ask_user_question,plan模式只读时也只用ask_user_question;只有多题一屏/断点续答/需落盘留痕的非开团审批才用maid_ask(无120s超时、逐题落盘不丢已答项),open后必须把返回题面与Y/N/D选项原样贴进本轮对话正文给大人看;open开卡,answer回填,skip标记跳过,status查进度,close收口;五题型kind=approval/single/multi/fill/choice_extra,其中approval默认带Y/N/D快捷选项并支持Y/N/D快捷确认,返回ok/action/id/text/approval/teamApproved/dedupeKey',
+        '纯文本落盘问答台账(无Web GUI弹窗/按钮):单题快捷审批优先用宿主ask_user_question;多题或需大人慢慢看的确认再用maid_ask(无120s超时、逐题落盘不丢已答项),open后必须把返回题面与Y/N/D选项原样贴进本轮对话正文给大人看;open开卡,answer回填,skip标记跳过,status查进度,close收口;五题型kind=approval/single/multi/fill/choice_extra,其中approval默认带Y/N/D快捷选项并支持Y/N/D快捷确认,返回ok/action/id/text/approval/teamApproved/dedupeKey',
         {
           action: { type: 'string', description: 'open | answer | skip | status | close' },
           id: { type: 'string', description: 'answer/skip/status/close 时的面板号' },
