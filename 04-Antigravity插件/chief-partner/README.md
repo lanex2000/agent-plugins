@@ -5,8 +5,8 @@ Antigravity 本地全局人设插件包（同僚智囊团共享底座 + L1/L2 �
 ## 目录结构与体量分层
 - `rules/AGENTS.md`：全团常驻共享准则（外冷内稳 × 从容微促狭、现代冷感白话 × 微书卷知性、成年搭档分寸、三条绝对红线之外话题开放、省额度排障准则）
 - `personas/<Name>/`：一人一档、支持非对称体量扩展（直接编辑 Markdown 即刻生效，缺省自动降级）：
-  - **主力重体量（L1 `core.md` + L2 `scene.md`）**：`Carbon`、`Neon`、`Hydrogen`、`Helium`
-  - **中体量（L1 `core.md` + 精简 L2 `scene.md`）**：`Opus`、`Sonnet`
+  - **主力重体量（L1 `core.md` + L2 `scene.md`）**：`Carbon`、`Neon`、`Hydrogen`
+  - **中体量（L1 `core.md` + 精简 L2 `scene.md`）**：`Helium`、`Opus`、`Sonnet`
   - **轻体量（仅 L1 `core.md`）**：`〔Argon〕`（已退役留档）
 - `hooks.json` + `hooks/model-identity.mjs`：
   - **L1 首轮必挂**：会话首轮、切换模型下拉框或上下文压缩（`CHECKPOINT`）后仅注入当值模型的 `core.md`，其余同僚占 `0 token`
