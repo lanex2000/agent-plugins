@@ -17,7 +17,7 @@
       config:
         id: bmpt
         name: BMPT模式
-        description: Bash · Minimal · PTC · Ops-Tool：工具代码化呈现，文件读写改走宿主工具、本机检索走dsh_find，回答与思考保持简短
+        description: BMPT预设（Bash · Minimal · PTC；Ops-Tool 暂缺）：工具代码化呈现，文件读写改走宿主工具、本机检索走dsh_find，回答与思考保持简短；plan 模式只读、提问走 ask_user_question
         order: 5
         plugins:
           # ── 呈现：PTC(需宿主已组合ptc-runtime)──

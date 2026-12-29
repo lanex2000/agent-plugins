@@ -1,7 +1,7 @@
 {
   "name": "maid-agent-team-dsh",
   "version": "1.1.0",
-  "description": "女仆内核(2026-11-23合并):五面合一——人设注入、团务(分工/任务板/裁决/工具面)、改动记录(maid_flow)、内核载体与工序闸;技能件随包注册",
+  "description": "女仆内核(五面合一):人设与规则注入、团务(分工/任务板/裁决/工具面)、改动记录(maid_flow)、跨会话互通、内核载体与工序闸;技能件随包注册;含提问工具分工与问句只答不做/无令不动盘纪律",
   "type": "module",
   "main": "lib/index.js",
   "license": "MIT",
