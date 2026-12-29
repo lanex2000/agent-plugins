@@ -3,6 +3,7 @@
 # 入口:STAGES | STAGE_OF | DEEP_GATE | ACTION_TABLE
 # 判据:python3 -m compileall -q astr-pulse；静态数据表加载零副作用
 # 变更:2026-12-02(Gemini 4 Neon): 移除已退役的 DESC_GATE 常量，对齐 16 维表结构
+# 变更:2026-12-29: STAGE_OF[gratitude] 去掉 she_gave 槽；_ACT_WHEN 键 peak_joy_ge75 改名 peak_joy_ge24；STAGES 去掉无源引用空段 afterglow
 # 踩过:本件只放静态数据；带状态的东西(_RUN_ID/缓存/引擎方法)不许搬进来
 from .pulse_drives import (
     CLOSE_CLEAR, DEEP_NEED_DESIRE, DEEP_NEED_TRUST, DEEP_WEEK_MAX,
@@ -15,7 +16,7 @@ from .pulse_drives import (
 STAGES = ("attachment", "curiosity", "noise", "decay", "missing", "sulk_up", "fatigue",
           "joy_pen", "joy_pride", "glow_pride", "anticipation", "desire_tide",
           "night_desire", "close_desire", "boredom",
-          "afterglow", "quiet_drain", "stress",
+          "quiet_drain", "stress",
           "gratitude")
 
 # 每个源属于哪一段(下标与 sources 一一对应；顺序即语义)
@@ -24,7 +25,7 @@ STAGE_OF = {
     "sulk": ("sulk_up",),
     "curiosity": ("curiosity",),
     "stress": ("stress",),
-    "gratitude": ("gratitude", "gratitude"),
+    "gratitude": ("gratitude",),
     "fatigue": ("fatigue",) * 4, "joy": ("joy_pen",),
     "boredom": ("boredom", "boredom", "boredom"), "pride": ("joy_pride", "glow_pride"),
     "anticipation": ("anticipation",),
@@ -84,7 +85,7 @@ ACTION_TABLE = {
         ("always", {"act": "small_chore", "burst": 1, "silence_min": 0}),
     ),
     "over_proud": (
-        ("peak_joy_ge75", {"act": "repeat_brag", "burst": 2, "silence_min": 0}),
+        ("peak_joy_ge24", {"act": "repeat_brag", "burst": 2, "silence_min": 0}),
         ("always", {"act": "brag_once", "burst": 1, "silence_min": 0}),
     ),
     "over_joy": (
@@ -115,7 +116,7 @@ _ACT_WHEN = {
     # 不乘 FATIGUE_NO_TOUCH(硬门)与 CLOSE_CLEAR(亲近档由关系阶段控制)
     "peak_trust_hi": lambda c: c["lv"] == "peak" and c["trust"] >= DEEP_NEED_TRUST * c["k_act"],
     "peak_trust_lo": lambda c: c["lv"] == "peak" and c["trust"] < DEEP_NEED_TRUST * c["k_act"],
-    "peak_joy_ge75": lambda c: c["lv"] == "peak" and c["joy"] >= 24.0 * c["k_act"],
+    "peak_joy_ge24": lambda c: c["lv"] == "peak" and c["joy"] >= 24.0 * c["k_act"],
     "tired_no_touch": lambda c: c["fatigue"] >= FATIGUE_NO_TOUCH and c["closeness"] < CLOSE_CLEAR,
     "close_tired": lambda c: c["fatigue"] >= FATIGUE_SHORT or c["stress"] >= 22.0 * c["k_act"],
     "close_clear": lambda c: c["closeness"] >= CLOSE_CLEAR or c["afterglow"] >= 22.0 * c["k_act"],

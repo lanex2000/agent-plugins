@@ -1,7 +1,9 @@
 # pulse_drives.py —— pulse 数值面(16 维驱动默认值、阈值、超限、档位与余波常量唯一真源)
 # 做什么:DEFAULTS / THRESHOLDS / OVER_NEED / SAT_DAMP / AFTERMATH / STAGE_* / K_HOUR* / positive_*
-# 入口:DEFAULTS THRESHOLDS OVER_NEED SAT_DAMP AFTERMATH STAGE_* K_HOUR* positive_bump positive_eval
+# 入口:DEFAULTS THRESHOLDS OVER_NEED SAT_DAMP AFTERMATH STAGE_* K_HOUR* positive_eval touch_scale damp_up TOUCH_*
 # 变更:2026-12-02(Gemini 4 Neon): 修正 REASON_TEXT[curious] 与 REASON_STANCE[over_joy] 指令真源，补齐维度集合与 GROUP_K 守卫
+# 变更:2026-12-29: gratitude 注释改为实际抬升来源(夸奖与余韵)，已无 gave 事件
+# 变更:2026-12-29: 触碰包收成一表(TOUCH_*)并删 positive_bump;方案B:增益0.30/满档5分钟/warm只留余韵与欲望减半
 # 依赖:标准库
 # 被谁用:main / pulse_arbiter / pulse_beat / pulse_compose / pulse_engine / pulse_hooks / pulse_send / pulse_store / pulse_tables / pulse_text / pulse_tick
 # 不许做:不写 IO、不读写库、不发消息
@@ -30,7 +32,7 @@ DEFAULTS = {
     "afterglow": {"base": 5.0, "decay": 0.0132},         # 余韵：留 6~12 小时
     "trust": {"base": 10.0, "decay": 0.006},             # 信任：慢变量
     "boredom": {"base": 7.2727, "decay": 0.0036},        # 无聊：攒得慢、散得慢
-    "gratitude": {"base": 6.1364, "decay": 0.012},       # 感激：由 gave 事件抬升
+    "gratitude": {"base": 6.1364, "decay": 0.012},       # 感激：由夸奖事件与余韵抬升
 }
 
 # 饱和阻尼：超过 gt 后只压上行(total > 0)，避免拖慢下行回中
@@ -319,28 +321,44 @@ ACT_STANCE = {
     "swallow_it": "话到嘴边收住半截，只轻带一句就算了，不追着要回应",
 }
 
+# === 用户消息触碰包(唯一真源: 间隔档/基础包/warm包/增益) ===
+TOUCH_GAIN = 0.30
+TOUCH_SAT_START = 35.0
+TOUCH_GAP_TIERS = ((300.0, 1.0), (60.0, 0.55), (0.0, 0.25))   # 间隔秒下限→倍率,先到先取
+TOUCH_BASE = {
+    "attachment": 5.0, "curiosity": 3.0, "joy": 3.5, "stress": -6.0,
+    "missing": -8.0, "sulk": -5.0, "anticipation": 2.0, "boredom": -12.0,
+    "trust": 0.45, "closeness": 1.5,
+}
+TOUCH_FATIGUE_NIGHT_ADD = 1.0
+TOUCH_FATIGUE_DAY_DROP = -1.2
+TOUCH_WARM = {"afterglow": 4.5, "desire": 7.5}   # 暖消息只留情绪色彩,原 9/15 减半
+TOUCH_WARM_RELIEF = (("missing", 33.0, 20.0), ("boredom", 41.0, 15.0))
+TOUCH_COAX_SULK = 10.0
+
+
+def touch_scale(gap_seconds):
+    """消息间隔档倍率: 满档5分钟, 60秒内低档"""
+    g = max(0.0, float(gap_seconds or 0.0))
+    for lo, mul in TOUCH_GAP_TIERS:
+        if g >= lo:
+            return mul
+    return TOUCH_GAP_TIERS[-1][1]
+
+
+def damp_up(old_v, raw_add):
+    """正向增量过增益与软饱和; 负向不动"""
+    if raw_add <= 0.0:
+        return raw_add
+    gain = raw_add * TOUCH_GAIN
+    if old_v > TOUCH_SAT_START:
+        gain *= max(0.08, (100.0 - float(old_v)) / (100.0 - TOUCH_SAT_START))
+    return gain
+
 # 正事件输入：joy 或 closeness 上抬 >= max(POSITIVE_MIN_POINTS, 基线 * POSITIVE_RATIO) 算命中
 POSITIVE_RATIO = 0.05
 POSITIVE_MIN_POINTS = 2.0
 
-
-def _p_clamp(v):
-    return max(0.0, min(100.0, round(float(v), 4)))
-
-
-def positive_bump(d, tag="warm", baseline=None):
-    """正事件注入(纯函数):joy 与 closeness 各抬一步；判定一律用**事件前读数**做基线。
-
-    baseline＝事件前最近一条 pulse_state 读数(调用方传入)；不传则取 d 自身(落库前的当前值)。
-    门与 pct 都按该基线算：上抬 ≥ 基线 5% 才算 ok；基线缺失或为 0 ⇒ verdict="无基线"(未判，不算失败)。
-    返回 {"drives","baseline","after","need","pct","verdict"}。
-    """
-    out = dict(d or {})
-    bl = dict(baseline if isinstance(baseline, dict) and baseline else (d or {}))
-    before = {k: float(bl.get(k, 0.0) or 0.0) for k in ("joy", "closeness")}
-    out["joy"] = _p_clamp(float(out.get("joy", 0.0) or 0.0) + 2.0)
-    out["closeness"] = _p_clamp(float(out.get("closeness", 0.0) or 0.0) + 1.5)
-    return {"drives": out, "_eval": positive_eval(before, {k: float(out[k]) for k in before}, tag=tag)}
 
 
 def positive_eval(baseline, reading, tag="warm"):

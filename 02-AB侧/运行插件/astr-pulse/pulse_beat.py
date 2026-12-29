@@ -3,6 +3,7 @@
 # 入口:class BeatMixin(_beat 与拍内各闸门方法)
 # 判据:python3 -m compileall -q astr-pulse && 离线冒烟测试 _run_db 串行与提醒取消防重发
 # 变更:2026-12-12(Gemini 4 Neon): 异步热路径 DB 读写收口至 _run_db 闭包，外发常量/门禁切至 pulse_send，透传 _over 给 _compose 与 _scene_only_guard
+# 变更:2026-12-29: _step_drives 调用 _tick_drives 去掉已删的 quiet_raw 参
 # 踩过:连发补句须透传启动前快照的 tier/reason_src，断网跳拍不累加 veto_streak
 import asyncio
 from datetime import timedelta
@@ -133,7 +134,7 @@ class BeatMixin:
         _boost = self._boost_decay(st, dt_hours)
         _bias = daily_bias(_now().strftime("%Y-%m-%d"))
         drives = balance_table(self._apply_aftermath(
-            self._tick_drives(drives, min(quiet_hours, 24), dt_hours, quiet_hours,
+            self._tick_drives(drives, min(quiet_hours, 24), dt_hours,
                               boost=_boost, bias=_bias),
             st, dt_hours), dt_hours)
         if int((st or {}).get("noreply") or 0) >= 2 and quiet_hours >= 12.0:

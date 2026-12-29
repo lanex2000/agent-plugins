@@ -3,6 +3,8 @@
 # 入口:class EngineMixin；_beat 与拍内方法在 pulse_beat.BeatMixin
 # 判据:python3 -m compileall -q astr-pulse && 离线冒烟测试 _run_db 与开机自报
 # 变更:2026-12-12(Gemini 4 Neon): 接入 pulse_drives/pulse_rules/pulse_send；_boot_notice 经 _call_llm 生成并经 _run_db 串行落库
+# 变更:2026-12-29: _touch 的兜底默认值改读 DEFAULTS；_tick_drives 随 tick_table 去掉 quiet_raw 参
+# 变更:2026-12-29: 触碰包改读 pulse_drives.TOUCH_*，删 text_len/positive_bump 与本地增益常量，正向统一 damp_up
 # 踩过:_boot_notice 必须先置进程内 _boot_notice_fired 再落库，防库写失败时每拍重报
 import asyncio
 from datetime import timedelta
@@ -15,14 +17,22 @@ from .pulse_beat import BeatMixin
 from .pulse_breaker import boot_note_attempt, boot_should_send
 from .pulse_compose import BOOT_NOTICE_PROMPT, SYSTEM_PROMPT
 from .pulse_drives import (
+    DEFAULTS,
     STAGE_CLOSE_GATE,
     STAGE_DAY_KEY,
     STAGE_DEFAULT,
     STAGE_HIST_DAYS,
     STAGE_INTIMATE_GATE,
     STAGE_NEW_GATE,
-    positive_bump,
+    TOUCH_BASE,
+    TOUCH_COAX_SULK,
+    TOUCH_FATIGUE_DAY_DROP,
+    TOUCH_FATIGUE_NIGHT_ADD,
+    TOUCH_WARM,
+    TOUCH_WARM_RELIEF,
+    damp_up,
     positive_eval,
+    touch_scale,
 )
 from .pulse_rules import (
     BEAT_TIMEOUT_S,
@@ -38,21 +48,8 @@ from .pulse_send import SEND_OK, SEND_UNKNOWN
 from .pulse_text import _now, _parse
 from .pulse_tick import _RUN_ID, DRIVE_TABLE, balance_table, tick_table
 
-# === 兼容导出与触碰阻尼 ===
+# === 兼容导出 ===
 _REEXPORT_FOR_SPEC = (over_hits_table, resolve_table, tier_table, DRIVE_TABLE, BEAT_TIMEOUT_S)
-
-TOUCH_GAIN = 0.55
-TOUCH_SAT_START = 35.0
-
-
-def _damp_up(old_v, raw_add):
-    """正向增量过减速与软饱和；负向不动，一说话就该哄得回来。"""
-    if raw_add <= 0.0:
-        return raw_add
-    gain = raw_add * TOUCH_GAIN
-    if old_v > TOUCH_SAT_START:
-        gain *= max(0.08, (100.0 - float(old_v)) / (100.0 - TOUCH_SAT_START))
-    return gain
 
 
 class EngineMixin(BeatMixin):
@@ -66,10 +63,10 @@ class EngineMixin(BeatMixin):
     def _clamp(v):
         return max(0.0, min(100.0, round(v, 4)))
 
-    def _tick_drives(self, drives, quiet_hours, dt_hours=1.0 / 12.0, quiet_raw=None, boost=0.0,
+    def _tick_drives(self, drives, quiet_hours, dt_hours=1.0 / 12.0, boost=0.0,
                      bias=None):
         """驱动条一拍（tick_table）。"""
-        return tick_table(drives, quiet_hours, dt_hours, quiet_raw, boost=boost, bias=bias)
+        return tick_table(drives, quiet_hours, dt_hours, boost=boost, bias=bias)
 
     # === 阶段更新与触碰响应 ===
     def _stage_update(self, st):
@@ -94,58 +91,45 @@ class EngineMixin(BeatMixin):
         self.save_fields(st, stage=new_stage, stage_day=day)
         return new_stage
 
-    def _touch(self, drives, gap_seconds=0.0, warm=False, *, coax=False, text_len=0, is_intimate=False):
-        """一次触碰只给一份增量；密集对话按间隔打折，正向过减速与软饱和。"""
+    def _touch(self, drives, gap_seconds=0.0, warm=False, *, coax=False, is_intimate=False):
+        """一次触碰只给一份增量；数据全在 pulse_drives.TOUCH_*，正向统一过 damp_up 的增益与软饱和。"""
         d = dict(drives)
+
+        def _v(k):
+            return float(d.get(k, DEFAULTS[k]["base"]) or 0.0)
+
         _pre_pos = {k: float(d.get(k, 0.0) or 0.0) for k in ("joy", "closeness")}
-        scale = 1.0 if gap_seconds >= 120 else (0.55 if gap_seconds >= 30 else 0.25)
+        scale = touch_scale(gap_seconds)
         sulk_scale = max(scale, 0.5)
         w_scale = max(scale, 0.45) if (warm or is_intimate) else scale
-        d["attachment"] = self._clamp(d["attachment"] + 5.0 * scale)
-        d["curiosity"] = self._clamp(d["curiosity"] + 3.0 * scale)
-        d["joy"] = self._clamp(d["joy"] + 3.5 * scale)
-        if int(text_len or 0) >= 18:
-            d["joy"] = self._clamp(d["joy"] + 1.2 * scale)
-            d["curiosity"] = self._clamp(d["curiosity"] + 1.0 * scale)
-        d["stress"] = self._clamp(d["stress"] - 6.0 * scale)
+        for _k, _delta in TOUCH_BASE.items():
+            d[_k] = self._clamp(_v(_k) + _delta * scale)
         _h_now = _now().hour
         if _h_now >= 23 or _h_now < 6:
-            d["fatigue"] = self._clamp(d["fatigue"] + 1.0 * scale)
+            d["fatigue"] = self._clamp(_v("fatigue") + TOUCH_FATIGUE_NIGHT_ADD * scale)
         else:
-            d["fatigue"] = self._clamp(d["fatigue"] - 1.2 * scale)
-        d["missing"] = self._clamp(d.get("missing", 6.5909) - 8.0 * scale)
-        d["sulk"] = self._clamp(d.get("sulk", 5.9091) - 5.0 * scale)
-        d["anticipation"] = self._clamp(d.get("anticipation", 8.6364) + 2.0 * scale)
-        d["boredom"] = self._clamp(d.get("boredom", 7.2727) - 12.0 * scale)
-        d["trust"] = self._clamp(d.get("trust", 10.0) + 0.45 * scale)
+            d["fatigue"] = self._clamp(_v("fatigue") + TOUCH_FATIGUE_DAY_DROP * scale)
+        _warm_bl = None
         if warm:
-            d["afterglow"] = self._clamp(d.get("afterglow", 5.0) + 9.0 * w_scale)
-            d["trust"] = self._clamp(d.get("trust", 10.0) + 1.2 * w_scale)
-            d["desire"] = self._clamp(d.get("desire", 6.8182) + 15.0 * w_scale)
-            d["closeness"] = self._clamp(d.get("closeness", 7.9545) + 5.0 * w_scale)
-            d["shy"] = self._clamp(d.get("shy", 6.3636) + 3.0 * scale)
-            for _dim, _need, _extra in (("missing", 33.0, 20.0), ("boredom", 41.0, 15.0)):
-                if float(d.get(_dim, 0.0) or 0.0) >= _need:
-                    d[_dim] = self._clamp(float(d.get(_dim, 0.0)) - _extra * scale)
+            for _k, _delta in TOUCH_WARM.items():
+                d[_k] = self._clamp(_v(_k) + _delta * w_scale)
+            for _dim, _need, _extra in TOUCH_WARM_RELIEF:
+                if _v(_dim) >= _need:
+                    d[_dim] = self._clamp(_v(_dim) - _extra * scale)
             _bl = dict(_pre_pos)
             if not any(_bl.values()):
                 _head = self.hist_slot_head()
                 if _head:
                     _bl = _head
-            _pb = positive_bump(d, "warm", baseline=_bl)
-            d = _pb["drives"]
-            _warm_bl = _pb["_eval"]["baseline"]
-        else:
-            _warm_bl = None
-            d["closeness"] = self._clamp(d.get("closeness", 7.9545) + 1.5 * scale)
-        if coax or warm:
-            _extra_sulk = min(14.0, (10.0 * sulk_scale if coax else 0.0) + (12.0 * sulk_scale if warm else 0.0))
-            d["sulk"] = self._clamp(float(d.get("sulk", 0.0)) - _extra_sulk)
+            _warm_bl = _bl
+        if coax:
+            d["sulk"] = self._clamp(_v("sulk") - TOUCH_COAX_SULK * sulk_scale)
         for _k in list(d.keys()):
-            _old = float(drives.get(_k, 0.0) or 0.0)
+            _base_k = DEFAULTS[_k]["base"] if _k in DEFAULTS else 0.0
+            _old = float(drives.get(_k, _base_k) or 0.0)
             _new = float(d.get(_k, 0.0) or 0.0)
             if _new > _old:
-                d[_k] = self._clamp(_old + _damp_up(_old, _new - _old))
+                d[_k] = self._clamp(_old + damp_up(_old, _new - _old))
         if _warm_bl is not None:
             _ev = positive_eval(_warm_bl, {k: float(d.get(k, 0.0) or 0.0) for k in ("joy", "closeness")}, "warm")
             _s, _e = slot_bounds(_now().hour)

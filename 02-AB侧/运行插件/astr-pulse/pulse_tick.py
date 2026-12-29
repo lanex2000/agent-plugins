@@ -4,6 +4,7 @@
 # 入口:tick_table/balance_table/eff_need/stage_when_k/stage_need_eff
 # 判据:python3 -m compileall -q astr-pulse；16 维表驱动演化与软拉回读数一致
 # 变更:2026-12-02(Gemini 4 Neon): 切换导入至 pulse_drives/pulse_rules；16 维表驱动演化(惯性/到顶溢出/无人封顶/一天底色)；per_hour 全开 dt_cap，balance_table 按 dt_hours 软拉回
+# 变更:2026-12-29: 清掉未用谓词/缩放键并让键名阈值一致；删死源 she_gave 与 gratitude 的 gave 槽；tick_table 去 quiet_raw/gave 参
 # 踩过:「按拍计」的量在细拍下须折算回 300 秒基准，避免维度被钉在基线
 # 依赖:pulse_drives(常量与阈值) + pulse_rules(时序常量) + pulse_tables(STAGES/STAGE_OF) + pulse_text(boost_factor) + pluginlog；标准库 hashlib/os/random/time/zlib
 # 被谁用:pulse_arbiter(eff_need/stage_when_k)、pulse_engine(EngineMixin 每拍)
@@ -72,39 +73,29 @@ def _q(v):
     return max(0.0, min(100.0, round(v, _QUANT)))
 
 
-# 谓词表：条件全部为具名函数
+# 谓词表：条件全部为具名函数（键名带阈值，跟值保持一致）
 _WHEN = {
     "always": lambda d, c: True,
-    "attach_gt94": lambda d, c: d["attachment"] > 94,
-    "missing_gt94": lambda d, c: d["missing"] > 94,
-    "stress_ge55": lambda d, c: d["stress"] >= 18,
     "joy_pen": lambda d, c: d["stress"] >= 20 and d["joy"] > DEFAULTS["joy"]["base"],
     "quiet_ge2": lambda d, c: c["quiet"] >= 2.0,
-    "quiet_ge3": lambda d, c: c["quiet"] >= 3.0,
     "quiet_ge6": lambda d, c: c["quiet"] >= 6.0,
-    "joy_ge75": lambda d, c: d["joy"] >= 24,
-    "glow_ge40": lambda d, c: d["afterglow"] >= 22,
-    "attach_ge65_night": lambda d, c: d["attachment"] >= 45 and c["night"],
-    "close_ge55": lambda d, c: d["closeness"] >= 33.3,
+    "joy_ge24": lambda d, c: d["joy"] >= 24,
+    "glow_ge22": lambda d, c: d["afterglow"] >= 22,
+    "attach_ge45_night": lambda d, c: d["attachment"] >= 45 and c["night"],
+    "close_ge33": lambda d, c: d["closeness"] >= 33.3,
     "fat_day_active": lambda d, c: (c["quiet"] < 2.0 and 7 <= c["hour"] < 23) or (c["quiet"] < 1.5 and 6 <= c["hour"] < 7),
     "fat_night_owl": lambda d, c: c["quiet"] < 1.5 and (c["hour"] >= 23 or c["hour"] < 6),
     "fat_day_rest": lambda d, c: c["quiet"] >= 2.0 and 8 <= c["hour"] < 24,
     "fat_night_sleep": lambda d, c: c["quiet"] >= 1.5 and 0 <= c["hour"] < 8,
-    "fatigue_ge50_here": lambda d, c: d["fatigue"] >= 45 and c["quiet"] < 4,
-    "fatigue_ge60": lambda d, c: d["fatigue"] >= 60,
-    "she_gave": lambda d, c: bool(c.get("gave")),
     "boredom_ge88": lambda d, c: d["boredom"] >= 88,
-    "boredom_lt88": lambda d, c: d["boredom"] < 70,
-    "boredom_ge70": lambda d, c: d["boredom"] >= 70,   # 与 boredom_lt88 衔接无死区
-    "boredom_gt40": lambda d, c: d["boredom"] > 40,
+    "boredom_lt70": lambda d, c: d["boredom"] < 70,
+    "boredom_ge70": lambda d, c: d["boredom"] >= 70,   # 与 boredom_lt70 衔接无死区
 }
 
 _SCALE = {
     "one": lambda d, c: 1.0,
     "quiet": lambda d, c: c["quiet"],
     "quiet_hab": lambda d, c: c["quiet"] * max(0.6, 1.0 - c["quiet"] / 36.0),
-    "q_fat": lambda d, c: c["q_fat"],
-    "stress": lambda d, c: d["stress"],
 }
 
 
@@ -176,8 +167,8 @@ DRIVE_TABLE = {
         "sources": [_src("per_hour", 0.28, "quiet_ge2", "quiet", True, unit="per_hour")],
     },
     "pride": {
-        "sources": [_src("base300", 1.4, "joy_ge75", unit="per_base300"),
-                    _src("base300", 0.6, "glow_ge40", unit="per_base300")],
+        "sources": [_src("base300", 1.4, "joy_ge24", unit="per_base300"),
+                    _src("base300", 0.6, "glow_ge22", unit="per_base300")],
     },
     "shy": {"sources": []},
     "anticipation": {
@@ -185,24 +176,23 @@ DRIVE_TABLE = {
     },
     "desire": {
         "sources": [_src("per_hour", 0.8, "always", "tide", True, unit="per_hour"),
-                    _src("base300", 1.3, "attach_ge65_night", unit="per_base300"),
-                    _src("base300", 0.5, "close_ge55", unit="per_base300"),
+                    _src("base300", 1.3, "attach_ge45_night", unit="per_base300"),
+                    _src("base300", 0.5, "close_ge33", unit="per_base300"),
                     _src("per_hour", -0.5, "quiet_ge6", None, True, unit="per_hour")],
     },
     "closeness": {
-        "sources": [_src("base300", 0.5, "close_ge55", unit="per_base300"),
+        "sources": [_src("base300", 0.5, "close_ge33", unit="per_base300"),
                     _src("per_hour", -0.4, "quiet_ge6", None, True, unit="per_hour")],
     },
     "afterglow": {"sources": []},
     "trust": {"sources": []},
     "boredom": {
         # 连续分段(无死区)：<70 缓慢累积(+0.4/h×quiet_hab)，70~88 缓降(-3.0/h)，>=88 快速回落(-15.0/h)
-        "sources": [_src("per_hour", 0.4, "boredom_lt88", "quiet_hab", True, unit="per_hour"),
+        "sources": [_src("per_hour", 0.4, "boredom_lt70", "quiet_hab", True, unit="per_hour"),
                     _src("per_hour", -12.0, "boredom_ge88", None, True, unit="per_hour"),
                     _src("per_hour", -3.0, "boredom_ge70", None, True, unit="per_hour")],
     },
-    "gratitude": {"sources": [_src("per_hour", 21.6, "she_gave", None, True, unit="per_hour"),
-                              _src("base300", 0.8, "glow_ge40", unit="per_base300")]},
+    "gratitude": {"sources": [_src("base300", 0.8, "glow_ge22", unit="per_base300")]},
 }
 
 # base/decay 只留 DEFAULTS 一处，此处按维度名注入并在 import 期校验一致
@@ -360,8 +350,7 @@ def daily_bias(day):
 
 
 # === 节拍推进与平衡闸 ===
-def tick_table(drives, quiet_hours, dt_hours=BASE_DT_HOURS,
-               quiet_raw=None, gave=None, boost=0.0, bias=None):
+def tick_table(drives, quiet_hours, dt_hours=BASE_DT_HOURS, boost=0.0, bias=None):
     """表驱动的一拍情绪演化(bias 为可选的一天底色；惯性由 INERTIA_KEEP 全局控制)。"""
     d = dict(drives)
     for k, row in DRIVE_TABLE.items():
@@ -374,13 +363,11 @@ def tick_table(drives, quiet_hours, dt_hours=BASE_DT_HOURS,
     _sub = max(1, int(round(BASE_SECONDS_T / _dt_sec)))
     ctx = {"quiet": quiet_hours, "dt": dt_hours, "slot": int(_now().timestamp() // BASE_SECONDS_T), "sub": _sub,
            "units_eff": min(units, _CAP_UNITS),
-           "dt_eff": min(dt_hours, _CAP_DT_H),
-           "q_fat": min(max(0.0, float(quiet_raw if quiet_raw is not None else quiet_hours)), 96.0)}
+           "dt_eff": min(dt_hours, _CAP_DT_H)}
     hour_f = _now().hour + _now().minute / 60.0
     ctx["tide"] = _tide_of(hour_f)
     ctx["night"] = _now().hour >= 22 or _now().hour < 3
     ctx["hour"] = _now().hour
-    ctx["gave"] = bool(gave)
     ctx["boost_mul"] = boost_factor(boost)
     trace = [] if _TRACE else None   # 关闭时不建列表
     for stage in STAGES:
@@ -490,17 +477,17 @@ def balance_table(d, dt_hours=None):
            "closeness": _snap.get("closeness", 0.0),
            "afterglow": _snap.get("afterglow", 0.0), "trust": _snap.get("trust", DEFAULTS["trust"]["base"])}
     _BAL_WHEN = {
-        "joy_ge75": ctx["joy"] >= 24,
-        "stress_ge75": ctx["stress"] >= 22,
+        "joy_ge24": ctx["joy"] >= 24,
+        "stress_ge22": ctx["stress"] >= 22,
         "fatigue_ge88": ctx["fatigue"] >= FATIGUE_NO_TOUCH,
         "sulk_ge58": ctx["sulk"] >= 58,
-        "glow_ge40": ctx["afterglow"] >= 22,
-        "trust_le40": ctx["trust"] <= 9.0,
+        "glow_ge22": ctx["afterglow"] >= 22,
+        "trust_le9": ctx["trust"] <= 9.0,
     }
-    if _BAL_WHEN["joy_ge75"]:
+    if _BAL_WHEN["joy_ge24"]:
         cap("sulk", 40.0)
         cap("missing", 72.0)
-    if _BAL_WHEN["stress_ge75"]:
+    if _BAL_WHEN["stress_ge22"]:
         cap("desire", 35.0)
         cap_joy(70.0, "压力 %.0f≥22" % ctx["stress"])
     if _BAL_WHEN["fatigue_ge88"]:
@@ -511,9 +498,9 @@ def balance_table(d, dt_hours=None):
         cap_joy(62.0, "委屈 %.0f≥58" % ctx["sulk"])
         if ctx["afterglow"] < 25:
             cap("desire", 40.0)
-    if _BAL_WHEN["glow_ge40"]:
+    if _BAL_WHEN["glow_ge22"]:
         cap("stress", 45.0)
         cap("sulk", 30.0)
-    if _BAL_WHEN["trust_le40"]:
+    if _BAL_WHEN["trust_le9"]:
         cap("closeness", 52.0)
     return {k: _q(v) for k, v in d.items()}

@@ -5,6 +5,7 @@
 # 变更:2026-12-12(Gemini 4 Neon): 承接 is_intimate；Mixin 链扩充至 5 件；__init__ 显式保存 self.config 并释放主线程连接；terminate 优雅关闭 DB 池；_MainModule 补 pulse_send/pulse_remind
 # 变更:2026-12-22(Gemini 4 Neon): away_until 满 3 轮自动解除时同步回调 next_allowed；_last_touch_mid 加固为短窗 (mid, text_hash) 去重
 # 变更:2026-12-25(Gemini 4 Neon): _on_msg 补 _BUSY_HOLD_RE 兜底，明确交代「先自己待着/别催/等我自己找你」时同步进 away_until 静默
+# 变更:2026-12-29: 触碰包收口: 删 _inc 补刀与 reply_landed 数值，间隔档改读 touch_scale，正向统一 damp_up，兜底改 DEFAULTS
 # 踩过:卸载钩子必须是类体内的 async def terminate(self)；__init__ 须显式设 self.config = config
 from datetime import timedelta
 import asyncio
@@ -27,8 +28,8 @@ from .pluginlog import exc, info
 from .pulse_alert import note
 from .pulse_arbiter import _umo_is_group
 from .pulse_compose import ComposeMixin
-from .pulse_drives import OVER_NEED
-from .pulse_engine import EngineMixin, TOUCH_GAIN, _damp_up
+from .pulse_drives import DEFAULTS, OVER_NEED, damp_up, touch_scale
+from .pulse_engine import EngineMixin
 from .pulse_remind import RemindMixin
 from .pulse_rules import (
     AWAY_SILENT_HOURS,
@@ -290,15 +291,15 @@ Args:
             _pen = {}
             if _cold_rej:
                 drives = dict(_st_d0)
-                drives["sulk"] = self._clamp(float(drives.get("sulk", 5.9091) or 0.0) + 4.0)
+                drives["sulk"] = self._clamp(float(drives.get("sulk", DEFAULTS["sulk"]["base"]) or 0.0) + 4.0)
                 _, _pen = self._joy_pen(st, drives, 2.0, "冷拒")
                 _t_scale = 0.0
             else:
                 drives = self._touch(
                     _st_d0, gap, warm=warm, coax=_coax_now,
-                    text_len=len(_t_strip), is_intimate=_is_intimate_now,
+                    is_intimate=_is_intimate_now,
                 )
-                _t_scale = 1.0 if gap >= 120 else (0.55 if gap >= 30 else 0.25)
+                _t_scale = touch_scale(gap)
             _praised_now = "praise" in _tones
             _answering = bool(self._last_reply_asked) or bool(st.get("awaiting_aq"))
             self._last_reply_asked = False
@@ -321,24 +322,19 @@ Args:
                 if _cs >= 2:
                     _low = True
                     _, _pen = self._joy_pen(st, drives, 3.0, "敷衍（%s）" % (_t_strip[:8] or "空消息"))
-                    drives["sulk"] = self._clamp(drives.get("sulk", 0) + 2.5 * min(_cs - 1, 3))
+                    drives["sulk"] = self._clamp(drives.get("sulk", DEFAULTS["sulk"]["base"]) + 2.5 * min(_cs - 1, 3))
             else:
                 fields_low = {"low_effort": 0, "cold_streak": 0, "cold_at": ""}
-            if not _low and not _cold_rej:
-                _inc = _t_scale * TOUCH_GAIN if _t_strip else 0.0
-                drives["joy"] = self._clamp(drives.get("joy", 0) + 2.0 * _inc)
-                drives["closeness"] = self._clamp(drives.get("closeness", 0) + 2.0 * _inc)
-                drives["trust"] = self._clamp(drives.get("trust", 10.0) + 0.6 * _inc)
             if _praised_now and not _cold_rej:
                 _p_mul = max(0.5, _t_scale if _t_scale > 0 else 0.5)
-                _pr0 = float(drives.get("pride", 7.5) or 0.0)
-                _sh0 = float(drives.get("shy", 6.3636) or 0.0)
+                _pr0 = float(drives.get("pride", DEFAULTS["pride"]["base"]) or 0.0)
+                _sh0 = float(drives.get("shy", DEFAULTS["shy"]["base"]) or 0.0)
                 _jy0 = float(drives.get("joy", 0.0) or 0.0)
-                _gr0 = float(drives.get("gratitude", 6.1364) or 0.0)
-                drives["pride"] = self._clamp(_pr0 + _damp_up(_pr0, 14.0 * _p_mul))
-                drives["shy"] = self._clamp(_sh0 + _damp_up(_sh0, 5.0 * _p_mul))
-                drives["joy"] = self._clamp(_jy0 + _damp_up(_jy0, 3.0 * _p_mul))
-                drives["gratitude"] = self._clamp(_gr0 + _damp_up(_gr0, 8.0 * _p_mul))
+                _gr0 = float(drives.get("gratitude", DEFAULTS["gratitude"]["base"]) or 0.0)
+                drives["pride"] = self._clamp(_pr0 + damp_up(_pr0, 14.0 * _p_mul))
+                drives["shy"] = self._clamp(_sh0 + damp_up(_sh0, 5.0 * _p_mul))
+                drives["joy"] = self._clamp(_jy0 + damp_up(_jy0, 3.0 * _p_mul))
+                drives["gratitude"] = self._clamp(_gr0 + damp_up(_gr0, 8.0 * _p_mul))
                 self._pos_pending = {"at": time.monotonic(), "baseline": _pre_msg, "tag": "praise", "slot": "-"}
             _distress = (not _cold_rej) and ("distress" in _tones)
             if _distress:
@@ -395,14 +391,7 @@ Args:
                         fields["away_chat_n"] = _acn
             if (bool(st.get("last_proactive_text")) or bool(_parse_proactive_batch(st.get("proactive_batch")))) and st.get("last_proactive_replied") in (0, -1):
                 fields["last_proactive_replied"] = 1
-                drives["joy"] = self._clamp(drives.get("joy", 0) + 6.0 * TOUCH_GAIN)
-                drives["stress"] = self._clamp(drives.get("stress", 0) - 4.0)
-                drives["attachment"] = self._clamp(drives.get("attachment", 0) + 3.0 * TOUCH_GAIN)
-                drives["trust"] = self._clamp(drives.get("trust", 10.0) + 1.5 * TOUCH_GAIN)
-                drives["sulk"] = self._clamp(drives.get("sulk", 5.9091) - 8.0)
                 fields["noreply"] = 0
-                drives = self._balance(drives)
-                fields["drives"] = json.dumps(drives)
                 info("decide", what="reply_landed", why="她接了上次那条，情绪往松的方向走")
             if _hooks._USER_STOP_RE.search(_t_strip):
                 # 叫停后清掉主动回声批次，免得旧话题靠接茬提示继续进注入
