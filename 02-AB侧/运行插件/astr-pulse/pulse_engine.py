@@ -41,8 +41,8 @@ from .pulse_tick import _RUN_ID, DRIVE_TABLE, balance_table, tick_table
 # === 兼容导出与触碰阻尼 ===
 _REEXPORT_FOR_SPEC = (over_hits_table, resolve_table, tier_table, DRIVE_TABLE, BEAT_TIMEOUT_S)
 
-TOUCH_GAIN = 0.12
-TOUCH_SAT_START = 25.0
+TOUCH_GAIN = 0.55
+TOUCH_SAT_START = 35.0
 
 
 def _damp_up(old_v, raw_add):
@@ -98,32 +98,32 @@ class EngineMixin(BeatMixin):
         """一次触碰只给一份增量；密集对话按间隔打折，正向过减速与软饱和。"""
         d = dict(drives)
         _pre_pos = {k: float(d.get(k, 0.0) or 0.0) for k in ("joy", "closeness")}
-        scale = 1.0 if gap_seconds >= 300 else (0.55 if gap_seconds >= 60 else 0.25)
+        scale = 1.0 if gap_seconds >= 120 else (0.55 if gap_seconds >= 30 else 0.25)
         sulk_scale = max(scale, 0.5)
         w_scale = max(scale, 0.45) if (warm or is_intimate) else scale
-        d["attachment"] = self._clamp(d["attachment"] + 3.0 * scale)
+        d["attachment"] = self._clamp(d["attachment"] + 5.0 * scale)
         d["curiosity"] = self._clamp(d["curiosity"] + 3.0 * scale)
-        d["joy"] = self._clamp(d["joy"] + 2.0 * scale)
+        d["joy"] = self._clamp(d["joy"] + 3.5 * scale)
         if int(text_len or 0) >= 18:
-            d["joy"] = self._clamp(d["joy"] + 0.6 * scale)
+            d["joy"] = self._clamp(d["joy"] + 1.2 * scale)
             d["curiosity"] = self._clamp(d["curiosity"] + 1.0 * scale)
-        d["stress"] = self._clamp(d["stress"] - 3.0 * scale)
+        d["stress"] = self._clamp(d["stress"] - 6.0 * scale)
         _h_now = _now().hour
         if _h_now >= 23 or _h_now < 6:
             d["fatigue"] = self._clamp(d["fatigue"] + 1.0 * scale)
         else:
             d["fatigue"] = self._clamp(d["fatigue"] - 1.2 * scale)
         d["missing"] = self._clamp(d.get("missing", 6.5909) - 8.0 * scale)
-        d["sulk"] = self._clamp(d.get("sulk", 5.9091) - 3.0 * scale)
+        d["sulk"] = self._clamp(d.get("sulk", 5.9091) - 5.0 * scale)
         d["anticipation"] = self._clamp(d.get("anticipation", 8.6364) + 2.0 * scale)
         d["boredom"] = self._clamp(d.get("boredom", 7.2727) - 12.0 * scale)
-        d["trust"] = self._clamp(d.get("trust", 10.0) + 0.25 * scale)
+        d["trust"] = self._clamp(d.get("trust", 10.0) + 0.45 * scale)
         if warm:
-            d["afterglow"] = self._clamp(d.get("afterglow", 5.0) + 4.0 * w_scale)
-            d["trust"] = self._clamp(d.get("trust", 10.0) + 0.6 * w_scale)
-            d["desire"] = self._clamp(d.get("desire", 6.8182) + 6.0 * w_scale)
-            d["closeness"] = self._clamp(d.get("closeness", 7.9545) + 2.5 * w_scale)
-            d["shy"] = self._clamp(d.get("shy", 6.3636) + 1.5 * scale)
+            d["afterglow"] = self._clamp(d.get("afterglow", 5.0) + 9.0 * w_scale)
+            d["trust"] = self._clamp(d.get("trust", 10.0) + 1.2 * w_scale)
+            d["desire"] = self._clamp(d.get("desire", 6.8182) + 15.0 * w_scale)
+            d["closeness"] = self._clamp(d.get("closeness", 7.9545) + 5.0 * w_scale)
+            d["shy"] = self._clamp(d.get("shy", 6.3636) + 3.0 * scale)
             for _dim, _need, _extra in (("missing", 33.0, 20.0), ("boredom", 41.0, 15.0)):
                 if float(d.get(_dim, 0.0) or 0.0) >= _need:
                     d[_dim] = self._clamp(float(d.get(_dim, 0.0)) - _extra * scale)
@@ -137,9 +137,9 @@ class EngineMixin(BeatMixin):
             _warm_bl = _pb["_eval"]["baseline"]
         else:
             _warm_bl = None
-            d["closeness"] = self._clamp(d.get("closeness", 7.9545) + 1.0 * scale)
+            d["closeness"] = self._clamp(d.get("closeness", 7.9545) + 1.5 * scale)
         if coax or warm:
-            _extra_sulk = min(7.0, (5.0 * sulk_scale if coax else 0.0) + (6.0 * sulk_scale if warm else 0.0))
+            _extra_sulk = min(14.0, (10.0 * sulk_scale if coax else 0.0) + (12.0 * sulk_scale if warm else 0.0))
             d["sulk"] = self._clamp(float(d.get("sulk", 0.0)) - _extra_sulk)
         for _k in list(d.keys()):
             _old = float(drives.get(_k, 0.0) or 0.0)
