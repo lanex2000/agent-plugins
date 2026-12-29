@@ -5,6 +5,7 @@
 # 变更:2026-12-12(Gemini 4 Neon): 异步热路径 DB 读写收口至 _run_db 闭包，外发常量/门禁切至 pulse_send，透传 _over 给 _compose 与 _scene_only_guard
 # 变更:2026-12-29: _step_drives 调用 _tick_drives 去掉已删的 quiet_raw 参
 # 变更:2026-12-29: _pick_reason 对同一由头做 12h 冷却并对高值驱动软衰减，避免常驻高值反复抢占
+# 变更:2026-12-29: 冷却覆盖超限与 band 理由；连发补句接入 _check_draft 全量查重与最近对话主题护栏
 # 踩过:连发补句须透传启动前快照的 tier/reason_src，断网跳拍不累加 veto_streak
 import asyncio
 from datetime import timedelta
@@ -226,6 +227,11 @@ class BeatMixin:
         _over = self._fatigue_override(drives, _over)
         self._beat_tier_now(st, drives, _over)
         _over = self._beat_taste_gate(st, drives, win, _over, _quiet_ok, _pend, _lk)
+        if _over:
+            _cooled_ov = await self._run_db(self._recent_reasons, 12.0) or set()
+            if _over.get("key") in _cooled_ov:
+                info("gate", rule="reason_cooldown", hits=str(_over.get("key")), action="skip_overdrive")
+                _over = None
 
         _handled, reason, _mark_over = await self._beat_overdrive(st, drives, _over, force, quiet_hours)
         if _handled:
@@ -607,15 +613,35 @@ class BeatMixin:
                 if _window() == "dawn":
                     info(f"[astr-pulse] 连发中止：已经在深夜（{reason}）")
                     break
-                _prompt = (
+                _hist_sent = await self._run_db(lambda: self._recent_sent(5)) or []
+                _chat_raw = await self._recent_chat(6)
+                _chat = [
+                    (_r, ("〔她的原话已隐去，不许复述或编造她的措辞〕" if _r == "user" else _f))
+                    for _r, _f in _chat_raw
+                ]
+                _user_lines = [f for _r, f in _chat_raw if _r == "user"]
+                _assist_lines = [f for _r, f in _chat_raw if _r == "assistant"]
+                _prompt_lines = [
                     f"你刚才主动发了一句：「{str(prev_text or '')[:80]}」，她还没回；"
-                    f"现在顺着同一股情绪({reason})补一句极短的跟进（6-18字），别重复刚才的话，别问「在吗」，只输出这一句"
-                )
+                    f"现在顺着同一股情绪({reason})补一句极短的跟进（6-18字），别重复刚才的话，别问「在吗」，"
+                    "不复用最近主动句的话题，别复述她的原话，只输出这一句",
+                ]
+                if _hist_sent:
+                    _prompt_lines.append("最近主动发过（都不许复读）：" + " ｜ ".join(str(t)[:60] for t in _hist_sent[:3]))
+                if _chat:
+                    _prompt_lines.append("最近对话片段（别原样复述；她的原话已隐去）：")
+                    for _r, _f in _chat[-4:]:
+                        _prompt_lines.append("  " + ("她：" if _r == "user" else "你：") + _f)
+                _prompt = "\n".join(_prompt_lines)
                 _line, _err = await self._call_llm(SYSTEM_PROMPT, _prompt, max_tokens=60)
                 if not _line:
                     break
                 _line, _ = _scene_only_guard(_line, tier)
-                if not _line or self._max_similarity(_line, [str(prev_text or "")]) > 0.55:
+                if not _line:
+                    info(f"[astr-pulse] 连发第 {_i + 2} 条被净检/查重拦截（{reason}）")
+                    break
+                _issues, _ = await self._check_draft(_line, _hist_sent, None, _user_lines, _assist_lines)
+                if _issues or self._max_similarity(_line, [str(prev_text or "")]) > 0.55:
                     info(f"[astr-pulse] 连发第 {_i + 2} 条被净检/查重拦截（{reason}）")
                     break
                 _res = await self._send(
@@ -713,8 +739,11 @@ class BeatMixin:
         if od == "over_taste" and self._taste_action(drives, _st, _window())[0] != "ask":
             od = ""
         if od and quiet_hours >= MIN_QUIET_HOURS:
-            self._last_reason_src = "overdrive"
-            return od
+            if od in _cooled:
+                info("gate", rule="reason_cooldown", hits=od, action="skip_overdrive")
+            else:
+                self._last_reason_src = "overdrive"
+                return od
         if quiet_hours >= LONG_ABSENT_HOURS:
             self._last_reason_src = "band"
             return "long_absent"
@@ -750,7 +779,9 @@ class BeatMixin:
                 extra_w[key] = 1.0 + _excess
         band = band + extra
         last = _st.get("last_reason") or ""
-        pool = [k for k in band if k != last] or band
+        _band_pool = [k for k in band if k != last] or band
+        _band_cool = [k for k in _band_pool if k not in _cooled]
+        pool = _band_cool or _band_pool
         weights = []
         for k in pool:
             w = extra_w.get(k, 1.0)

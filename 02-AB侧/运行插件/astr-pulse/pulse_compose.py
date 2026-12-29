@@ -7,6 +7,7 @@
 # 变更:2026-12-25(Gemini 4 Neon): _build_user_prompt 注入 _memory_seed 前按近期已发/对话做 bigram 去重防同记忆复读；_check_draft 相似度门槛收紧至 0.48
 # 变更:2026-12-26(Gemini 4 Neon): 三段提示词补明句中用全角逗号/问号断句；_check_draft 拦截 >=14 字无标点长串走重审补标点
 # 变更:2026-12-29: 主动回声只回最近一条且限 2h；提示词不再带她的原话；回复后同样查重并拦复述她的三字短语与同主题
+# 变更:2026-12-29: 查重池补最近助手台词；记忆种子按行过滤近期用过的老话头并对照真实对话池
 # 踩过:断网/超时/重写仍脏一律返回空串安静跳拍，不拼模板兜底
 import asyncio
 import io
@@ -367,7 +368,7 @@ class ComposeMixin:
         return exp
 
     # === 提示词构建与草稿校验 ===
-    def _build_user_prompt(self, reason, drives, quiet_hours, st, recent, recent_chat, fix_note="", over=None):
+    def _build_user_prompt(self, reason, drives, quiet_hours, st, recent, recent_chat, fix_note="", over=None, guard_chat=None):
         """拼装 6~8 段动态 user_prompt"""
         dp = _daypart()
         now_dt = _now()
@@ -418,9 +419,19 @@ class ComposeMixin:
         if float(quiet_hours or 0.0) >= 4.0 or not recent_chat:
             _seed = self._memory_seed().strip()
             if _seed:
-                _used_pool = list(recent or []) + [f for _, f in (recent_chat or [])[-6:]]
-                if not _used_pool or self._max_similarity(_seed, _used_pool) < 0.35:
-                    lines.append("可选话头参考（自然顺口再用，不必硬扯）：" + _seed)
+                _chat_pool = list(recent or []) + [
+                    f for _, f in (guard_chat if guard_chat is not None else recent_chat or [])[-6:]
+                ]
+                _seed_lines = []
+                for _sl in _seed.splitlines():
+                    _sl = _sl.strip()
+                    if not _sl.startswith("- "):
+                        continue
+                    _sl = _sl[2:].strip()
+                    if _sl and self._max_similarity(_sl, _chat_pool) < 0.22:
+                        _seed_lines.append(_sl)
+                if _seed_lines:
+                    lines.append("可选话头参考（自然顺口再用，不必硬扯；近期说过的已滤掉）：" + "；".join(_seed_lines))
         if fix_note:
             lines.append("重审修正要求：" + fix_note)
         lines.append("现在说一句此刻最想说的话，只输出这句话本身")
@@ -455,7 +466,7 @@ class ComposeMixin:
             warn("gate", rule="invented_context", where="memory_seed", etype=type(e).__name__)
         return prior_corpus_set(" ".join(parts))
 
-    async def _check_draft(self, text, hist10, corpus_cache, user_lines=None):
+    async def _check_draft(self, text, hist10, corpus_cache, user_lines=None, extra_lines=None):
         """检查草稿是否触发相似度 / 异常词 / 无出处前情 / 同主题 / 复述她的原话。返回 (issues_list, corpus_cache)。"""
         issues = []
         if not text:
@@ -463,12 +474,13 @@ class ComposeMixin:
         _plain = re.sub(r"[（(][^()（）\n]*[）)]|\[[^\[\]\n]*\]", "", text).strip()
         if len(_plain) >= 14 and not re.search(r"[，、；？！…—,\?;!\n]", _plain):
             issues.append("长句中间缺少逗号或问号断句，请自然加上「，」或「？」")
-        sim = self._max_similarity(text, hist10)
+        _pool = list(hist10 or []) + list(extra_lines or [])
+        sim = self._max_similarity(text, _pool)
         if sim > 0.48:
             issues.append(f"与近期已发过于相似(sim={sim:.2f})，换个由头重写")
         _draft_topics = set(topic_hits_of(text))
         if _draft_topics:
-            for _prev in (hist10 or [])[:3]:
+            for _prev in list((hist10 or [])[:3]) + list((extra_lines or [])[-3:]):
                 _overlap = _draft_topics & set(topic_hits_of(_prev))
                 if _overlap:
                     issues.append(f"与最近主动消息重复同一主题「{'、'.join(sorted(_overlap))}」，换个由头重写")
@@ -502,26 +514,28 @@ class ComposeMixin:
             for _role, _frag in chat_raw
         ]
         _user_lines = [f for _role, f in chat_raw if _role == "user"]
-        prompt = self._build_user_prompt(reason, drives, quiet_hours, st, recent5, chat, over=over)
+        _assist_lines = [f for _role, f in chat_raw if _role == "assistant"]
+        _raw_chat = [f for _role, f in chat_raw]
+        prompt = self._build_user_prompt(reason, drives, quiet_hours, st, recent5, chat, over=over, guard_chat=_raw_chat)
         text, err = await self._call_llm(SYSTEM_PROMPT, prompt, max_tokens=220)
         if not text:
             self._abandoned_hint_pending = 0.0
             warn("exc", where="_compose", etype=str(err or "empty"), msg="LLM 直生失败或空回，安静跳拍")
             return ""
         corpus_cache = None
-        issues, corpus_cache = await self._check_draft(text, hist10, corpus_cache, _user_lines)
+        issues, corpus_cache = await self._check_draft(text, hist10, corpus_cache, _user_lines, _assist_lines)
         if not issues:
             return text
         info("gate", rule="review", hits="；".join(issues)[:80], action="rewrite_once")
         prompt2 = self._build_user_prompt(
-            reason, drives, quiet_hours, st, recent5, chat, fix_note="；".join(issues), over=over
+            reason, drives, quiet_hours, st, recent5, chat, fix_note="；".join(issues), over=over, guard_chat=_raw_chat
         )
         text2, err2 = await self._call_llm(SYSTEM_PROMPT, prompt2, max_tokens=220)
         if not text2:
             self._abandoned_hint_pending = 0.0
             warn("exc", where="_compose.rewrite", etype=str(err2 or "empty"), msg="重审重写失败，安静跳拍")
             return ""
-        issues2, _ = await self._check_draft(text2, hist10, corpus_cache, _user_lines)
+        issues2, _ = await self._check_draft(text2, hist10, corpus_cache, _user_lines, _assist_lines)
         if issues2:
             self._abandoned_hint_pending = 0.0
             info("gate", rule="review", hits="；".join(issues2)[:80], action="drop_after_rewrite")

@@ -8,6 +8,7 @@
 # 变更:2026-12-28: 记录用户叫停信号与场景道具命中，纳入 _rhythm_nudges 动态避让
 # 变更:2026-12-29: 叫停避让提示改为只应一句或停住，不复述自己会怎么做
 # 变更:2026-12-29: 主动回声改为按条记账，近 3 轮补同主题避让，reply 记录 topic_hits
+# 变更:2026-12-29: 主动回声余量改落 pulse_state(recall_key/recall_left)，重启不复活旧账
 # 踩过:首版把三行@filter装饰器一起带过来导致重复注册钩子；装饰器只留main
 # 依赖:与main同源的包内导入；不import main避免环
 # 被谁用:main.AstrPulse 的三个方法转调
@@ -269,41 +270,30 @@ async def check_state(self, event: AstrMessageEvent, mode: str = "feel"):
         return "状态条这会儿读不出来（内部错：%s）" % type(e).__name__
 
 
-def _mark_recall_exhausted(self, st, umo_cur: str) -> None:
+async def _mark_recall_exhausted(self, st, umo_cur: str) -> None:
     """进入亲密段时清空当前主动消息回声余量，防止收尾后翻出几小时前的旧主动闲聊"""
     _pro_at = str((st or {}).get("last_proactive_at") or "")
-    if not _pro_at:
-        return
-    _cmap = self._recall_consumed_map
-    _cmap.pop(umo_cur, None)
-    _cmap[umo_cur] = (_pro_at, -1)
-    if len(_cmap) > 64:
-        _cmap.pop(next(iter(_cmap)), None)
+    if _pro_at:
+        await self._run_db(self.save_fields, st, recall_key=_pro_at, recall_left=0)
     _act_map = getattr(self, "_recall_active_turn", None)
     if isinstance(_act_map, dict):
         _act_map.pop(umo_cur, None)
 
 
-def _consume_recall_note(self, st, umo_cur: str, *, is_task: bool = False) -> str:
-    """统一日常的主动回声消费管道：按单条消息时刻记账，最多提醒 2 轮且随回复扣减，新消息不复活旧账。"""
+async def _consume_recall_note(self, st, umo_cur: str, *, is_task: bool = False) -> str:
+    """统一日常的主动回声消费管道：按单条消息时刻记账并落 DB，最多提醒 2 轮且随回复扣减，新消息不复活旧账。"""
     if is_task:
         return ""
     _pro_at = str((st or {}).get("last_proactive_at") or "")
     if not _pro_at:
         return ""
     _replied = int((st or {}).get("last_proactive_replied") or 0)
-    _cmap = self._recall_consumed_map
-    _rec = _cmap.get(umo_cur)
-    if isinstance(_rec, str):
-        _rec = (_rec, 0)
-    if not isinstance(_rec, tuple) or len(_rec) < 2 or _rec[0] != _pro_at:
+    _saved_key = str((st or {}).get("recall_key") or "")
+    if _saved_key != _pro_at:
         _left = 2
-        _cmap.pop(umo_cur, None)
-        _cmap[umo_cur] = (_pro_at, _left)
-        if len(_cmap) > 64:
-            _cmap.pop(next(iter(_cmap)), None)
+        await self._run_db(self.save_fields, st, recall_key=_pro_at, recall_left=_left)
     else:
-        _left = int(_rec[1])
+        _left = int((st or {}).get("recall_left") or 0)
     if _left < 0 or (_replied == 1 and _left <= 0):
         return ""
     _rcl = _proactive_recall_note(st)
@@ -347,7 +337,7 @@ async def inject_mood(self, event: AstrMessageEvent, req) -> None:
         _int_nudge = _rhythm_nudges(_recent_hist, intimate=True, user_text=_usr_raw)
         if _int_nudge:
             _int_parts.append("【本轮节奏避让】" + "；".join(_int_nudge))
-        _mark_recall_exhausted(self, st, _umo_cur)
+        await _mark_recall_exhausted(self, st, _umo_cur)
         if _int_parts:
             try:
                 push_turn(req, "\n".join(_int_parts), umo=_umo_cur)
@@ -423,7 +413,7 @@ async def inject_mood(self, event: AstrMessageEvent, req) -> None:
     else:
         _clock_rule = ""
 
-    _rcl = _consume_recall_note(self, st, _umo_cur, is_task=_is_task)
+    _rcl = await _consume_recall_note(self, st, _umo_cur, is_task=_is_task)
 
     _talk_rule = "接话：接住她的意思或情绪往前顺半步，不复读她刚用过的动词当起手，字面短时先顺感觉搭话不硬编剧情"
     if _rcl:
@@ -468,11 +458,12 @@ async def scene_shape_on_reply(self, event: AstrMessageEvent, response) -> None:
     _act_map = getattr(self, "_recall_active_turn", None)
     if isinstance(_act_map, dict) and _umo_r in _act_map:
         _act_at = _act_map.pop(_umo_r, "")
-        _cmap_r = getattr(self, "_recall_consumed_map", None)
-        if isinstance(_cmap_r, dict) and _act_at:
-            _rec_r = _cmap_r.get(_umo_r)
-            if isinstance(_rec_r, tuple) and len(_rec_r) >= 2 and _rec_r[0] == _act_at:
-                _cmap_r[_umo_r] = (_act_at, max(0, int(_rec_r[1]) - 1))
+        if _act_at:
+            async def _dec_recall():
+                _st_r = self._load() or {}
+                if str(_st_r.get("recall_key") or "") == _act_at:
+                    self.save_fields(_st_r, recall_left=max(0, int(_st_r.get("recall_left") or 0) - 1))
+            await self._run_db(_dec_recall)
     _ph_r = intimate_phase(_umo_r)
     self._last_reply_asked = ("？" in text or "?" in text)
     _shapes = self._reply_shapes

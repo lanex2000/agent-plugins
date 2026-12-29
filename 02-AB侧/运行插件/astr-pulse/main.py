@@ -7,6 +7,7 @@
 # 变更:2026-12-25(Gemini 4 Neon): _on_msg 补 _BUSY_HOLD_RE 兜底，明确交代「先自己待着/别催/等我自己找你」时同步进 away_until 静默
 # 变更:2026-12-29: 触碰包收口: 删 _inc 补刀与 reply_landed 数值，间隔档改读 touch_scale，正向统一 damp_up，兜底改 DEFAULTS
 # 变更:2026-12-29: 她回复落账时把 proactive_batch 收成最新一条，旧批次不再回灌
+# 变更:2026-12-29: 主动回声余量改落 pulse_state(recall_key/recall_left)，删内存账本与清理分支
 # 踩过:卸载钩子必须是类体内的 async def terminate(self)；__init__ 须显式设 self.config = config
 from datetime import timedelta
 import asyncio
@@ -98,7 +99,6 @@ class AstrPulse(StoreMixin, RemindMixin, EngineMixin, SendMixin, ComposeMixin, s
         self._quota_floor = False
         self._over_pending = {}
         self._reply_shapes = {}
-        self._recall_consumed_map = {}
         self._burst_task = None
         self._td_log = None
         self._skip_log_at = None
@@ -208,7 +208,7 @@ Args:
     # === 消息事件处理 ===
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def _on_msg(self, event: AstrMessageEvent):
-        """对方说话＝一次触碰：驱动条往松的方向走，保留 proactive_batch 不清、仅置 last_proactive_replied=1"""
+        """对方说话＝一次触碰：驱动条往松的方向走，批次收成最新一条并置 last_proactive_replied=1"""
         _txt = str(getattr(event, "message_str", "") or "")
         if _txt.lstrip().startswith("/"):
             return
@@ -403,9 +403,8 @@ Args:
                 fields["last_proactive_text"] = ""
                 fields["last_proactive_at"] = ""
                 fields["last_proactive_replied"] = 0
-                _rc_cm = getattr(self, "_recall_consumed_map", None)
-                if isinstance(_rc_cm, dict):
-                    _rc_cm.pop(_imo, None)
+                fields["recall_key"] = ""
+                fields["recall_left"] = 0
                 _rc_act = getattr(self, "_recall_active_turn", None)
                 if isinstance(_rc_act, dict):
                     _rc_act.pop(_imo, None)
