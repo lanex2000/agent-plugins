@@ -6,6 +6,7 @@
 # 变更:2026-12-22(Gemini 4 Neon): away_until 满 3 轮自动解除时同步回调 next_allowed；_last_touch_mid 加固为短窗 (mid, text_hash) 去重
 # 变更:2026-12-25(Gemini 4 Neon): _on_msg 补 _BUSY_HOLD_RE 兜底，明确交代「先自己待着/别催/等我自己找你」时同步进 away_until 静默
 # 变更:2026-12-29: 触碰包收口: 删 _inc 补刀与 reply_landed 数值，间隔档改读 touch_scale，正向统一 damp_up，兜底改 DEFAULTS
+# 变更:2026-12-29: 她回复落账时把 proactive_batch 收成最新一条，旧批次不再回灌
 # 踩过:卸载钩子必须是类体内的 async def terminate(self)；__init__ 须显式设 self.config = config
 from datetime import timedelta
 import asyncio
@@ -392,6 +393,9 @@ Args:
             if (bool(st.get("last_proactive_text")) or bool(_parse_proactive_batch(st.get("proactive_batch")))) and st.get("last_proactive_replied") in (0, -1):
                 fields["last_proactive_replied"] = 1
                 fields["noreply"] = 0
+                _b_trim = _parse_proactive_batch(st.get("proactive_batch"), now=_now())
+                if _b_trim:
+                    fields["proactive_batch"] = json.dumps([_b_trim[-1]], ensure_ascii=False)
                 info("decide", what="reply_landed", why="她接了上次那条，情绪往松的方向走")
             if _hooks._USER_STOP_RE.search(_t_strip):
                 # 叫停后清掉主动回声批次，免得旧话题靠接茬提示继续进注入

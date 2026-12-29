@@ -3,6 +3,7 @@
 # 入口:class StoreMixin、_close_conn、parse_unknown_target、_parse_proactive_batch
 # 判据:python3 -m compileall -q astr-pulse && 离线冒烟测试 _run_db 单线程串行无死锁与优雅关闭
 # 变更:2026-12-12(Gemini 4 Neon): 拆出提醒逻辑至 pulse_remind.py；新增 _run_db 单线程异步执行器；收口 _recent_sent 与 _mark_proactive_replied_log
+# 变更:2026-12-29: 主动回声时效收窄为 PROACTIVE_RECALL_HOURS=2h，并补 _recent_reasons 供由头冷却
 # 踩过:老库可能带 19 个历史废弃列且无 proactive_batch，绝不 DROP/重建表，只幂等 ADD COLUMN 并忽略旧列；严禁在 _run_db 闭包内嵌套调用 _run_db
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
@@ -32,6 +33,7 @@ from .pulse_text import _mood_sticky, _now, _parse
 # === 连接与迁移辅助 ===
 PROACTIVE_BATCH_MAX = 3
 PROACTIVE_BATCH_HOURS = 8.0
+PROACTIVE_RECALL_HOURS = 2.0
 
 _TLS = threading.local()
 
@@ -724,6 +726,28 @@ class StoreMixin:
         except Exception:  # noqa: BLE001
             swallow("pulse_store._recent_sent")
             return []
+
+    def _recent_reasons(self, hours=12.0):
+        """近 N 小时已发主动消息用过的由头集合(避免同一主题反复触发)"""
+        try:
+            cutoff = (_now() - timedelta(hours=float(hours))).isoformat(timespec="seconds")
+            with self._conn() as c:
+                rows = c.execute(
+                    "SELECT meta FROM pulse_log WHERE kind LIKE 'sent%' AND ts >= ?",
+                    (cutoff,),
+                ).fetchall()
+        except Exception:  # noqa: BLE001
+            swallow("pulse_store._recent_reasons")
+            return set()
+        out = set()
+        for (meta,) in rows:
+            try:
+                reason = json.loads(meta or "{}").get("reason")
+            except (TypeError, ValueError):
+                continue
+            if reason:
+                out.add(str(reason))
+        return out
 
     def _mark_proactive_replied_log(self, last_proactive_at, reply_min):
         """把最近一条 sent* 日志(排除提醒/开机通知)的 meta 补写 replied=1 与 reply_min"""

@@ -3,6 +3,7 @@
 # 入口:TZ DATA_DIR DB_PATH TICK_* MODEL_TIMEOUT_S BEAT_TIMEOUT_S DAILY_SEND_CAP MOOD_STYLES EXCEPTION_WORDS PRIOR_* DAYPART_HINT
 # 判据:python3 -m compileall -q astr-pulse 通过；时序/配额常量与交互正则加载零副作用
 # 变更:2026-12-02(Gemini 4 Neon): 迁入原 pulse_const 6 个运行期常量、MOOD_STYLES、6 个交互正则与重审闭环常量，废除 pulse_const/pools
+# 变更:2026-12-29: 新增 TOPIC_GUARD 主题词表与 topic_hits_of，作为 compose 与 hooks 共用的语义重复护栏真源
 # 踩过:TICK_BASE_SECONDS 必须是 TICK_SECONDS 的整数倍；MOOD_STYLES 迁出时须清掉旧家务/查岗脏词
 import os
 import re
@@ -164,6 +165,23 @@ CONTENT_RULE = (
     "内容：少报生活流（自己刚做了什么、屋里物象、家务细节），多闲聊——"
     "接她的话、聊一个判断或想法、猜猜她那边的状态；允许整句不带物象，不盘问行踪。"
 )
+
+# ── 语义重复护栏：近几轮同主题检测(compose 与 hooks 共用唯一真源) ─────────
+TOPIC_GUARD = (
+    ("亲近邀约", re.compile(r"抱着你|抱一会儿?|搂着|贴着|挨着|靠着|靠过来|凑近|凑过来|手搁|搁在.{0,2}腰|腰上|坐会儿|坐一会儿")),
+    ("等回来", re.compile(r"等你回来|等你|回来了|回来啦")),
+    ("吃食", re.compile(r"煮面|下碗面|盛饭|吃没吃|吃了没|吃饭|喝点|热.{0,2}汤|早饭|晚饭|午饭")),
+)
+
+
+def topic_hits_of(text):
+    """返回文本命中的主题标签列表(去重)。"""
+    t = str(text or "")
+    out = []
+    for tag, rx in TOPIC_GUARD:
+        if rx.search(t):
+            out.append(tag)
+    return out
 
 CHAT_DENY_REASONS = ("reminder", "boot_notice")
 

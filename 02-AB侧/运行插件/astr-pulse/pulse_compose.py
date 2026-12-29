@@ -6,6 +6,7 @@
 # 变更:2026-12-22(Gemini 4 Neon): 清掉残留「大人」，补齐禁套话/标点/称呼约束并收窄 _EXCEPTION_RE 误杀
 # 变更:2026-12-25(Gemini 4 Neon): _build_user_prompt 注入 _memory_seed 前按近期已发/对话做 bigram 去重防同记忆复读；_check_draft 相似度门槛收紧至 0.48
 # 变更:2026-12-26(Gemini 4 Neon): 三段提示词补明句中用全角逗号/问号断句；_check_draft 拦截 >=14 字无标点长串走重审补标点
+# 变更:2026-12-29: 主动回声只回最近一条且限 2h；提示词不再带她的原话；回复后同样查重并拦复述她的三字短语与同主题
 # 踩过:断网/超时/重写仍脏一律返回空串安静跳拍，不拼模板兜底
 import asyncio
 import io
@@ -36,8 +37,9 @@ from .pulse_rules import (
     PRIOR_CORPUS_MSGS,
     SOLILOQUY_FILE,
     SOLILOQUY_GAP_MIN,
+    topic_hits_of,
 )
-from .pulse_store import PROACTIVE_BATCH_HOURS, PROACTIVE_BATCH_MAX, _parse_proactive_batch
+from .pulse_store import PROACTIVE_RECALL_HOURS, _parse_proactive_batch
 from .pulse_text import (
     _daypart,
     _now,
@@ -93,6 +95,25 @@ _EXC_PATTERNS = {
 _EXCEPTION_RE = re.compile(
     "|".join(_EXC_PATTERNS.get(w, re.escape(w)) for w in EXCEPTION_WORDS)
 )
+_STOP_CHARS = set("你我的了是在有就不都也很还要什么这那吗呢吧啊哦她它和与把被给对向从到着过地得之其")
+
+
+def _user_phrase_hit(text, user_lines):
+    """草稿里引号内三字以上或任意四字片段复述了她近期原话则返回该片段。"""
+    _raw = str(text or "")
+    _plain_txt = re.sub(r"[^\u4e00-\u9fff]", "", _raw)
+    _quoted = re.findall(r"[「『“\"]([^」』”\"]{3,})[」』”\"]", _raw)
+    for _line in (user_lines or []):
+        _plain_line = re.sub(r"[^\u4e00-\u9fff]", "", str(_line or ""))
+        for _q in _quoted:
+            _qp = re.sub(r"[^\u4e00-\u9fff]", "", _q)
+            if _qp and _qp in _plain_line:
+                return _qp
+        for _i in range(len(_plain_line) - 3):
+            _g = _plain_line[_i:_i + 4]
+            if _g in _plain_txt and not all(_ch in _STOP_CHARS for _ch in _g):
+                return _g
+    return ""
 
 
 # === 回忆标签与备注 ===
@@ -110,34 +131,29 @@ def _coarse_age_tag(ts_dt, now_dt):
     return "〔%d小时前〕" % hrs
 
 
-def proactive_recall_note(st, hours=PROACTIVE_BATCH_HOURS):
-    """3 条 / 8 小时接茬回忆：严格保留前缀供 core_hygiene 剥除，单条带粗粒度相对时间，输出单行无换行。"""
+def proactive_recall_note(st, hours=PROACTIVE_RECALL_HOURS):
+    """接茬回忆只回最近一条主动消息(2h 内)：旧批次不再重灌，严格保留前缀供 core_hygiene 剥除，单行无换行。"""
     st = st or {}
     now_dt = _now()
-    batch = _parse_proactive_batch(st.get("proactive_batch"), now=now_dt, hours=hours,
-                                   max_items=PROACTIVE_BATCH_MAX)
-    if not batch:
-        txt = str(st.get("last_proactive_text") or "").strip()
-        at = _parse(st.get("last_proactive_at") or "")
-        if txt and at and (now_dt - at).total_seconds() <= float(hours) * 3600.0:
-            batch = [[at.isoformat(timespec="seconds"), txt]]
-    if not batch:
+    item = None
+    txt = str(st.get("last_proactive_text") or "").strip()
+    at = _parse(st.get("last_proactive_at") or "")
+    if txt and at and (now_dt - at).total_seconds() <= float(hours) * 3600.0:
+        item = (at, txt)
+    if item is None:
+        batch = _parse_proactive_batch(st.get("proactive_batch"), now=now_dt, hours=hours,
+                                       max_items=1)
+        if batch:
+            item = (_parse(batch[-1][0]), str(batch[-1][1]))
+    if not item or item[0] is None:
         return ""
-    newest_dt = _parse(batch[-1][0])
-    if not newest_dt:
+    at, txt = item
+    clean = " ".join(txt.split())
+    if not clean:
         return ""
-    _age_min = max(0.0, (now_dt - newest_dt).total_seconds() / 60.0)
+    _age_min = max(0.0, (now_dt - at).total_seconds() / 60.0)
     _lead = "〔你刚主动跟她说过〕" if _age_min <= 40 else "〔你早些时候主动跟她说过〕"
-    snippets = []
-    for _ts_s, _txt in batch[-PROACTIVE_BATCH_MAX:]:
-        clean = " ".join(str(_txt or "").split())
-        if clean:
-            _tag = _coarse_age_tag(_parse(_ts_s), now_dt)
-            snippets.append(_tag + clean[:60])
-    if not snippets:
-        return ""
-    joined = "；".join(snippets)
-    return _lead + joined + "(如果她这句是简短应声或顺着追问如「嗯？」「怎么了」「比如什么」「为什么」「什么意思」「展开说说」「？」「在呢」，就是在接你最近主动发的那一条，必须顺着上面最新那句自然接话、不答非所问；只有当她明确开启新话题或只报近况时，才当没发过)"
+    return _lead + _coarse_age_tag(at, now_dt) + clean[:60] + "(如果她这句是简短应声或顺着追问如「嗯？」「怎么了」「比如什么」「为什么」「什么意思」「展开说说」「？」「在呢」，就是在接你最近主动发的那一条，必须顺着上面最新那句自然接话、不答非所问；只有当她明确开启新话题或只报近况时，才当没发过)"
 
 
 class ComposeMixin:
@@ -268,7 +284,7 @@ class ComposeMixin:
         info("gate", rule="worth_saying", hits=str(text)[:12], action="pass" if ok else "veto")
         return ok
 
-    async def _recent_chat(self, n=6):
+    async def _recent_chat(self, n=6, raw_user=True):
         try:
             cm = getattr(self.context, "conversation_manager", None)
             if not cm or not self._umo:
@@ -303,7 +319,10 @@ class ComposeMixin:
             txt = " ".join(str(txt).split())
             if not txt:
                 continue
-            out.append(("user" if m.get("role") == "user" else "assistant", txt[:60]))
+            _role = "user" if m.get("role") == "user" else "assistant"
+            if _role == "user" and not raw_user:
+                txt = "〔她的原话已隐去，不许复述或编造她的措辞〕"
+            out.append((_role, txt[:60]))
         return out
 
     _bigrams = staticmethod(_bigrams)
@@ -374,14 +393,15 @@ class ComposeMixin:
         lines.append("；".join(_p2))
         lines.append(CONTENT_RULE)
         prev = (st.get("last_proactive_text") or "").strip()
-        if prev and not st.get("last_proactive_replied"):
-            lines.append(f"未接前句：你上次主动说的是「{prev}」，她没回；这次别重复，换个方向或往前推半步")
+        if prev:
+            _prev_tag = "她已回，别绕回同一件事" if st.get("last_proactive_replied") else "她没回"
+            lines.append(f"上次主动说的是「{prev}」（{_prev_tag}）；这次必须换由头或往前推半步，不复用原句、不复述她的原话")
         if recent_chat:
-            lines.append("最近对话片段（别原样复述，合适再顺带接）：")
+            lines.append("最近对话片段（别原样复述，合适再顺带接；她的原话已隐去，别编造或照抄她的措辞）：")
             for _role, _frag in recent_chat[-6:]:
                 lines.append("  " + ("她：" if _role == "user" else "你：") + _frag)
         if recent:
-            lines.append("最近发过（换由头、别复读）：" + " ｜ ".join(t[:40] for t in recent[:5]))
+            lines.append("最近主动发过（都不许复读，挑没说过的话题）：" + " ｜ ".join(t[:60] for t in recent[:3]))
             opens = [k for k in (_open_keys(t) for t in recent[:OPEN_BAN_N]) if k]
             if opens:
                 lines.append("开头三字避开：" + "、".join(opens))
@@ -435,8 +455,8 @@ class ComposeMixin:
             warn("gate", rule="invented_context", where="memory_seed", etype=type(e).__name__)
         return prior_corpus_set(" ".join(parts))
 
-    async def _check_draft(self, text, hist10, corpus_cache):
-        """检查草稿是否触发相似度(>0.55) / 异常词 / 无出处前情。返回 (issues_list, corpus_cache)。"""
+    async def _check_draft(self, text, hist10, corpus_cache, user_lines=None):
+        """检查草稿是否触发相似度 / 异常词 / 无出处前情 / 同主题 / 复述她的原话。返回 (issues_list, corpus_cache)。"""
         issues = []
         if not text:
             return ["empty"], corpus_cache
@@ -446,6 +466,16 @@ class ComposeMixin:
         sim = self._max_similarity(text, hist10)
         if sim > 0.48:
             issues.append(f"与近期已发过于相似(sim={sim:.2f})，换个由头重写")
+        _draft_topics = set(topic_hits_of(text))
+        if _draft_topics:
+            for _prev in (hist10 or [])[:3]:
+                _overlap = _draft_topics & set(topic_hits_of(_prev))
+                if _overlap:
+                    issues.append(f"与最近主动消息重复同一主题「{'、'.join(sorted(_overlap))}」，换个由头重写")
+                    break
+        _phrase = _user_phrase_hit(text, user_lines)
+        if _phrase:
+            issues.append(f"别复述她说过的话「{_phrase}」，换自己的说法或换个由头")
         exc_m = _EXCEPTION_RE.search(text)
         if exc_m:
             issues.append(f"不要编异常事件「{exc_m.group(0)}」")
@@ -466,7 +496,12 @@ class ComposeMixin:
             return ""
         hist10, st = _ctx
         recent5 = hist10[:5]
-        chat = await self._recent_chat(6)
+        chat_raw = await self._recent_chat(6)
+        chat = [
+            (_role, ("〔她的原话已隐去，不许复述或编造她的措辞〕" if _role == "user" else _frag))
+            for _role, _frag in chat_raw
+        ]
+        _user_lines = [f for _role, f in chat_raw if _role == "user"]
         prompt = self._build_user_prompt(reason, drives, quiet_hours, st, recent5, chat, over=over)
         text, err = await self._call_llm(SYSTEM_PROMPT, prompt, max_tokens=220)
         if not text:
@@ -474,7 +509,7 @@ class ComposeMixin:
             warn("exc", where="_compose", etype=str(err or "empty"), msg="LLM 直生失败或空回，安静跳拍")
             return ""
         corpus_cache = None
-        issues, corpus_cache = await self._check_draft(text, hist10, corpus_cache)
+        issues, corpus_cache = await self._check_draft(text, hist10, corpus_cache, _user_lines)
         if not issues:
             return text
         info("gate", rule="review", hits="；".join(issues)[:80], action="rewrite_once")
@@ -486,7 +521,7 @@ class ComposeMixin:
             self._abandoned_hint_pending = 0.0
             warn("exc", where="_compose.rewrite", etype=str(err2 or "empty"), msg="重审重写失败，安静跳拍")
             return ""
-        issues2, _ = await self._check_draft(text2, hist10, corpus_cache)
+        issues2, _ = await self._check_draft(text2, hist10, corpus_cache, _user_lines)
         if issues2:
             self._abandoned_hint_pending = 0.0
             info("gate", rule="review", hits="；".join(issues2)[:80], action="drop_after_rewrite")

@@ -7,6 +7,7 @@
 # 变更:2026-12-26(Gemini 4 Neon): 抽单一 _consume_recall_note 统一主动回声消费(进入 intimate 清零旧回声)；亲密双括号改为单轮超标即刻避让；实施方案 A 移除 afterglow 特判分支
 # 变更:2026-12-28: 记录用户叫停信号与场景道具命中，纳入 _rhythm_nudges 动态避让
 # 变更:2026-12-29: 叫停避让提示改为只应一句或停住，不复述自己会怎么做
+# 变更:2026-12-29: 主动回声改为按条记账，近 3 轮补同主题避让，reply 记录 topic_hits
 # 踩过:首版把三行@filter装饰器一起带过来导致重复注册钩子；装饰器只留main
 # 依赖:与main同源的包内导入；不import main避免环
 # 被谁用:main.AstrPulse 的三个方法转调
@@ -27,6 +28,7 @@ from .pulse_drives import (
 from .pulse_rules import (
     CLOCK_GAP_MIN,
     MOOD_STYLES,
+    topic_hits_of,
 )
 from .pulse_text import (
     _drive_band,
@@ -176,7 +178,15 @@ def _rhythm_nudges(recent_hist, *, intimate=False, user_text=""):
         if _cn >= 2:
             nudge.append("近几轮重复用了「%s」，这轮换个动作或话题" % _pw)
             break
-    return nudge[:2]
+    _topic_cnt = {}
+    for _h in recent_hist[-3:]:
+        for _tw in (_h.get("topic_hits") or ()):
+            _topic_cnt[_tw] = _topic_cnt.get(_tw, 0) + 1
+    for _tw, _cn in _topic_cnt.items():
+        if _cn >= 2:
+            nudge.append("近几轮总绕着「%s」这个话题，这轮换个新由头或念头，别接着复述" % _tw)
+            break
+    return nudge[:3]
 
 
 # === 状态查询工具钩子 ===
@@ -275,7 +285,7 @@ def _mark_recall_exhausted(self, st, umo_cur: str) -> None:
 
 
 def _consume_recall_note(self, st, umo_cur: str, *, is_task: bool = False) -> str:
-    """统一日常的主动回声消费管道（最多提醒 2 轮且随回复扣减，杜绝旧回声永动）"""
+    """统一日常的主动回声消费管道：按单条消息时刻记账，最多提醒 2 轮且随回复扣减，新消息不复活旧账。"""
     if is_task:
         return ""
     _pro_at = str((st or {}).get("last_proactive_at") or "")
@@ -498,6 +508,7 @@ async def scene_shape_on_reply(self, event: AstrMessageEvent, response) -> None:
         "int_pet_hits": list(dict.fromkeys(_INTIMATE_PET_RE.findall(_ts))) if _ph_r == "intimate" else [],
         "user_stop": bool(_USER_STOP_RE.search(str(getattr(event, "message_str", "") or ""))),
         "prop_hits": list(dict.fromkeys(_PROP_RE.findall(_ts))),
+        "topic_hits": topic_hits_of(_ts),
     }
     _hist = list(_shapes.get(_umo_r) or [])
     _hist.append(_rec)

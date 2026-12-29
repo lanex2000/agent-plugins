@@ -4,6 +4,7 @@
 # 判据:python3 -m compileall -q astr-pulse && 离线冒烟测试 _run_db 串行与提醒取消防重发
 # 变更:2026-12-12(Gemini 4 Neon): 异步热路径 DB 读写收口至 _run_db 闭包，外发常量/门禁切至 pulse_send，透传 _over 给 _compose 与 _scene_only_guard
 # 变更:2026-12-29: _step_drives 调用 _tick_drives 去掉已删的 quiet_raw 参
+# 变更:2026-12-29: _pick_reason 对同一由头做 12h 冷却并对高值驱动软衰减，避免常驻高值反复抢占
 # 踩过:连发补句须透传启动前快照的 tier/reason_src，断网跳拍不累加 veto_streak
 import asyncio
 from datetime import timedelta
@@ -703,6 +704,7 @@ class BeatMixin:
     def _pick_reason(self, drives, quiet_hours):
         self._last_reason_src = ""
         _st = self._load() or {}
+        _cooled = self._recent_reasons(12.0)
         _today = _now().strftime("%Y-%m-%d")
         _over_n = int(_st.get("over_n") or 0) if _st.get("over_day") == _today else 0
         _until = _parse(_st.get("over_until") or "")
@@ -740,9 +742,12 @@ class BeatMixin:
                 ok, cur, val = True, float(drives.get(alt[0], 0.0)), eff_need(float(alt[1]), _stage_p, _hour_p, key)
             if ok:
                 _thr_all.append([key, round(cur, 1), val])
-            if ok and key not in band:
+            if ok and key not in band and key not in _cooled:
                 extra.append(key)
-                extra_w[key] = 1.0 + min(2.0, (cur - val) / 10.0)
+                _excess = min(2.0, (cur - val) / 10.0)
+                if cur >= 70.0:
+                    _excess *= 0.5
+                extra_w[key] = 1.0 + _excess
         band = band + extra
         last = _st.get("last_reason") or ""
         pool = [k for k in band if k != last] or band
