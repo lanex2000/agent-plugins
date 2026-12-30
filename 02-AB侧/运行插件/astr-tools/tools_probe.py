@@ -1,8 +1,9 @@
 # tools_probe.py —— 本会话读回:session_tail(最近 n 条收发)/event_probe(窗口内事件统计)，单连接只读 + mtime_ns 自动失效缓存
 # 做什么:本会话读回——session_tail 取最近 n 条收发，event_probe 统计窗口内事件
-# 入口:session_probe session_tail event_probe _ro _rows _fmt_ts _db_mtime_ns(自检:py -3 tools_probe.py --check)
-# 判据:py -3 tools_probe.py --check → 打印最近 5 条收发且 FIELDS_OK；py -3 -m py_compile 通过
-# 踩过:单独跑 --check 时无包上下文，须兼容直接导入与相对导入
+# 入口:session_probe session_tail event_probe _ro _rows _fmt_ts _db_mtime_ns
+# 判据:python3 -m compileall -q astr-tools 通过；session_probe 返回本会话收发与窗口统计
+# 变更:2026-12-30: 移除生产模块内的 _check 诊断入口与 __main__，测试件只留云端
+# 踩过:直接导入时无包上下文，须兼容直接导入与相对导入
 # 依赖:tools_cache(TTLCache)、tools_const(AB_PLUGIN_LOG_ROOT)、tools_gates(safe_int)、sqlite3/os/time
 # 被谁用:main.py 的 AstrToolsPlugin(session_probe 委托到本件)
 # 不许做:不写库、不改库(一律 mode=ro)、不发消息、不删件、不建目录
@@ -294,25 +295,3 @@ def session_probe(umo: str, n: int = TAIL_DEFAULT, minutes: int = PROBE_DEFAULT_
     """合并本会话最近收发与窗口内事件统计，一次看全。"""
     return event_probe(umo, minutes) + "\n" + session_tail(umo, n)
 
-
-# === 自检入口 ===
-def _check() -> None:
-    """自检：用真实归档库（只读）跑一遍，打印最近 5 条与窗口统计。"""
-    con = _ro(archive_db_path())
-    try:
-        cur = con.cursor()
-        umo = list(cur.execute("select umo from messages order by id desc limit 1"))[0][0]
-    finally:
-        con.close()
-    print("umo:", umo)
-    print(session_tail(umo, 5))
-    print(event_probe(umo, 120))
-    print("FIELDS_OK")
-
-
-if __name__ == "__main__":
-    import sys
-    if "--check" in sys.argv:
-        _check()
-    else:
-        print("用法：py -3 tools_probe.py --check")
