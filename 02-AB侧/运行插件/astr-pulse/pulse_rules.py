@@ -5,6 +5,7 @@
 # 变更:2026-12-02(Gemini 4 Neon): 迁入原 pulse_const 6 个运行期常量、MOOD_STYLES、6 个交互正则与重审闭环常量，废除 pulse_const/pools
 # 变更:2026-12-29: 新增 TOPIC_GUARD 主题词表与 topic_hits_of，作为 compose 与 hooks 共用的语义重复护栏真源
 # 变更:2026-12-29: 主题词表扩到工作插件/休息犯困/出门走动/名分关系
+# 变更:2026-12-30: 静默时段 QUIET_HOURS 由 0-6 改为 0-8，白昼窗口同步从 8 点起
 # 踩过:TICK_BASE_SECONDS 必须是 TICK_SECONDS 的整数倍；MOOD_STYLES 迁出时须清掉旧家务/查岗脏词
 import os
 import re
@@ -40,7 +41,7 @@ PRESENCE_MINUTES = 30
 ASK_QUIET_IN_SCENE = 0.25
 ASK_QUIET_IN_WINDOW = 20.0 / 60.0
 
-QUIET_HOURS = (0, 6)       # 深夜(00:00–06:00)零主动
+QUIET_HOURS = (0, 8)       # 深夜(00:00–08:00)零主动
 DAY_START_HOUR = QUIET_HOURS[1]
 NIGHT_START_HOUR = 18
 
