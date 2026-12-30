@@ -5,6 +5,7 @@
 # 变更:2026-12-29: gratitude 注释改为实际抬升来源(夸奖与余韵)，已无 gave 事件
 # 变更:2026-12-29: 触碰包收成一表(TOUCH_*)并删 positive_bump;方案B:增益0.30/满档5分钟/warm只留余韵与欲望减半
 # 变更:2026-12-30: positive_eval 阈值跟随方案B单条触碰幅度下调，避免正事件恒判 under
+# 变更:2026-12-30: 下行侧提速——INERTIA_KEEP 0.65→0.45，sulk 衰减 0.00348→0.012，配合负向优先心情档
 # 依赖:标准库
 # 被谁用:main / pulse_arbiter / pulse_beat / pulse_compose / pulse_engine / pulse_hooks / pulse_send / pulse_store / pulse_tables / pulse_text / pulse_tick
 # 不许做:不写 IO、不读写库、不发消息
@@ -24,7 +25,7 @@ DEFAULTS = {
     "stress": {"base": 7.7273, "decay": 0.024},
     "fatigue": {"base": 8.4091, "decay": 0.0132},
     "missing": {"base": 6.5909, "decay": 0.00132},        # 想念：黏得久
-    "sulk": {"base": 5.9091, "decay": 0.00348},          # 委屈：消得慢
+    "sulk": {"base": 5.9091, "decay": 0.012},            # 委屈：消得慢，但不拖过几天
     "pride": {"base": 7.5, "decay": 0.042},              # 小得意
     "shy": {"base": 6.3636, "decay": 0.072},             # 害羞：消退最快
     "anticipation": {"base": 8.6364, "decay": 0.036},    # 期待
@@ -40,8 +41,8 @@ DEFAULTS = {
 SAT_DAMP = {"gt": 94.0, "mul": 0.35}
 
 # 曲线参数：惯性、到顶溢出、一天底色、长期无人封顶
-# 惯性：回归速率折减系数(0 为无惯性)
-INERTIA_KEEP = 0.65
+# 惯性：保留的回归惯性比例；回归步长乘 (1 - INERTIA_KEEP)，0 为无惯性
+INERTIA_KEEP = 0.45
 
 # 到顶溢出：超过 OVERFLOW_AT 的部分按比例转给承接维
 OVERFLOW_AT = 96.0
