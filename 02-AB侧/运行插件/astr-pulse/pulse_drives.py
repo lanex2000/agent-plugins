@@ -4,6 +4,7 @@
 # 变更:2026-12-02(Gemini 4 Neon): 修正 REASON_TEXT[curious] 与 REASON_STANCE[over_joy] 指令真源，补齐维度集合与 GROUP_K 守卫
 # 变更:2026-12-29: gratitude 注释改为实际抬升来源(夸奖与余韵)，已无 gave 事件
 # 变更:2026-12-29: 触碰包收成一表(TOUCH_*)并删 positive_bump;方案B:增益0.30/满档5分钟/warm只留余韵与欲望减半
+# 变更:2026-12-30: positive_eval 阈值跟随方案B单条触碰幅度下调，避免正事件恒判 under
 # 依赖:标准库
 # 被谁用:main / pulse_arbiter / pulse_beat / pulse_compose / pulse_engine / pulse_hooks / pulse_send / pulse_store / pulse_tables / pulse_text / pulse_tick
 # 不许做:不写 IO、不读写库、不发消息
@@ -356,8 +357,8 @@ def damp_up(old_v, raw_add):
     return gain
 
 # 正事件输入：joy 或 closeness 上抬 >= max(POSITIVE_MIN_POINTS, 基线 * POSITIVE_RATIO) 算命中
-POSITIVE_RATIO = 0.05
-POSITIVE_MIN_POINTS = 2.0
+POSITIVE_RATIO = 0.02
+POSITIVE_MIN_POINTS = 0.4
 
 
 

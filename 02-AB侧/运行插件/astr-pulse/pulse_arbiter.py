@@ -1,6 +1,6 @@
 # pulse_arbiter.py —— pulse 引擎的「仲裁」件:超限命中、档位、deep 放行与动作取用
-# 做什么:看状态定动作——over_hits_table/over_level_table/tier_table/deep_ok_table/resolve_table
-# 入口:resolve_table/over_hits_table/tier_table/deep_ok_table
+# 做什么:看状态定动作——over_hits_table/over_level_table/tier_table/resolve_table
+# 入口:resolve_table/over_hits_table/tier_table
 # 判据:python3 -m compileall -q astr-pulse；同参数仲裁读数与拆前逐字一致
 # 变更:2026-12-02(Gemini 4 Neon): 切换导入至 pulse_drives，移除 pulse_const 依赖
 # 踩过:_tier_by_state 垫片原不接 stage 导致生档下与 resolve_table 不一致

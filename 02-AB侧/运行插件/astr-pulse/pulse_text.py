@@ -3,6 +3,7 @@
 # 入口:boost_*、taste_peak_*、_window/_daypart/_now/_parse、_scene/_mood_of/_mood_sticky、_open_keys
 # 判据:python3 -m compileall -q astr-pulse 通过；五档心情与五轴情境渲染一致
 # 变更:2026-12-02(Gemini 4 Neon): 彻底移除旧语料池装配函数与 _scene 对 LEFTOVER_POOL/desc_pick/DESC_GATE 的依赖，切换导入至 pulse_drives/pulse_rules
+# 变更:2026-12-30: 五档心情改负向优先并按7日历史分位重定阈值；_tone_line 复用同一组阈值
 # 踩过:_parse 必须统一补 TZ 防 naive/aware 相减炸裂
 from datetime import datetime, timedelta
 
@@ -18,7 +19,6 @@ from .pulse_drives import (
     DRIVE_BAND_HIGH,
     DRIVE_BAND_LOW,
     DRIVE_BAND_WORDS,
-    FATIGUE_SHORT,
     FATIGUE_TIRED,
     TASTE_ASK_TRUST,
     TASTE_SWALLOW_FATIGUE,
@@ -101,13 +101,13 @@ def _daypart():
 def _tone_line(drives):
     """把驱动条折成一句语气，不给数字。"""
     d = drives or {}
-    if d.get("stress", 0) >= 20:
+    if float(d.get("stress", 0) or 0) >= _mood_threshold("冷", "stress"):
         return "绷着，话更短更直，不寒暄"
-    if d.get("fatigue", 0) >= FATIGUE_SHORT:
+    if float(d.get("fatigue", 0) or 0) >= _mood_threshold("冷", "fatigue"):
         return "蔫，句子短，少说"
-    if d.get("attachment", 0) >= 65:
+    if float(d.get("attachment", 0) or 0) >= _mood_threshold("温", "attachment"):
         return "有点想你，语气软一点，但不黏不追问"
-    if d.get("joy", 0) >= 22:
+    if float(d.get("joy", 0) or 0) >= _mood_threshold("暖", "joy"):
         return "轻快，可以带一句闲话"
     return ""
 
@@ -217,11 +217,12 @@ MOOD_TIERS = ("暖", "温", "平", "冷", "闷")
 MOOD_TIER_MINUTES = 10
 
 MOOD_LINES = {
-    "暖": (("joy", 18.5), ("closeness", 19.7)),
-    "温": (("missing", 65.0), ("attachment", 72.0)),
-    "冷": (("stress", 18.0), ("fatigue", 80.0)),
-    "闷": (("sulk", 45.0),),
+    "暖": (("joy", 32.0), ("closeness", 65.0)),
+    "温": (("missing", 12.0), ("attachment", 73.0)),
+    "冷": (("stress", 7.0), ("fatigue", 17.0)),
+    "闷": (("sulk", 15.0),),
 }
+_MOOD_PRIORITY = ("闷", "冷", "温", "暖")
 
 _MOOD_HINT = {
     "暖": "可以带一句闲话，节奏轻快舒展",
@@ -233,15 +234,22 @@ _MOOD_HINT = {
 
 
 def _mood_of(drives) -> tuple:
-    """按最强的一维判档：返回 (档位, 一句行为提示)。"""
+    """负向优先判档：闷>冷>温>暖，全不命中为平；阈值按近期 pulse_history p85~p90 校准。"""
     g = lambda k, d=0.0: float(drives.get(k, d) or 0.0)
-    best, best_ratio = "平", 1.0
-    for tier, lines in MOOD_LINES.items():
+    for tier in _MOOD_PRIORITY:
+        lines = MOOD_LINES[tier]
         for dim, line in lines:
-            ratio = g(dim) / line if line else 0.0
-            if ratio > best_ratio:
-                best, best_ratio = tier, ratio
-    return best, _MOOD_HINT[best]
+            if g(dim) >= line:
+                return tier, _MOOD_HINT[tier]
+    return "平", _MOOD_HINT["平"]
+
+
+def _mood_threshold(tier, dim):
+    """取 MOOD_LINES 里某档某维的阈值，供 _tone_line/_mood_sticky 共用。"""
+    for _dim, _line in MOOD_LINES.get(tier, ()):
+        if _dim == dim:
+            return float(_line)
+    return 0.0
 
 
 def _mood_sticky(drives, st):
@@ -252,8 +260,8 @@ def _mood_sticky(drives, st):
     until = _parse((st or {}).get("mood_until") or "")
     if tier in MOOD_TIERS and until and now < until:
         if tier == "闷" and (
-            float((drives or {}).get("sulk", 0.0) or 0.0) < 45.0
-            or float((drives or {}).get("joy", 0.0) or 0.0) >= 22.0
+            float((drives or {}).get("sulk", 0.0) or 0.0) < _mood_threshold("闷", "sulk")
+            or float((drives or {}).get("joy", 0.0) or 0.0) >= _mood_threshold("暖", "joy")
         ):
             pass
         else:

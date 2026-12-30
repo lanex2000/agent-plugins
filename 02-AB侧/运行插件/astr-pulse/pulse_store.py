@@ -35,6 +35,7 @@ from .pulse_text import _mood_sticky, _now, _parse
 PROACTIVE_BATCH_MAX = 3
 PROACTIVE_BATCH_HOURS = 8.0
 PROACTIVE_RECALL_HOURS = 2.0
+PROACTIVE_PREV_HOURS = 6.0
 
 _TLS = threading.local()
 

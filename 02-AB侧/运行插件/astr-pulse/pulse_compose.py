@@ -8,6 +8,7 @@
 # 变更:2026-12-26(Gemini 4 Neon): 三段提示词补明句中用全角逗号/问号断句；_check_draft 拦截 >=14 字无标点长串走重审补标点
 # 变更:2026-12-29: 主动回声只回最近一条且限 2h；提示词不再带她的原话；回复后同样查重并拦复述她的三字短语与同主题
 # 变更:2026-12-29: 查重池补最近助手台词；记忆种子按行过滤近期用过的老话头并对照真实对话池
+# 变更:2026-12-30: 上次主动参照只在 PROACTIVE_PREV_HOURS(6h) 内注入，隔夜旧句不再当话头
 # 踩过:断网/超时/重写仍脏一律返回空串安静跳拍，不拼模板兜底
 import asyncio
 import io
@@ -40,7 +41,7 @@ from .pulse_rules import (
     SOLILOQUY_GAP_MIN,
     topic_hits_of,
 )
-from .pulse_store import PROACTIVE_RECALL_HOURS, _parse_proactive_batch
+from .pulse_store import PROACTIVE_PREV_HOURS, PROACTIVE_RECALL_HOURS, _parse_proactive_batch
 from .pulse_text import (
     _daypart,
     _now,
@@ -394,7 +395,9 @@ class ComposeMixin:
         lines.append("；".join(_p2))
         lines.append(CONTENT_RULE)
         prev = (st.get("last_proactive_text") or "").strip()
-        if prev:
+        _prev_at = _parse(st.get("last_proactive_at") or "")
+        _prev_fresh = bool(prev and _prev_at and (_now() - _prev_at).total_seconds() <= PROACTIVE_PREV_HOURS * 3600.0)
+        if _prev_fresh:
             _prev_tag = "她已回，别绕回同一件事" if st.get("last_proactive_replied") else "她没回"
             lines.append(f"上次主动说的是「{prev}」（{_prev_tag}）；这次必须换由头或往前推半步，不复用原句、不复述她的原话")
         if recent_chat:
