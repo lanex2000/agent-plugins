@@ -6,9 +6,13 @@
 # 变更:2026-12-29: 触碰包收成一表(TOUCH_*)并删 positive_bump;方案B:增益0.30/满档5分钟/warm只留余韵与欲望减半
 # 变更:2026-12-30: positive_eval 阈值跟随方案B单条触碰幅度下调，避免正事件恒判 under
 # 变更:2026-12-30: 下行侧提速——INERTIA_KEEP 0.65→0.45，sulk 衰减 0.00348→0.012，配合负向优先心情档
+# 变更:2026-12-30: 衰减改按半衰期等比阶梯(基准2h×2)生成，DEFAULTS.decay 不再手写
 # 依赖:标准库
 # 被谁用:main / pulse_arbiter / pulse_beat / pulse_compose / pulse_engine / pulse_hooks / pulse_send / pulse_store / pulse_tables / pulse_text / pulse_tick
 # 不许做:不写 IO、不读写库、不发消息
+
+
+import math
 
 
 # === 核心驱动力与默认参数 ===
@@ -18,32 +22,52 @@ JOY_PEN_DAY_MAX = 10.0
 
 PENALTY_DROP = {1: 1, 2: 2, 3: 3}
 
-DEFAULTS = {
-    "attachment": {"base": 9.0909, "decay": 0.0108},
-    "curiosity": {"base": 8.8636, "decay": 0.03},
-    "joy": {"base": 9.5455, "decay": 0.045},
-    "stress": {"base": 7.7273, "decay": 0.024},
-    "fatigue": {"base": 8.4091, "decay": 0.0132},
-    "missing": {"base": 6.5909, "decay": 0.00132},        # 想念：黏得久
-    "sulk": {"base": 5.9091, "decay": 0.012},            # 委屈：消得慢，但不拖过几天
-    "pride": {"base": 7.5, "decay": 0.042},              # 小得意
-    "shy": {"base": 6.3636, "decay": 0.072},             # 害羞：消退最快
-    "anticipation": {"base": 8.6364, "decay": 0.036},    # 期待
-    "desire": {"base": 6.8182, "decay": 0.027},          # 欲望
-    "closeness": {"base": 7.9545, "decay": 0.036},       # 亲近欲
-    "afterglow": {"base": 5.0, "decay": 0.0132},         # 余韵：留 6~12 小时
-    "trust": {"base": 10.0, "decay": 0.006},             # 信任：慢变量
-    "boredom": {"base": 7.2727, "decay": 0.0036},        # 无聊：攒得慢、散得慢
-    "gratitude": {"base": 6.1364, "decay": 0.012},       # 感激：由夸奖事件与余韵抬升
+# 惯性：保留的回归惯性比例；回归步长乘 (1 - INERTIA_KEEP)，0 为无惯性
+INERTIA_KEEP = 0.45
+
+# 衰减档：半衰期按基准 2 小时 ×2 等比递增；DEFAULTS.decay 由公式反算，不手写
+HALF_LIFE_H = {
+    "attachment": 8.0, "curiosity": 4.0, "joy": 2.0, "stress": 4.0,
+    "fatigue": 8.0, "missing": 64.0, "sulk": 8.0, "pride": 2.0,
+    "shy": 2.0, "anticipation": 4.0, "desire": 4.0, "closeness": 4.0,
+    "afterglow": 8.0, "trust": 16.0, "boredom": 32.0, "gratitude": 8.0,
 }
+
+
+def _decay_for_half_life(half_life_h):
+    """按半衰期(小时)和惯性折减反算每 300 秒基准格的 decay。"""
+    hourly = 0.5 ** (1.0 / float(half_life_h))
+    return round((1.0 - hourly ** (1.0 / 12.0)) / (1.0 - INERTIA_KEEP), 6)
+
+
+def _d(dim):
+    return _decay_for_half_life(HALF_LIFE_H[dim])
+
+DEFAULTS = {
+    "attachment": {"base": 9.0909, "decay": _d("attachment")},
+    "curiosity": {"base": 8.8636, "decay": _d("curiosity")},
+    "joy": {"base": 9.5455, "decay": _d("joy")},
+    "stress": {"base": 7.7273, "decay": _d("stress")},
+    "fatigue": {"base": 8.4091, "decay": _d("fatigue")},
+    "missing": {"base": 6.5909, "decay": _d("missing")},        # 想念：黏得久
+    "sulk": {"base": 5.9091, "decay": _d("sulk")},            # 委屈：消得慢，但不拖过几天
+    "pride": {"base": 7.5, "decay": _d("pride")},              # 小得意
+    "shy": {"base": 6.3636, "decay": _d("shy")},             # 害羞：消退最快
+    "anticipation": {"base": 8.6364, "decay": _d("anticipation")},    # 期待
+    "desire": {"base": 6.8182, "decay": _d("desire")},          # 欲望
+    "closeness": {"base": 7.9545, "decay": _d("closeness")},       # 亲近欲
+    "afterglow": {"base": 5.0, "decay": _d("afterglow")},         # 余韵：留 6~12 小时
+    "trust": {"base": 10.0, "decay": _d("trust")},             # 信任：慢变量
+    "boredom": {"base": 7.2727, "decay": _d("boredom")},        # 无聊：攒得慢、散得慢
+    "gratitude": {"base": 6.1364, "decay": _d("gratitude")},       # 感激：由夸奖事件与余韵抬升
+}
+if set(DEFAULTS) != set(HALF_LIFE_H):
+    raise ValueError("DEFAULTS 与 HALF_LIFE_H 维度不一致: %r" % sorted(set(DEFAULTS) ^ set(HALF_LIFE_H)))
 
 # 饱和阻尼：超过 gt 后只压上行(total > 0)，避免拖慢下行回中
 SAT_DAMP = {"gt": 94.0, "mul": 0.35}
 
-# 曲线参数：惯性、到顶溢出、一天底色、长期无人封顶
-# 惯性：保留的回归惯性比例；回归步长乘 (1 - INERTIA_KEEP)，0 为无惯性
-INERTIA_KEEP = 0.45
-
+# 曲线参数：到顶溢出、一天底色、长期无人封顶
 # 到顶溢出：超过 OVERFLOW_AT 的部分按比例转给承接维
 OVERFLOW_AT = 96.0
 
