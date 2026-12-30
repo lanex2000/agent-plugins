@@ -5,6 +5,7 @@
 # 变更:2026-12-12(Gemini 4 Neon): 拆出提醒逻辑至 pulse_remind.py；新增 _run_db 单线程异步执行器；收口 _recent_sent 与 _mark_proactive_replied_log
 # 变更:2026-12-29: 主动回声时效收窄为 PROACTIVE_RECALL_HOURS=2h，并补 _recent_reasons 供由头冷却
 # 变更:2026-12-29: pulse_state 增加 recall_key/recall_left，主动回声余量持久化跨重启
+# 变更:2026-12-30: 补 _recent_msg_types 供主动消息类型轮换
 # 踩过:老库可能带 19 个历史废弃列且无 proactive_batch，绝不 DROP/重建表，只幂等 ADD COLUMN 并忽略旧列；严禁在 _run_db 闭包内嵌套调用 _run_db
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
@@ -729,6 +730,27 @@ class StoreMixin:
         except Exception:  # noqa: BLE001
             swallow("pulse_store._recent_sent")
             return []
+
+    def _recent_msg_types(self, n=2):
+        """取最近 n 条主动消息的 msg_type(新字段；旧记录无此键则跳过)"""
+        try:
+            with self._conn() as c:
+                rows = c.execute(
+                    "SELECT meta FROM pulse_log WHERE kind LIKE 'sent%' ORDER BY id DESC LIMIT ?",
+                    (int(n),),
+                ).fetchall()
+        except Exception:  # noqa: BLE001
+            swallow("pulse_store._recent_msg_types")
+            return []
+        out = []
+        for (meta,) in rows:
+            try:
+                t = json.loads(meta or "{}").get("msg_type")
+            except (TypeError, ValueError):
+                continue
+            if t:
+                out.append(str(t))
+        return out
 
     def _recent_reasons(self, hours=12.0):
         """近 N 小时已发主动消息用过的由头集合(避免同一主题反复触发)"""

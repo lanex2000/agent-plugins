@@ -4,6 +4,7 @@
 # 判据:python3 -m compileall -q astr-pulse && 离线冒烟测试外发门禁与单线程异步落盘
 # 变更:2026-12-14(Gemini 4 Neon): 承接外发职责与 napcat_delete，异步热路径经 _run_db 串行落盘；QUIET_HOURS 兼容跨零点区间
 # 踩过:免配额(reminder/boot_notice)不得覆写 last_msg_id/at/umo；CancelledError 在 _in_flight 时不得丢配额占位
+# 变更:2026-12-30: 发送 meta 记录 mood_tier 与 msg_type，便于按类型看回复率
 # 依赖:abshared、pluginlog、pulse_breaker、pulse_drives、pulse_rules、pulse_store、pulse_text、标准库
 # 被谁用:main(AstrPulse Mixin)、pulse_beat、pulse_compose、pulse_engine
 from datetime import timedelta
@@ -487,6 +488,8 @@ class SendMixin:
                     "reason": str(reason), "src": _src, "quiet_h": _qh,
                     "delivery": "unknown" if uncertain else "confirmed",
                     "dom": _dom, "top": round(_top, 1),
+                    "mood_tier": str(getattr(self, "_last_mood_tier", "") or st.get("mood_tier") or ""),
+                    "msg_type": "" if str(reason) in ("boot_notice", "reminder") else str(getattr(self, "_last_msg_type", "") or ""),
                     "quota": self._quota(st), "noreply": self._noreply(st),
                     "boost": round(float(st.get("boost") or 0.0), 3),
                     "thr": self._last_thr_all,

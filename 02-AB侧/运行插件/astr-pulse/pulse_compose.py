@@ -9,6 +9,7 @@
 # 变更:2026-12-29: 主动回声只回最近一条且限 2h；提示词不再带她的原话；回复后同样查重并拦复述她的三字短语与同主题
 # 变更:2026-12-29: 查重池补最近助手台词；记忆种子按行过滤近期用过的老话头并对照真实对话池
 # 变更:2026-12-30: 上次主动参照只在 PROACTIVE_PREV_HOURS(6h) 内注入，隔夜旧句不再当话头
+# 变更:2026-12-30: 主动消息接入 mood_tier/msg_type 类型池与具体性规则；boot_notice 禁编现场
 # 踩过:断网/超时/重写仍脏一律返回空串安静跳拍，不拼模板兜底
 import asyncio
 import io
@@ -47,6 +48,7 @@ from .pulse_text import (
     _now,
     _open_keys,
     _parse,
+    _mood_of,
     _tone_line,
     _window,
 )
@@ -83,7 +85,8 @@ SOLILOQUY_PROMPT = (
 
 BOOT_NOTICE_PROMPT = (
     "你刚把自己重启好了，主动跟对方说一句话：一到两句、8–20 字，用你自己的口气，称「你」，"
-    "句中正常用逗号「，」或问号「？」断句，不用感叹号、全角句号、波浪号和 emoji，别解释技术细节，别问对方在不在，只输出这句话本身"
+    "只说自己刚缓过来或刚醒的一句话，不写看见她在旁边、不编现场；句中正常用逗号「，」或问号「？」断句，"
+    "不用感叹号、全角句号、波浪号和 emoji，别解释技术细节，别问对方在不在，只输出这句话本身"
 )
 
 _EXC_PATTERNS = {
@@ -156,6 +159,58 @@ def proactive_recall_note(st, hours=PROACTIVE_RECALL_HOURS):
     _age_min = max(0.0, (now_dt - at).total_seconds() / 60.0)
     _lead = "〔你刚主动跟她说过〕" if _age_min <= 40 else "〔你早些时候主动跟她说过〕"
     return _lead + _coarse_age_tag(at, now_dt) + clean[:60] + "(如果她这句是简短应声或顺着追问如「嗯？」「怎么了」「比如什么」「为什么」「什么意思」「展开说说」「？」「在呢」，就是在接你最近主动发的那一条，必须顺着上面最新那句自然接话、不答非所问；只有当她明确开启新话题或只报近况时，才当没发过)"
+
+
+# === 主动消息类型池与理由偏好 ===
+_MSG_TYPE_POOL = {
+    "闷": ("实话", "轻问"),
+    "冷": ("实话", "轻问"),
+    "平": ("轻问", "分享", "关心"),
+    "温": ("惦记", "关心", "轻问"),
+    "暖": ("分享", "轻逗", "轻邀约", "关心"),
+}
+_MSG_TYPE_HINT = {
+    "实话": "说一句此刻心里实在话或闷气，短、直接，不铺陈",
+    "轻问": "随口问她一个具体的小问题，不查岗，等她回",
+    "关心": "关心她此刻的状态或一件小事，落具体，不说教",
+    "分享": "说一件刚发生或刚想到的具体小事或判断，不概括成大道理",
+    "轻逗": "轻轻逗她一句，带点分寸，不演黏人",
+    "轻邀约": "说一句想靠近的邀请，给具体动作或时间，不催不缠",
+    "惦记": "说一句实在的惦记，落在一件小事上，不煽情",
+}
+_REASON_TYPE_PREF = {
+    "over_close": ("轻邀约", "轻逗"),
+    "over_taste": ("轻邀约",),
+    "miss": ("惦记", "轻问"),
+    "over_miss": ("惦记", "轻问"),
+    "long_absent": ("惦记", "轻问"),
+    "curious": ("轻问",),
+    "shy": ("轻问", "分享"),
+    "proud": ("分享",),
+    "over_proud": ("分享",),
+    "joy": ("轻逗", "分享"),
+    "over_joy": ("轻逗", "分享"),
+    "grateful": ("惦记", "关心"),
+    "down": ("实话",),
+    "over_stress": ("实话",),
+    "sulky": ("实话", "轻问"),
+    "over_sulk": ("实话", "轻问"),
+    "bored": ("分享", "轻问"),
+    "over_bored": ("分享", "轻问"),
+}
+
+
+def _pick_msg_type(mood_tier, reason, recent_types=()):
+    """按心情档取类型池，再用由头偏好重排；避开最近两轮用过的类型。"""
+    base = list(_MSG_TYPE_POOL.get(str(mood_tier or ""), _MSG_TYPE_POOL["平"]))
+    pref = [t for t in _REASON_TYPE_PREF.get(str(reason or ""), ()) if t in base]
+    ordered = pref + [t for t in base if t not in pref]
+    recent = {str(t) for t in (recent_types or ())}
+    for t in ordered:
+        if t not in recent:
+            return t, _MSG_TYPE_HINT.get(t, "")
+    t = ordered[0] if ordered else "轻问"
+    return t, _MSG_TYPE_HINT.get(t, "")
 
 
 class ComposeMixin:
@@ -369,7 +424,7 @@ class ComposeMixin:
         return exp
 
     # === 提示词构建与草稿校验 ===
-    def _build_user_prompt(self, reason, drives, quiet_hours, st, recent, recent_chat, fix_note="", over=None, guard_chat=None):
+    def _build_user_prompt(self, reason, drives, quiet_hours, st, recent, recent_chat, fix_note="", over=None, guard_chat=None, mood_tier="", mood_hint="", msg_type="", msg_hint=""):
         """拼装 6~8 段动态 user_prompt"""
         dp = _daypart()
         now_dt = _now()
@@ -394,6 +449,11 @@ class ComposeMixin:
             _p2.append(f"语气：{tone}")
         lines.append("；".join(_p2))
         lines.append(CONTENT_RULE)
+        if mood_tier:
+            lines.append(f"心情档：{mood_tier}（{mood_hint}）")
+        if msg_type:
+            lines.append(f"这条的类型：{msg_type}（{msg_hint}）；只写这一条，不换类型")
+        lines.append("写法：15~40字，一到两句，必须有一个当下具体信息或问题；不要泛感慨或总结，不编现场，不复述上面的旧话")
         prev = (st.get("last_proactive_text") or "").strip()
         _prev_at = _parse(st.get("last_proactive_at") or "")
         _prev_fresh = bool(prev and _prev_at and (_now() - _prev_at).total_seconds() <= PROACTIVE_PREV_HOURS * 3600.0)
@@ -506,10 +566,14 @@ class ComposeMixin:
     async def _compose(self, reason, drives, quiet_hours, over=None):
         """单源 LLM 直生 + 最多 1 次重审闭环；断网/失败/重写仍脏一律返回空串安静跳拍。"""
         # 关停期 _run_db 返回 None 时安静跳拍
-        _ctx = await self._run_db(lambda: (self._recent_sent(10), self._load() or {}))
+        _ctx = await self._run_db(lambda: (self._recent_sent(10), self._load() or {}, self._recent_msg_types(2)))
         if _ctx is None:
             return ""
-        hist10, st = _ctx
+        hist10, st, recent_types = _ctx
+        mood_tier, mood_hint = _mood_of(drives)
+        msg_type, msg_hint = _pick_msg_type(mood_tier, reason, recent_types)
+        self._last_msg_type = msg_type
+        self._last_mood_tier = mood_tier
         recent5 = hist10[:5]
         chat_raw = await self._recent_chat(6)
         chat = [
@@ -519,7 +583,7 @@ class ComposeMixin:
         _user_lines = [f for _role, f in chat_raw if _role == "user"]
         _assist_lines = [f for _role, f in chat_raw if _role == "assistant"]
         _raw_chat = [f for _role, f in chat_raw]
-        prompt = self._build_user_prompt(reason, drives, quiet_hours, st, recent5, chat, over=over, guard_chat=_raw_chat)
+        prompt = self._build_user_prompt(reason, drives, quiet_hours, st, recent5, chat, over=over, guard_chat=_raw_chat, mood_tier=mood_tier, mood_hint=mood_hint, msg_type=msg_type, msg_hint=msg_hint)
         text, err = await self._call_llm(SYSTEM_PROMPT, prompt, max_tokens=220)
         if not text:
             self._abandoned_hint_pending = 0.0
@@ -531,7 +595,7 @@ class ComposeMixin:
             return text
         info("gate", rule="review", hits="；".join(issues)[:80], action="rewrite_once")
         prompt2 = self._build_user_prompt(
-            reason, drives, quiet_hours, st, recent5, chat, fix_note="；".join(issues), over=over, guard_chat=_raw_chat
+            reason, drives, quiet_hours, st, recent5, chat, fix_note="；".join(issues), over=over, guard_chat=_raw_chat, mood_tier=mood_tier, mood_hint=mood_hint, msg_type=msg_type, msg_hint=msg_hint
         )
         text2, err2 = await self._call_llm(SYSTEM_PROMPT, prompt2, max_tokens=220)
         if not text2:
