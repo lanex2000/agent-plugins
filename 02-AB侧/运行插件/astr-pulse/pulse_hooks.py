@@ -9,6 +9,7 @@
 # 变更:2026-12-29: 叫停避让提示改为只应一句或停住，不复述自己会怎么做
 # 变更:2026-12-29: 主动回声改为按条记账，近 3 轮补同主题避让，reply 记录 topic_hits
 # 变更:2026-12-29: 主动回声余量改落 pulse_state(recall_key/recall_left)，重启不复活旧账
+# 变更:2026-12-30: 普通对话加动态勿重演台账(最近两轮助手原文)与内容推进规则，不再靠扩物象词表
 # 踩过:首版把三行@filter装饰器一起带过来导致重复注册钩子；装饰器只留main
 # 依赖:与main同源的包内导入；不import main避免环
 # 被谁用:main.AstrPulse 的三个方法转调
@@ -190,6 +191,18 @@ def _rhythm_nudges(recent_hist, *, intimate=False, user_text=""):
     return nudge[:3]
 
 
+def _no_repeat_ledger(recent_hist):
+    """把最近两轮助手回复原文做成勿重演台账，动作或物象复读靠模型自己认，不靠词表"""
+    _texts = []
+    for _h in (recent_hist or [])[-2:]:
+        _t = " ".join(str(_h.get("text") or "").split())
+        if _t:
+            _texts.append(_t[:50])
+    if not _texts:
+        return ""
+    return "【勿重演】最近两轮已写过（动作做完就收住，别原样或换词复述）：" + " / ".join(_texts)
+
+
 # === 状态查询工具钩子 ===
 async def check_state(self, event: AstrMessageEvent, mode: str = "feel"):
     """查自己此刻的状态。参数 mode：feel（默认）只答感受，full 给完整状态条；返回一段文本。"""
@@ -332,11 +345,22 @@ async def inject_mood(self, event: AstrMessageEvent, req) -> None:
     _usr_raw = str(getattr(event, "message_str", "") or "")
     _phase = intimate_phase(_umo_cur)
     _recent_hist = self._reply_shapes.get(_umo_cur) or []
+    _led_hist = _recent_hist
+    if not _led_hist:
+        try:
+            _chat_tail = await self._recent_chat(6)
+            _led_hist = [{"text": _t} for _r, _t in (_chat_tail or []) if _r == "assistant" and _t]
+        except Exception as e:  # noqa: BLE001
+            exc("inject_mood.ledger", e)
+            _led_hist = []
     if _phase == "intimate":
         _int_parts = []
         _int_nudge = _rhythm_nudges(_recent_hist, intimate=True, user_text=_usr_raw)
         if _int_nudge:
             _int_parts.append("【本轮节奏避让】" + "；".join(_int_nudge))
+        _int_led = _no_repeat_ledger(_led_hist)
+        if _int_led:
+            _int_parts.append(_int_led)
         await _mark_recall_exhausted(self, st, _umo_cur)
         if _int_parts:
             try:
@@ -416,6 +440,8 @@ async def inject_mood(self, event: AstrMessageEvent, req) -> None:
     _rcl = await _consume_recall_note(self, st, _umo_cur, is_task=_is_task)
 
     _talk_rule = "接话：接住她的意思或情绪往前顺半步，不复读她刚用过的动词当起手，字面短时先顺感觉搭话不硬编剧情"
+    if not _is_task:
+        _talk_rule += "；动作做完就收住，不复述已写过的动作或物象，这轮至少带一个新信息（答话/决定/感受/反问），不复述她刚用过的词"
     if _rcl:
         _talk_rule += "(下方〔你…主动跟她说过〕即你亲口发出的上文，她若追问或应声直接顺着接)"
     try:
@@ -435,6 +461,10 @@ async def inject_mood(self, event: AstrMessageEvent, req) -> None:
     if _clock_rule:
         _parts.append(_clock_rule)
     _parts.append(_talk_rule)
+    if not _is_task:
+        _led = _no_repeat_ledger(_led_hist)
+        if _led:
+            _parts.append(_led)
     if _off_hint:
         _parts.append(_off_hint)
     if _rcl:
@@ -484,6 +514,7 @@ async def scene_shape_on_reply(self, event: AstrMessageEvent, response) -> None:
         _act_pos = "mid"
     _rec = {
         "phase": _ph_r,
+        "text": _ts[:160],
         "parens": _act_n,
         "act_lead": _act_lead,
         "act_pos": _act_pos,
