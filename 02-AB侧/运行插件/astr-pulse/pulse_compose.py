@@ -11,6 +11,7 @@
 # 变更:2026-12-30: 上次主动参照只在 PROACTIVE_PREV_HOURS(6h) 内注入，隔夜旧句不再当话头
 # 变更:2026-12-30: 主动消息接入 mood_tier/msg_type 类型池与具体性规则；boot_notice 禁编现场
 # 变更:2026-12-30: 主动消息类型按清晨/白天/傍晚/夜里分时段过滤，提示词加时段打法
+# 变更:2026-12-31: 修 guard_chat 已被压成字符串列表后又按二元组解包的异常(导致主动消息连续失败)
 # 踩过:断网/超时/重写仍脏一律返回空串安静跳拍，不拼模板兜底
 import asyncio
 import io
@@ -524,9 +525,8 @@ class ComposeMixin:
         if float(quiet_hours or 0.0) >= 4.0 or not recent_chat:
             _seed = self._memory_seed().strip()
             if _seed:
-                _chat_pool = list(recent or []) + [
-                    f for _, f in (guard_chat if guard_chat is not None else recent_chat or [])[-6:]
-                ]
+                _guard_texts = list(guard_chat) if guard_chat is not None else [f for _, f in (recent_chat or [])]
+                _chat_pool = list(recent or []) + [str(f) for f in _guard_texts[-6:]]
                 _seed_lines = []
                 for _sl in _seed.splitlines():
                     _sl = _sl.strip()
