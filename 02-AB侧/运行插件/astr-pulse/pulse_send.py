@@ -4,6 +4,7 @@
 # 判据:python3 -m compileall -q astr-pulse && 离线冒烟测试外发门禁与单线程异步落盘
 # 变更:2026-12-14(Gemini 4 Neon): 承接外发职责与 napcat_delete，异步热路径经 _run_db 串行落盘；QUIET_HOURS 兼容跨零点区间
 # 踩过:免配额(reminder/boot_notice)不得覆写 last_msg_id/at/umo；CancelledError 在 _in_flight 时不得丢配额占位
+# 踩过:context.send_message 只返回 bool，12-25 改道后 last_msg_id 被清空导致 /pulse recall 全部失败；发后从好友历史补回执，且 NapCat message_id 可为负
 # 变更:2026-12-30: 发送 meta 记录 mood_tier 与 msg_type，便于按类型看回复率
 # 依赖:abshared、pluginlog、pulse_breaker、pulse_drives、pulse_rules、pulse_store、pulse_text、标准库
 # 被谁用:main(AstrPulse Mixin)、pulse_beat、pulse_compose、pulse_engine
@@ -12,6 +13,8 @@ import asyncio
 import json
 import logging
 import random
+import re
+import time
 
 from astrbot.api.event import MessageChain
 from astrbot.api.message_components import Plain
@@ -79,8 +82,9 @@ _RELIEF_MAP = {
 async def anapcat_delete(message_id, timeout: float = 8.0) -> bool:
     """异步撤回一条私聊消息（写操作 retry_read=False，绝不重试）：返回 True；失败 raise。"""
     mid = str(message_id or "").strip()
-    if not mid.isdigit():
-        raise ValueError("napcat_delete: message_id 必须是数字（拿到的是 %r）" % (message_id,))
+    # NapCat/QQ 的 message_id 是有符号整数，实测大量为负；只认 ASCII 整数(可带负号)
+    if not re.fullmatch(r"-?[0-9]+", mid):
+        raise ValueError("napcat_delete: message_id 必须是整数（拿到的是 %r）" % (message_id,))
     try:
         payload = await anapcat_post(
             "/delete_msg", {"message_id": int(mid)}, timeout=float(timeout), retry_read=False
@@ -313,8 +317,59 @@ def _napcat_not_ready(why):
 
 class SendMixin:
     # === 通道发送与撤回 ===
+    async def _lookup_sent_mid(self, uid, body_text, since_ts, count=10):
+        """发后补回执：context.send_message 只返 bool，从 NapCat 好友历史里按「自己的号+原文+发出时刻」找最新那条的 message_id（可为负）。"""
+        try:
+            payload = await anapcat_post(
+                "/get_friend_msg_history",
+                {"user_id": int(uid), "count": int(count)},
+                timeout=5.0,
+                retry_read=True,
+            )
+            if (not isinstance(payload, dict)
+                    or str(payload.get("status") or "").lower() != "ok"
+                    or int(payload.get("retcode") or 0) != 0):
+                raise RuntimeError("历史响应异常：%r" % (payload,))
+            msgs = ((payload.get("data") or {}).get("messages") or [])
+            bid = str(_abshared.bot_id() or "")
+            for m in reversed(msgs):
+                if not isinstance(m, dict):
+                    continue
+                sender = str(((m.get("sender") or {}).get("user_id")) or "")
+                if bid and sender != bid:
+                    continue
+                texts = set()
+                raw = m.get("raw_message")
+                if isinstance(raw, str):
+                    texts.add(raw)
+                msg = m.get("message")
+                if isinstance(msg, str):
+                    texts.add(msg)
+                elif isinstance(msg, list):
+                    texts.add("".join(
+                        str(((seg.get("data") or {}).get("text")) or "")
+                        for seg in msg
+                        if isinstance(seg, dict) and seg.get("type") == "text"
+                    ))
+                if body_text not in texts:
+                    continue
+                try:
+                    mts = int(m.get("time") or 0)
+                    mid = str(m.get("message_id"))
+                except (TypeError, ValueError):
+                    continue
+                if mts < int(since_ts) - 2 or not re.fullmatch(r"-?[0-9]+", mid):
+                    continue
+                return int(mid)
+            warn("send", receipt="lookup_miss", chars=len(body_text))
+            return None
+        except Exception as e:  # noqa: BLE001
+            # 消息已经发出，回执补齐失败只能降级成「撤不回」，不能回头把发送判失败
+            warn("send", receipt="lookup_failed", etype=type(e).__name__, msg=str(e)[:80])
+            return None
+
     async def _send_via_napcat(self, text, umo=""):
-        """兼容旧调用名：主动消息改走 AstrBot context.send_message，确保进入会话记录。"""
+        """兼容旧调用名：主动消息走 AstrBot context.send_message 进会话记录，发完再从历史补回执给 /pulse recall 用。"""
         _umo_s = str(umo or self._umo or "")
         _parts = _umo_s.split(":")
         _kind = _parts[1] if len(_parts) >= 3 else ""
@@ -323,6 +378,7 @@ class SendMixin:
         ctx = getattr(self, "context", None)
         if ctx is None or not callable(getattr(ctx, "send_message", None)):
             return None, "not_ready:context_unavailable"
+        _t0 = int(time.time())
         try:
             body_text = outgoing_text(str(text), umo_kind="friend", umo=_umo_s)
             await ctx.send_message(_umo_s, MessageChain([Plain(body_text)]))
@@ -338,7 +394,11 @@ class SendMixin:
             _fkind = _napcat_failure_kind(e)
             return None, ("unknown:" + _why) if _fkind == SEND_UNKNOWN else ("not_ready:" + _why)
         self._last_sent_text = body_text
-        return None, ""
+        uid = _umo_s.rsplit(":", 1)[-1]
+        if not uid.isdigit():
+            warn("send", receipt="lookup_skip", why="umo_no_uid", umo=_umo_s)
+            return None, ""
+        return await self._lookup_sent_mid(uid, body_text, _t0), ""
 
     def _umo_kind(self, umo=""):
         _parts = str(umo or self._umo or "").split(":")
@@ -668,11 +728,11 @@ class SendMixin:
                 if _mid is not None or _why == "":
                     _sent_ok = True
                     _msg_id = _mid
-                    _via_context = _mid is None
+                    _via_context = True
                     if getattr(self, "_last_sent_text", ""):
                         text = self._last_sent_text
                     self._last_sent_text = text
-                    info("send", via=("context" if _mid is None else "napcat"), mid=_mid, umo=target_umo, chars=len(text))
+                    info("send", via=("context" if _via_context else "napcat"), mid=_mid, umo=target_umo, chars=len(text))
                 elif _napcat_suppress(_why):
                     info("skip", reason="outgoing_suppress", gate="outgoing_text", why=_why, umo=target_umo)
                     def _on_nap_sup():
@@ -713,7 +773,7 @@ class SendMixin:
                         await asyncio.to_thread(
                             archive_direct, target_umo, "assistant", str(text),
                             receipt=str(_msg_id) if _msg_id is not None else "",
-                            src="ab-pulse-direct" if _msg_id is not None else "ab-pulse-context",
+                            src="ab-pulse-context" if _via_context else "ab-pulse-direct",
                         )
                     except Exception as _e_ar:  # noqa: BLE001
                         exc("_send.archive", _e_ar)

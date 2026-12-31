@@ -55,9 +55,9 @@ STATE_BARE_RE = re.compile(
 
 # === 参数与闸门配置 ===
 def safe_int(val, default=None, *, lo=None, hi=None,
-             strict_digits=False, zero_as_default=False):
+             strict_digits=False, zero_as_default=False, allow_sign=False):
     """统一整型解析（避开三处调用方语义冲突）：
-    - strict_digits=True（tools_recall）：字符串仅认纯数字，拒 '123.5' 等浮点串；
+    - strict_digits=True（tools_recall）：字符串仅认纯数字，拒 '123.5' 等浮点串；allow_sign=True 时允许前导正负号(OneBot message_id 可为负)；
     - zero_as_default=True（tools_probe）：解析出 0 时回落 default；
     - 默认（tools_gates）：保留 0、兼容浮点串并按 [lo, hi] 夹取。
     """
@@ -72,7 +72,8 @@ def safe_int(val, default=None, *, lo=None, hi=None,
     else:
         s = str(val).strip()
         if strict_digits:
-            if s.isascii() and s.isdigit():
+            _body = s[1:] if (allow_sign and s[:1] in "+-") else s
+            if s.isascii() and _body.isdigit():
                 n = int(s)
         else:
             try:

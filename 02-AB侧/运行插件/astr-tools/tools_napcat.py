@@ -32,7 +32,7 @@ from .tools_gates import (
     same_session, session_of,
 )
 from .tools_recall import (
-    _cmd_mid, _cmd_text, _parse_recall_ids, _why_no_target,
+    _cmd_mid, _cmd_text, _id_int, _parse_recall_ids, _why_no_target,
     classify_recall_scope, collect_recall_candidates, execute_recheck,
     judge_recall, ledger_claim, ledger_record, model_recall_judge,
 )
@@ -498,12 +498,12 @@ async def recall_messages(self, event: AstrMessageEvent,
         pos = {str(m.get("message_id")): k for k, m in enumerate(prior)}
         lo, hi = 0, len(prior)
         if after_id:
-            k = pos.get(str(safe_int(after_id, 0, lo=0, hi=ID_MAX, strict_digits=True)))
+            k = pos.get(str(_id_int(after_id, 0, lo=-ID_MAX, hi=ID_MAX)))
             if k is None:
                 return "这条我撤不掉：after_id 锚点不在令之前的历史里"
             lo = k + 1
         if before_id:
-            k = pos.get(str(safe_int(before_id, 0, lo=0, hi=ID_MAX, strict_digits=True)))
+            k = pos.get(str(_id_int(before_id, 0, lo=-ID_MAX, hi=ID_MAX)))
             if k is None:
                 return "这条我撤不掉：before_id 锚点不在令之前的历史里"
             hi = k

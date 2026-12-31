@@ -112,11 +112,14 @@ def ledger_record(cmd_mid, msg_id, ok, text="", at_iso="", umo=""):
 
 # 此处必须字面量:离线校验可能单独编译本函数，运行期委托 safe_int(strict_digits=True)，脱离模块时走内置兜底
 # === 目标ID与命令解析 ===
-def _id_int(value, default=0, lo=0, hi=10 ** 18):
-    """message_id 解析：运行期委托 tools_gates.safe_int(strict_digits=True)，拒 '123.5'。"""
+def _id_int(value, default=0, lo=-(10 ** 18), hi=10 ** 18):
+    """message_id 解析：有符号整数(OneBot/NapCat 实测有负 ID)；运行期委托 safe_int(strict_digits=True, allow_sign=True)，拒 '123.5'。"""
     fn = globals().get("safe_int")
     if callable(fn):
-        return fn(value, default, lo=lo, hi=hi, strict_digits=True)
+        try:
+            return fn(value, default, lo=lo, hi=hi, strict_digits=True, allow_sign=True)
+        except TypeError:
+            pass  # 兼容旧签名，落内置解析
     n = None
     if isinstance(value, bool) or value is None:
         n = None
@@ -127,11 +130,17 @@ def _id_int(value, default=0, lo=0, hi=10 ** 18):
             n = int(value)
     else:
         s = str(value).strip()
-        if s.isascii() and s.isdigit():
+        _body = s[1:] if s[:1] in "+-" else s
+        if s.isascii() and _body.isdigit():
             n = int(s)
     if n is None:
         n = default
-    return max(lo, min(hi, n))
+    if n is not None:
+        if lo is not None:
+            n = max(lo, n)
+        if hi is not None:
+            n = min(hi, n)
+    return n
 
 
 def _parse_recall_ids(by_id):
@@ -152,7 +161,7 @@ def _parse_recall_ids(by_id):
         ids, bad = [], []
         for x in parsed:
             v = _id_int(x)
-            if v > 0:
+            if v not in (None, 0):
                 ids.append(v)
             elif str(x).strip():
                 bad.append(str(x).strip())
@@ -271,8 +280,12 @@ def parse_judge_ids(reply, valid_ids):
     """从模型回复里抠 id，只保留候选内 id；抠不出/越界 ⇒ 空。"""
     valid_map = {str(v): v for v in (valid_ids or ())}
     out, seen = [], set()
-    for x in re.findall(r"\d{3,}", str(reply or "")):
+    for x in re.findall(r"-?\d{3,}", str(reply or "")):
         k = x if x in valid_map else str(int(x))
+        if k not in valid_map and not x.startswith("-"):
+            _neg = "-" + str(int(x))
+            if _neg in valid_map:
+                k = _neg  # 模型漏了负号也认回负 ID（正负同尾数时上面已精确命中优先）
         if k in valid_map and k not in seen:
             seen.add(k)
             out.append(valid_map[k])
