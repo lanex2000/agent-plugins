@@ -15,6 +15,14 @@ const RESIDENT_LAUNCH_PATTERNS = [
   [/\bcmd(?:\.exe)?\s+\/{1,2}[ck]\s+["']?start\b/i, "cmd start"],
   [/(?:^\s*(?:call\s+)?|(?:\$\(|`)\s*)start(?=\s|$)/i, "start"],
   [/(?:^\s*(?:(?:\$[A-Za-z_]\w*\s*=\s*)|(?:&\s*)|(?:\{\s*))*|(?:\$\(|`)\s*)(?:nohup|setsid|Start-Job|sajb|Start-ThreadJob)\b/i, "nohup/setsid/Start-Job/sajb/Start-ThreadJob"],
+  // 2027-01-01: 封堵把常驻进程挂在 DSH 作业树上的其余入口(脚本宿主/COM/.NET/Python/Node/后台操作符 &)；保留 explorer 外壳与计划任务这类真脱离方式
+  [/\b(?:wscript|cscript)(?:\.exe)?\b/i, "wscript/cscript"],
+  [/\b(?:mshta|rundll32|regsvr32)(?:\.exe)?\b/i, "mshta/rundll32/regsvr32"],
+  [/\bWScript\.(?:Shell|CreateObject)\b|\bShell\.Application\b|New-Object\s+(?:-ComObject\s+)?(?:WScript\.Shell|Shell\.Application)\b/i, "COM WScript.Shell/Shell.Application"],
+  [/\b(?:System\.)?Diagnostics\.Process(?:StartInfo)?\b|Process\]::Start\s*\(/i, ".NET Process.Start"],
+  [/\bsubprocess\.(?:Popen|call|run|check_call|check_output)\b|\bos\.(?:system|popen|spawn[lv]?[ep]?|startfile)\b/i, "Python 子进程"],
+  [/\bchild_process\b/i, "Node 子进程"],
+  [/(?<![>&])&\s*(?:[|;]|$)/, "PowerShell 后台操作符 &"],
 ];
 
 // 剥 cmd ^ 与 PS 词内反引号,并递归展开壳包装器/iex 载荷
