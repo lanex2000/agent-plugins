@@ -9,6 +9,7 @@
 # 变更:2026-12-29: 叫停避让提示改为只应一句或停住，不复述自己会怎么做
 # 变更:2026-12-29: 主动回声改为按条记账，近 3 轮补同主题避让，reply 记录 topic_hits
 # 变更:2026-12-29: 主动回声余量改落 pulse_state(recall_key/recall_left)，重启不复活旧账
+# 变更:2026-12-31: 主动回声改一次性消费+PROACTIVE_ECHO_MIN硬过期；recall_key记已消费，删回复钩子里的recall_left扣减
 # 变更:2026-12-30: 普通对话加动态勿重演台账(最近两轮助手原文)与内容推进规则，不再靠扩物象词表
 # 踩过:首版把三行@filter装饰器一起带过来导致重复注册钩子；装饰器只留main
 # 依赖:与main同源的包内导入；不import main避免环
@@ -284,41 +285,26 @@ async def check_state(self, event: AstrMessageEvent, mode: str = "feel"):
 
 
 async def _mark_recall_exhausted(self, st, umo_cur: str) -> None:
-    """进入亲密段时清空当前主动消息回声余量，防止收尾后翻出几小时前的旧主动闲聊"""
+    """进入亲密段时把当前主动回声记为已消费，防止收尾后翻出旧主动闲聊"""
     _pro_at = str((st or {}).get("last_proactive_at") or "")
     if _pro_at:
-        await self._run_db(self.save_fields, st, recall_key=_pro_at, recall_left=0)
-    _act_map = getattr(self, "_recall_active_turn", None)
-    if isinstance(_act_map, dict):
-        _act_map.pop(umo_cur, None)
+        await self._run_db(self.save_fields, st, recall_key=_pro_at)
 
 
 async def _consume_recall_note(self, st, umo_cur: str, *, is_task: bool = False) -> str:
-    """统一日常的主动回声消费管道：按单条消息时刻记账并落 DB，最多提醒 2 轮且随回复扣减，新消息不复活旧账。"""
+    """主动回声一次性消费：仅在上一条主动发出后 PROACTIVE_ECHO_MIN 分钟内、且尚未消费过时注入；过期或已用返回空。"""
     if is_task:
         return ""
     _pro_at = str((st or {}).get("last_proactive_at") or "")
     if not _pro_at:
         return ""
-    _replied = int((st or {}).get("last_proactive_replied") or 0)
-    _saved_key = str((st or {}).get("recall_key") or "")
-    if _saved_key != _pro_at:
-        _left = 2
-        await self._run_db(self.save_fields, st, recall_key=_pro_at, recall_left=_left)
-    else:
-        _left = int((st or {}).get("recall_left") or 0)
-    if _left < 0 or (_replied == 1 and _left <= 0):
-        return ""
+    if str((st or {}).get("recall_key") or "") == _pro_at:
+        return ""  # 已消费(或已被亲密段/撤回封账)，不随话题再复活
     _rcl = _proactive_recall_note(st)
-    if _rcl:
-        _act_map = getattr(self, "_recall_active_turn", None)
-        if not isinstance(_act_map, dict):
-            _act_map = {}
-            self._recall_active_turn = _act_map
-        _act_map.pop(umo_cur, None)
-        _act_map[umo_cur] = _pro_at
-        if len(_act_map) > 64:
-            _act_map.pop(next(iter(_act_map)), None)
+    if not _rcl:
+        return ""
+    # 先记账再交给模型：取不到回复也只播一次，下一轮普通对话不再背旧话头
+    await self._run_db(self.save_fields, st, recall_key=_pro_at)
     return _rcl
 
 
@@ -485,15 +471,6 @@ async def scene_shape_on_reply(self, event: AstrMessageEvent, response) -> None:
     if not is_master_private(event):
         return
     _umo_r = str(getattr(event, "unified_msg_origin", "") or "")
-    _act_map = getattr(self, "_recall_active_turn", None)
-    if isinstance(_act_map, dict) and _umo_r in _act_map:
-        _act_at = _act_map.pop(_umo_r, "")
-        if _act_at:
-            async def _dec_recall():
-                _st_r = self._load() or {}
-                if str(_st_r.get("recall_key") or "") == _act_at:
-                    self.save_fields(_st_r, recall_left=max(0, int(_st_r.get("recall_left") or 0) - 1))
-            await self._run_db(_dec_recall)
     _ph_r = intimate_phase(_umo_r)
     self._last_reply_asked = ("？" in text or "?" in text)
     _shapes = self._reply_shapes

@@ -404,10 +404,6 @@ Args:
                 fields["last_proactive_at"] = ""
                 fields["last_proactive_replied"] = 0
                 fields["recall_key"] = ""
-                fields["recall_left"] = 0
-                _rc_act = getattr(self, "_recall_active_turn", None)
-                if isinstance(_rc_act, dict):
-                    _rc_act.pop(_imo, None)
             fields.update(fields_low)
             self.save_fields(st, **fields)
             return True

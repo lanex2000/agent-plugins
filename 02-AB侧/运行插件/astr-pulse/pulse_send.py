@@ -451,6 +451,8 @@ class SendMixin:
                 "last_proactive_at": _prev_ts,
                 "last_proactive_replied": -1 if not _prev_txt else int(_fresh.get("last_proactive_replied") or 0),
                 "proactive_batch": json.dumps(_batch, ensure_ascii=False),
+                # 撤回后旧回声不复活：上一笔若还在批次里也记为已消费；没上一笔就清空
+                "recall_key": _prev_ts or "",
             }
             if not _fresh_mid or _fresh_mid == mid:
                 _roll.update(last_msg_id="", last_msg_at="", last_msg_umo="")

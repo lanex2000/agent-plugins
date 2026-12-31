@@ -14,6 +14,7 @@
 # 变更:2026-12-31: 修 guard_chat 已被压成字符串列表后又按二元组解包的异常(导致主动消息连续失败)
 # 变更:2026-12-31: _build_user_prompt 时间行后按北京时间月日补一句「今天是某节日/节点」(仅提示词，不改类型池/配额/静默段)
 # 变更:2026-12-31: 节日表扩为全年口径(_DAY_HINTS 给角度与禁区，含清明)；农历与节气按 2027/2028 年表查
+# 变更:2026-12-31: proactive_recall_note 改按 PROACTIVE_ECHO_MIN(15分钟)硬过期，只看发出后时限，不再按2h/旧批次复活
 # 踩过:断网/超时/重写仍脏一律返回空串安静跳拍，不拼模板兜底
 import asyncio
 import io
@@ -46,7 +47,7 @@ from .pulse_rules import (
     SOLILOQUY_GAP_MIN,
     topic_hits_of,
 )
-from .pulse_store import PROACTIVE_PREV_HOURS, PROACTIVE_RECALL_HOURS, _parse_proactive_batch
+from .pulse_store import PROACTIVE_ECHO_MIN, PROACTIVE_PREV_HOURS, _parse_proactive_batch
 from .pulse_text import (
     _daypart,
     _now,
@@ -140,17 +141,19 @@ def _coarse_age_tag(ts_dt, now_dt):
     return "〔%d小时前〕" % hrs
 
 
-def proactive_recall_note(st, hours=PROACTIVE_RECALL_HOURS):
-    """接茬回忆只回最近一条主动消息(2h 内)：旧批次不再重灌，严格保留前缀供 core_hygiene 剥除，单行无换行。"""
+def proactive_recall_note(st, minutes=PROACTIVE_ECHO_MIN):
+    """接茬回忆只回最近一条主动消息，且只认发出后 minutes 分钟内的硬窗口：过期即不再当她在接主动；严格保留前缀供 core_hygiene 剥除，单行无换行。"""
     st = st or {}
     now_dt = _now()
+    _max_age = float(minutes) * 60.0
     item = None
     txt = str(st.get("last_proactive_text") or "").strip()
     at = _parse(st.get("last_proactive_at") or "")
-    if txt and at and (now_dt - at).total_seconds() <= float(hours) * 3600.0:
+    if txt and at and (now_dt - at).total_seconds() <= _max_age:
         item = (at, txt)
-    if item is None:
-        batch = _parse_proactive_batch(st.get("proactive_batch"), now=now_dt, hours=hours,
+    if item is None and not txt:
+        # 仅兼容只剩批次的旧状态；批次同样按 minutes 硬过期，不按 2h 放宽
+        batch = _parse_proactive_batch(st.get("proactive_batch"), now=now_dt, hours=float(minutes) / 60.0,
                                        max_items=1)
         if batch:
             item = (_parse(batch[-1][0]), str(batch[-1][1]))
@@ -160,8 +163,7 @@ def proactive_recall_note(st, hours=PROACTIVE_RECALL_HOURS):
     clean = " ".join(txt.split())
     if not clean:
         return ""
-    _age_min = max(0.0, (now_dt - at).total_seconds() / 60.0)
-    _lead = "〔你刚主动跟她说过〕" if _age_min <= 40 else "〔你早些时候主动跟她说过〕"
+    _lead = "〔你刚主动跟她说过〕"
     return _lead + _coarse_age_tag(at, now_dt) + clean[:60] + "(如果她这句是简短应声或顺着追问如「嗯？」「怎么了」「比如什么」「为什么」「什么意思」「展开说说」「？」「在呢」，就是在接你最近主动发的那一条，必须顺着上面最新那句自然接话、不答非所问；只有当她明确开启新话题或只报近况时，才当没发过)"
 
 

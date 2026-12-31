@@ -3,7 +3,8 @@
 # 入口:class StoreMixin、_close_conn、parse_unknown_target、_parse_proactive_batch
 # 判据:python3 -m compileall -q astr-pulse && 离线冒烟测试 _run_db 单线程串行无死锁与优雅关闭
 # 变更:2026-12-12(Gemini 4 Neon): 拆出提醒逻辑至 pulse_remind.py；新增 _run_db 单线程异步执行器；收口 _recent_sent 与 _mark_proactive_replied_log
-# 变更:2026-12-29: 主动回声时效收窄为 PROACTIVE_RECALL_HOURS=2h，并补 _recent_reasons 供由头冷却
+# 变更:2026-12-29: 主动回声时效收窄为 2h，并补 _recent_reasons 供由头冷却
+# 变更:2026-12-31: 主动回声改为 PROACTIVE_ECHO_MIN=15分钟硬过期、一次性消费；新主动发出时清空 recall_key(recall_left 旧列保留不再读)
 # 变更:2026-12-29: pulse_state 增加 recall_key/recall_left，主动回声余量持久化跨重启
 # 变更:2026-12-30: 补 _recent_msg_types 供主动消息类型轮换
 # 踩过:老库可能带 19 个历史废弃列且无 proactive_batch，绝不 DROP/重建表，只幂等 ADD COLUMN 并忽略旧列；严禁在 _run_db 闭包内嵌套调用 _run_db
@@ -35,7 +36,8 @@ from .pulse_text import _mood_sticky, _now, _parse
 # === 连接与迁移辅助 ===
 PROACTIVE_BATCH_MAX = 3
 PROACTIVE_BATCH_HOURS = 8.0
-PROACTIVE_RECALL_HOURS = 2.0
+# 主动回声硬过期：自上一条主动发出起算，超时一律不再当「她在接你」；只够一轮首回，不跨话题复活
+PROACTIVE_ECHO_MIN = 15.0
 PROACTIVE_PREV_HOURS = 6.0
 
 _TLS = threading.local()
@@ -979,6 +981,7 @@ class StoreMixin:
             last_proactive_text=body,
             last_proactive_at=now_iso,
             last_proactive_replied=0,
+            recall_key="",
             awaiting_aq=1 if ("？" in body or "?" in body) else 0,
             proactive_batch=json.dumps(batch, ensure_ascii=False),
         )
