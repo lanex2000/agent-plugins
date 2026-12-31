@@ -12,6 +12,7 @@
 # 变更:2026-12-30: 主动消息接入 mood_tier/msg_type 类型池与具体性规则；boot_notice 禁编现场
 # 变更:2026-12-30: 主动消息类型按清晨/白天/傍晚/夜里分时段过滤，提示词加时段打法
 # 变更:2026-12-31: 修 guard_chat 已被压成字符串列表后又按二元组解包的异常(导致主动消息连续失败)
+# 变更:2026-12-31: _build_user_prompt 时间行后按北京时间月日补一句「今天是某节日/节点」(仅提示词，不改类型池/配额/静默段)
 # 踩过:断网/超时/重写仍脏一律返回空串安静跳拍，不拼模板兜底
 import asyncio
 import io
@@ -198,6 +199,31 @@ def _time_span(hour):
     if h < 22:
         return "傍晚"
     return "夜里"
+
+
+# === 特殊日期 ===
+# 只给提示词补一句「今天是…」；月日为公历按北京时间，农历节日逐年查表(宁缺勿错，不硬算)
+_SPECIAL_DAYS = {
+    (1, 1): "元旦",
+    (2, 14): "情人节",
+    (5, 20): "520",
+    (10, 1): "国庆节",
+    (12, 24): "平安夜",
+    (12, 25): "圣诞节",
+    (12, 31): "跨年夜",
+}
+_LUNAR_DAYS = {
+    "2026-02-16": "除夕",
+    "2026-02-17": "春节",
+    "2027-02-05": "除夕",
+    "2027-02-06": "春节",
+    "2028-01-25": "除夕",
+    "2028-01-26": "春节",
+}
+
+
+def _special_day(now_dt):
+    return _LUNAR_DAYS.get(now_dt.strftime("%Y-%m-%d")) or _SPECIAL_DAYS.get((now_dt.month, now_dt.day)) or ""
 
 
 def _time_types(hour):
@@ -474,6 +500,9 @@ class ComposeMixin:
             f"时间与静默：{now_dt.strftime('%m月%d日')} 周{'一二三四五六日'[now_dt.weekday()]} "
             f"{now_dt.strftime('%H:%M')}（{dp}，{DAYPART_HINT.get(dp, '')}），距上次说话 {quiet_hours:.1f} 小时",
         ]
+        _day = _special_day(now_dt)
+        if _day:
+            lines.append(f"今天是{_day}，想提可以顺口带一句，不想提照常说话")
         _ov = over if over is not None else self._last_over
         _tier = self._last_tier or "daily"
         _reason_desc = REASON_TEXT.get(reason, "")
