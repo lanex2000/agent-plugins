@@ -46,6 +46,8 @@ export function createGuardState() {
     pendingHintsById: boundedMap(256),
     rootHintStash: boundedMap(64),
     readRepeat: boundedMap(64),
+    evidenceReadBudget: boundedMap(256),
+    runCodeTurnByRoot: boundedMap(256),
     rootSubCalls: boundedMap(128),
     rootInteractive: boundedMap(128),
     shellStreaks: boundedMap(64),

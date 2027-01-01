@@ -1,8 +1,8 @@
 /**
  * 做什么:components/ptc-monitor.js —— PTC 批量调用监控、读截断/删移提醒、search-guard 绕闸观察窗与 post-execute 编排
- * 入口:noteInnerReadRepeat、noteSearchEvasion、collectPostExecHints、trackInnerPostExecute、finishRunCodePostExecute、runPostExecute
+ * 入口:registerRunCodeTurn、consumeEvidenceReadBudget、noteInnerReadRepeat、settleInnerReadReservation、noteSearchEvasion、collectPostExecHints、trackInnerPostExecute、finishRunCodePostExecute、runPostExecute
  * 判据:node --check;test/guards.cases.mjs 与 test/output-guard.cases.mjs 全绿
- * 变更:2026-12-20(Gemini 4 Neon): 自 lib/guards/index.js 拆出;REMOVE_TOOLS 改用 shared 单一真源;读截断提示限 READ_TOOLS 且只看结构化字段/文本块;run_code 收口先按 toolName 判定再清 rootSubCalls;[poll-hint] 接入 trackInnerPostExecute 写入 rootHintStash;hasLongJsSleepWithPoll 先 stripComments 并扫全部 setTimeout(支持逗号回调/数字分隔符);30 步重置清 ptcHintedPaths;FALLBACK_POLL_HISTORY 改 boundedMap(128);默认关闭单子调用/0-inner [ptc-hint] 噪音(PTC_HINT_SINGLE=1 可恢复)
+ * 变更:2026-12-20(Gemini 4 Neon): 自 lib/guards/index.js 拆出;REMOVE_TOOLS 改用 shared 单一真源;读截断提示限 READ_TOOLS 且只看结构化字段/文本块;run_code 收口先按 toolName 判定再清 rootSubCalls;[poll-hint] 接入 trackInnerPostExecute 写入 rootHintStash;hasLongJsSleepWithPoll 先 stripComments 并扫全部 setTimeout(支持逗号回调/数字分隔符);30 步重置清 ptcHintedPaths;FALLBACK_POLL_HISTORY 改 boundedMap(128);默认关闭单子调用/0-inner [ptc-hint] 噪音(PTC_HINT_SINGLE=1 可恢复);2027-01-01:session_event_read加每会话每用户轮真执行10次硬预算(第11次入口抛错),PTC内层同run_code同规范路径第二次读入口硬拒并由内层写盘失效放行重读
  * ⚠ 踩过:内层写失效必须覆盖 ops_batch/apply_patch,避免 PTC 重复读误报
  */
 import { resolveRootCallId } from "../../../_shared/core/obs-writer.mjs";
@@ -15,6 +15,7 @@ import {
   READ_TOOLS,
   REMOVE_TOOLS,
   SHELL_TOOLS,
+  cmdText,
   WRITE_INVALIDATE_TOOLS,
   extractReadPaths,
   extractWritePaths,
@@ -128,16 +129,93 @@ function notePollHint(tn, postSid, state, nowMs, rootKey = "") {
 }
 
 // === 执行前后监控 ===
-/** 顶层 run_code 的内层读操作按 rootCallId 归组计次 */
+const EVIDENCE_READ_BUDGET_MAX = 10;
+let _getUserTurnSeq = () => 0;
+try {
+  const _div = await import("../../../maid-agent-team-dsh/lib/modules/division.js");
+  if (typeof _div?.getUserTurnSeq === "function") _getUserTurnSeq = _div.getUserTurnSeq;
+} catch { /* 可吞:独立运行 dsh-toolbox 时回退外层run_code轮次登记或session累计 */ }
+
+function evidenceRootKey(normExec) {
+  return String(normExec?._rootCallId || resolveRootCallId(normExec) || "");
+}
+
+/** 顶层run_code过闸时登记真实turnId与会话,供同root的内层session_event_read共享用户轮预算;空值或等同rootCallId视为不稳定 */
+export function registerRunCodeTurn(normExec, sid, state) {
+  if (normExec?._tool !== "run_code" || normExec?.parent != null) return null;
+  const rootKey = evidenceRootKey(normExec);
+  const turnId = String(normExec?._turnId || "");
+  if (!rootKey || !turnId || turnId === rootKey) return null;
+  state.runCodeTurnByRoot.set(rootKey, { sid, turnId });
+  return { sid, turnId };
+}
+
+/** session_event_read每会话每用户轮真执行预算;seq>0优先,其次外层run_code登记的真实turnId,取不到则回退session级累计上限;仅即将调用next前扣次 */
+export function consumeEvidenceReadBudget(normExec, sid, state) {
+  if (normExec?._tool !== "session_event_read") return null;
+  const prev = state.evidenceReadBudget.get(sid);
+  let turnKey = "";
+  try {
+    const seq = Number(_getUserTurnSeq(sid) || 0);
+    if (Number.isFinite(seq) && seq > 0) turnKey = "user-turn:" + seq;
+  } catch { /* 可吞:取不到共享轮次时回退外层登记 */ }
+  const rootKey = evidenceRootKey(normExec);
+  if (!turnKey) {
+    const owner = rootKey ? state.runCodeTurnByRoot.get(rootKey) : null;
+    if (owner && owner.sid === sid && owner.turnId) turnKey = "root-turn:" + owner.turnId;
+  }
+  if (!turnKey && normExec?.parent == null) {
+    const ownTurn = String(normExec?._turnId || "");
+    if (ownTurn && ownTurn !== rootKey) turnKey = "exec-turn:" + ownTurn;
+  }
+  if (!turnKey) turnKey = prev && prev.turnKey ? prev.turnKey : "session-cumulative";
+  const used = prev && prev.turnKey === turnKey ? Number(prev.used || 0) : 0;
+  if (used >= EVIDENCE_READ_BUDGET_MAX) return { blocked: true, used, limit: EVIDENCE_READ_BUDGET_MAX, turnKey };
+  state.evidenceReadBudget.set(sid, { turnKey, used: used + 1 });
+  return { blocked: false, used: used + 1, limit: EVIDENCE_READ_BUDGET_MAX, turnKey };
+}
+
+/** PTC内层读硬闸:同rootCallId+规范路径+完全相同分片暂占待确认;命中任一在途/已确认键即拒,首次成功返回后才确认 */
 export function noteInnerReadRepeat(exec, normExec, state) {
-  if (!(exec && exec.parent && READ_TOOLS.has(normExec._tool))) return;
+  if (!(exec && exec.parent && READ_TOOLS.has(normExec._tool))) return null;
   const rk0 = String(normExec?._rootCallId || resolveRootCallId(exec) || "");
-  const paths0 = rk0 ? extractReadPaths(exec.arguments) : [];
-  if (!paths0.length) return;
+  if (!rk0) return null;
+  const rawPaths = extractReadPaths(exec.arguments);
+  if (!rawPaths.length) return null;
+  const args = exec.arguments && typeof exec.arguments === "object" ? exec.arguments : {};
+  const base = String(args.cwd || args.workdir || exec?.cwd || "");
+  const itemByRaw = new Map();
+  if (Array.isArray(args.files)) {
+    for (const item of args.files) {
+      if (!item || typeof item !== "object") continue;
+      const rawItemPath = item.path ?? item.file_path ?? item.filePath ?? item.AbsolutePath ?? item.target_file ?? "";
+      if (typeof rawItemPath === "string" && rawItemPath.trim()) itemByRaw.set(rawItemPath.trim(), item);
+    }
+  }
+  const keys = [...new Set(rawPaths.map((rawPath) => {
+    const norm = normPath(rawPath, base);
+    if (!norm) return "";
+    const item = itemByRaw.get(rawPath);
+    return readSliceKey(norm, item || args);
+  }).filter(Boolean))];
+  if (!keys.length) return null;
   const m0 = state.readRepeat.ensure(rk0, () => new Map());
-  for (const p0 of paths0) {
-    m0.set(p0, (m0.get(p0) || 0) + 1);
-    trimMap(m0, 64);
+  const dup = keys.find((k) => m0.has(k));
+  if (dup) return { blocked: true, path: dup, tool: normExec._tool };
+  const token = {};
+  for (const k of keys) m0.set(k, { token, confirmed: false });
+  trimMap(m0, 64);
+  return { blocked: false, reservation: { map: m0, keys, token } };
+}
+
+/** 首次读成功返回才确认占键;抛错/失败结果释放,让后续重试可用;若期间已被写入失效清除则不再回填 */
+export function settleInnerReadReservation(reservation, ok) {
+  if (!reservation || !reservation.map || !Array.isArray(reservation.keys)) return;
+  for (const k of reservation.keys) {
+    const cur = reservation.map.get(k);
+    if (!cur || cur.token !== reservation.token) continue;
+    if (ok) cur.confirmed = true;
+    else reservation.map.delete(k);
   }
 }
 
@@ -233,6 +311,48 @@ function readSliceKey(normP, args) {
   return normP + "#" + (hasOff ? String(off).trim() : "") + ":" + (hasLim ? String(lim).trim() : "");
 }
 
+// === 内层shell明确写识别(shared无现成导出;只认写cmdlet/重定向/tee,引号内文本先遮罩防只读命令误判) ===
+const INNER_SHELL_CMDLET_RE = /\b(?:Set-Content|Add-Content|Clear-Content|Out-File|Set-Item|New-Item|Remove-Item|Move-Item|Copy-Item|Rename-Item|Tee-Object|Export-Csv|Export-Clixml|Start-Transcript|sc|ac)\b/i;
+const INNER_SHELL_REDIR_RE = /(?:^|[\s;|&])(?:[0-9]*)>>?\|?\s*(?!&[0-9])("[^"]+"|'[^']+'|[^\s;|&<>]+)/g;
+const INNER_SHELL_CMDLET_PATH_RE = /\b(?:Set-Content|Add-Content|Clear-Content|Out-File|Set-Item|New-Item|Remove-Item|Move-Item|Copy-Item|Rename-Item|Tee-Object|Export-Csv|Export-Clixml|Start-Transcript|sc|ac)\b(?:[^\n;|&]*?\s+-(?:Path|LiteralPath|FilePath)\s+("[^"]+"|'[^']+'|[^\s;|&]+)|\s+("[^"]+"|'[^']+'|[^\s;|&-]+))/gi;
+const INNER_SHELL_TEE_RE = /\btee\b(?:\s+-[a-zA-Z]+)*\s+("[^"]+"|'[^']+'|[^\s;|&-][^\s;|&]*)/gi;
+
+function innerShellWriteEvidence(exec) {
+  const args = exec?.arguments && typeof exec.arguments === "object" ? exec.arguments : {};
+  const raw = cmdText(args);
+  if (!raw) return { wrote: false, unknown: false, paths: [] };
+  const cleaned = stripComments(raw);
+  if (!cleaned.trim()) return { wrote: false, unknown: false, paths: [] };
+  const masked = cleaned.replace(/'(?:[^']|'')*'/g, "Q").replace(/"(?:[^"]|"")*"/g, "Q");
+  const detected = INNER_SHELL_CMDLET_RE.test(masked)
+    || /(?:^|[\s;|&])(?:[0-9]*)>>?\|?\s*(?!&[0-9])\S/.test(masked)
+    || /\btee\b/i.test(masked);
+  if (!detected) return { wrote: false, unknown: false, paths: [] };
+  const targets = [];
+  let m;
+  INNER_SHELL_REDIR_RE.lastIndex = 0;
+  while ((m = INNER_SHELL_REDIR_RE.exec(cleaned))) targets.push(m[1]);
+  INNER_SHELL_CMDLET_PATH_RE.lastIndex = 0;
+  while ((m = INNER_SHELL_CMDLET_PATH_RE.exec(cleaned))) targets.push(m[1] || m[2]);
+  INNER_SHELL_TEE_RE.lastIndex = 0;
+  while ((m = INNER_SHELL_TEE_RE.exec(cleaned))) targets.push(m[1]);
+  const cwd = String(args.cwd || args.workdir || exec?.cwd || "");
+  const paths = new Set();
+  let unknown = false;
+  let nullOnly = false;
+  for (const t of targets) {
+    const p = String(t || "").trim().replace(/^["']|["']$/g, "");
+    if (!p) continue;
+    if (/^(?:\$null|null|nul|\/dev\/null)$/i.test(p)) { nullOnly = true; continue; }
+    if (/[$*?{}\[\]]|\x60|%[^%\s]+%|^\(/.test(p)) { unknown = true; continue; }
+    const key = normPath(p, cwd);
+    if (key) paths.add(key); else unknown = true;
+  }
+  if (!paths.size && !unknown && !nullOnly) unknown = true;
+  const wrote = paths.size > 0 || unknown;
+  return { wrote, unknown, paths: [...paths] };
+}
+
 /** post-execute 内层调用统计:记录写失效、跨轮重复读、子调用数与提示暂存 */
 export function trackInnerPostExecute(exec, rootKey, ownHints, state) {
   const innerSid = resolveSessionId(exec);
@@ -240,6 +360,23 @@ export function trackInnerPostExecute(exec, rootKey, ownHints, state) {
   if (ALL_INVALIDATE_TOOLS.has(innerTool)) {
     const writeExec = { _tool: innerTool, arguments: exec?.arguments || {}, cwd: exec?.cwd };
     readCache.invalidateWrite(innerSid, writeExec);
+    const seenReads = rootKey ? state.readRepeat.get(rootKey) : null;
+    if (seenReads) {
+      const written = extractWritePaths(writeExec, { tools: ALL_INVALIDATE_TOOLS });
+      const isShell = SHELL_TOOLS.has(innerTool) && innerTool !== "run_code" && innerTool !== "code";
+      const shellWrite = isShell ? innerShellWriteEvidence(writeExec) : { wrote: false, unknown: false, paths: [] };
+      if (shellWrite.unknown) {
+        // 明确识别到写入操作但目标为变量/通配等不可解析路径:清空该root门记录放行写后重读
+        seenReads.clear();
+      } else {
+        // 仅删除明确识别出的写路径(普通只读pwsh/git status等无写路径时不动门记录);含该路径全部已读分片
+        for (const wt of [...new Set([...written, ...shellWrite.paths])]) {
+          seenReads.delete(wt);
+          const prefix = wt + "#";
+          for (const k of seenReads.keys()) if (k.startsWith(prefix)) seenReads.delete(k);
+        }
+      }
+    }
     const sReads = state.ptcRecentReads.get(innerSid);
     if (sReads) {
       for (const wt of extractWritePaths(writeExec, { tools: ALL_INVALIDATE_TOOLS })) {
@@ -278,19 +415,16 @@ export function trackInnerPostExecute(exec, rootKey, ownHints, state) {
   }
 }
 
-/** post-execute 顶层 run_code 收口:产出 batch:n、read:repeat 与 [ptc-hint] */
+/** post-execute 顶层 run_code 收口:产出 batch:n 与 [ptc-hint],并清理本次run_code内层读门记录(重复已由入口硬拒) */
 export function finishRunCodePostExecute(exec, rootKey, postSid, state, emit) {
   if (toolName(exec) !== "run_code") return null;
   const subCalls = rootKey ? (state.rootSubCalls.get(rootKey) || 0) : 0;
   if (rootKey) state.rootSubCalls.delete(rootKey);
 
   emit({ source: "batch:n", detail: "run_code subCalls=" + subCalls });
-  const rmap = rootKey ? state.readRepeat.get(rootKey) : null;
-  if (rmap) {
+  if (rootKey) {
     state.readRepeat.delete(rootKey);
-    for (const [rp, rn] of [...rmap.entries()].filter(([, n]) => n >= 2).slice(0, 3)) {
-      emit({ source: "read:repeat", detail: "同一轮内重复读 " + rn + " 次: " + rp });
-    }
+    state.runCodeTurnByRoot.delete(rootKey);
   }
   const sawInteractive = state.rootInteractive.get(rootKey) === 1;
   if (rootKey) state.rootInteractive.delete(rootKey);

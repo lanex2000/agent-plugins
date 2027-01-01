@@ -3,9 +3,10 @@
  * 入口:NAME、defaultMode、check、mount
  * 判据:node --check;node test/guards.cases.mjs 与 npm run check(Get-Process/tasklist 只读查询与 .md/.txt 文档写入放行,壳包装与混淆拉起硬拦)
  * 变更:2026-12-20(Gemini 4 Neon): 收敛现役实现——限SHELL_TOOLS并跳过write/edit/apply_patch的.md/.txt正文;剥cmd ^与PS词内反引号并递归展开壳包装器/iex载荷;经stripComments->stripSafeQuoted按段判定
+ * 变更:2027-01-01: run_code/code改扫真实代码与共享提取载荷；Node导入只认真实语法；工具别名/解构静态还原后再查，动态别名真正拦截
  * ⚠ 踩过:宿主关闭会连带杀掉工具层子进程,常驻进程必须经 explorer 脱壳或计划任务拉起;末尾拼接 # tasklist 或 ; Get-Process 不可放行
  */
-import { SHELL_TOOLS, commandSegments, stripComments, stripSafeQuoted } from "./shared.js";
+import { SHELL_TOOLS, commandSegments, extractRunCodeShellPayloads, stripCodeLiterals, stripComments, stripSafeQuoted } from "./shared.js";
 
 export const NAME = "resident-process";
 export const defaultMode = "block";
@@ -94,6 +95,124 @@ function scanCmd(cmd0, depth = 0) {
   return null;
 }
 
+// run_code/code含报告字面量：只扫去注释/字面量后的真实代码，并静态还原简单工具别名后取共享提取器认定的载荷；
+// 实际写非.md/.txt、补丁或未知写sink整段旧扫；无法静态解析且确有调用的动态别名直接拦；虚拟脚本继续旧扫。
+const RUN_CODE_TOOLS_CALL_RE = /\btools\s*\.\s*([A-Za-z_$][\w$]*)\s*\(/g;
+const RUN_CODE_WRITE_WORD_RE = /write|edit|patch|batch|save|append|replace|create|update|delete|remove|rename/i;
+const RUN_CODE_DOC_WRITE_METHODS = new Set(["write", "edit", "replace", "ops_write", "ops_edit", "write_file", "ops_write_file", "edit_file", "ops_edit_file", "ops_replace"]);
+const RUN_CODE_DOC_WRITE_CALL_RE = /\btools\s*\.\s*(?:write|edit|replace|ops_write|ops_edit|write_file|ops_write_file|edit_file|ops_edit_file|ops_replace)\s*\(/gi;
+const RUN_CODE_LEGACY_WRITE_RE = /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream)\s*\(/i;
+const RUN_CODE_TOOLS_DESTRUCT_RE = /\b(?:const|let|var)\s*\{([^}\r\n]*)\}\s*=\s*tools\b/g;
+const RUN_CODE_TOOLS_ASSIGN_RE = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*tools\s*(?:(?:\.)\s*([A-Za-z_$][\w$]*)|(\[[^\]\r\n]*\]))?\s*(?=[;,\r\n]|$)/g;
+const RUN_CODE_IDENT_RE = /^[A-Za-z_$][\w$]*$/;
+const RUN_CODE_TARGET_RE = /(?:file_path|filePath|target_file|path)\s*:\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|`([^`\r\n]*)`)/i;
+const RUN_CODE_DOC_TARGET_RE = /\.(?:md|txt)\s*$/i;
+const NODE_IMPORT_MARK = "__real_node_import__";
+
+function escapeRegExpText(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function collectToolsAliases(codeOnly) {
+  const named = new Map();
+  const whole = new Set();
+  let unknown = false;
+  for (const m of codeOnly.matchAll(RUN_CODE_TOOLS_DESTRUCT_RE)) {
+    for (const rawPart of String(m[1] || '').split(',')) {
+      const part = rawPart.trim();
+      if (!part) continue;
+      if (part.startsWith('...')) { unknown = true; continue; }
+      const bits = part.split('=')[0].trim().split(':').map((x) => x.trim());
+      const prop = bits[0] || '';
+      const local = (bits[1] || bits[0] || '').trim();
+      if (!RUN_CODE_IDENT_RE.test(prop) || !RUN_CODE_IDENT_RE.test(local)) { unknown = true; continue; }
+      named.set(local, prop);
+    }
+  }
+  for (const m of codeOnly.matchAll(RUN_CODE_TOOLS_ASSIGN_RE)) {
+    const local = m[1];
+    if (m[2]) named.set(local, m[2]);
+    else if (m[3] !== undefined) named.set(local, null);
+    else whole.add(local);
+  }
+  return { named, whole, unknown };
+}
+
+function materializeToolsAliases(code, state) {
+  let out = code;
+  let rewritten = 0;
+  let needBlock = Boolean(state.unknown);
+  out = out.replace(/\btools\s*(?:\?\.|\.)\s*([A-Za-z_$][\w$]*)\s*(?:\?\.)?\s*\(/g, "tools.$1(");
+  if (/\btools\s*(?:\?\.)?\s*\[/.test(out)) needBlock = true;
+  for (const [local, method] of state.named) {
+    const callRe = new RegExp("(?<![\\w$.])" + escapeRegExpText(local) + "\\s*(?:\\?\\.)?\\s*\\(", "g");
+    if (!method) {
+      if (callRe.test(out)) needBlock = true;
+      continue;
+    }
+    out = out.replace(callRe, () => {
+      rewritten += 1;
+      return "tools." + method + "(";
+    });
+  }
+  for (const local of state.whole) {
+    const dotRe = new RegExp("(?<![\\w$.])" + escapeRegExpText(local) + "\\s*(?:\\?\\.|\\.)\\s*([A-Za-z_$][\\w$]*)\\s*(?:\\?\\.)?\\s*\\(", "g");
+    out = out.replace(dotRe, (all, method) => {
+      rewritten += 1;
+      if (SHELL_TOOLS.has(String(method).toLowerCase())) return "tools." + method + "(";
+      needBlock = true;
+      return all;
+    });
+    const restRe = new RegExp("(?<![\\w$.])" + escapeRegExpText(local) + "\\s*\\??\\.?\\s*\\[", "g");
+    if (restRe.test(out)) needBlock = true;
+  }
+  return { code: out, rewritten, needBlock };
+}
+
+function hasNonDocWrite(code, codeOnly) {
+  if (RUN_CODE_LEGACY_WRITE_RE.test(codeOnly)) return true;
+  let hasDocCandidate = false;
+  for (const m of codeOnly.matchAll(RUN_CODE_TOOLS_CALL_RE)) {
+    const method = String(m[1] || '');
+    if (!RUN_CODE_WRITE_WORD_RE.test(method)) continue;
+    if (!RUN_CODE_DOC_WRITE_METHODS.has(method.toLowerCase())) return true;
+    hasDocCandidate = true;
+  }
+  if (!hasDocCandidate) return false;
+  for (const m of code.matchAll(RUN_CODE_DOC_WRITE_CALL_RE)) {
+    const after = code.slice(m.index + m[0].length, m.index + m[0].length + 1200);
+    const target = after.match(RUN_CODE_TARGET_RE);
+    const targetPath = target ? (target[1] ?? target[2] ?? target[3] ?? '') : '';
+    if (!target || !RUN_CODE_DOC_TARGET_RE.test(targetPath)) return true;
+  }
+  return false;
+}
+
+function hasRealNodeImport(cleaned) {
+  const marked = cleaned.replace(new RegExp(NODE_IMPORT_RE.source, "gi"), NODE_IMPORT_MARK);
+  return stripCodeLiterals(marked).includes(NODE_IMPORT_MARK);
+}
+
+function scanRunCode(code) {
+  const cleaned = stripComments(String(code || ''));
+  if (!cleaned) return null;
+  const codeOnly = stripSafeQuoted(stripCodeLiterals(cleaned));
+  const materialized = materializeToolsAliases(cleaned, collectToolsAliases(codeOnly));
+  if (materialized.needBlock) return blocked("无法静态解析的工具别名调用", codeOnly);
+  const scanCode = materialized.code;
+  const scanCodeOnly = stripSafeQuoted(stripCodeLiterals(scanCode));
+  if (hasNonDocWrite(scanCode, scanCodeOnly)) {
+    if (materialized.rewritten > 0) return blocked("工具别名写入非文档或未知写调用", scanCodeOnly);
+    return scanCmd(code, 0);
+  }
+  if (hasRealNodeImport(cleaned)) return blocked("Node 子进程", cleaned);
+  for (const payload of extractRunCodeShellPayloads(scanCode)) {
+    const hit = scanCmd(payload, 0);
+    if (hit) return hit;
+  }
+  return scanCmd(scanCodeOnly, 0);
+}
+
 export function check(exec) {
   // write/edit/apply_patch 的 .md/.txt 文档正文不过 shell 模式闸,防误杀正文里的进程字样
   const fp = String(exec?.arguments?.file_path ?? exec?.arguments?.path ?? exec?.arguments?.Path ?? '');
@@ -101,6 +220,7 @@ export function check(exec) {
   if (!SHELL_TOOLS.has(exec._tool)) return null;
   const cmd0 = exec._cmd;
   if (!cmd0) return null;
+  if ((exec._tool === 'run_code' || exec._tool === 'code') && !exec._virtualScript) return scanRunCode(cmd0);
   return scanCmd(cmd0, 0);
 }
 

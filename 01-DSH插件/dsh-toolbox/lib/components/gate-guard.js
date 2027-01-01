@@ -7,6 +7,7 @@
  * 2026-12-16(Gemini 4 Neon): 彻底禁止AB/DSH/反重力三仓本地测试与门禁(无逃生口);新增no-backup-copy禁物理备份与工作克隆(无逃生口);新增gh workflow run/dispatches拦截
  * 2026-12-17(Gemini 4 Neon): v10 P0-4——run_code接入extractRunCodeShellPayloads与stripCodeLiterals防文档字面量误拦;no-backup-copy豁免dsh-scratch/临时缓存并去除orig裸词误伤
  * 2026-12-20(Gemini 4 Neon): 严格零本地检查(仅保留gen-persona.mjs --write);ci-dispatch改为硬拦(含run watch/-R参数/repository_dispatch);放行测试脚本只读查看;补python3.12/pythonw/py -3.12与heredoc绕过拦截;heavy-gate移除环境变量逃生口仅认审批票
+ * 2027-01-01: 只放行独立单条 gh api GET repositories/.../contents/... 取云端源码(无管道/重定向/执行);仍硬拦本地测试/检查/CI触发
  * ⚠ 踩过:主人开着完全权限时绝不可依赖宿主弹窗,必须由本闸在工具层硬拦并强制经提问工具确认
  */
 import { appendFileSync, mkdirSync } from 'node:fs';
@@ -401,6 +402,63 @@ function isReadonlyTestView(seg) {
   return READONLY_VIEW_RE.test(s) && !TEST_EXEC_CMD_RE.test(s);
 }
 
+/** 只读云端内容:仅独立单条 gh api GET repos/<owner>/<repo>/contents/<path>,拒绝管道/重定向/命令链接/替换/写方法/模糊参数 */
+const GH_CONTENTS_ENDPOINT_RE = /^\/?(?:repos|repositories)\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/contents\/[^\s?#\\]+(?:\?ref=[A-Za-z0-9_.~%\/-]+)?$/;
+const GH_READ_HEADER_RE = /^(?:Accept|X-GitHub-Api-Version):\s*[A-Za-z0-9 .\/+=_-]+$/i;
+function isReadonlyGhApiContentView(seg, rawContext) {
+  const s = String(seg || '').trim();
+  if (!s || s.length > 1200) return false;
+  // 单行独立命令:拒绝管道/重定向/链接/通配/变量或命令替换等 shell 入口
+  if (/[|\x26;<>$\x60(){}\r\n*]/.test(s)) return false;
+  if (((s.match(/"/g) || []).length % 2) !== 0 || ((s.match(/'/g) || []).length % 2) !== 0) return false;
+  const tokens = s.match(/"[^"]*"|'[^']*'|[^\s]+/g) || [];
+  const unquote = (t) => {
+    const x = String(t || '');
+    return x.length >= 2 && ((x[0] === '"' && x[x.length - 1] === '"') || (x[0] === "'" && x[x.length - 1] === "'")) ? x.slice(1, -1) : x;
+  };
+  let k = 0;
+  if (!/^(?:[^\s"']*[\\/])?gh(?:\.exe)?$/i.test(unquote(tokens[k++]))) return false;
+  if (String(tokens[k++] || '').toLowerCase() !== 'api') return false;
+  let endpoint = '';
+  while (k < tokens.length) {
+    const tok = unquote(tokens[k++]);
+    const low = tok.toLowerCase();
+    if (low === '-h' || low === '--header') {
+      if (!GH_READ_HEADER_RE.test(unquote(tokens[k++] || ''))) return false;
+    } else if (low.startsWith('--header=')) {
+      if (!GH_READ_HEADER_RE.test(tok.slice(9))) return false;
+    } else if (low === '-x' || low === '--method') {
+      if (unquote(tokens[k++] || '').toUpperCase() !== 'GET') return false;
+    } else if (low.startsWith('--method=')) {
+      if (low.slice(9) !== 'get') return false;
+    } else if (tok.startsWith('-')) {
+      return false;
+    } else {
+      if (endpoint) return false;
+      endpoint = tok;
+    }
+  }
+  if (!endpoint || !GH_CONTENTS_ENDPOINT_RE.test(endpoint) || endpoint.includes('..') || /%2e%2e/i.test(endpoint)) return false;
+  const raw = String(rawContext || '');
+  let from = 0;
+  let seen = 0;
+  while (from <= raw.length) {
+    const idx = raw.indexOf(s, from);
+    if (idx < 0) break;
+    seen += 1;
+    let b = idx - 1;
+    while (b >= 0 && /\s/.test(raw[b])) b -= 1;
+    let a = idx + s.length;
+    while (a < raw.length && /\s/.test(raw[a])) a += 1;
+    const before = b >= 0 ? raw[b] : '';
+    const after = a < raw.length ? raw[a] : '';
+    const isBoundary = (c) => c === '' || c === '"' || c === "'" || c === '\x60';
+    if (!isBoundary(before) || !isBoundary(after)) return false;
+    from = idx + s.length;
+  }
+  return seen > 0;
+}
+
 /** 严格本地零检查总闸(支持 -X utf8 / --no-warnings 等中间参数; python -c / node -e 收窄为含编译/lint/测试语义,放行日常 json/zipfile/fs 脚本) */
 const PY_FLAGS_PART = '(?:\\s+(?:-[XW]\\s+[^\\s;&|]+|-\\d+(?:\\.\\d+)?(?:-(?:32|64))?|-[A-Za-z0-9]+|--[a-zA-Z0-9-]+(?:=\\S+)?))*';
 const NODE_FLAGS_PART = '(?:\\s+(?:--[a-zA-Z0-9-]+(?:=\\S+)?|-[a-zA-Z]+))*';
@@ -452,6 +510,7 @@ export function decide(exec) {
     const isSafeGit = !/\$\(|`/.test(seg) && SAFE_GIT_SUBCMD_RE.test(stripLeadingEnv(seg));
     if (!isSafeGit) {
       const isReadonly = isReadonlyTestView(seg);
+      const isReadonlyTestSource = isReadonly || isReadonlyGhApiContentView(seg, uncommented);
       if (!isReadonly && CI_DISPATCH_RE.some((re) => re.test(seg))) {
         kind = 'ci-dispatch';
         matched = seg.replace(/\s+/g, ' ').slice(0, 140);
@@ -462,9 +521,9 @@ export function decide(exec) {
         matched = seg.replace(/\s+/g, ' ').slice(0, 140);
         break;
       }
-      const isRepoScript = !isReadonly && REPO_TEST_SCRIPT_RE.some((re) => re.test(seg));
-      const isGenericTest = !isReadonly && (isNpmTestRunnerCmd(seg) || GENERIC_TEST_RUNNER_RE.some((re) => re.test(seg)));
-      const isHeavy = !isReadonly && (isNpmTestRunnerCmd(seg, true) || HEAVY_GATE_RE.some((re) => re.test(seg)));
+      const isRepoScript = !isReadonlyTestSource && REPO_TEST_SCRIPT_RE.some((re) => re.test(seg));
+      const isGenericTest = !isReadonlyTestSource && (isNpmTestRunnerCmd(seg) || GENERIC_TEST_RUNNER_RE.some((re) => re.test(seg)));
+      const isHeavy = !isReadonlyTestSource && (isNpmTestRunnerCmd(seg, true) || HEAVY_GATE_RE.some((re) => re.test(seg)));
       if (isRepoScript || (inThreeRepo && (isGenericTest || isHeavy))) {
         kind = 'three-repo-test';
         matched = seg.replace(/\s+/g, ' ').slice(0, 140);

@@ -28,7 +28,7 @@ import { addBoundedSet, appendHintToRes, createGuardState } from "../components/
 import * as irreversibleGuard from "../components/irreversible-guard.js";
 import * as outputGuard from "../components/output-guard.js";
 import * as periodGuard from "../components/period-guard.js";
-import { collectPostExecHints, noteInnerReadRepeat, noteSearchEvasion, runPostExecute } from "../components/ptc-monitor.js";
+import { collectPostExecHints, consumeEvidenceReadBudget, noteInnerReadRepeat, registerRunCodeTurn, runPostExecute, settleInnerReadReservation, noteSearchEvasion } from "../components/ptc-monitor.js";
 import * as readCache from "../components/read-cache.js";
 import * as repeatGuard from "../components/repeat-guard.js";
 import * as repoGuard from "../components/repo-guard.js";
@@ -443,7 +443,6 @@ export function apply(ctx, config = {}) {
     if (normExec._rootCallId && exec && typeof exec === "object" && !exec.rootCallId) {
       try { exec.rootCallId = normExec._rootCallId; } catch { /* 可吞:宿主冻结exec时不强写 */ }
     }
-    noteInnerReadRepeat(exec, normExec, state);
     normalizeJobArgs(exec, normExec);
 
     const sid = normExec._sessionId;
@@ -560,12 +559,35 @@ export function apply(ctx, config = {}) {
         if (prevS && (prevS.tool === normExec._tool || (c.name === "search-guard" && normExec._tool === "dsh_find"))) state.guardBlockStreaks.delete(skey);
       }
     }
+    registerRunCodeTurn(normExec, sid, state);
+    const evidenceBudget = consumeEvidenceReadBudget(normExec, sid, state);
+    if (evidenceBudget?.blocked) {
+      const budgetHint = "停止调用session_event_read,改用聚合统计或搜索定位,并向大人回报证据缺口";
+      const budgetErr = new Error("[取证预算闸] 本回合session_event_read已用满10次,停手回报缺口;改用聚合统计/搜索定位\n[fixHint] " + budgetHint);
+      budgetErr.code = "EVIDENCE_BUDGET_EXCEEDED";
+      budgetErr.fixHint = budgetHint;
+      budgetErr.budget = Object.freeze({ tool: "session_event_read", used: evidenceBudget.used, limit: evidenceBudget.limit, turnKey: evidenceBudget.turnKey });
+      emit({ source: "evidence-budget:block", detail: "BLOCK session_event_read used=" + evidenceBudget.used + "/" + evidenceBudget.limit });
+      throw budgetErr;
+    }
+    const innerReadGate = noteInnerReadRepeat(exec, normExec, state);
+    if (innerReadGate?.blocked) {
+      const repeatHint = "直接复用本run_code第一次读取的返回值;文件写入更新后,写盘完成再读;不要对同一路径同一分片再次调用读工具";
+      const repeatErr = new Error("[重复读闸] 本次run_code内已读过同一路径的同一分片,第二次读取已在入口拦截: " + innerReadGate.path + ". 请直接复用第一次返回内容;若文件刚修改,写盘完成后再重读.\n[fixHint] " + repeatHint);
+      repeatErr.code = "INNER_READ_REPEAT_BLOCK";
+      repeatErr.fixHint = repeatHint;
+      repeatErr.innerReadRepeat = Object.freeze({ tool: innerReadGate.tool, slice: innerReadGate.path });
+      emit({ source: "read:repeat-block", detail: "BLOCK inner repeated read tool=" + innerReadGate.tool + " slice=" + innerReadGate.path });
+      throw repeatErr;
+    }
+    const innerReadReservation = innerReadGate?.reservation || null;
     noteSearchEvasion(normExec, sid, state, emit);
 
     let res;
     try {
       res = await runWithRootCallId(normExec._rootCallId, () => next());
     } catch (err) {
+      settleInnerReadReservation(innerReadReservation, false);
       // Gemini 4 Neon: 下游异常时统一退回本次链内消费的全部一次性审批票(含 team/gate/period/hash/irreversible/blocking)
       refundConsumedTickets();
       repeatGuard.noteOutcome?.(normExec, { ok: false, error: err });
@@ -584,6 +606,7 @@ export function apply(ctx, config = {}) {
       }
       throw err;
     }
+    if (innerReadReservation) settleInnerReadReservation(innerReadReservation, !toolResultFailed(res));
     if (toolResultFailed(res)) {
       refundConsumedTickets();
       if (isBinaryReadError(normExec._tool, res)) {

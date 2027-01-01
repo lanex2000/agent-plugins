@@ -61,7 +61,7 @@ console.log(rows.join("\n"))
 ## 会话/日志取证
 
 1. **先聚合再定点**：先读`contextActivity`/`commandStats`看调用量、失败与退出码，再用`session_event_search`按关键词或轮次缩小范围.
-2. **按需取证**：只对关键`seq`用`session_event_read`，单任务最多20次；用满20次即停手回报缺口，不逐条堆量.
+2. **按需取证**：只对关键`seq`用`session_event_read`，单任务最多10次；用满10次即停手回报缺口，不逐条堆量.
 3. **别把调用记录当成功**：`calls-*.log`全`ok`只证明发起过，真实失败看`commandStats.failed`/`exitCode`；大输出先聚合或落盘，截断后读落盘不重跑.
 4. **交付形态**：计数+证据锚点(时间/轮次/`seq`)，不逐条dump.
 
