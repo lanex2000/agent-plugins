@@ -16,6 +16,7 @@
 # 变更:2026-12-31: 节日表扩为全年口径(_DAY_HINTS 给角度与禁区，含清明)；农历与节气按 2027/2028 年表查
 # 变更:2026-12-31: proactive_recall_note 改按 PROACTIVE_ECHO_MIN(15分钟)硬过期，只看发出后时限，不再按2h/旧批次复活
 # 变更:2027-01-01: 元旦口径去掉字面开场「新年头一天」；_check_draft 新增开场三字与最近主动消息硬查重，重复则重写一次仍脏就跳拍
+# 变更:2027-01-01: 节日由头只投一次：_build_user_prompt 仅当 day_fired 不是今天才注入；实际注入的日期记在 _last_day_hint_date，由 _commit_send 确认发送成功后落 day_fired
 # 踩过:断网/超时/重写仍脏一律返回空串安静跳拍，不拼模板兜底
 import asyncio
 import io
@@ -541,8 +542,12 @@ class ComposeMixin:
             f"时间与静默：{now_dt.strftime('%m月%d日')} 周{'一二三四五六日'[now_dt.weekday()]} "
             f"{now_dt.strftime('%H:%M')}（{dp}，{DAYPART_HINT.get(dp, '')}），距上次说话 {quiet_hours:.1f} 小时",
         ]
+        _today = now_dt.strftime("%Y-%m-%d")
+        self._last_day_hint_date = ""
         _day, _day_hint = _special_day(now_dt)
-        if _day:
+        if _day and str((st or {}).get("day_fired") or "") != _today:
+            # 节点由头按天只给一次；时间行始终带日期，与是否再注入由头无关
+            self._last_day_hint_date = _today
             lines.append(f"今天是{_day}：{_day_hint}（想提可以顺口带一句，不想提照常说话）")
         _ov = over if over is not None else self._last_over
         _tier = self._last_tier or "daily"

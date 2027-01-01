@@ -524,6 +524,12 @@ class SendMixin:
         if not uncertain:
             save_kw["send_fail_n"] = 0
             save_kw["send_pause_until"] = ""
+        _today = now_dt.strftime("%Y-%m-%d")
+        if (not uncertain and not exempt
+                and str(getattr(self, "_last_day_hint_date", "") or "") == _today):
+            # 只有带节日由头且确认发送成功的普通主动才消耗今天的节点机会；失败/跳拍/unknown不写
+            save_kw["day_fired"] = _today
+            self._last_day_hint_date = ""
         if not exempt:
             if msg_id is not None:
                 save_kw.update(last_msg_id=str(msg_id), last_msg_at=now_iso, last_msg_umo=target_umo)
