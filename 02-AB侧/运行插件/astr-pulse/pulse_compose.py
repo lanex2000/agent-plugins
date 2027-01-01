@@ -15,6 +15,7 @@
 # 变更:2026-12-31: _build_user_prompt 时间行后按北京时间月日补一句「今天是某节日/节点」(仅提示词，不改类型池/配额/静默段)
 # 变更:2026-12-31: 节日表扩为全年口径(_DAY_HINTS 给角度与禁区，含清明)；农历与节气按 2027/2028 年表查
 # 变更:2026-12-31: proactive_recall_note 改按 PROACTIVE_ECHO_MIN(15分钟)硬过期，只看发出后时限，不再按2h/旧批次复活
+# 变更:2027-01-01: 元旦口径去掉字面开场「新年头一天」；_check_draft 新增开场三字与最近主动消息硬查重，重复则重写一次仍脏就跳拍
 # 踩过:断网/超时/重写仍脏一律返回空串安静跳拍，不拼模板兜底
 import asyncio
 import io
@@ -208,7 +209,7 @@ def _time_span(hour):
 # 只给提示词补「今天是某节点 + 口径」，不改类型池/配额/静默段；口径只给角度与禁区，不给整句台词免得年年照搬
 # 公历固定日按 (月, 日)；农历与节气逐年查表(宁缺勿错，不硬算)，2027/2028 日期已对过万年历
 _DAY_HINTS = {
-    "元旦": "新年头一天，轻声道句新年好，或盼她今年松快些、别那么赶；不列计划、不说教",
+    "元旦": "元旦当天，语气轻快些，可顺着新一年说句实在的盼头或盼她今年松快些、别那么赶；不列计划、不说教，不套用固定祝词、不照抄本句当现成开头",
     "除夕": "一年最后一晚，说句实在的惦记、陪她收个尾；不默认守岁、不问年夜饭",
     "春节": "新年头一天，轻快道声新年好；吉祥话少说、不追问红包亲戚",
     "初五": "迎财神的日子，可轻逗一句讨个彩头；不迷信说教",
@@ -652,6 +653,12 @@ class ComposeMixin:
         sim = self._max_similarity(text, _pool)
         if sim > 0.48:
             issues.append(f"与近期已发过于相似(sim={sim:.2f})，换个由头重写")
+        _draft_open = _open_keys(text)
+        if _draft_open:
+            for _prev in list(hist10 or [])[:OPEN_BAN_N]:
+                if _open_keys(_prev) == _draft_open:
+                    issues.append(f"开场「{_draft_open}」与最近主动消息重复，换个起手重写")
+                    break
         _draft_topics = set(topic_hits_of(text))
         if _draft_topics:
             for _prev in list((hist10 or [])[:3]) + list((extra_lines or [])[-3:]):
