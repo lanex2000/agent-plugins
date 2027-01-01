@@ -27,6 +27,6 @@
     "description": "S11撤回窗口(分钟)",
     "type": "float",
     "default": 2,
-    "hint": "撤回窗口，代码内不超过QQ硬限 118 秒；填非数字会回落到 2 分钟并留痕(gate事件bad_value)"
+    "hint": "撤回窗口，代码内不超过QQ硬限118秒；填非数字会回落到2分钟并留痕(gate事件bad_value)"
   }
 }

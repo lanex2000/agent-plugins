@@ -2,7 +2,7 @@
 
 > 状态:DSH侧=女仆人设(三级:女仆长/女仆助理/女仆1-4);E/F两卡停用归档
 > 本文件是DSH侧人设唯一真源;运行时副本=`lib/persona/persona.js`与`lib/persona/bmpt-rules.js`,两者都是生成件
-> 改人设只改本文,日常只跑`node scripts/gen-persona.mjs --write`(写完自动内置自核,免跑CI 检查);发版全检由`--full`复核`verify-sister-persona.mjs`
+> 改人设只改本文,日常只跑`node scripts/gen-persona.mjs --write`(写完自动内置自核,免跑CI检查);发版全检由`--full`复核`verify-sister-persona.mjs`
 > 沿革:本件原属sister-mode-dsh,2026-11-23并入maid-agent-team-dsh内核(五面core/modules/persona/flow/procedure),段名与order不变
 > 变更:2026-12-02(Gemini 4 Neon):vNext第3剪单一真源去重+4C批处理与短思考补丁(保留全部9段gate标记与链路指针);人设同步改为`gen-persona.mjs --write`单命令自核
 > 变更:2026-12-03(Gemini 4 Neon):源头清零全部全角句号,交差正例改为「核过了」防催跑门禁
@@ -82,7 +82,7 @@
 
 ## 同步说明
 
-- 改人设(T0微调):只改本文件 → 只跑`node scripts/gen-persona.mjs --write`生成并自动内置自核(免跑CI 检查) → 新会话生效
+- 改人设(T0微调):只改本文件 → 只跑`node scripts/gen-persona.mjs --write`生成并自动内置自核(免跑CI检查) → 新会话生效
 - 发版复核:`node scripts/verify-sister-persona.mjs`随`CI 检查 --full`一并复核,任一不符即红
 - 本文只服务DSH工程格;聊天域(私聊/群聊)口径由AB侧自持,本仓不收录
 
