@@ -21,12 +21,13 @@ const RESIDENT_LAUNCH_PATTERNS = [
   [/\bWScript\.Shell\b|\bWScript\.CreateObject\b|\bShell\.Application\b|New-Object\s+(?:-ComObject\s+)?(?:WScript\.Shell|Shell\.Application)\b/i, "COM 脚本宿主启动"],
   [/\[(?:System\.)?Diagnostics\.Process\]::Start\s*\(|Diagnostics\.ProcessStartInfo\b|New-Object\s+(?:-TypeName\s+)?(?:System\.)?Diagnostics\.Process\b/i, ".NET 进程启动"],
   [/\bsubprocess\.(?:Popen|call|run|check_call|check_output)\b|\bos\.(?:system|popen|spawn[lv]?[ep]?|startfile)\b/i, "Python 子进程"],
+  [/\[(?:System\.)?Diagnostics\.Process\]\s*::\s*(?:new|Start)\s*\(|\[Process\]\s*::\s*(?:new|Start)\s*\(/i, ".NET 进程对象启动"],
 ];
 
 // PowerShell 7 后台操作符 & 会被 commandSegments 当分隔符吃掉，必须在切分前对去注释去引号文本判定(排除 && 与 >&1 重定向)
 const BACKGROUND_OP_RE = /(?<![>&])&(?=\s*(?:[|;)]|\r?\n|$))/;
 // Node 只在真实模块导入语境拦，避免 git log -S child_process 之类只读查询误杀
-const NODE_IMPORT_RE = new RegExp("(?:require\\s*\\(\\s*[\"'](?:node:)?child_process[\"']\\s*\\)|from\\s+[\"'](?:node:)?child_process[\"'])", "i");
+const NODE_IMPORT_RE = /(?:require\s*\(\s*["'](?:node:)?child_process["']\s*\)|from\s+["'](?:node:)?child_process["']|import\s*\(\s*["'](?:node:)?child_process["']\s*\))/i;
 
 // 剥 cmd ^ 与 PS 词内反引号,并递归展开壳包装器/iex 载荷
 const SHELL_UNWRAP_RE = /^\s*(?:[^\s;&|]*[\\/])?(?:cmd|pwsh|powershell|bash|sh)(?:\.exe)?\s+(?:(?:-\S+|\/\S+)\s+)*?(?:-Command|-command|-c|\/c|\/k)\s+(?:"([\s\S]*)"|'([\s\S]*)'|(.+))$/i;
@@ -38,6 +39,11 @@ function deobfuscateShell(s) {
     .replace(/\^([A-Za-z0-9_.\-\\/])/g, '$1')
     .replace(/(?<=[A-Za-z0-9_\-])[\x60](?=[A-Za-z0-9_\-])/g, '');
 }
+
+// PowerShell 的 -EncodedCommand/-e 载荷先解码再递归过一遍，防 base64 绕过
+const ENCODED_PS_RE = /^\s*(?:[^\s;\x26|]*[\\/])?(?:powershell|pwsh)(?:\.exe)?\s+(?:(?:-\S+|\/\S+)\s+)*?-(?:EncodedCommand|Encoded|ec|e)\s+([A-Za-z0-9+/]{16,}={0,2})\s*$/i;
+// 内联 Python 代码会被引号剥除，这里对原始段补查明确的子进程拉起调用
+const INLINE_SPAWN_RE = new RegExp("\\bpython(?:3|w)?(?:\\.exe)?\\b[^\\n]*?(?:subprocess\\s*\\.|Popen\\s*\\(|os\\s*\\.\\s*(?:system|popen|spawn|startfile))", "i");
 
 function blocked(label, sample) {
   return {
@@ -52,6 +58,15 @@ function scanCmd(cmd0, depth = 0) {
   if (depth > MAX_UNWRAP_DEPTH) return null;
   const deobf = deobfuscateShell(cmd0);
   const clean = stripSafeQuoted(stripComments(deobf));
+  const encMatch = ENCODED_PS_RE.exec(String(deobf).trim());
+  if (encMatch) {
+    let decoded = '';
+    try { decoded = Buffer.from(encMatch[1], "base64").toString("utf16le"); } catch { decoded = ''; }
+    if (decoded) {
+      const encHit = scanCmd(decoded, depth + 1);
+      if (encHit) return encHit;
+    }
+  }
   if (BACKGROUND_OP_RE.test(clean)) return blocked("PowerShell 后台操作符&", clean);
   const rawSegs = commandSegments(deobf);
   const cleanSegs = commandSegments(clean);
@@ -65,6 +80,7 @@ function scanCmd(cmd0, depth = 0) {
       const innerHit = inner ? scanCmd(inner, depth + 1) : null;
       if (innerHit) return innerHit;
     }
+    if (INLINE_SPAWN_RE.test(rawSeg)) return blocked("内联脚本拉起子进程", rawSeg);
     if (NODE_IMPORT_RE.test(rawSeg)) return blocked("Node 子进程", rawSeg);
     const hit = RESIDENT_LAUNCH_PATTERNS.find((pair) => pair[0].test(seg));
     if (hit) return blocked(hit[1], seg);
