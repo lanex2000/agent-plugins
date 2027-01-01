@@ -15,15 +15,18 @@ const RESIDENT_LAUNCH_PATTERNS = [
   [/\bcmd(?:\.exe)?\s+\/{1,2}[ck]\s+["']?start\b/i, "cmd start"],
   [/(?:^\s*(?:call\s+)?|(?:\$\(|`)\s*)start(?=\s|$)/i, "start"],
   [/(?:^\s*(?:(?:\$[A-Za-z_]\w*\s*=\s*)|(?:&\s*)|(?:\{\s*))*|(?:\$\(|`)\s*)(?:nohup|setsid|Start-Job|sajb|Start-ThreadJob)\b/i, "nohup/setsid/Start-Job/sajb/Start-ThreadJob"],
-  // 2027-01-01: 封堵把常驻进程挂在 DSH 作业树上的其余入口(脚本宿主/COM/.NET/Python/Node/后台操作符 &)；保留 explorer 外壳与计划任务这类真脱离方式
-  [/\b(?:wscript|cscript)(?:\.exe)?\b/i, "wscript/cscript"],
-  [/\b(?:mshta|rundll32|regsvr32)(?:\.exe)?\b/i, "mshta/rundll32/regsvr32"],
-  [/\bWScript\.(?:Shell|CreateObject)\b|\bShell\.Application\b|New-Object\s+(?:-ComObject\s+)?(?:WScript\.Shell|Shell\.Application)\b/i, "COM WScript.Shell/Shell.Application"],
-  [/\b(?:System\.)?Diagnostics\.Process(?:StartInfo)?\b|Process\]::Start\s*\(/i, ".NET Process.Start"],
+  // 2027-01-01: 只认命令位的启动器，只读查询与文档字样不拦；保留 explorer 外壳、计划任务与 WMI 这类宿主外拉起方式
+  [/(?:^\s*(?:(?:\$[A-Za-z_]\w*\s*=\s*)|(?:&\s*)|(?:\{\s*))*|(?:\$\(|\x60)\s*)(?:[^\s;&|]*[\\/])?(?:WScript|CScript)(?:\.exe)?(?=\s|$)/i, "脚本宿主"],
+  [/(?:^\s*(?:(?:\$[A-Za-z_]\w*\s*=\s*)|(?:&\s*)|(?:\{\s*))*|(?:\$\(|\x60)\s*)(?:[^\s;&|]*[\\/])?(?:mshta|rundll32|regsvr32)(?:\.exe)?(?=\s|$)/i, "脚本宿主代理"],
+  [/\bWScript\.Shell\b|\bWScript\.CreateObject\b|\bShell\.Application\b|New-Object\s+(?:-ComObject\s+)?(?:WScript\.Shell|Shell\.Application)\b/i, "COM 脚本宿主启动"],
+  [/\[(?:System\.)?Diagnostics\.Process\]::Start\s*\(|Diagnostics\.ProcessStartInfo\b|New-Object\s+(?:-TypeName\s+)?(?:System\.)?Diagnostics\.Process\b/i, ".NET 进程启动"],
   [/\bsubprocess\.(?:Popen|call|run|check_call|check_output)\b|\bos\.(?:system|popen|spawn[lv]?[ep]?|startfile)\b/i, "Python 子进程"],
-  [/\bchild_process\b/i, "Node 子进程"],
-  [/(?<![>&])&\s*(?:[|;]|$)/, "PowerShell 后台操作符 &"],
 ];
+
+// PowerShell 7 后台操作符 & 会被 commandSegments 当分隔符吃掉，必须在切分前对去注释去引号文本判定(排除 && 与 >&1 重定向)
+const BACKGROUND_OP_RE = /(?<![>&])&(?=\s*(?:[|;)]|\r?\n|$))/;
+// Node 只在真实模块导入语境拦，避免 git log -S child_process 之类只读查询误杀
+const NODE_IMPORT_RE = new RegExp("(?:require\\s*\\(\\s*[\"'](?:node:)?child_process[\"']\\s*\\)|from\\s+[\"'](?:node:)?child_process[\"'])", "i");
 
 // 剥 cmd ^ 与 PS 词内反引号,并递归展开壳包装器/iex 载荷
 const SHELL_UNWRAP_RE = /^\s*(?:[^\s;&|]*[\\/])?(?:cmd|pwsh|powershell|bash|sh)(?:\.exe)?\s+(?:(?:-\S+|\/\S+)\s+)*?(?:-Command|-command|-c|\/c|\/k)\s+(?:"([\s\S]*)"|'([\s\S]*)'|(.+))$/i;
@@ -33,13 +36,23 @@ const MAX_UNWRAP_DEPTH = 6;
 function deobfuscateShell(s) {
   return String(s || '')
     .replace(/\^([A-Za-z0-9_.\-\\/])/g, '$1')
-    .replace(/(?<=[A-Za-z0-9_\-])[`](?=[A-Za-z0-9_\-])/g, '');
+    .replace(/(?<=[A-Za-z0-9_\-])[\x60](?=[A-Za-z0-9_\-])/g, '');
+}
+
+function blocked(label, sample) {
+  return {
+    source: NAME,
+    detail: "BLOCK_RESIDENT " + label + " cmd=" + String(sample || '').replace(/\s+/g, " ").slice(0, 120),
+    message: "[工序闸·拦] 这种方式起的进程会挂成宿主子进程(" + label + "),宿主关闭即被连带杀掉,DSH 重启即蒸发;改用 explorer 外壳、登录计划任务或 WMI Win32_Process.Create 等宿主外方式",
+    fixHint: "改用 explorer.exe 脱壳拉起、schtasks 注册登录任务，或 Invoke-CimMethod Win32_Process Create / New-ScheduledTask 等宿主外方式",
+  };
 }
 
 function scanCmd(cmd0, depth = 0) {
   if (depth > MAX_UNWRAP_DEPTH) return null;
   const deobf = deobfuscateShell(cmd0);
   const clean = stripSafeQuoted(stripComments(deobf));
+  if (BACKGROUND_OP_RE.test(clean)) return blocked("PowerShell 后台操作符&", clean);
   const rawSegs = commandSegments(deobf);
   const cleanSegs = commandSegments(clean);
   for (let i = 0; i < cleanSegs.length; i += 1) {
@@ -52,15 +65,9 @@ function scanCmd(cmd0, depth = 0) {
       const innerHit = inner ? scanCmd(inner, depth + 1) : null;
       if (innerHit) return innerHit;
     }
+    if (NODE_IMPORT_RE.test(rawSeg)) return blocked("Node 子进程", rawSeg);
     const hit = RESIDENT_LAUNCH_PATTERNS.find((pair) => pair[0].test(seg));
-    if (hit) {
-      return {
-        source: NAME,
-        detail: "BLOCK_RESIDENT " + hit[1] + " cmd=" + seg.replace(/\s+/g, " ").slice(0, 120),
-        message: "[工序闸·拦] 这种方式起的进程会挂成宿主子进程(" + hit[1] + "),宿主关闭即被连带杀掉,DSH 重启即蒸发;改用 explorer 脱壳或登录计划任务注册",
-        fixHint: "改用 explorer.exe 脱壳拉起或 schtasks 注册登录任务",
-      };
-    }
+    if (hit) return blocked(hit[1], seg);
   }
   return null;
 }
