@@ -5,6 +5,7 @@
  * 变更:2026-12-20(Gemini 4 Neon) 收敛:AsyncLocalStorage消除TOUCHED_PATH并发竞态;调用日志脱敏只记argKeys/长度/类别;待命锁(standby=true)双端硬拦子格全工具与主格派活/非read写盘;全格硬拦通用子代理工具及子格spawn;spawn拉人票一次性硬扣减(已占slug先拒不耗票,isError/ok:false错误信封退票回滚slug,被拦锁定maid_mode自助授权);isMaidSubagent与isAssistantAgent兼容exec.scope对象并查subagents.namesOf;助理禁写源码/apply_patch/ops_batch/maid_git(commit)/终审approved/串联命令,白名单仅放行只读git并拦截--output/-o/文件重定向(放行2>&1);ASSISTANT_WARNED_ONCE有界Set随dispose清理
  *      2026-12-24 按方案 B 退役 F3 写盘拦截段与 suspect 警告段,保留 classifyWrite() 专供待命只读锁与助理轻分层,同步清理死代码与未用导入
  *      2026-12-25(Gemini 4 Neon) 助理轻分层收紧为全禁写盘(含 .md/.txt 正文稿件与源码,移除后缀白名单缺口),保留只读查证、派单与初验退回
+ *      2027-01-01(霰·素灰) 团队AUQ按实际选中的规范label显式映射L1/L2(仅待命L1/授权开工L2/否定0),不读approve/verdict字段;待命名报到句改用pendingSlot.label,继续强制覆写防夹带
  * ⚠ 踩过:钩子里的日志/审计失败可以吞,但不许反过来拦活;只有「工序闸·拦」与「待命只读锁」向外抛
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -76,9 +77,8 @@ function isAssistantAgent(exec, ctx = null) {
 // 复用 _shared/core/auq-match.mjs 单一真源, 与 ask-lifecycle.js 共用同一套判定口径
 import {
   AUQ_TEAM_Q_RE,
-  AUQ_WORK_L2_RE,
-  AUQ_HOLD_L1_RE,
   classifyAuthMode,
+  classifyTeamOption,
 } from '../../../_shared/core/auq-match.mjs';
 
 function extractAuqOptionText(x) {
@@ -86,6 +86,25 @@ function extractAuqOptionText(x) {
   if (typeof x === 'string' || typeof x === 'number') return String(x);
   if (typeof x === 'object') return [x.value, x.label, x.text, x.answer, x.option].filter((p) => p != null && String(p).trim()).join(' ');
   return '';
+}
+
+/** 合并提取实际选中/输入的全部文本(selected/choice+custom+answer);不读 verdict/approval/approve/label/text 等展示或结论字段 */
+function extractTeamSelectedTexts(v) {
+  if (typeof v === 'string' || typeof v === 'number') return [String(v)];
+  if (Array.isArray(v)) return v.flatMap(extractTeamSelectedTexts);
+  if (!v || typeof v !== 'object') return [];
+  const out = [];
+  if (v.custom != null && String(v.custom).trim()) out.push(String(v.custom).trim());
+  for (const field of ['selected', 'choice']) {
+    const raw = v[field];
+    const arr = Array.isArray(raw) ? raw : (raw != null ? [raw] : []);
+    for (const x of arr) {
+      const t = extractAuqOptionText(x).trim();
+      if (t) out.push(t);
+    }
+  }
+  if (typeof v.answer === 'string' && v.answer.trim()) out.push(v.answer.trim());
+  return [...new Set(out)];
 }
 
 const AUQ_WORK_NO_RE = /(?:先别|别|不要|不|没|未|暂不|暂缓|先不|禁止|严禁)[^\n，。！？、；,;]{0,4}(?:解锁(?:写盘)?|开工|解除待命|解除只读|开干|动盘|写盘)/i;
@@ -109,7 +128,7 @@ function recordAuqDedupeKey(key, now = Date.now()) {
   return true;
 }
 
-/** 统一从 AskUserQuestion 回答授予本回合结构化授权(以 classifyAuthMode 结构化判定为准) */
+/** 统一从 AskUserQuestion 实际选中文本授予本回合授权;团队卡只按规范 label 显式分权(L1/L2),不读 approve/verdict 字段 */
 function grantFromAuqAnswers(answers, questions, sid, opts = {}) {
   if (!answers || typeof answers !== 'object' || !sid) return 0;
   const entries = Array.isArray(answers)
@@ -132,24 +151,24 @@ function grantFromAuqAnswers(answers, questions, sid, opts = {}) {
       || String(q?.id || '').trim().toLowerCase().startsWith('maid_team')
       || AUQ_TEAM_Q_RE.test(metaText);
     if (!isTeamQ) continue;
-    const selectedRaw = v && typeof v === 'object' ? v.selected : undefined;
-    const selected = (Array.isArray(selectedRaw) ? selectedRaw : (selectedRaw != null ? [selectedRaw] : [])).map(extractAuqOptionText);
-    const raw = typeof v === 'string'
-      ? v
-      : (v && typeof v === 'object' ? [v.custom, ...selected, v.verdict, extractAuqOptionText(v.choice), v.answer, v.label, v.text].flat().filter(Boolean).join(' ') : '');
-    const rawTrim = raw.trim();
-    const authMode = classifyAuthMode(rawTrim);
-    lastMode = authMode;
-    // ① view-only 与 deny 绝不授 L1; ② 移除裸 AUQ_NO_RE 避免误杀「放手推进，不用再问」
-    if (authMode === 'deny' || authMode === 'view-only' || AUQ_WORK_NO_RE.test(rawTrim)) return 0;
-    const rawHold = AUQ_HOLD_L1_RE.test(rawTrim);
-    const rawWork = AUQ_WORK_L2_RE.test(rawTrim) || authMode === 'autonomous';
-    // ③ 移除裸 AUQ_YES_RE 避免纯疑问句「同意吗？」误授 L1,统一认 classifyAuthMode
-    if (authMode === 'write-ok' || authMode === 'autonomous' || (rawWork && !rawHold)) {
-      // 仅认用户实际回答文本, 严禁靠题面关键词(metaText)把普通同意静默升权到 L2
-      const lv = rawHold ? 1 : (rawWork ? 2 : 1);
-      if (lv > grantLevel) grantLevel = lv;
+    const chosenTexts = extractTeamSelectedTexts(v);
+    let itemLevel = 0;
+    for (const chosen of chosenTexts) {
+      const teamKind = classifyTeamOption(chosen);
+      if (teamKind === 'deny') { lastMode = 'team-deny'; return 0; }
+      if (teamKind === 'work') { lastMode = 'team-work'; itemLevel = 2; continue; }
+      if (teamKind === 'hold' || teamKind === 'yes') {
+        lastMode = teamKind === 'hold' ? 'team-hold' : 'team-roster';
+        if (itemLevel < 1) itemLevel = 1;
+        continue;
+      }
+      const authMode = classifyAuthMode(chosen);
+      if (authMode === 'deny' || authMode === 'view-only' || AUQ_WORK_NO_RE.test(chosen)) { lastMode = authMode === 'neutral' ? 'deny' : authMode; return 0; }
+      lastMode = authMode;
+      // 旧卡兼容只到L1;L2只能由规范「授权开工」选项显式授予,题面词/verdict/approval/autonomous话术一律不升L2
+      if (authMode === 'write-ok' || authMode === 'autonomous') itemLevel = Math.max(itemLevel, 1);
     }
+    if (itemLevel > grantLevel) grantLevel = itemLevel;
   }
   if (grantLevel > 0) {
     if (opts.dedupeKey && !recordAuqDedupeKey(opts.dedupeKey)) return 0;
@@ -459,7 +478,9 @@ export function mountCallGate(ctx, config, deps) {
             const tag = '[本窗名号]' + pendingSlot.label;
             const curModeForSpawn = getModeState();
             const isStandbySpawn = Boolean(curModeForSpawn && curModeForSpawn.mode !== 'solo' && curModeForSpawn.standby === true);
-            const standbyPrompt = tag + '\n[待命只读锁] 你刚被唤入团队，当前处于待命阶段(standby=true)，大人尚未下开工令;严禁调用任何工具、严禁开始分析或干活，请只用一句话简短报到「已到位待命」，等大人下开工令并由女仆长解锁后再接收任务';
+            // 用名册中文名号生成固定报到句;仍整段覆写任务字段,不保留/追加父格夹带的任何文本
+            const standbyReply = '「' + pendingSlot.label + '报到，等候大人差遣」';
+            const standbyPrompt = tag + '\n[待命只读锁] 你刚被唤入团队，当前处于待命阶段(standby=true)，大人尚未下开工令;严禁调用任何工具、严禁开始分析或干活，请只用一句话简短报到，只回' + standbyReply + '，等大人下开工令并由女仆长解锁后再接收任务';
             const standbyDesc = tag + '｜女仆团成员(实时待命/开工状态以 maid_mode 与门禁为准)';
             const taskFields = ['prompt', 'task', 'instructions', 'message'].filter((k) => typeof args[k] === 'string');
             const hasDesc = typeof args.description === 'string';

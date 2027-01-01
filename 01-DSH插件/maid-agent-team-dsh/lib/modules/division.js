@@ -7,11 +7,13 @@
  *      2026-12-14 WORK_GRANT_RE 移除「放开」「动手」过宽词,只认明确开工指令
  *      2026-12-22(Gemini 4 Neon) renderSection() 执行态提示段补读取预算与共享基线/变更单指针
  *      2026-12-25(Gemini 4 Neon) 新增 isEmergencyStopText(短句<=40字+排否定与复盘引用)并在 noteUserTurn 透传急停信号；renderSection() 常驻补去重精修算改分离与情绪急停层级
+ *      2027-01-01(霰·素灰) DEFAULT_SLOTS.team=MAX_MEMBERS-1(票数兜底,index.js按在册动态补差);checkMaidModeGate提示改指单卡三规范选项,仅待命L1/授权开工才L2解锁
  * ⚠ 踩过:单一布尔授权会让 level 1 在同回合先 duo(standby=true) 再 maid_mode({standby:false}) 绕过待命锁；未排否定词会把「别叫/不要开团/名叫」误判为授权
  */
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { atomicWriteJson, atomicWriteText } from '../../../_shared/core/atomic-fs.mjs';
+import { AUQ_TEAM_HOLD_LABEL, AUQ_TEAM_WORK_LABEL, AUQ_TEAM_NO_LABEL } from '../../../_shared/core/auq-match.mjs';
 import { withLock } from '../flow/lock.js';
 import { assignName, rosterLine } from '../persona/naming.js';
 import { join } from 'node:path';
@@ -30,8 +32,8 @@ export const MODE_NAMES = Object.keys(MODES);
 /** 硬约束:全体(长＋助理＋女仆)≤6;2026-10-29 task-32 起有真闸(memberGate) */
 export const MAX_MEMBERS = 6;
 
-/** 各模式默认发放的一次性拉人票张数(solo清零、duo=2一次起assistant+maid1、team=1) */
-export const DEFAULT_SLOTS = { solo: 0, duo: 2, team: 1 };
+/** 各模式默认发放的一次性拉人票张数兜底(solo清零、duo=2一次起assistant+maid1;team=MAX_MEMBERS-1,index.js会按在册人数动态补差) */
+export const DEFAULT_SLOTS = { solo: 0, duo: 2, team: MAX_MEMBERS - 1 };
 
 /** 开关:写作用域重叠判据(默认开；MAID_GATE_SCOPES=0 退回「只看sameFile」) */
 export function scopesGateEnabled() {
@@ -768,6 +770,22 @@ export function resetTurnAuth(sessionId = null) {
   else TURN_AUTH.delete(normSid(sessionId));
 }
 
+/** 单卡三规范选项提示: 仅待命项只授L1;只有授权开工项授L2解锁,可写调用按模式仍需slots足够 */
+function teamCardGateHint(wantMode = '') {
+  const head = '先调 ask_user_question(id 以 maid_team 开头) 出单卡规范选项「' + AUQ_TEAM_HOLD_LABEL + '」「' + AUQ_TEAM_WORK_LABEL + '」「' + AUQ_TEAM_NO_LABEL + '」';
+  if (wantMode) {
+    return head
+      + ';选「' + AUQ_TEAM_HOLD_LABEL + '」只授L1(待命),仅可调 maid_mode({ mode: "' + wantMode + '", confirm: true, standby: true }) 进团待命'
+      + ';选「' + AUQ_TEAM_WORK_LABEL + '」才授L2解锁,solo首次仍先standby:true进团,随即单独调 maid_mode({ standby: false })开工,无需再问'
+      + ';选「' + AUQ_TEAM_NO_LABEL + '」保持原状;可写调用按模式仍需slots足够';
+  }
+  const enterOptions = 'maid_mode({ mode: "duo", confirm: true, standby: true }) 或 maid_mode({ mode: "team", confirm: true, standby: true })';
+  return head
+    + ';选「' + AUQ_TEAM_HOLD_LABEL + '」只授L1(待命):若尚未进团,先按所选模式调 ' + enterOptions + ' 进团待命;若已在团,保持待命不得解锁'
+    + ';选「' + AUQ_TEAM_WORK_LABEL + '」才授L2解锁:若尚未进团(solo首次),仍先调 ' + enterOptions + ' 之一进团待命,随即单独调 maid_mode({ standby: false }) 开工;若已在团,取得授权后直接调 maid_mode({ standby: false }) 解锁,无需再问'
+    + ';选「' + AUQ_TEAM_NO_LABEL + '」保持原状;可写调用按模式仍需slots足够';
+}
+
 /** P0 越权物理硬闸判定(单一真源,供 lib/index.js 与离线自检共用) */
 export function checkMaidModeGate({ curMode, want, hasStandbyArg, standby, sessionId }) {
   const normWant = String(want || '').trim().toLowerCase();
@@ -781,7 +799,7 @@ export function checkMaidModeGate({ curMode, want, hasStandbyArg, standby, sessi
       return {
         ok: false,
         code: 'spawn-blocked-same-turn',
-        note: '[越权硬闸] ' + lock.reason + ',禁止同回合自助开团、补票或解锁写盘｜过闸方法：先向大人简短汇报被拦原因并停步，等大人新消息后再调 maid_mode（待命锁期间不得靠切 solo 躲闸，散班须经大人同意）',
+        note: '[越权硬闸] ' + lock.reason + ',禁止同回合自助开团、补票或解锁写盘｜过闸方法：先向大人简短汇报被拦原因并停步，等大人新消息后再用单卡规范选项「' + AUQ_TEAM_HOLD_LABEL + '」「' + AUQ_TEAM_WORK_LABEL + '」「' + AUQ_TEAM_NO_LABEL + '」请示；「' + AUQ_TEAM_HOLD_LABEL + '」仅授L1待命,「' + AUQ_TEAM_WORK_LABEL + '」才授L2解锁，可写调用按模式仍需slots足够（待命锁期间不得靠切 solo 躲闸，散班须经大人同意）',
       };
     }
   }
@@ -789,7 +807,7 @@ export function checkMaidModeGate({ curMode, want, hasStandbyArg, standby, sessi
     return {
       ok: false,
       code: 'solo-to-team-standby-false',
-      note: '[越权硬闸] 首次从 solo 切入 ' + normWant + ' 必须先以 standby=true(只读待命) 进团,禁止同次传 standby=false｜过闸方法：仅调 maid_mode({ mode: "' + normWant + '", confirm: true, standby: true }) 进团待命（待命锁期间不得靠切 solo 躲闸，散班须经大人同意）',
+      note: '[越权硬闸] 首次从 solo 切入 ' + normWant + ' 必须先以 standby=true(只读待命) 进团,禁止同次传 standby=false｜过闸方法：' + teamCardGateHint(normWant) + '（待命锁期间不得靠切 solo 躲闸，散班须经大人同意）',
     };
   }
   if (requiredLevel > 0) {
@@ -801,13 +819,13 @@ export function checkMaidModeGate({ curMode, want, hasStandbyArg, standby, sessi
         return {
           ok: false,
           code: 'no-work-grant',
-          note: '[越权硬闸] 本回合大人仅授权进团待命(level 1),未下「开工/解锁/解除待命/开干/放手推进」令(level 2)' + seenTip + ',禁止解除待命只读锁｜过闸方法：先调 ask_user_question(id 以 maid_team 开头) 请大人点选「解锁并开工」（待命锁期间不得靠切 solo 躲闸，散班须经大人同意）',
+          note: '[越权硬闸] 本回合仅授进团待命(level 1),未获得「' + AUQ_TEAM_WORK_LABEL + '」授权(level 2)' + seenTip + ',禁止解除待命只读锁｜过闸方法：' + teamCardGateHint() + '（待命锁期间不得靠切 solo 躲闸，散班须经大人同意）',
         };
       }
       return {
         ok: false,
         code: 'no-user-grant',
-        note: '[越权硬闸] 本回合大人原话里没有「点名/叫/开票/开工/解锁/放手推进」一类授权词且未通过结构化审批卡' + seenTip + ',禁止自助开团、补票或解锁写盘｜过闸方法：先调 ask_user_question(id 以 maid_team 开头) 请大人点选确认（待命锁期间不得靠切 solo 躲闸，散班须经大人同意）',
+        note: '[越权硬闸] 本回合大人原话里没有「点名/叫/开票/开工/解锁/放手推进」一类授权词且未通过结构化审批卡' + seenTip + ',禁止自助开团、补票或解锁写盘｜过闸方法：' + teamCardGateHint() + '（待命锁期间不得靠切 solo 躲闸，散班须经大人同意）',
       };
     }
   }

@@ -10,7 +10,7 @@
 # 变更:2026-12-29: 查重池补最近助手台词；记忆种子按行过滤近期用过的老话头并对照真实对话池
 # 变更:2026-12-30: 上次主动参照只在 PROACTIVE_PREV_HOURS(6h) 内注入，隔夜旧句不再当话头
 # 变更:2026-12-30: 主动消息接入 mood_tier/msg_type 类型池与具体性规则；boot_notice 禁编现场
-# 变更:2026-12-30: 主动消息类型按清晨/白天/傍晚/夜里分时段过滤，提示词加时段打法
+# 变更:2027-01-01: 撤回未授权的时段类型池与时段打法，恢复仅按心情档、由头偏好与近两轮避重选型
 # 变更:2026-12-31: 修 guard_chat 已被压成字符串列表后又按二元组解包的异常(导致主动消息连续失败)
 # 变更:2026-12-31: _build_user_prompt 时间行后按北京时间月日补一句「今天是某节日/节点」(仅提示词，不改类型池/配额/静默段)
 # 变更:2026-12-31: 节日表扩为全年口径(_DAY_HINTS 给角度与禁区，含清明)；农历与节气按 2027/2028 年表查
@@ -178,33 +178,6 @@ _MSG_TYPE_POOL = {
     "温": ("惦记", "关心", "轻问"),
     "暖": ("分享", "轻逗", "轻邀约", "关心"),
 }
-_TIME_TYPE_POOL = (
-    (0, 5, ("实话", "惦记", "轻问")),
-    (5, 8, ("轻问", "关心", "惦记")),
-    (8, 18, ("轻问", "分享", "关心", "实话")),
-    (18, 22, ("分享", "轻逗", "轻邀约", "关心")),
-    (22, 24, ("实话", "惦记", "轻问")),
-)
-_TIME_HINT = {
-    "凌晨": "夜里/凌晨，话少低压力，只留一句实话或惦记",
-    "清晨": "清晨，只轻问或关心，不约她过来、不催",
-    "白天": "白天/上班时段，说眼前小事或轻问，不发轻邀约、不查岗",
-    "傍晚": "傍晚/晚上，可以分享、轻逗或轻邀约，别催",
-    "夜里": "夜里，话少低压力，只留一句实话或惦记",
-}
-
-
-def _time_span(hour):
-    h = int(hour or 0)
-    if h < 5:
-        return "凌晨"
-    if h < 8:
-        return "清晨"
-    if h < 18:
-        return "白天"
-    if h < 22:
-        return "傍晚"
-    return "夜里"
 
 
 # === 特殊日期 ===
@@ -269,12 +242,6 @@ def _special_day(now_dt):
     return label, _DAY_HINTS.get(label, "")
 
 
-def _time_types(hour):
-    h = int(hour or 0)
-    for lo, hi, types in _TIME_TYPE_POOL:
-        if lo <= h < hi:
-            return set(types)
-    return set()
 _MSG_TYPE_HINT = {
     "实话": "说一句此刻心里实在话或闷气，短、直接，不铺陈",
     "轻问": "随口问她一个具体的小问题，不查岗，等她回",
@@ -306,14 +273,9 @@ _REASON_TYPE_PREF = {
 }
 
 
-def _pick_msg_type(mood_tier, reason, recent_types=(), hour=None):
-    """按心情档取类型池，再按当前时段过滤、由头偏好重排；避开最近两轮用过的类型。"""
+def _pick_msg_type(mood_tier, reason, recent_types=()):
+    """按心情档取类型池，再用由头偏好重排；避开最近两轮用过的类型。"""
     base = list(_MSG_TYPE_POOL.get(str(mood_tier or ""), _MSG_TYPE_POOL["平"]))
-    _ok_types = _time_types(_now().hour if hour is None else hour)
-    if _ok_types:
-        _filtered = [t for t in base if t in _ok_types]
-        if _filtered:
-            base = _filtered
     pref = [t for t in _REASON_TYPE_PREF.get(str(reason or ""), ()) if t in base]
     ordered = pref + [t for t in base if t not in pref]
     recent = {str(t) for t in (recent_types or ())}
@@ -571,7 +533,6 @@ class ComposeMixin:
             lines.append(f"心情档：{mood_tier}（{mood_hint}）")
         if msg_type:
             lines.append(f"这条的类型：{msg_type}（{msg_hint}）；只写这一条，不换类型")
-        lines.append("时段打法：" + _TIME_HINT.get(_time_span(now_dt.hour), ""))
         lines.append("写法：15~40字，一到两句，必须有一个当下具体信息或问题；不要泛感慨或总结，不编现场，不复述上面的旧话")
         prev = (st.get("last_proactive_text") or "").strip()
         _prev_at = _parse(st.get("last_proactive_at") or "")
@@ -695,7 +656,7 @@ class ComposeMixin:
             return ""
         hist10, st, recent_types = _ctx
         mood_tier, mood_hint = _mood_of(drives)
-        msg_type, msg_hint = _pick_msg_type(mood_tier, reason, recent_types, hour=_now().hour)
+        msg_type, msg_hint = _pick_msg_type(mood_tier, reason, recent_types)
         self._last_msg_type = msg_type
         self._last_mood_tier = mood_tier
         recent5 = hist10[:5]

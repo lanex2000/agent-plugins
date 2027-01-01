@@ -485,11 +485,21 @@ export function apply(ctx, config = {}) {
       state.guardBlockStreaks.set(skey, { ts: normExec._ts, count: streak, tool: normExec._tool, ...(normExec._rootCallId ? { rootCallId: normExec._rootCallId } : {}) });
       const prefix = labelSuffix ? ("[script-inspect:" + labelSuffix + "] ") : "";
       const baseMsg = streak >= 2
-        ? ("[STOP-RETRY] 本会话已连续 " + streak + " 次撞到 " + c.name + ",禁止换写法继续重试,请立即改用合规工具或如实汇报阻塞\n" + prefix + hit.message)
+        ? ("[STOP-RETRY] 90秒防抖：同会话同闸计数第 " + streak + " 次（距上次撞闸≤90秒" + (sameRoot ? "；同一次run_code不重复计" : "") + "），本次已拦，勿换写法继续重试，请改用合规工具或如实汇报阻塞. 停止撞闸满90秒后再撞重计1；取得该闸对应的有效审批后是否清零，以该闸计数规则为准\n" + prefix + hit.message)
         : (prefix + hit.message);
       const msg = hintLine && !String(baseMsg).includes(hintLine) ? (baseMsg + "\n[fixHint] " + hintLine) : baseMsg;
       const blockErr = new Error(msg);
       if (hintLine) blockErr.fixHint = hintLine;
+      if (streak >= 2) blockErr.code = "STOP-RETRY";
+      blockErr.retry = Object.freeze({
+        guard: c.name,
+        count: streak,
+        windowMs: STOP_RETRY_WINDOW_MS,
+        sameRoot,
+        countIncremented: !sameRoot,
+        afterQuietMs: STOP_RETRY_WINDOW_MS,
+        afterQuietNextCount: 1,
+      });
       throw blockErr;
     };
 

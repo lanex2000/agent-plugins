@@ -120,6 +120,12 @@ export async function apply(ctx, config = {}) {
     } catch { /* 可吞:动态读roster失败回退文件 */ }
     return division.readMemberCount(DATA_ROOT);
   };
+  // team省略slots时按现役在册(含女仆长)补足空缺席位；不能只数usedSlugs，也不依赖DEFAULT_SLOTS.team
+  const defaultTeamSlots = () => {
+    const occupied = countMembers();
+    if (occupied == null || !Number.isFinite(Number(occupied))) return 5;
+    return Math.min(5, Math.max(0, division.MAX_MEMBERS - Number(occupied)));
+  };
   const MAX_SESSION_CACHE = 128;
   const trimSessionMap = (m) => {
     while (m.size > MAX_SESSION_CACHE) {
@@ -164,7 +170,7 @@ export async function apply(ctx, config = {}) {
       const sid = sessionId ? String(sessionId) : null;
       const res = division.consumeSpawnTicket(DATA_ROOT, sid);
       if (!res.consumed) {
-        return { ok: false, consumed: false, why: '一次性拉人票已耗尽(剩余0张),严禁反复新起女仆｜过闸方法：优先用 send_message 复用现有格；确需补格请先由大人点名并调 maid_mode({ mode: "team", confirm: true, slots: 1 }) 领票(或置 MAID_NEW_SLOT=1)' };
+        return { ok: false, consumed: false, why: '一次性拉人票已耗尽(剩余0张),严禁反复新起女仆｜过闸方法：优先用 send_message 复用现有格；确需补格请先请大人明示补足席数，须待大人新消息后按尚缺席数调 maid_mode 领票(同一用户轮次仅领票一次，耗尽即停手汇报，不可循环重试；或置 MAID_NEW_SLOT=1)' };
       }
       LOGGER.info('拉人票扣减:tool=' + toolName + ' sid=' + (sid || '-') + ' remaining=' + res.remaining + '/' + res.granted);
       return { ok: true, consumed: true, remaining: res.remaining };
@@ -339,13 +345,13 @@ export async function apply(ctx, config = {}) {
       // === 模式工具注册 ===
       const offModeTool = ctx.tools.register(defineTool({
         name: 'maid_mode',
-        description: '桌面端分工模式:读或切 solo(单格,默认,0票)/duo(长1+助理1+女仆1,默认2票一次起assistant+maid1)/team(长1+助理1+女仆4,固定4工位maid1~4,全体<=6,默认1票);切入 duo/team 默认开启待命双端锁(standby=true:物理禁主格派活与非只读写盘/git提交、禁子格一切读写与执行工具,仅做纸面分工),首次进团强制 standby=true(硬拒同次传 standby=false),大人下开工令后再单独调 maid_mode({ standby: false }) 解锁(不消耗额外拉人票也不清空已占名册);不传 mode 与 standby 时只读;返回 ok/mode/standby/updatedAt/reason/spawnTickets/note',
+        description: '桌面端分工模式:读或切 solo(单格,默认,0票)/duo(长1+助理1+女仆1,默认2票一次起assistant+maid1)/team(长1+助理1+女仆4,固定4工位maid1~4,全体<=6,省略slots时按现役在册(含女仆长)补足6人空缺席位,最多5票;名册未知按5票);切入 duo/team 默认开启待命双端锁(standby=true:物理禁主格派活与非只读写盘/git提交、禁子格一切读写与执行工具,仅做纸面分工),首次进团强制 standby=true(硬拒同次传 standby=false),大人下开工令后再单独调 maid_mode({ standby: false }) 解锁(不消耗额外拉人票也不清空已占名册);不传 mode 与 standby 时只读;返回 ok/mode/standby/updatedAt/reason/spawnTickets/note',
         parameters: {
           mode: { type: 'string', description: 'solo / duo / team;不传且不传 standby=只读;切换后动态刷新生效' },
           standby: { type: 'boolean', description: '待命双端锁开关:切入 duo/team 默认 true(禁主格派活与写盘/git提交、禁子格一切工具);大人下开工令后传 false 解锁(不消耗拉人票也不清空 usedSlugs),solo 恒为 false' },
           reason: { type: 'string', description: '切换理由(可选,记账用)' },
           confirm: { type: 'boolean', description: '开团确认位:已获大人点名或提问同意后切到 duo/team 时传 true(仅作调用确认,不可替大人拍板)' },
-          slots: { type: 'integer', description: '一次性拉人票张数(0~5):省略时按模式默认发放,solo 清零,仅复用现有格传 0(同一用户轮次内仅领票一次)' },
+          slots: { type: 'integer', description: '一次性拉人票张数(0~5):显式传入优先(含0);省略时duo默认2票、team按现役在册占位(含女仆长)补足6人上限,最多5票,名册未知按5票发放;solo恒清零,仅复用现有格传0(同一用户轮次内仅领票一次)' },
         },
         output: {
           schema: {
@@ -448,7 +454,7 @@ export async function apply(ctx, config = {}) {
             }
             const wantSlots = want === 'solo'
               ? 0
-              : (a.slots != null ? a.slots : (division.DEFAULT_SLOTS[want] ?? 0));
+              : (a.slots != null ? a.slots : (want === 'team' ? defaultTeamSlots() : (division.DEFAULT_SLOTS[want] ?? 0)));
             if (want !== 'solo' && (typeof wantSlots === 'boolean' || !Number.isFinite(Number(wantSlots)))) {
               const tkNow = division.readSpawnTickets(DATA_ROOT, sid);
               return Promise.resolve({
