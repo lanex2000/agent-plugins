@@ -1,5 +1,5 @@
 /**
- * 做什么:components/resident-process-guard.js —— 常驻子进程硬闸:禁止从工具层以 Start-Process/saps/start/cmd start/nohup/setsid/Start-Job/sajb/Start-ThreadJob 挂宿主子进程
+ * 做什么:components/resident-process-guard.js —— 常驻子进程硬闸:禁止工具层以各类本机启动器把常驻进程挂在宿主Job下
  * 入口:NAME、defaultMode、check、mount
  * 判据:node --check;node test/guards.cases.mjs 与 npm run check(Get-Process/tasklist 只读查询与 .md/.txt 文档写入放行,壳包装与混淆拉起硬拦)
  * 变更:2026-12-20(Gemini 4 Neon): 收敛现役实现——限SHELL_TOOLS并跳过write/edit/apply_patch的.md/.txt正文;剥cmd ^与PS词内反引号并递归展开壳包装器/iex载荷;经stripComments->stripSafeQuoted按段判定
@@ -11,7 +11,7 @@ export const NAME = "resident-process";
 export const defaultMode = "block";
 
 const RESIDENT_LAUNCH_PATTERNS = [
-  [/(?:^\s*(?:(?:\$[A-Za-z_]\w*\s*=\s*)|(?:&\s*)|(?:\{\s*))*|(?:\$\(|`)\s*)(?:Start-Process|saps)\b/i, "Start-Process/saps"],
+  [/(?:^\s*(?:(?:\$[A-Za-z_]\w*\s*=\s*)|(?:&\s*)|(?:\{\s*))*|(?:\$\(|\x60)\s*)(?:[^\s;\x26|]*[\\/])?(?:Start-Process|saps)\b/i, "PowerShell 启动器"],
   [/\bcmd(?:\.exe)?\s+\/{1,2}[ck]\s+["']?start\b/i, "cmd start"],
   [/(?:^\s*(?:call\s+)?|(?:\$\(|`)\s*)start(?=\s|$)/i, "start"],
   [/(?:^\s*(?:(?:\$[A-Za-z_]\w*\s*=\s*)|(?:&\s*)|(?:\{\s*))*|(?:\$\(|`)\s*)(?:nohup|setsid|Start-Job|sajb|Start-ThreadJob)\b/i, "nohup/setsid/Start-Job/sajb/Start-ThreadJob"],
@@ -41,9 +41,13 @@ function deobfuscateShell(s) {
 }
 
 // PowerShell 的 -EncodedCommand/-e 载荷先解码再递归过一遍，防 base64 绕过
-const ENCODED_PS_RE = /^\s*(?:[^\s;\x26|]*[\\/])?(?:powershell|pwsh)(?:\.exe)?\s+(?:(?:-\S+|\/\S+)\s+)*?-(?:EncodedCommand|Encoded|ec|e)\s+([A-Za-z0-9+/]{16,}={0,2})\s*$/i;
+const ENCODED_PS_RE = /^\s*(?:[^\s;\x26|]*[\\/])?(?:powershell|pwsh)(?:\.exe)?\s+(?:(?:-\S+|\/\S+)\s+)*?-(?:EncodedCommand|Encoded|enc|ec|e)\s+([A-Za-z0-9+/]{16,}={0,2})\s*$/i;
 // 内联 Python 代码会被引号剥除，这里对原始段补查明确的子进程拉起调用
-const INLINE_SPAWN_RE = new RegExp("\\bpython(?:3|w)?(?:\\.exe)?\\b[^\\n]*?(?:subprocess\\s*\\.|Popen\\s*\\(|os\\s*\\.\\s*(?:system|popen|spawn|startfile))", "i");
+const INLINE_SPAWN_RE = new RegExp("\\b(?:python(?:3|w)?|py)(?:\\.exe)?\\b[^\\n]*?(?:subprocess\\s*\\.|Popen\\s*\\(|os\\s*\\.\\s*(?:system|popen|spawn|startfile)|ctypes|windll|CreateProcess\\w*|WinExec|ShellExecute\\w*)", "i");
+
+// 动态代码与其它 JS 运行时的拉起入口(只对原始段查，避免引号内代码被剥掉)
+const RAW_DOTNET_SPAWN_RE = /(?:Add-Type[\s\S]*Process\.Start\s*\(|FromBase64String[\s\S]*(?:Invoke-Expression|iex)\b|(?:Invoke-Expression|iex)\b[\s\S]*FromBase64String)/i;
+const JS_RUNTIME_SPAWN_RE = /\b(?:Bun\.spawn|Deno\.Command|Deno\.run)\b/i;
 
 function blocked(label, sample) {
   return {
@@ -80,6 +84,8 @@ function scanCmd(cmd0, depth = 0) {
       const innerHit = inner ? scanCmd(inner, depth + 1) : null;
       if (innerHit) return innerHit;
     }
+    if (RAW_DOTNET_SPAWN_RE.test(rawSeg)) return blocked("动态代码拉起进程", rawSeg);
+    if (JS_RUNTIME_SPAWN_RE.test(rawSeg)) return blocked("JS运行时拉起子进程", rawSeg);
     if (INLINE_SPAWN_RE.test(rawSeg)) return blocked("内联脚本拉起子进程", rawSeg);
     if (NODE_IMPORT_RE.test(rawSeg)) return blocked("Node 子进程", rawSeg);
     const hit = RESIDENT_LAUNCH_PATTERNS.find((pair) => pair[0].test(seg));
