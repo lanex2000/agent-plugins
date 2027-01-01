@@ -149,6 +149,14 @@ export function noteSearchEvasion(normExec, sid, state, emit) {
     state.lastSearchBlock.delete(sid);
     return;
   }
+  // run_code经tools.dsh_find合规取证只清误报观察窗；不豁免search-guard拦截本身
+  if (normExec._tool === "run_code") {
+    const code = String(normExec._cmd || normExec._rootCmd || "");
+    if (/tools\.dsh_find\s*\(/.test(code)) {
+      state.lastSearchBlock.delete(sid);
+      return;
+    }
+  }
   sb.steps += 1;
   if (searchGuard.EXEC_TOOLS.has(normExec._tool) && sb.steps <= 2) {
     emit({

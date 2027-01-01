@@ -265,6 +265,31 @@ export function summarizeArgs(args) {
   return 'argKeys=' + (keys.join(',') || '-') + ' bytes=' + bytes + ' len=' + (lens.join(',') || '-') + ' redact=' + redact;
 }
 
+/** 工具调用失败判定：只认顶层及value/structuredContent信封；run_code不采信exitCode，防把内层失败记成顶层失败 */
+function callResultFailure(res, tool = '') {
+  if (!res || typeof res !== 'object') return { failed: false, exitCode: null };
+  const wrappersOnly = tool !== 'run_code';
+  const queue = [res];
+  const seen = new Set();
+  let failed = false;
+  let exitCode = null;
+  while (queue.length) {
+    const node = queue.pop();
+    if (!node || typeof node !== 'object' || Array.isArray(node) || seen.has(node)) continue;
+    seen.add(node);
+    if (node.isError === true || node.ok === false) failed = true;
+    if (wrappersOnly && typeof node.exitCode === 'number' && Number.isFinite(node.exitCode)) {
+      if (exitCode == null || (exitCode === 0 && node.exitCode !== 0)) exitCode = node.exitCode;
+      if (node.exitCode !== 0) failed = true;
+    }
+    if (wrappersOnly) {
+      if (node.value && typeof node.value === 'object') queue.push(node.value);
+      if (node.structuredContent && typeof node.structuredContent === 'object') queue.push(node.structuredContent);
+    }
+  }
+  return { failed, exitCode };
+}
+
 const TOUCHED_STORE = new AsyncLocalStorage();
 const MAX_ASSISTANT_WARNED = 128;
 const ASSISTANT_WARNED_ONCE = new Set();
@@ -614,7 +639,12 @@ export function mountCallGate(ctx, config, deps) {
             }
           });
           const targetKey = ['file_path', 'path', 'filePath', 'pattern', 'command', 'prompt', 'name'].find((k) => args[k] != null) || '-';
-          CALLS?.tool(tn, '调用', `ok ms=${Date.now() - t0} targetKey=${targetKey} ${summarizeArgs(args)}`);
+          const outcome = callResultFailure(res, tn);
+          if (outcome.failed) {
+            CALLS?.tool(tn, '调用失败', `ok=false ms=${Date.now() - t0} exit=${outcome.exitCode == null ? 'n/a' : outcome.exitCode} targetKey=${targetKey} ${summarizeArgs(args)}`);
+          } else {
+            CALLS?.tool(tn, '调用', `ok ms=${Date.now() - t0} targetKey=${targetKey} ${summarizeArgs(args)}`);
+          }
           return res;
         } catch (e) {
           if (spawnReserved && spawnGate && typeof spawnGate.refund === 'function') {
