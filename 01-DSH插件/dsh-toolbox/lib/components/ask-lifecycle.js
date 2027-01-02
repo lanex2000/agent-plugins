@@ -3,6 +3,7 @@
  * 入口:saveAskPartial、noteAskApproval、parseAskApproval、reset
  * 判据:node --check;test/guards.cases.mjs 与 test/gate-guard.cases.mjs 全绿
  * 变更:2026-12-17(Gemini 4 Neon): 自 lib/guards/index.js 拆出;maid_ask answer 白名单校验(命中 openedPanels 且跨轮)且禁信模型入参,缺真实 sid/turnId fail-closed(顶层 turn 对齐 division.getUserTurnSeq);中文否定词优先(含不开团/否/稍后/延后/defer 等)且多题任一拒绝即拒签;多 scope 审批逐票全签(含 archive 作用域)
+ *      2027-01-02(女仆1 霓·群青): scopeOfKey 加 evidence 前缀识别 /^(?:maid_)?evidence(?:$|[_-])/ → 'evidence'; 提问 id 用 maid_evidence...
  *      2027-01-01(霰·素灰): 仅 isTeam 团队卡先走 classifyTeamOption,规范三选/补员肯定才判 yes,缩减与否定先判 no;普通题不识别团队补员口令
  * ⚠ 踩过:ask_user_question 拒绝回答绝不可误发票;team 票按 maid_team 前缀或题面关键词识别(否定词始终优先);同轮或未登记面板的 maid_ask answer 严禁签票
  */
@@ -151,6 +152,7 @@ function scopeOfKey(id, questionObj = null) {
     if (/^(?:maid_)?hash(?:$|[_-])/.test(cand)) return "hash";
     if (/^(?:maid_)?period(?:$|[_-])/.test(cand)) return "period";
     if (/^(?:maid_)?archive(?:$|[_-])/.test(cand)) return "archive";
+    if (/^(?:maid_)?evidence(?:$|[_-])/.test(cand)) return "evidence";
   }
   const metaText = [id, questionObj?.id, questionObj?.header, questionObj?.question, questionObj?.title]
     .filter((x) => typeof x === "string" && x.trim())

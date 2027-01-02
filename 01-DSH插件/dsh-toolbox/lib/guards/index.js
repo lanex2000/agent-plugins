@@ -560,10 +560,20 @@ export function apply(ctx, config = {}) {
       }
     }
     registerRunCodeTurn(normExec, sid, state);
-    const evidenceBudget = consumeEvidenceReadBudget(normExec, sid, state);
+    let evidenceBudget = consumeEvidenceReadBudget(normExec, sid, state);
     if (evidenceBudget?.blocked) {
-      const budgetHint = "停止调用session_event_read,改用聚合统计或搜索定位,并向大人回报证据缺口";
-      const budgetErr = new Error("[取证预算闸]本回合session_event_read已用满10次,停手回报缺口;改用聚合统计/搜索定位\n[fixHint] " + budgetHint);
+      // C1: evidence 票 = 该用户轮再 +10 次(一票)；先 consume 票再抬高 used 放行；无票照旧 throw EVIDENCE_BUDGET_EXCEEDED
+      const evidenceTicket = gateGuard.consumeTicketForExec(normExec, sid, "evidence");
+      if (evidenceTicket) {
+        const raised = Math.max(0, Number(evidenceBudget.used) - Number(evidenceBudget.limit));
+        state.evidenceReadBudget.set(sid, { turnKey: evidenceBudget.turnKey, used: raised });
+        emit({ source: "evidence-budget:ticket", detail: "GRANT evidence ticket +" + evidenceBudget.limit + " used=" + evidenceBudget.used + "/" + evidenceBudget.limit });
+        evidenceBudget = consumeEvidenceReadBudget(normExec, sid, state);
+      }
+    }
+    if (evidenceBudget?.blocked) {
+      const budgetHint = "停止调用session_event_read,改用 session_event_stats 聚合统计或搜索定位,并向大人回报证据缺口;确需继续取证: ask_user_question id以maid_evidence开头(获批后本回合+10次)";
+      const budgetErr = new Error("[取证预算闸]本回合session_event_read已用满10次,停手回报缺口;改用 session_event_stats 聚合统计或搜索定位\n[fixHint] " + budgetHint);
       budgetErr.code = "EVIDENCE_BUDGET_EXCEEDED";
       budgetErr.fixHint = budgetHint;
       budgetErr.budget = Object.freeze({ tool: "session_event_read", used: evidenceBudget.used, limit: evidenceBudget.limit, turnKey: evidenceBudget.turnKey });

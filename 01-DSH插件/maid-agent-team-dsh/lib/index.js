@@ -9,6 +9,7 @@
  * 2026-12-25(Gemini 4 Neon): offTurnAuth 命中短句急停指令(emergencyStop)时自动回锁 standby=true 物理冻结派单与子格写盘
  * 2027-01-02(女仆3 箫·鸦黑): fork/seeded会话查无division记录时从继承前缀继承旧条目并留痕(session/created+assemble兜底)
  * 2027-01-02(女仆1 霓·群青): 挂载 modules/auto-teams.js（agent/created，新会话默认 team+待命锁并开宿主 agentTeams，config.autoTeams===false 可关）
+ * 2027-01-02(女仆1 霓·群青): 注册只读聚合工具 session_event_stats modules/stats.js（按会话聚合 turns/steps/tokens四列/reasoning/text/toolCalls/toolErrors/gateBlocks/sameArgRepeats，gateBlocks 无宿主记录 null）
  * ⚠ 踩过:v0.3.0→0.3.1 不写ctx属性(曾致装配中止)；日志不许先于事实说「已注册」；llm/stream 曾漏取 options?.agent?.session?.id
  */
 import { readFileSync } from 'node:fs';
@@ -27,6 +28,7 @@ import * as anchors from './modules/anchors.js';
 import * as gitx from './modules/gitx.js';
 import * as division from './modules/division.js';
 import * as autoTeams from './modules/auto-teams.js';
+import * as stats from './modules/stats.js';
 import * as maidEffort from './modules/maid-effort.js';
 import * as host from './modules/host.js';
 import * as review from './modules/review.js';
@@ -734,6 +736,11 @@ export async function apply(ctx, config = {}) {
     if (typeof ctx.effect === 'function' && typeof offBridge === 'function') ctx.effect(() => offBridge);
     LOGGER.info('会话互通已注册：maid_session（list／send／read）');
   } catch (e) { LOGGER.warn('会话互通挂载失败：' + String((e && e.message) || e)); }
+  try {
+    const offStats = stats.registerSessionEventStats(ctx, { getSvc });
+    if (typeof ctx.effect === 'function' && typeof offStats === 'function') ctx.effect(() => offStats);
+    LOGGER.info('聚合统计工具已注册：session_event_stats（只读）');
+  } catch (e) { LOGGER.warn('聚合统计工具注册失败：' + String((e && e.message) || e)); }
   try {
     await _flow.apply(ctx);
   } catch (e) {

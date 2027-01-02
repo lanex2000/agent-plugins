@@ -3,6 +3,7 @@
  * 入口:NAME、defaultMode、markAskApproved、hasRecentAsk、consumeAskApproved、isSubagent、isWhitelisted、decide、check、mount、logDir、resetCounters
  * 判据:node --check;node test/gate-guard.cases.mjs末行CASES PASS;红=三仓本地测试或CI触发漏拦/可绕过、白名单误杀、子格逃生、裸填暗号放行或未留痕
  * 变更:2026-12-03(Gemini 4 Neon): 新建DSH重Gate硬闸
+ *      2027-01-02(女仆1 霓·群青): NO_GATE_FALLBACK_SCOPES 加 'evidence'(不进 AUTONOMOUS_ALLOWED_SCOPES); evidence 票不可由 gate 宽票回退
  * 2026-12-12(Gemini 4 Neon): 票据缺失真实sid fail-closed;gate票一次性消费;isWhitelisted拒命令替换;_requireAskTicket默认true;移除子格超限fail-open;补yarn/bun
  * 2026-12-16(Gemini 4 Neon): 彻底禁止AB/DSH/反重力三仓本地测试与门禁(无逃生口);新增no-backup-copy禁物理备份与工作克隆(无逃生口);新增gh workflow run/dispatches拦截
  * 2026-12-17(Gemini 4 Neon): v10 P0-4——run_code接入extractRunCodeShellPayloads与stripCodeLiterals防文档字面量误拦;no-backup-copy豁免dsh-scratch/临时缓存并去除orig裸词误伤
@@ -269,7 +270,7 @@ export function clearAutonomous(sid) {
 }
 
 const AUTONOMOUS_ALLOWED_SCOPES = new Set(['gate', 'team', 'period', 'blocking', 'hash']);
-const NO_GATE_FALLBACK_SCOPES = new Set(['team', 'gate', 'irreversible', 'archive']);
+const NO_GATE_FALLBACK_SCOPES = new Set(['team', 'gate', 'irreversible', 'archive', 'evidence']);
 
 function findTicketKey(sid, scope = 'gate', now = Date.now()) {
   const s = validSid(sid);
