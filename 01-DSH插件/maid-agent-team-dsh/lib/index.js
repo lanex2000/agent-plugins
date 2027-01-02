@@ -8,6 +8,7 @@
  * 2026-12-20(Gemini 4 Neon): P2-2.1 接入防早退钩子(默认关闭，antiEarlyExit:true 时挂 agent/turn-stopping)
  * 2026-12-25(Gemini 4 Neon): offTurnAuth 命中短句急停指令(emergencyStop)时自动回锁 standby=true 物理冻结派单与子格写盘
  * 2027-01-02(女仆3 箫·鸦黑): fork/seeded会话查无division记录时从继承前缀继承旧条目并留痕(session/created+assemble兜底)
+ * 2027-01-02(女仆1 霓·群青): 挂载 modules/auto-teams.js（agent/created，新会话默认 team+待命锁并开宿主 agentTeams，config.autoTeams===false 可关）
  * ⚠ 踩过:v0.3.0→0.3.1 不写ctx属性(曾致装配中止)；日志不许先于事实说「已注册」；llm/stream 曾漏取 options?.agent?.session?.id
  */
 import { readFileSync } from 'node:fs';
@@ -18,12 +19,15 @@ import { touchedPath, isMaidSubagent } from './core/call-gate.js';
 import { defineTool } from './core/define-tool.js';
 import { checkReadiness } from './core/readiness.js';
 import { resolveSessionId, resolveParentSessionId } from '../../_shared/core/session-id.mjs';
+import { detectAgentSlug } from './core/agent-slug.js';
 
 import * as audit from './modules/audit.js';
 import * as procedure from './procedure/procedure.js';
 import * as anchors from './modules/anchors.js';
 import * as gitx from './modules/gitx.js';
 import * as division from './modules/division.js';
+import * as autoTeams from './modules/auto-teams.js';
+import * as maidEffort from './modules/maid-effort.js';
 import * as host from './modules/host.js';
 import * as review from './modules/review.js';
 import { registerToolFace } from './core/toolface.js';
@@ -42,7 +46,7 @@ export const AUXILIARY_MODULES = ['anchors', 'budget'];
 let LEDGER_ROOT = null;
 
 export const name = 'maid-agent-team-dsh';
-export const inject = ['systemPrompt', 'tools'];
+export const inject = ['systemPrompt', 'tools', 'subagents', 'agentDefaultModel'];
 
 const REGISTRY = { components: null, log: null, calls: null, recorder: null };
 
@@ -311,6 +315,16 @@ export async function apply(ctx, config = {}) {
     } catch (e) {
       LOGGER.warn('session/created监听跳过(宿主不支持或旧版ctx): ' + String((e && e.message) || e));
     }
+    // 2027-01-02(女仆1 霓·群青): 新会话默认开团队协作并落 team+待命锁;config.autoTeams===false 整段不挂
+    if (config?.autoTeams !== false) {
+      try {
+        const offAutoTeams = autoTeams.mountAutoTeams(ctx, { DATA_ROOT, LOGGER, emitPromptChange });
+        if (typeof ctx.effect === 'function' && typeof offAutoTeams === 'function') ctx.effect(() => offAutoTeams);
+        if (offAutoTeams) LOGGER.info('新会话默认协作已挂载：agent/created（team+待命锁，autoTeams 可关）');
+      } catch (e) {
+        LOGGER.warn('新会话默认协作挂载失败：' + String((e && e.message) || e));
+      }
+    }
     // 只读透传观察主格 llm/stream 末条真实 user 消息指纹与原文(跳过子格流),供 P0 两级授权硬闸使用
     const offTurnAuth = ctx.on('llm/stream', (options, next) => {
       try {
@@ -567,6 +581,67 @@ export async function apply(ctx, config = {}) {
       LOGGER.info('分工工具已注册：maid_mode');
     }
   } catch (e) { LOGGER.warn('分工工具注册失败：' + String((e && e.message) || e)); }
+
+  try {
+    if (typeof ctx.tools?.register === 'function') {
+      // === 努力度工具注册 ===
+      const offEffortTool = ctx.tools.register(defineTool({
+        name: 'maid_effort',
+        description: '宿主 subagents.selectModel 直接设定子格后续思考档(仅女仆长主格可用):maid=assistant|maid1|maid2|maid3|maid4|all,effort=off|low|medium|high|max;maid与effort两者必填',
+        parameters: {
+          maid: { type: 'string', required: true, description: 'assistant / maid1 / maid2 / maid3 / maid4 / all' },
+          effort: { type: 'string', required: true, description: 'off / low / medium / high / max' },
+        },
+        output: {
+          schema: {
+            type: 'object', additionalProperties: true,
+            properties: {
+              ok: { type: 'boolean', required: true },
+              error: { type: 'string' },
+              maid: { type: 'string' },
+              effort: { type: 'string' },
+            },
+          },
+          render: (_args, value) => [{
+            type: 'text',
+            text: value && value.ok
+              ? ('maid_effort｜' + String(value.maid || '') + ' → ' + String(value.effort || '') + (value.note ? '｜' + value.note : ''))
+              : ('maid_effort｜' + String((value && value.error) || '设置失败')),
+          }],
+        },
+        async execute(args, context) {
+          const a = args && typeof args === 'object' ? args : {};
+          const maid = String(a.maid || '').trim().toLowerCase();
+          const effort = String(a.effort || '').trim().toLowerCase();
+          const maids = ['assistant', 'maid1', 'maid2', 'maid3', 'maid4', 'all'];
+          const efforts = ['off', 'low', 'medium', 'high', 'max'];
+          if (!maids.includes(maid) || !efforts.includes(effort)) {
+            return {
+              ok: false,
+              error: 'maid/effort仅支持:maid=' + maids.join('|') + ',effort=' + efforts.join('|'),
+            };
+          }
+          let slug = '';
+          try {
+            slug = detectAgentSlug(context, getSvc(ctx, 'subagents')) || '';
+          } catch (e) {
+            LOGGER.warn('maid_effort active slug识别失败: ' + String((e && e.message) || e));
+          }
+          if (isMaidSubagent(context, ctx) || (slug && slug !== 'lead' && slug !== 'head')) {
+            return { ok: false, error: 'maid_effort仅女仆长主格可用' };
+          }
+          try {
+            return await maidEffort.setEffort(context, ctx, { maid, effort, logger: LOGGER, recorder: RECORDER });
+          } catch (e) {
+            LOGGER.warn('maid_effort写入失败: ' + String((e && e.message) || e));
+            return { ok: false, error: 'maid_effort写入失败: ' + String((e && e.message) || e) };
+          }
+        },
+      }));
+      if (typeof ctx.effect === 'function' && typeof offEffortTool === 'function') ctx.effect(() => offEffortTool);
+      LOGGER.info('努力度工具已注册：maid_effort');
+    }
+  } catch (e) { LOGGER.warn('努力度工具注册失败：' + String((e && e.message) || e)); }
 
   try {
     if (typeof ctx.tools?.register === 'function') {
