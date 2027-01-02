@@ -8,6 +8,7 @@
 import { createHash } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
+import { stableJson } from '../../../_shared/core/stable-json.mjs';
 import {
   READ_TOOLS,
   REMOVE_TOOLS,
@@ -67,12 +68,6 @@ const IGNORED_EXTRA_KEYS = new Set([
   'end_line', 'endLine', 'EndLine',
   'view', 'mode', 'cwd', 'workdir', 'files', 'REPEAT_OK', 'repeat_ok', 'no_truncate',
 ]);
-
-function stableJson(v) {
-  if (v === null || typeof v !== 'object') return JSON.stringify(v) ?? 'null';
-  if (Array.isArray(v)) return '[' + v.map(stableJson).join(',') + ']';
-  return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + stableJson(v[k])).join(',') + '}';
-}
 
 function extraParamsHash(rawItem, topExtra = null) {
   const merged = {};

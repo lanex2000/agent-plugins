@@ -7,20 +7,11 @@
  */
 import { defineTool } from '../core/define-tool.js';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
+import { stableJson } from '../../../_shared/core/stable-json.mjs';
 
 export const NAME = 'session_event_stats';
 export const TOOL_NAME = 'session_event_stats';
 export const MAX_EVENTS = 5000;
-
-function stableJson(v, seen = new WeakSet()) {
-  if (v === null || typeof v !== 'object') return JSON.stringify(v) ?? 'null';
-  if (seen.has(v)) return '"[Circular]"';
-  seen.add(v);
-  try {
-    if (Array.isArray(v)) return '[' + v.map((x) => stableJson(x, seen)).join(',') + ']';
-    return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + stableJson(v[k], seen)).join(',') + '}';
-  } finally { seen.delete(v); }
-}
 
 /** 纯函数:对事件数组做聚合;返回值字段与工具契约一致 */
 export function summarizeEvents(events = []) {

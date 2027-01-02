@@ -19,6 +19,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { resolveSessionId } from '../../../_shared/core/session-id.mjs';
+import { stableJson } from '../../../_shared/core/stable-json.mjs';
 import {
   COMMAND_TOOLS,
   JOB_TOOLS,
@@ -141,19 +142,6 @@ function isAssistantExec(exec) {
   const agent = exec.agent ?? (exec.scope && typeof exec.scope === 'object' ? exec.scope : null);
   const fields = [agent?.preset, agent?.name, agent?.role, agent?.id, agent?.slug, exec.preset, exec.agentName, exec.role, exec.slug];
   return fields.some((v) => v && ASSISTANT_ROLE_RE.test(String(v)));
-}
-
-/** 键序归一的JSON:同一份参数换个键序不该算不同,循环引用直接抛给调用方兜底 */
-function stableJson(v, seen = new WeakSet()) {
-  if (v === null || typeof v !== 'object') return JSON.stringify(v) ?? 'null';
-  if (seen.has(v)) return '"[Circular]"';
-  seen.add(v);
-  try {
-    if (Array.isArray(v)) return '[' + v.map((x) => stableJson(x, seen)).join(',') + ']';
-    return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + stableJson(v[k], seen)).join(',') + '}';
-  } finally {
-    seen.delete(v);
-  }
 }
 
 function keyOf(exec, name) {

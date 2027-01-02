@@ -2,6 +2,7 @@
  * 做什么:components/obs-log.js —— 观测日志组件(原dsh-obs-log，2026-10-27 并入dsh-obs)。
  * 入口:mountObsLog
  * 判据:片名 obs-YYYYMMDD.jsonl、键序 ts/pid/tag/ev 及北京时间戳;`memoFile:true` 仍按日换片(写入器按 filedDay+filedDir 校验);仅 plugin 字段为 dsh-obs 属预期
+ * 变更:2027-01-02(女仆1 霓·群青): tool-call/tool-done 补 argsHash(键序归一稳定JSON sha256 前16位, 不记明文值)与 callId/turnKey; 不加 durationMs(tool-done 已有 ms); 不改现有字段语义
  * 变更:2026-12-16(Gemini 4 Neon): 写入器改复用 _shared/core/obs-writer.mjs;自调用抑制改 AsyncLocalStorage 并发安全;卸载置 disposed 标志并统一回收 ctx.on/reg.get/register/定时器;error 字段凭据脱敏与限长;wrap 补同步异常 skill-result 补记;支持 read-cache 旁路 Symbol 元数据避免污染 res.value
  * ⚠ 踩过:见文内带 ⚠ 的段落(逐条都在注释里)
  *
@@ -26,6 +27,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { makeJsonlWriter, resolveRootCallId, runWithRootCallId, sanitizeFixHint } from '../../../../_shared/core/obs-writer.mjs'
+import { hashStableJson } from '../../../../_shared/core/stable-json.mjs'
 
 // === 常量与日志目录 ===
 /** 包名(自识别用):旧件与自身那条plugin-load都不用重复记。 */
@@ -50,6 +52,19 @@ const SECRET_KEY_RE_SRC = 'authorization|set-cookie|cookie|x-api-key|client[_-]?
 const RE_SECRET_JSON = new RegExp(`(["'])(${SECRET_KEY_RE_SRC})\\1\\s*:\\s*(["'])((?:\\\\.|(?!\\3).)*)\\3`, 'gi')
 const RE_SECRET_KV = new RegExp(`\\b(${SECRET_KEY_RE_SRC})\\s*([=:])\\s*([^\\s,&;"']+)`, 'gi')
 
+/** argsHash: 键序归一后的参数哈希(sha256 前16位, 不含明文值); 走共享 stable-json, 不吞异常 */
+function argsHashOf(args) {
+  return hashStableJson(args ?? {}, 16)
+}
+/** callId: 工具调用 id(照 repeat-guard keyOf 口径: exec.callId ?? exec.id ?? exec._callId); 暂不抽共享, 仅 obs-log 这里一份 */
+function callIdOf(exec) {
+  return String(exec?.callId ?? exec?.id ?? exec?._callId ?? '').trim()
+}
+/** turnKey: 用户轮标识(照 normalizeExec: _turnId||turnId||agent.turnId||(inner?rootCallId:'')); 暂不抽共享 */
+function turnKeyOf(exec, rootCallId) {
+  const isInner = exec?.parent !== undefined && exec?.parent !== null
+  return String(exec?._turnId || exec?.turnId || exec?.agent?.turnId || (isInner ? rootCallId : '') || '').trim()
+}
 /** 脱敏并截断错误文本，防止 Bearer/API Key/超长 stdout 写入明文 JSONL */
 function sanitizeError(e, maxLen = MAX_ERROR_CHARS) {
   const raw = String(e?.message ?? e ?? '')
@@ -301,11 +316,17 @@ export function mountObsLog(ctx, config = {}) {
         const isSkillTool = /^skill/i.test(String(tool))
         const rootCallId = resolveRootCallId(exec)
         const isInner = exec?.parent !== undefined && exec?.parent !== null
+        const argsHash = argsHashOf(exec?.arguments)
+        const callId = callIdOf(exec)
+        const turnKey = turnKeyOf(exec, rootCallId)
         write({
           ev: 'tool-call',
           tool,
           skillTool: isSkillTool,
           argKeys: Object.keys(exec?.arguments ?? {}).slice(0, 8),
+          ...(argsHash ? { argsHash } : {}),
+          ...(callId ? { callId } : {}),
+          ...(turnKey ? { turnKey } : {}),
           ...(rootCallId ? { rootCallId } : {}),
           ...(isInner ? { inner: true } : {}),
         })
@@ -319,6 +340,9 @@ export function mountObsLog(ctx, config = {}) {
             skillTool: isSkillTool,
             ms: Date.now() - t0,
             ok: true,
+            ...(argsHash ? { argsHash } : {}),
+            ...(callId ? { callId } : {}),
+            ...(turnKey ? { turnKey } : {}),
             ...(rootCallId ? { rootCallId } : {}),
             ...(shortCircuit ? { shortCircuit: true } : {}),
             ...(fixHint ? { fixHint } : {}),
@@ -333,6 +357,9 @@ export function mountObsLog(ctx, config = {}) {
             ms: Date.now() - t0,
             ok: false,
             error: sanitizeError(e),
+            ...(argsHash ? { argsHash } : {}),
+            ...(callId ? { callId } : {}),
+            ...(turnKey ? { turnKey } : {}),
             ...(rootCallId ? { rootCallId } : {}),
             ...(fixHint ? { fixHint } : {}),
           })
