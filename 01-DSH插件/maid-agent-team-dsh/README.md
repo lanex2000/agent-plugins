@@ -58,7 +58,7 @@
 
 | 目录 | 说明 |
 | --- | --- |
-| `lib/core/` | 内核载体(`anti-early-exit`/`kernel`/`toolface`/`call-gate`/`tool-strip`/`define-tool`/`paths`/`log`/`readiness`/`session-wire`/`text-blocks`/`tool-spec`);原`session-id.js`已上浮至`_shared/core/session-id.mjs` |
+| `lib/core/` | 内核载体(`anti-early-exit`/`kernel`/`toolface`/`call-gate`/`grant-text`/`tool-strip`/`define-tool`/`paths`/`log`/`readiness`/`session-wire`/`text-blocks`/`tool-spec`);原`session-id.js`已上浮至`_shared/core/session-id.mjs` |
 | `lib/modules/` | 分工与两级授权(`division`)、跨会话互通(`session-bridge`)、任务板(`deskassist`)、问询(`ask`)、裁决(`review`)、审计/锚点/预算/git/宿主/写盘扫描 |
 | `lib/persona/` | 人设注入(`index`/`naming`)与生成件(`persona.js`/`bmpt-rules.js`) |
 | `lib/flow/` | 改动流五动作(`index`/`store`/`lock`/`migration`/`commitmsg`),原子写盘复用`_shared/core/atomic-fs.mjs` |

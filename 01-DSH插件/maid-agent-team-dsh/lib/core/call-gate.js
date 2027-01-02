@@ -1,11 +1,12 @@
 /**
  * 做什么:tools/execute钩子本体(工序闸P1/P2/P5、待命只读锁、助理轻分层、改件留痕、拉人票扣减与调用日志、叫人直通闸;F3 写盘闸已按方案 B 退役)
- * 入口:touchedPath、summarizeArgs、isMaidSubagent、isCallFlowRequest、isCallFlowDiskTool、mountCallGate
+ * 入口:touchedPath、summarizeArgs、isMaidSubagent、isCallFlowDiskTool、mountCallGate(isCallFlowRequest 已移至 core/grant-text.js)
  * 判据:node --check;桩ctx里tools/execute钩子仍在且事件名单不变;改一次文件后台账多一行
  * 变更:2026-12-20(Gemini 4 Neon) 收敛:AsyncLocalStorage消除TOUCHED_PATH并发竞态;调用日志脱敏只记argKeys/长度/类别;待命锁(standby=true)双端硬拦子格全工具与主格派活/非read写盘;全格硬拦通用子代理工具及子格spawn;spawn拉人票一次性硬扣减(已占slug先拒不耗票,isError/ok:false错误信封退票回滚slug,被拦锁定maid_mode自助授权);isMaidSubagent与isAssistantAgent兼容exec.scope对象并查subagents.namesOf;助理禁写源码/apply_patch/ops_batch/maid_git(commit)/终审approved/串联命令,白名单仅放行只读git并拦截--output/-o/文件重定向(放行2>&1);ASSISTANT_WARNED_ONCE有界Set随dispose清理
  *      2026-12-24 按方案 B 退役 F3 写盘拦截段与 suspect 警告段,保留 classifyWrite() 专供待命只读锁与助理轻分层,同步清理死代码与未用导入
  *      2026-12-25(Gemini 4 Neon) 助理轻分层收紧为全禁写盘(含 .md/.txt 正文稿件与源码,移除后缀白名单缺口),保留只读查证、派单与初验退回
  *      2027-01-01(霰·素灰) 团队AUQ按实际选中的规范label显式映射L1/L2(仅待命L1/授权开工L2/否定0),不读approve/verdict字段;待命名报到句改用pendingSlot.label,继续强制覆写防夹带
+ *      2027-01-02(女仆1 霓·群青) 叫人直通闸词表/剥非正文/分句/负判抽到 core/grant-text.js; 本文件删 CALL_FLOW 五常量+stripCallFlowNonProse+callFlowClauseBounds+isCallFlowRequest, 改 import isCallFlowRequest; 调用点直接用 isCallFlowRequest(division.getUserLastText(modeSid))
  *      2027-01-02(筝·梅红) 叫人直通闸:改派生判定(读mode真源+本轮大人原话,不落盘,会话重挂换id不残留);词表带右/左边界(duo/team小写+首字母+全大写显式列)并剥代码块/行内代码/URL/路径;否定取命中所在分句命中点前文(不跨标点),讨论词/问句按分句宽判负(取舍见注释);白名单式只拦触盘工具(run_code容器与ask_user_question/maid_mode/spawn_teammate/send_message/list_agents等放行),非solo自动解封
  * ⚠ 踩过:钩子里的日志/审计失败可以吞,但不许反过来拦活;只有「工序闸·拦」与「待命只读锁」向外抛
  */
@@ -17,6 +18,7 @@ import * as division from '../modules/division.js';
 import { classifyWrite } from '../modules/write-scan.js';
 import { resolveSessionId, resolveParentSessionId } from '../../../_shared/core/session-id.mjs';
 import { SUBAGENT_TOOL_NAMES } from './tool-strip.js';
+import { isCallFlowRequest } from './grant-text.js';
 
 // === 角色与命令正则 ===
 const SUBAGENT_NAME_RE = /(?:^|[\s:/_-])(?:assistant|maid[-_]?\d+|subagent|worker)(?:$|[\s:/_-])|女仆助理|女仆\d+|支援\d+/i;
@@ -315,49 +317,7 @@ const CALL_FLOW_DISK_TOOLS = new Set([
   'grep', 'glob', 'ls', 'skill', 'read_image', 'load_workspace_dependencies', 'maid_git',
   'terminal_open', 'terminal_send', 'terminal_read', 'terminal_close', 'terminal_signal',
 ]);
-// 每条成词或带边界:叫人(?!家)排除叫人家;开团/进团/建团/组团右侧排团购/团建/团队/团长;duo/team不挂i,小写+首字母大写+全大写显式列,两侧加ASCII词边界防误伤
-const CALL_FLOW_WORD_SRC = '(?:叫人(?!家)|叫(?:个|一个|一位)?(?:女仆|助理)|拉人(?!员)|拉(?:个|一个|一位)?女仆|开团(?!购|建|长|队)|开个团|进团(?!购|建|长|队)|建团(?!购|建|长|队)|组团(?!购|建|长|队)|切\\s*(?:到|成)?\\s*(?:(?<![A-Za-z0-9_])(?:duo|Duo|DUO|team|Team|TEAM)(?![A-Za-z0-9_])|小组|女仆组))';
-// 否定判据:命中所在分句内、命中点之前的全部文本(不跨标点),不再用固定0~4字窗口;分句前文出现否定词即判负
-const CALL_FLOW_NEG_RE = /(?:不要|不用|不必|无需|无须|不许|禁止|严禁|不能|不可|没让|未让|暂缓|取消|停止|勿|别|甭|不|没|未)/;
-// 口径(取舍):命中所在分句含讨论词(闸/方案/规则等)或问句一律判负不拦,按「误拦比漏拦更伤」从宽;代价是「按方案叫人」这类真指令也会漏
-const CALL_FLOW_DISC_RE = /闸|拦|规则|词表|方案|策略|测试|文案|设计|功能|逻辑|机制/;
-const CALL_FLOW_ASK_RE = /要不要|怎么|如何|是否|能否|吗|[？?]/;
-const CALL_FLOW_CLAUSE_SEP = /[，。！？；、,.;!?\n]/;
 
-/** 剥代码块/行内代码/URL/路径,只留自然语言正文再扫词 */
-function stripCallFlowNonProse(text) {
-  return String(text ?? '')
-    .replace(/```[\s\S]*?(?:```|$)/g, ' ')
-    .replace(/~~~[\s\S]*?(?:~~~|$)/g, ' ')
-    .replace(/`[^`\n]*`/g, ' ')
-    .replace(/https?:\/\/\S+/g, ' ')
-    .replace(/(?:[A-Za-z]:[\\/]|\\\\|\.{1,2}[\\/])[^\s，。；;、]*/g, ' ')
-    .replace(/(?:^|\s)[~/][A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+/g, ' ');
-}
-
-function callFlowClauseBounds(text, idx, len) {
-  let s = idx;
-  while (s > 0 && !CALL_FLOW_CLAUSE_SEP.test(text[s - 1])) s -= 1;
-  let e = idx + len;
-  while (e < text.length && !CALL_FLOW_CLAUSE_SEP.test(text[e])) e += 1;
-  return { start: s, end: Math.min(text.length, e + 1) };
-}
-
-/** 本轮大人原话是否构成叫人/开团意图:剥非正文→逐命中取所在分句;分句命中点前文含否定词判负,分句含讨论词或问句判负 */
-export function isCallFlowRequest(text) {
-  const prose = stripCallFlowNonProse(text);
-  if (!prose) return false;
-  const re = new RegExp(CALL_FLOW_WORD_SRC, 'g');
-  let m = re.exec(prose);
-  while (m) {
-    const { start, end } = callFlowClauseBounds(prose, m.index, m[0].length);
-    const before = prose.slice(start, m.index);
-    const clause = prose.slice(start, end);
-    if (!CALL_FLOW_NEG_RE.test(before) && !CALL_FLOW_DISC_RE.test(clause) && !CALL_FLOW_ASK_RE.test(clause)) return true;
-    m = re.exec(prose);
-  }
-  return false;
-}
 
 /** 触盘工具判定(短名白名单):run_code容器与ask_user_question/maid_mode/spawn_teammate/send_message/list_agents等均不在此列→放行 */
 export function isCallFlowDiskTool(name) {
