@@ -957,7 +957,16 @@ export function decide(exec) {
   if (hitB && (hitB.action !== 'warn' || (st.count < LIMIT && !isAltLoop))) return hitB;
 
   if (st.count >= LIMIT) {
-    return { track: 'A', action: 'block', kind: 'same-args', name, count: st.count };
+    return {
+      track: 'A',
+      action: 'block',
+      kind: 'same-args',
+      name,
+      count: st.count,
+      detail: 'BLOCK same-args ' + name + ' x' + st.count,
+      message: '[重复闸]同参已连续' + st.count + '次调用,已拦;确需放行传REPEAT_OK=1',
+      fixHint: '复用上次结果或换工具/换参数',
+    };
   }
   if (isAltLoop) {
     return {
