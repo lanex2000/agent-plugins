@@ -186,7 +186,7 @@ export function evaluateCommand(text) {
 
   if (p2.length) {
     findings.push({
-      rule: 'P2-顺 junction 递归搬运',
+      rule: 'P2-顺junction递归搬运',
       level: 'block',
       why: '递归会跟到junction的真实目标、误伤真实文件[本机实测：误搬1,098件].先按ReparsePoint排',
       sample: String(p2[0].e[0]),

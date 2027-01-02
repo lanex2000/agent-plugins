@@ -123,7 +123,7 @@ function notePollHint(tn, postSid, state, nowMs, rootKey = "") {
   }
   store.set(postSid, recent);
   if (!alreadyCountedSameRoot && recent.length >= 3) {
-    return "[poll-hint] 同会话 60s 内已连续 " + recent.length + " 次 " + tn + " 轮询且期间无派单或改卡;建议先等子格汇报或合并检查";
+    return "[poll-hint]同会话60s内已连续" + recent.length + "次" + tn + "轮询且期间无派单或改卡;建议先等子格汇报或合并检查";
   }
   return null;
 }
@@ -283,7 +283,7 @@ export function collectPostExecHints(normExec, res, emit) {
   try {
     if (READ_TOOLS.has(normExec._tool) && readResultTruncated(res)) {
       emit({ source: "read-truncated", detail: "READ_TRUNCATED tool=" + normExec._tool });
-      hints.push("[read-truncated] 当前读取已截断(仅返回部分行),请勿对未读内容下结论");
+      hints.push("[read-truncated]当前读取已截断(仅返回部分行),请勿对未读内容下结论");
     }
   } catch { /* 可吞:提示失败不影响返回 */ }
 
@@ -293,7 +293,7 @@ export function collectPostExecHints(normExec, res, emit) {
     const argPath = a.path ?? a.file_path ?? (Array.isArray(a.paths) ? a.paths[0] : null);
     const target = String(argPath ?? rmText).slice(0, 120);
     emit({ source: "file-removal", detail: "FILE_REMOVAL tool=" + normExec._tool + " target=" + target });
-    hints.push("[file-removal] 本步在删或移文件：" + target + "；若属正式件，越权即停、先复原再报");
+    hints.push("[file-removal]本步在删或移文件：" + target + "；若属正式件，越权即停、先复原再报");
   }
 
   return hints;
@@ -473,7 +473,7 @@ export function finishRunCodePostExecute(exec, rootKey, postSid, state, emit) {
   }
   const softLines = [];
   if (hasLongJsSleepWithPoll(exec)) {
-    softLines.push("[wait-hint] 检测到 run_code 内 setTimeout(>=5000ms) 伴随状态轮询;建议改事件驱动或合并单次检查");
+    softLines.push("[wait-hint]检测到run_code内setTimeout(>=5000ms)伴随状态轮询;建议改事件驱动或合并单次检查");
   }
   if (ptcHints.length && usedHints < MAX_PTC_HINTS_PER_WINDOW) {
     state.ptcHintCounts.set(postSid, usedHints + 1);

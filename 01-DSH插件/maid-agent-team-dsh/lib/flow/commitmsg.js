@@ -14,7 +14,7 @@ const first = (msg.split('\n')[0] || '').trim();
 // 2026-11-30(修):scope放行/与!,原来fix(core/kernel)与feat(core)!这类一律被拒
 const typeRe = /^(feat|fix|docs|refactor|chore|test|perf|build|ci|style|revert)\([\w./-][-\w./]*\)!?: .+/;
 const problems = [];
-if (!typeRe.test(first)) problems.push('首行必须形如 fix(tools): 摘要（type 用 feat/fix/docs/refactor/chore/test/perf/build/ci/style/revert）');
+if (!typeRe.test(first)) problems.push('首行必须形如fix(tools): 摘要（type用feat/fix/docs/refactor/chore/test/perf/build/ci/style/revert）');
 // 2026-11-30(修):「# 判据:」注释行与空判据都放过了,改成必须行首判据且冒号后有内容
 if (!/^\s*判据[：:]\s*\S/m.test(msg)) problems.push('正文必须有一行「判据：<命令或静态读法 + 读数>」');
 if (problems.length) {

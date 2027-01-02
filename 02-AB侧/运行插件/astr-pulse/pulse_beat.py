@@ -6,6 +6,10 @@
 # 变更:2026-12-29: _step_drives 调用 _tick_drives 去掉已删的 quiet_raw 参
 # 变更:2026-12-29: _pick_reason 对同一由头做 12h 冷却并对高值驱动软衰减，避免常驻高值反复抢占
 # 变更:2026-12-29: 冷却覆盖超限与 band 理由；连发补句接入 _check_draft 全量查重与最近对话主题护栏
+# 变更:2027-01-02(P1-5): _beat 每拍经 _run_db 闭包把到期/超时 away_state=away 自动回 home；静默到期置 away_ask_pending 后由 _pick_reason 出一拍 away_check(固定 AWAY_ASK_TEXT、跳过 worth_saying、让出 overdrive、_claim_away_ask 先领后发只问一次)
+# 判据:自动回 home 与连聊满3条只走 away_home_fields；询问须 quiet_hours>=MIN_QUIET_HOURS 且经 _beat_allowed_gate/_beat_early_send_gate/_send 配额频控；同一外出 pending 只消费一次
+# 踩过:away_home_fields 清空 return_confirmed_at(仅显式回家另写)；away_check 须在 _send 前 claim 防重复问；写库不得绕开 _run_db 闭包
+# 变更:2027-01-02: reason_cooldown 日志按 key 每日一条节流(换 key 或换日再记)，不再每拍刷屏
 # 踩过:连发补句须透传启动前快照的 tier/reason_src，断网跳拍不累加 veto_streak
 import asyncio
 from datetime import timedelta
@@ -55,6 +59,10 @@ from .pulse_rules import (
     ASK_WINDOW_END,
     ASK_WINDOW_GRACE,
     ASK_WINDOW_START,
+    AWAY_ASK_TEXT,
+    AWAY_AUTO_HOME_CHAT_N,
+    AWAY_INVITE_ACTS,
+    AWAY_INVITE_KEYS,
     BASE_DT_HOURS,
     BEAT_TIMEOUT_S,
     DAILY_SEND_CAP,
@@ -70,6 +78,7 @@ from .pulse_rules import (
     SOLILOQUY_GAP_MIN,
     TICK_SECONDS,
     WINDOW_QUOTA,
+    away_home_fields,
     slot_allow,
 )
 from .pulse_send import (
@@ -98,6 +107,25 @@ DAY_CAP = DAILY_SEND_CAP
 def _deadline_active(ts, now, max_sec):
     """截止时间未到期且未因时钟回拨超前于合理上限。"""
     return deadline_state(ts, now, max_sec) == "active"
+
+
+def _away_blocks_invite(st, over):
+    """外出未确认回家时拦截轻邀约/情爱档动作（状态只看 away_state，不看 away_until 是否到期）。"""
+    if str((st or {}).get("away_state") or "home") != "away":
+        return False
+    if not isinstance(over, dict):
+        return False
+    _key = str(over.get("key") or "")
+    _act = str(over.get("act") or "")
+    return (_key in AWAY_INVITE_KEYS) or (_act in AWAY_INVITE_ACTS)
+
+
+def _ctx_draft_hash(text):
+    return hashlib.sha256(str(text or "").encode("utf-8")).hexdigest()[:16]
+
+
+def _ctx_review_enforce(rev):
+    return str((rev or {}).get("mode") or "").strip().lower() == "enforce"
 
 
 class BeatMixin:
@@ -207,6 +235,38 @@ class BeatMixin:
         if _stepped is None:
             return
         drives, quiet_hours, dt_hours = _stepped
+
+        def _away_timeout_check():
+            _s = self._load()
+            if not isinstance(_s, dict):
+                return None
+            if str(_s.get("away_state") or "home") != "away":
+                return {}
+            _chat3 = int(_s.get("away_chat_n") or 0) >= AWAY_AUTO_HOME_CHAT_N
+            _due = not _deadline_active(_s.get("away_until"), _now(), 12 * 3600)
+            if not (_chat3 or _due):
+                return {}
+            _ask = 0 if (_chat3 or str(_s.get("away_ask_at") or "")) else 1
+            _fields = away_home_fields(ask_pending=_ask)
+            if _chat3:
+                _aw_dt = _parse(_s.get("away_until") or "")
+                _na_dt = _parse(_s.get("next_allowed") or "")
+                _min_until = _now() + timedelta(hours=MIN_QUIET_HOURS)
+                if _na_dt and _aw_dt and _min_until < _na_dt <= _aw_dt:
+                    _fields["next_allowed"] = _min_until.isoformat(timespec="seconds")
+            if not self.save_fields(_s, **_fields):
+                warn("store", where="pulse_beat._away_timeout_check", etype="save_failed")
+                return None
+            info("decide", what="away_auto_home",
+                 why=("外出中连聊满 %d 条" % AWAY_AUTO_HOME_CHAT_N) if _chat3 else "away_until 到期/超时",
+                 ask_pending=_ask)
+            return _fields
+
+        _away_home = await self._run_db(_away_timeout_check)
+        if _away_home is None:
+            return
+        if _away_home:
+            st.update(_away_home)
         win = _window()
         if await self._beat_night_gate(st, drives, win, force, quiet_hours):
             return
@@ -227,10 +287,24 @@ class BeatMixin:
         _over = self._fatigue_override(drives, _over)
         self._beat_tier_now(st, drives, _over)
         _over = self._beat_taste_gate(st, drives, win, _over, _quiet_ok, _pend, _lk)
+        if _over and _away_blocks_invite(st, _over):
+            info("gate", rule="away_no_invite", hits=str(_over.get("key") or ""),
+                 act=str(_over.get("act") or ""), away_kind=str(st.get("away_kind") or ""),
+                 action="drop_over")
+            _over = None
+        if str((st or {}).get("away_state") or "home") == "away":
+            self._last_line = ""
+            self._last_tier = "daily"
+        if int((st or {}).get("away_ask_pending") or 0) > 0 and str((st or {}).get("away_state") or "home") == "home":
+            # 静默到期后先问一次「回来了吗」，本拍让出 overdrive，避免问句与轻邀约撞车
+            _over = None
+            self._last_over = None
+            self._last_line = ""
+            self._last_tier = "daily"
         if _over:
             _cooled_ov = await self._run_db(self._recent_reasons, 12.0) or set()
             if _over.get("key") in _cooled_ov:
-                info("gate", rule="reason_cooldown", hits=str(_over.get("key")), action="skip_overdrive")
+                self._log_reason_cooldown(_over.get("key"))
                 _over = None
 
         _handled, reason, _mark_over = await self._beat_overdrive(st, drives, _over, force, quiet_hours)
@@ -391,6 +465,10 @@ class BeatMixin:
 
     def _beat_tier_now(self, st, drives, _over, *, preserve_line=False):
         try:
+            if str((st or {}).get("away_state") or "home") == "away":
+                self._last_line = ""
+                self._last_tier = "daily"
+                return
             _clo = float(drives.get("closeness", 0) or 0)
             _is_ask = bool(_over and _over.get("key") == "over_taste" and _over.get("act") == "ask_for_it")
             if _is_ask:
@@ -488,6 +566,10 @@ class BeatMixin:
 
     async def _beat_allowed_gate(self, st, drives, reason, _over, force, quiet_hours):
         # 关停期 _run_db 返回 None 时 fail-closed 拒放行
+        if _over and _away_blocks_invite(st, _over):
+            info("skip", reason="away_no_invite", gate="allowed", reason_src=str(reason),
+                 hits=str(_over.get("key") or ""), away_kind=str(st.get("away_kind") or ""))
+            return False
         _allow = await self._run_db(
             self._allowed, st, quiet_hours,
             relax_presence=bool(_over and _over.get("key") == "over_taste"),
@@ -553,7 +635,9 @@ class BeatMixin:
         if _gate is None or _gate:
             return
         await self._run_db(self.save_fields, st, last_try=_now().isoformat(timespec="seconds"))
-        if not force and not floor and not _over and top < URGENCY_BYPASS and veto < BACKLOG_BYPASS:
+        _is_away_check = str(reason) == "away_check"
+        if (not _is_away_check and not force and not floor and not _over
+                and top < URGENCY_BYPASS and veto < BACKLOG_BYPASS):
             if not await self._worth_saying(reason, drives, quiet_hours, st):
                 if not self._last_worth_net_skip:
                     await self._run_db(self.save_fields, st, veto_streak=veto + 1)
@@ -561,7 +645,13 @@ class BeatMixin:
         await self._run_db(self.save_fields, st, veto_streak=0)
 
         self._beat_tier_now(st, drives, _over, preserve_line=True)
-        text = await self._compose(reason, drives, quiet_hours, over=_over)
+        if _is_away_check:
+            self._last_line = ""
+            self._last_tier = "daily"
+            self._last_ctx_review = None
+            text = AWAY_ASK_TEXT
+        else:
+            text = await self._compose(reason, drives, quiet_hours, over=_over)
         if not text:
             return
         _cur_ov = _over if _over is not None else self._last_over
@@ -569,7 +659,26 @@ class BeatMixin:
         text, _gch = _scene_only_guard(text, self._last_tier, _gact)
         if _gch:
             info("[astr-pulse] 括号守卫整理过一次（tier=%s）" % self._last_tier)
-        _send_res = await self._send(text, reason, drives, force=force)
+        _ctx_rev = getattr(self, "_last_ctx_review", None)
+        if _ctx_rev:
+            _rev_mode = str(_ctx_rev.get("mode") or "").strip().lower()
+            _rev_enforce = _ctx_review_enforce(_ctx_rev)
+            if _ctx_rev.get("state_key"):
+                _fresh_st = await self._run_db(self._load) or {}
+                if self._ctx_state_key(_fresh_st) != _ctx_rev.get("state_key"):
+                    self._ctx_review_log(text, drives, stage="pre_send", mode=_rev_mode, verdict="drop", code="stale_after_review", reason="复核后状态已变", draft_hash=str(_ctx_rev.get("draft_hash") or ""), ctx_n=int(_ctx_rev.get("ctx_n") or 0), latency_ms=int(_ctx_rev.get("latency_ms") or 0), trigger_reason=str(reason))
+                    info("gate", rule="context_review", action=("drop" if _rev_enforce else "pass"), mode=_rev_mode, code="stale_after_review")
+                    if _rev_enforce:
+                        return
+            _rev_hash = str(_ctx_rev.get("draft_hash") or "")
+            if _rev_hash and _rev_hash != _ctx_draft_hash(text):
+                self._ctx_review_log(text, drives, stage="pre_send", mode=_rev_mode, verdict="drop", code="draft_changed_after_review", reason="复核后文本被守卫改动", draft_hash=_ctx_draft_hash(text), ctx_n=int(_ctx_rev.get("ctx_n") or 0), latency_ms=int(_ctx_rev.get("latency_ms") or 0), trigger_reason=str(reason))
+                info("gate", rule="context_review", action=("drop" if _rev_enforce else "pass"), mode=_rev_mode, code="draft_changed_after_review")
+                if _rev_enforce:
+                    return
+        if _is_away_check and not await self._run_db(self._claim_away_ask, st):
+            return
+        _send_res = await self._send(text, reason, drives, force=force, ctx_meta=(_ctx_rev or {}).get("ctx_meta") if _ctx_rev else None)
         _logged_text = self._last_sent_text or text
         if _send_res is SEND_UNKNOWN:
             warn(f"[astr-pulse] 主动发送结果不明（{reason}|tier={self._last_tier}），不重发、待对账 len={len(_logged_text)}")
@@ -640,12 +749,33 @@ class BeatMixin:
                 if not _line:
                     info(f"[astr-pulse] 连发第 {_i + 2} 条被净检/查重拦截（{reason}）")
                     break
-                _issues, _ = await self._check_draft(_line, _hist_sent, None, _user_lines, _assist_lines)
+                _issues, _ = await self._check_draft(_line, _hist_sent, None, _user_lines, _assist_lines,
+                                                     away_block=(str((_wake_st or {}).get("away_state") or "home") == "away"))
                 if _issues or self._max_similarity(_line, [str(prev_text or "")]) > 0.55:
                     info(f"[astr-pulse] 连发第 {_i + 2} 条被净检/查重拦截（{reason}）")
                     break
+                _rev = await self._context_fit_gate(_line, _wake_st, reason, drives=drives, stage="burst", over=getattr(self, "_last_over", None), quiet_hours=None, msg_type=str(getattr(self, "_last_msg_type", "") or ""), mood_tier=str(getattr(self, "_last_mood_tier", "") or ""))
+                if not _rev.get("allow", True):
+                    info("gate", rule="context_review", action="drop", code=str(_rev.get("code") or ""))
+                    break
+                _rev_mode = str(_rev.get("mode") or "").strip().lower()
+                _rev_enforce = _ctx_review_enforce(_rev)
+                if _rev.get("state_key"):
+                    _fresh_st = await self._run_db(self._load) or {}
+                    if self._ctx_state_key(_fresh_st) != _rev.get("state_key"):
+                        self._ctx_review_log(_line, drives, stage="pre_send", mode=_rev_mode, verdict="drop", code="stale_after_review", reason="复核后状态已变", draft_hash=str(_rev.get("draft_hash") or ""), ctx_n=int(_rev.get("ctx_n") or 0), latency_ms=int(_rev.get("latency_ms") or 0), trigger_reason=str(reason))
+                        info("gate", rule="context_review", action=("drop" if _rev_enforce else "pass"), mode=_rev_mode, code="stale_after_review")
+                        if _rev_enforce:
+                            break
+                _rev_hash = str(_rev.get("draft_hash") or "")
+                if _rev_hash and _rev_hash != _ctx_draft_hash(_line):
+                    self._ctx_review_log(_line, drives, stage="pre_send", mode=_rev_mode, verdict="drop", code="draft_changed_after_review", reason="复核后文本被守卫改动", draft_hash=_ctx_draft_hash(_line), ctx_n=int(_rev.get("ctx_n") or 0), latency_ms=int(_rev.get("latency_ms") or 0), trigger_reason=str(reason))
+                    info("gate", rule="context_review", action=("drop" if _rev_enforce else "pass"), mode=_rev_mode, code="draft_changed_after_review")
+                    if _rev_enforce:
+                        break
                 _res = await self._send(
                     _line, reason, drives, is_burst=True, tier=tier, reason_src=reason_src,
+                    ctx_meta=_rev.get("ctx_meta"),
                 )
                 if _res is SEND_UNKNOWN:
                     warn(f"[astr-pulse] 连发第 {_i + 2} 条结果不明，停止后续连发（{reason}）")
@@ -727,20 +857,56 @@ class BeatMixin:
         k = max(drives, key=lambda x: float(drives.get(x) or 0.0))
         return k, float(drives.get(k) or 0.0)
 
+    def _claim_away_ask(self, st):
+        """领取本次「回来了吗」询问名额并落盘(仅可在 _run_db 闭包内调用)."""
+        _s = self._load() or st or {}
+        if str(_s.get("away_state") or "home") != "home":
+            return False
+        if int(_s.get("away_ask_pending") or 0) <= 0:
+            return False
+        if not self.save_fields(_s, away_ask_pending=0,
+                                away_ask_at=_now().isoformat(timespec="seconds")):
+            warn("store", where="pulse_beat._claim_away_ask", etype="save_failed")
+            return False
+        return True
+
+    def _log_reason_cooldown(self, key):
+        """reason_cooldown 日志节流: 同一 key 每日至多一条，换 key 或跨日再记"""
+        _day = _now().strftime("%Y-%m-%d")
+        _seen = getattr(self, "_cool_log_seen", None)
+        if not isinstance(_seen, dict):
+            _seen = {}
+            self._cool_log_seen = _seen
+        _k = str(key or "")
+        if _seen.get(_k) == _day:
+            return False
+        for _old in [k for k, v in _seen.items() if v != _day]:
+            _seen.pop(_old, None)
+        _seen[_k] = _day
+        info("gate", rule="reason_cooldown", hits=_k, action="skip_overdrive")
+        return True
+
     def _pick_reason(self, drives, quiet_hours):
         self._last_reason_src = ""
         _st = self._load() or {}
+        if (str(_st.get("away_state") or "home") == "home"
+                and int(_st.get("away_ask_pending") or 0) > 0
+                and quiet_hours >= MIN_QUIET_HOURS):
+            self._last_reason_src = "away_check"
+            return "away_check"
         _cooled = self._recent_reasons(12.0)
         _today = _now().strftime("%Y-%m-%d")
         _over_n = int(_st.get("over_n") or 0) if _st.get("over_day") == _today else 0
         _until = _parse(_st.get("over_until") or "")
         _over_capped = (_over_n >= OVERDRIVE_DAILY_CAP or _deadline_active(_until, _now(), 12 * 3600))
-        od = "" if _over_capped else self._overdrive(drives, _st, _window())
+        # 外出未确认回家时，_pick_reason 不得把轻邀约/情爱档由头重新捡回来绕开 away_no_invite
+        _away_now = str(_st.get("away_state") or "home") == "away"
+        od = "" if (_over_capped or _away_now) else self._overdrive(drives, _st, _window())
         if od == "over_taste" and self._taste_action(drives, _st, _window())[0] != "ask":
             od = ""
         if od and quiet_hours >= MIN_QUIET_HOURS:
             if od in _cooled:
-                info("gate", rule="reason_cooldown", hits=od, action="skip_overdrive")
+                self._log_reason_cooldown(od)
             else:
                 self._last_reason_src = "overdrive"
                 return od

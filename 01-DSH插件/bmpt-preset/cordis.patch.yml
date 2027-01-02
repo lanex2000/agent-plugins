@@ -42,7 +42,7 @@
           - id: tool-jobs
             name: '@deepseek-ai/dsh-tool-jobs'
 
-          # ── 文件：基础件保留；ops_* 由profile的dsh-ops提供(当前 DSH 0.4.0 下 0.5.11 已摘除，ops_* 暂缺)；不挂tool-fs-search(改走dsh_find) ──
+          # ── 文件：基础件保留；ops_* 随dsh-ops卸载已摘除(暂缺)；不挂tool-fs-search(改走dsh_find) ──
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
 

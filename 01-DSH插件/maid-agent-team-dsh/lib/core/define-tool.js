@@ -29,7 +29,7 @@ async function loadDefineTool() {
       if (typeof mod.defineTool === 'function') return mod.defineTool;
     } catch { /* 可吞:试下一个 */ }
   }
-  throw new Error('[maid-agent-team-dsh] 找不到宿主 defineTool(@deepseek-ai/dsh-tools);'
+  throw new Error('[maid-agent-team-dsh] 找不到宿主defineTool(@deepseek-ai/dsh-tools);'
     + '整个插件入口不加载(不是只禁工具面),也不给本地等价物');
 }
 

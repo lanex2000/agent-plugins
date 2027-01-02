@@ -1,11 +1,12 @@
 /**
- * 做什么:tools/execute钩子本体(工序闸P1/P2/P5、待命只读锁、助理轻分层、改件留痕、拉人票扣减与调用日志;F3 写盘闸已按方案 B 退役)
- * 入口:touchedPath、summarizeArgs、isMaidSubagent、mountCallGate
+ * 做什么:tools/execute钩子本体(工序闸P1/P2/P5、待命只读锁、助理轻分层、改件留痕、拉人票扣减与调用日志、叫人直通闸;F3 写盘闸已按方案 B 退役)
+ * 入口:touchedPath、summarizeArgs、isMaidSubagent、isCallFlowRequest、isCallFlowDiskTool、mountCallGate
  * 判据:node --check;桩ctx里tools/execute钩子仍在且事件名单不变;改一次文件后台账多一行
  * 变更:2026-12-20(Gemini 4 Neon) 收敛:AsyncLocalStorage消除TOUCHED_PATH并发竞态;调用日志脱敏只记argKeys/长度/类别;待命锁(standby=true)双端硬拦子格全工具与主格派活/非read写盘;全格硬拦通用子代理工具及子格spawn;spawn拉人票一次性硬扣减(已占slug先拒不耗票,isError/ok:false错误信封退票回滚slug,被拦锁定maid_mode自助授权);isMaidSubagent与isAssistantAgent兼容exec.scope对象并查subagents.namesOf;助理禁写源码/apply_patch/ops_batch/maid_git(commit)/终审approved/串联命令,白名单仅放行只读git并拦截--output/-o/文件重定向(放行2>&1);ASSISTANT_WARNED_ONCE有界Set随dispose清理
  *      2026-12-24 按方案 B 退役 F3 写盘拦截段与 suspect 警告段,保留 classifyWrite() 专供待命只读锁与助理轻分层,同步清理死代码与未用导入
  *      2026-12-25(Gemini 4 Neon) 助理轻分层收紧为全禁写盘(含 .md/.txt 正文稿件与源码,移除后缀白名单缺口),保留只读查证、派单与初验退回
  *      2027-01-01(霰·素灰) 团队AUQ按实际选中的规范label显式映射L1/L2(仅待命L1/授权开工L2/否定0),不读approve/verdict字段;待命名报到句改用pendingSlot.label,继续强制覆写防夹带
+ *      2027-01-02(筝·梅红) 叫人直通闸:改派生判定(读mode真源+本轮大人原话,不落盘,会话重挂换id不残留);词表带右/左边界(duo/team小写+首字母+全大写显式列)并剥代码块/行内代码/URL/路径;否定取命中所在分句命中点前文(不跨标点),讨论词/问句按分句宽判负(取舍见注释);白名单式只拦触盘工具(run_code容器与ask_user_question/maid_mode/spawn_teammate/send_message/list_agents等放行),非solo自动解封
  * ⚠ 踩过:钩子里的日志/审计失败可以吞,但不许反过来拦活;只有「工序闸·拦」与「待命只读锁」向外抛
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -22,9 +23,9 @@ const SUBAGENT_NAME_RE = /(?:^|[\s:/_-])(?:assistant|maid[-_]?\d+|subagent|worke
 const LEAD_ROLES = new Set(['lead', 'main', 'master', 'primary', 'head', '女仆长']);
 const SUBAGENT_TOOL_RE = new RegExp('(?:^|[:/.])(?:' + SUBAGENT_TOOL_NAMES.join('|') + ')$', 'i');
 const STANDBY_DISPATCH_RE = /(?:^|[:/.])(?:team_task_create|team_task_update|send_message)$/i;
-const STANDBY_BLOCK_MSG = '[待命只读锁] 当前团队处于待命/分工阶段(standby=true),严禁子格执行任何读写/摸底/改盘工具;请只回纯文本报到「人齐待命」,等大人下开工令并由女仆长调 maid_mode(standby=false) 解锁后再干活';
-const STANDBY_DISPATCH_BLOCK_MSG = '[待命只读锁] 当前团队处于待命/分工阶段(standby=true),严禁向子格派发任何任务(含只读摸底/盘点/改盘);请只做纸面分工并报「人齐待命」,等大人下开工令并由女仆长调 maid_mode({ standby: false }) 解锁后再派活';
-const STANDBY_LEAD_WRITE_BLOCK_MSG = '[待命只读锁] 当前团队处于待命/分工阶段(standby=true),严禁主格执行写盘/可疑脚本/git提交;请只做纸面分工并报「人齐待命」,等大人下开工令并由女仆长调 maid_mode({ standby: false }) 解锁后再动手';
+const STANDBY_BLOCK_MSG = '[待命只读锁]当前团队处于待命/分工阶段(standby=true),严禁子格执行任何读写/摸底/改盘工具;请只回纯文本报到「人齐待命」,等大人下开工令并由女仆长调maid_mode(standby=false)解锁后再干活';
+const STANDBY_DISPATCH_BLOCK_MSG = '[待命只读锁]当前团队处于待命/分工阶段(standby=true),严禁向子格派发任何任务(含只读摸底/盘点/改盘);请只做纸面分工并报「人齐待命」,等大人下开工令并由女仆长调maid_mode({ standby: false })解锁后再派活';
+const STANDBY_LEAD_WRITE_BLOCK_MSG = '[待命只读锁]当前团队处于待命/分工阶段(standby=true),严禁主格执行写盘/可疑脚本/git提交;请只做纸面分工并报「人齐待命」,等大人下开工令并由女仆长调maid_mode({ standby: false })解锁后再动手';
 const ASSISTANT_NAME_RE = /(?:^|[\s:/_-])assistant(?:$|[\s:/_-])|女仆助理/i;
 const ASSISTANT_CHAIN_CMD_RE = /[;&|\r\n`]|(?:\$\()/;
 // 拦截 git diff --output=pwn.js / -o / --ext-diff / > / >> 等写文件或外部命令参数与重定向(放行 2>&1)
@@ -307,6 +308,63 @@ function markAssistantWarned(key) {
 /** 单一来源:改件路径由本钩子局部上下文写,审计侧只读 */
 export function touchedPath() { return TOUCHED_STORE.getStore()?.path ?? null; }
 
+// === 叫人直通闸(纯函数) ===
+// 大人这轮说叫人/开团而仍是solo:只拦触盘工具,逼着直接走确认卡→maid_mode→spawn_teammate;不落盘,重挂换id不残留
+const CALL_FLOW_DISK_TOOLS = new Set([
+  'read', 'read_file', 'write', 'edit', 'apply_patch', 'dsh_find', 'pwsh', 'bash',
+  'grep', 'glob', 'ls', 'skill', 'read_image', 'load_workspace_dependencies', 'maid_git',
+  'terminal_open', 'terminal_send', 'terminal_read', 'terminal_close', 'terminal_signal',
+]);
+// 每条成词或带边界:叫人(?!家)排除叫人家;开团/进团/建团/组团右侧排团购/团建/团队/团长;duo/team不挂i,小写+首字母大写+全大写显式列,两侧加ASCII词边界防误伤
+const CALL_FLOW_WORD_SRC = '(?:叫人(?!家)|叫(?:个|一个|一位)?(?:女仆|助理)|拉人(?!员)|拉(?:个|一个|一位)?女仆|开团(?!购|建|长|队)|开个团|进团(?!购|建|长|队)|建团(?!购|建|长|队)|组团(?!购|建|长|队)|切\\s*(?:到|成)?\\s*(?:(?<![A-Za-z0-9_])(?:duo|Duo|DUO|team|Team|TEAM)(?![A-Za-z0-9_])|小组|女仆组))';
+// 否定判据:命中所在分句内、命中点之前的全部文本(不跨标点),不再用固定0~4字窗口;分句前文出现否定词即判负
+const CALL_FLOW_NEG_RE = /(?:不要|不用|不必|无需|无须|不许|禁止|严禁|不能|不可|没让|未让|暂缓|取消|停止|勿|别|甭|不|没|未)/;
+// 口径(取舍):命中所在分句含讨论词(闸/方案/规则等)或问句一律判负不拦,按「误拦比漏拦更伤」从宽;代价是「按方案叫人」这类真指令也会漏
+const CALL_FLOW_DISC_RE = /闸|拦|规则|词表|方案|策略|测试|文案|设计|功能|逻辑|机制/;
+const CALL_FLOW_ASK_RE = /要不要|怎么|如何|是否|能否|吗|[？?]/;
+const CALL_FLOW_CLAUSE_SEP = /[，。！？；、,.;!?\n]/;
+
+/** 剥代码块/行内代码/URL/路径,只留自然语言正文再扫词 */
+function stripCallFlowNonProse(text) {
+  return String(text ?? '')
+    .replace(/```[\s\S]*?(?:```|$)/g, ' ')
+    .replace(/~~~[\s\S]*?(?:~~~|$)/g, ' ')
+    .replace(/`[^`\n]*`/g, ' ')
+    .replace(/https?:\/\/\S+/g, ' ')
+    .replace(/(?:[A-Za-z]:[\\/]|\\\\|\.{1,2}[\\/])[^\s，。；;、]*/g, ' ')
+    .replace(/(?:^|\s)[~/][A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+/g, ' ');
+}
+
+function callFlowClauseBounds(text, idx, len) {
+  let s = idx;
+  while (s > 0 && !CALL_FLOW_CLAUSE_SEP.test(text[s - 1])) s -= 1;
+  let e = idx + len;
+  while (e < text.length && !CALL_FLOW_CLAUSE_SEP.test(text[e])) e += 1;
+  return { start: s, end: Math.min(text.length, e + 1) };
+}
+
+/** 本轮大人原话是否构成叫人/开团意图:剥非正文→逐命中取所在分句;分句命中点前文含否定词判负,分句含讨论词或问句判负 */
+export function isCallFlowRequest(text) {
+  const prose = stripCallFlowNonProse(text);
+  if (!prose) return false;
+  const re = new RegExp(CALL_FLOW_WORD_SRC, 'g');
+  let m = re.exec(prose);
+  while (m) {
+    const { start, end } = callFlowClauseBounds(prose, m.index, m[0].length);
+    const before = prose.slice(start, m.index);
+    const clause = prose.slice(start, end);
+    if (!CALL_FLOW_NEG_RE.test(before) && !CALL_FLOW_DISC_RE.test(clause) && !CALL_FLOW_ASK_RE.test(clause)) return true;
+    m = re.exec(prose);
+  }
+  return false;
+}
+
+/** 触盘工具判定(短名白名单):run_code容器与ask_user_question/maid_mode/spawn_teammate/send_message/list_agents等均不在此列→放行 */
+export function isCallFlowDiskTool(name) {
+  const short = String(name ?? '').split(/[:/.]/).pop().trim().toLowerCase();
+  return CALL_FLOW_DISK_TOOLS.has(short);
+}
+
 // === 调用闸门挂载 ===
 export function mountCallGate(ctx, config, deps) {
   const { LOGGER, RECORDER, CALLS, procedure, DATA_ROOT, ledgerRoot, spawnGate } = deps;
@@ -351,12 +409,12 @@ export function mountCallGate(ctx, config, deps) {
           if (SUBAGENT_TOOL_RE.test(String(tn))) {
             safeNote(`工序闸｜block｜subagent-tool｜${tn}`);
             CALLS?.tool(tn, '拦下', 'subagent-tool ' + summarizeArgs(args));
-            throw new Error('[工序闸·拦] 永久禁开通用子代理工具(' + tn + ')｜过闸方法：请走女仆团标准链路——先调 maid_mode 确认已开团且有余票，再用 spawn_teammate / team_task_create / send_message');
+            throw new Error('[工序闸·拦]永久禁开通用子代理工具(' + tn + ')｜过闸方法：请走女仆团标准链路——先调maid_mode确认已开团且有余票，再用spawn_teammate / team_task_create / send_message');
           }
           if (isSub && isSpawnCall) {
             safeNote(`工序闸｜block｜subagent-spawn｜${tn}`);
             CALLS?.tool(tn, '拦下', 'subagent-spawn ' + summarizeArgs(args));
-            throw new Error('[工序闸·拦] 严禁子格调用 spawn_teammate 拉人，拉人仅限女仆长主格执行｜过闸方法：请用 send_message 向女仆长汇报需支援工位，由女仆长在有余票时调用 spawn_teammate');
+            throw new Error('[工序闸·拦]严禁子格调用spawn_teammate拉人，拉人仅限女仆长主格执行｜过闸方法：请用send_message向女仆长汇报需支援工位，由女仆长在有余票时调用spawn_teammate');
           }
 
           const writeLike = /edit|write|replace|apply|create|ask|review/i.test(tn);
@@ -391,6 +449,12 @@ export function mountCallGate(ctx, config, deps) {
             || (/(?:^|[:/.])maid_flow$/i.test(String(tn)) && String(args.action ?? 'open').trim().toLowerCase() === 'open')
           );
           const modeState = getModeState();
+          // 叫人直通闸: 派生自mode真源+本轮user原话,不落盘;非solo自动解封
+          if (modeState.mode === 'solo' && isCallFlowDiskTool(tn) && isCallFlowRequest(division.getUserLastText(modeSid))) {
+            safeNote(`叫人直通闸｜block｜${tn}`);
+            CALLS?.tool(tn, '拦下', 'call-flow-no-read ' + summarizeArgs(args));
+            throw new Error('[工序闸·拦]大人让你叫人/开团,禁止翻文件或触盘工具(' + tn + ')｜直接走:ask_user_question(id以maid_team开头)出单卡等大人选档→maid_mode→spawn_teammate;进入团队后自动解封');
+          }
           if (modeState.mode !== 'solo' && modeState.standby === true && (isSub || isStandbyDispatch || getWriteClass().verdict !== 'read')) {
             const kind = isSub ? 'subagent-any' : (isStandbyDispatch ? 'lead-dispatch' : 'lead-write');
             const msg = isSub ? STANDBY_BLOCK_MSG : (isStandbyDispatch ? STANDBY_DISPATCH_BLOCK_MSG : STANDBY_LEAD_WRITE_BLOCK_MSG);
@@ -405,7 +469,7 @@ export function mountCallGate(ctx, config, deps) {
             if ((shortTn === 'maid_review' || shortTn === 'maid_flow') && (rawVerdict === 'approved' || rawVerdict === 'approve')) {
               safeNote(`工序闸｜block｜assistant-final-approve｜${tn}`);
               CALLS?.tool(tn, '拦下', 'assistant-final-approve ' + summarizeArgs(args));
-              throw new Error('[工序闸·拦] 女仆助理仅做初验与退回(changes_requested),禁止代落最终 approved,终审裁决须由女仆长执行｜过闸方法：需退回时改传 verdict="changes_requested" 并附 文件:行号；初验通过时用 send_message 报女仆长由其调 maid_review({ task_id, verdict: "approved" })');
+              throw new Error('[工序闸·拦]女仆助理仅做初验与退回(changes_requested),禁止代落最终approved,终审裁决须由女仆长执行｜过闸方法：需退回时改传verdict="changes_requested"并附文件:行号；初验通过时用send_message报女仆长由其调maid_review({ task_id, verdict: "approved" })');
             }
             const isForbiddenWriteTool = shortTn === 'apply_patch'
               || shortTn === 'ops_batch'
@@ -416,7 +480,7 @@ export function mountCallGate(ctx, config, deps) {
             if (isAssistantWrite) {
               safeNote(`工序闸｜block｜assistant-write｜${tn}`);
               CALLS?.tool(tn, '拦下', 'assistant-write ' + summarizeArgs(args));
-              throw new Error('[工序闸·拦] 女仆助理为只读口径与初验官，严禁直接写盘改源码或正文稿件｜过闸方法：请用 team_task_create / send_message 派女仆(maid1~4)在对应写域内修改；初验发现问题请附 文件:行号 退回');
+              throw new Error('[工序闸·拦]女仆助理为只读口径与初验官，严禁直接写盘改源码或正文稿件｜过闸方法：请用team_task_create / send_message派女仆(maid1~4)在对应写域内修改；初验发现问题请附文件:行号退回');
             }
             const trimmedCmd = String(cmd || '').trim();
             if (trimmedCmd && /(?:pwsh|bash|sh|exec|shell|command)/i.test(String(tn))) {
@@ -424,18 +488,18 @@ export function mountCallGate(ctx, config, deps) {
               if (ASSISTANT_CHAIN_CMD_RE.test(unquotedCmd)) {
                 safeNote(`工序闸｜block｜assistant-chain-cmd｜${tn}`);
                 CALLS?.tool(tn, '拦下', 'assistant-chain-cmd ' + summarizeArgs(args));
-                throw new Error('[工序闸·拦] 女仆助理禁执行多命令串联/管道/命令替换(含 ; & | 换行 反引号 $())｜过闸方法：请拆为单条只读 git 命令，或用 send_message 交女仆(maid1~4)执行');
+                throw new Error('[工序闸·拦]女仆助理禁执行多命令串联/管道/命令替换(含; & |换行反引号$())｜过闸方法：请拆为单条只读git命令，或用send_message交女仆(maid1~4)执行');
               }
               if (ASSISTANT_WRITE_REDIRECT_RE.test(unquotedCmd)) {
                 safeNote(`工序闸｜block｜assistant-write-redirect｜${tn}`);
                 CALLS?.tool(tn, '拦下', 'assistant-write-redirect ' + summarizeArgs(args));
-                throw new Error('[工序闸·拦] 女仆助理禁执行带文件输出/重定向的命令(--output/-o/>/>>)｜过闸方法：移除输出重定向参数仅做只读查看，或用 send_message 交女仆(maid1~4)处理');
+                throw new Error('[工序闸·拦]女仆助理禁执行带文件输出/重定向的命令(--output/-o/>/>>)｜过闸方法：移除输出重定向参数仅做只读查看，或用send_message交女仆(maid1~4)处理');
               }
               if (!ASSISTANT_ALLOW_CMD_RE.test(trimmedCmd)) {
                 const warnKey = 'asst-pwsh:' + String(execSid || 'global');
                 if (markAssistantWarned(warnKey)) {
                   safeNote(`工序闸｜warn｜assistant-heavy-cmd｜${tn}`);
-                  LOGGER?.warn?.('[assistant-hint] 助理轻分层:重 pwsh/命令执行建议交女仆(maid1~4),助理仅保留只读 git');
+                  LOGGER?.warn?.('[assistant-hint] 助理轻分层:重pwsh/命令执行建议交女仆(maid1~4),助理仅保留只读git');
                 }
               }
             }
@@ -467,14 +531,14 @@ export function mountCallGate(ctx, config, deps) {
           const used = new Set([...committedSlugs, ...inFlightSet]);
           // 点名已占用 slug 时先拒, 不能耗票重名拉人
           if (rawName && used.has(rawName)) {
-            const why = '名号 ' + rawName + ' 已被占用，禁止重名拉人｜过闸方法：请直接用 send_message 复用现有 ' + rawName + ' 格，或改用未占用的名册 slug';
+            const why = '名号' + rawName + '已被占用，禁止重名拉人｜过闸方法：请直接用send_message复用现有' + rawName + '格，或改用未占用的名册slug';
             safeNote(`工序闸｜block｜spawn-slug-occupied｜${why}`);
             CALLS?.tool(tn, '拦下', 'spawn-slug-occupied ' + summarizeArgs(args));
             throw new Error('[工序闸·拦] ' + why);
           }
           pendingSlot = roster.find((r) => r.slug === rawName) || roster.find((r) => !used.has(r.slug));
           if (!pendingSlot) {
-            const why = '本窗 ' + roster.length + ' 个女仆名额已全部占满，禁止静默回退重名｜过闸方法：请用 send_message 复用现有格，或收尾后调 maid_mode({ mode: "solo" }) 散班';
+            const why = '本窗' + roster.length + '个女仆名额已全部占满，禁止静默回退重名｜过闸方法：请用send_message复用现有格，或收尾后调maid_mode({ mode: "solo" })散班';
             safeNote(`工序闸｜block｜spawn-roster-full｜${why}`);
             CALLS?.tool(tn, '拦下', 'spawn-roster-full ' + summarizeArgs(args));
             throw new Error('[工序闸·拦] ' + why);
@@ -506,7 +570,7 @@ export function mountCallGate(ctx, config, deps) {
             // 用名册中文名号生成固定报到句;仍整段覆写任务字段,不保留/追加父格夹带的任何文本
             const standbyReply = '「' + pendingSlot.label + '报到，等候大人差遣」';
             const standbyPrompt = tag + '\n[待命只读锁] 你刚被唤入团队，当前处于待命阶段(standby=true)，大人尚未下开工令;严禁调用任何工具、严禁开始分析或干活，请只用一句话简短报到，只回' + standbyReply + '，等大人下开工令并由女仆长解锁后再接收任务';
-            const standbyDesc = tag + '｜女仆团成员(实时待命/开工状态以 maid_mode 与门禁为准)';
+            const standbyDesc = tag + '｜女仆团成员(实时待命/开工状态以maid_mode与门禁为准)';
             const taskFields = ['prompt', 'task', 'instructions', 'message'].filter((k) => typeof args[k] === 'string');
             const hasDesc = typeof args.description === 'string';
             const standbyTaskTargets = taskFields.length > 0 ? taskFields : ['prompt'];
@@ -543,12 +607,12 @@ export function mountCallGate(ctx, config, deps) {
               }
               if (!applied) {
                 if (isStandbySpawn) {
-                  const why = '[待命只读锁] spawn_teammate 参数对象只读，无法剥离任务词并覆写待命指令，拒绝放行' + (patchError ? '：' + String(patchError?.message ?? patchError) : '') + '｜过闸方法：请先由大人下开工令并调 maid_mode({ standby: false }) 解锁，或传入可写参数对象';
+                  const why = '[待命只读锁] spawn_teammate参数对象只读，无法剥离任务词并覆写待命指令，拒绝放行' + (patchError ? '：' + String(patchError?.message ?? patchError) : '') + '｜过闸方法：请先由大人下开工令并调maid_mode({ standby: false })解锁，或传入可写参数对象';
                   safeNote(`工序闸｜block｜standby-frozen-spawn｜${why}`);
                   CALLS?.tool(tn, '拦下', 'standby-frozen-spawn ' + summarizeArgs(args));
                   throw new Error('[工序闸·拦] ' + why);
                 }
-                LOGGER?.warn?.('spawn_teammate 参数注签跳过（只读对象）：' + String(patchError?.message ?? 'frozen'));
+                LOGGER?.warn?.('spawn_teammate参数注签跳过（只读对象）：' + String(patchError?.message ?? 'frozen'));
               }
             }
           }
@@ -687,7 +751,7 @@ export function mountCallGate(ctx, config, deps) {
           return answer;
         });
       } catch (e) {
-        LOGGER.warn?.(`user-questions/request 钩子跳过(宿主不支持或旧版 ctx)：${e?.message ?? e}`);
+        LOGGER.warn?.(`user-questions/request钩子跳过(宿主不支持或旧版ctx)：${e?.message ?? e}`);
       }
       try {
         disposeSessionEvt = ctx.on('session/event', (event) => {
@@ -707,7 +771,7 @@ export function mountCallGate(ctx, config, deps) {
           });
         });
       } catch (e) {
-        LOGGER.warn?.(`session/event 监听跳过(宿主不支持或旧版 ctx)：${e?.message ?? e}`);
+        LOGGER.warn?.(`session/event监听跳过(宿主不支持或旧版ctx)：${e?.message ?? e}`);
       }
       safeRun(() => {
         if (typeof ctx.effect === 'function') {
@@ -722,7 +786,7 @@ export function mountCallGate(ctx, config, deps) {
         }
       });
     } else {
-      LOGGER.warn('工具调用钩子未挂：ctx.on 不可用（不影响工具）');
+      LOGGER.warn('工具调用钩子未挂：ctx.on不可用（不影响工具）');
     }
   } catch (e) { LOGGER.warn(`工具调用钩子挂失败（不影响工具）：${e.message}`); }
 }

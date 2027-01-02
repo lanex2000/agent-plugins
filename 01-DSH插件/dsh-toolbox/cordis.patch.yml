@@ -31,6 +31,12 @@
       name: 'dsh-toolbox/stream'
       config:
         enabled: true
+        # defensiveClean(voiceGuard 为兼容别名)只清 rule③ 没X类,不改 reasoning/tool/usage
+        defensiveClean:
+          enabled: true
+          mode: shadow
+          clauseCleanup: true
+          exactTemplateCleanup: true
     - id: dsh-toolbox-everything
       name: 'dsh-toolbox/everything'
       config:

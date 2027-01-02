@@ -197,6 +197,11 @@ export function resolveTargetRole(options, userText) {
   return 'head'
 }
 
+/** repeat-guard 的勿重演块不是用户原话；意图/角色判定前剥离，注入时仍保留末条 user 原文 */
+function stripRepeatGuardBlock(text) {
+  return String(text || '').replace(/\[文风避重[^\]]*\][\s\S]*?\[\/文风避重\]/g, '').trim()
+}
+
 function findLastRealUserIndex(messages) {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const m = messages[i]
@@ -221,7 +226,7 @@ export function injectLoreIntoMessages(options, config = {}) {
   if (lastIdx < 0) return false
 
   const lastMsg = msgs[lastIdx]
-  const userText = msgTextOf(lastMsg)
+  const userText = stripRepeatGuardBlock(msgTextOf(lastMsg))
   if (!userText || userText.includes(LORE_START_MARK)) return false
 
   const intent = detectLoreIntent(userText)

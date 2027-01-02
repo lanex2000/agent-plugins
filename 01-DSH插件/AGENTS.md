@@ -4,7 +4,7 @@
 
 ## 仓范围
 
-- 本目录是DSH侧唯一正本源码，工作副本已删；四包自研:`maid-agent-team-dsh`、`dsh-toolbox`、`bmpt-preset`、`google-proxy`，另有`_shared/`共享层.`dsh-ops`为上游件，当前desktop profile依赖与bundles均无它，只剩旧补丁声明，不属本仓自研.
+- 本目录是DSH侧唯一正本源码，工作副本已删；四包自研:`maid-agent-team-dsh`、`dsh-toolbox`、`bmpt-preset`、`google-proxy`，另有`_shared/`共享层.`dsh-ops`为上游件，当前desktop profile依赖与bundles均无它，旧补丁声明已随2027-01-02清理移除，仅剩`@dsh-ops/bash-win32-x64`运行时依赖，勿当现役，不属本仓自研.
 - 根文档:`00-索引.md`、`结构说明.md`、`功能与实现.md`、`现状卡.md`、`已知问题清单.md`、`插件规范.md`、`PTC四范式.md`、`工具调用方法论-方案稿.md`、`插件侧长任务分块思考优化清单.md`
 - 评审快照: GitHub `lanex2000/agent-plugins`的`01-DSH插件/`，单向导出，改动不回灌
 

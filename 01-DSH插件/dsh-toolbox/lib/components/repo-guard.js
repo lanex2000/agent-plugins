@@ -27,12 +27,12 @@ const RISKY = [
     why: "force push会覆盖远端历史",
     fix: "改用普通push；确需覆盖先开分支并写理由" },
   { re: /\bgit\s+push\b[^\n]*\s\+[\w./-]+/i,
-    why: "push +branch 等同于强推",
+    why: "push +branch等同于强推",
     fix: "去掉+号走普通push" },
   // 拦删除远端分支/标签(git push origin :main / --delete)
   { re: /\bgit\s+push\b[^\n;&|]*(?:\s--delete\b|\s-d\b|\s:[\w./-]+)/i,
-    why: "push --delete 或 :branch 会删除远端分支/标签",
-    fix: "删远端分支须人工确认；普通推送不要带 --delete 或 :ref" },
+    why: "push --delete或:branch会删除远端分支/标签",
+    fix: "删远端分支须人工确认；普通推送不要带--delete或:ref" },
   { re: /\bgit\s+reset\b[^\n]*--hard\b/i,
     why: "reset --hard会丢未提交改动",
     fix: '已提交用"git revert"；未提交用"git stash"' },
@@ -40,7 +40,7 @@ const RISKY = [
     why: "clean -f会删未跟踪文件",
     fix: '先"git clean -n"看清单再点名删' },
   { re: /\bgit\s+branch\b[^\n]*(?:(?:--delete\b|\s-[a-z]*d[a-z]*\b)[^\n]*(?:--force\b|\s-[a-z]*f[a-z]*\b)|(?:--force\b|\s-[a-z]*f[a-z]*\b)[^\n]*(?:--delete\b|\s-[a-z]*d[a-z]*\b)|\s-(?:[a-z]*f[a-z]*d[a-z]*|[a-z]*d[a-z]*f[a-z]*)\b)/i,
-    why: "branch 强删可能丢未合并提交",
+    why: "branch强删可能丢未合并提交",
     fix: '先"git branch --merged"确认，或用"-d"' },
   // 保持 -D 大小写敏感，同时 git 与 branch 子命令名忽略大小写
   { re: /\b[gG][iI][tT]\s+[bB][rR][aA][nN][cC][hH]\b[^\n]*\s-[a-zA-Z]*D\b/,
@@ -58,8 +58,8 @@ const RISKY = [
     fix: "弃仓就整体移动目录并留记录" },
   // 拦 git diff --output= 覆写非补丁文件
   { re: /\bgit\s+diff\b[^\n;&|]*\s--output(?:=|\s+)(?!\S*\.(?:patch|diff|txt)(?:["'\s]|$))\S+/i,
-    why: "git diff --output 会覆写任意代码/配置文件",
-    fix: "去掉 --output 直接查看 diff,或仅输出到 .patch/.diff/.txt" },
+    why: "git diff --output会覆写任意代码/配置文件",
+    fix: "去掉--output直接查看diff,或仅输出到.patch/.diff/.txt" },
 ];
 
 const GIT_LEAD_RE = /(^|[\s;&|(])(?:"(?:[^"\n]*[\\/])?git(?:\.exe)?"|'(?:[^'\n]*[\\/])?git(?:\.exe)?'|(?:[^\s;&|("']*[\\/])?git(?:\.exe)?)(?=\s)/gi;
@@ -104,8 +104,8 @@ export function classifyShell(cmd) {
       const m = GIT_DANGEROUS_CFG_RE.exec(rawLead);
       if (m) {
         return {
-          why: `git -c 覆盖敏感配置(${m[1]})可能绕过仓库守卫`,
-          fix: "不要通过 -c 注入 core.sshCommand/core.hooksPath/alias.*",
+          why: `git -c覆盖敏感配置(${m[1]})可能绕过仓库守卫`,
+          fix: "不要通过-c注入core.sshCommand/core.hooksPath/alias.*",
         };
       }
     }
@@ -187,10 +187,10 @@ export function check(exec) {
     const hasDepth1 = /(?:^|[\s'"])--depth(?:=|\s+)1(?=\s|$|['"&|])/i.test(strippedBody);
     const inScratch = /dsh-scratch|%TEMP%|%temp%|\$env:TEMP\b|\$env:TMP\b|\$env:LOCALAPPDATA[\\/]Temp\b|AppData[\\/]Local[\\/]Temp|(?:^|[\s'"])(?:\/var)?\/tmp(?:\/|$|[\s'"])/i.test(strippedBody);
     if (inScratch) {
-      return { source: "repo-guard", detail: "BLOCK clone-scratch " + String(scanBody).slice(0, 150), message: "[禁重克隆闸] 禁止往 dsh-scratch/%TEMP%/tmp 克隆, 云端改 1-3 个文件请走 gh api repos/<owner>/<repo>/contents/<path> -X PUT" };
+      return { source: "repo-guard", detail: "BLOCK clone-scratch " + String(scanBody).slice(0, 150), message: "[禁重克隆闸]禁止往dsh-scratch/%TEMP%/tmp克隆,云端改1-3个文件请走gh api repos/<owner>/<repo>/contents/<path> -X PUT" };
     }
     if (!hasDepth1) {
-      return { source: "repo-guard", detail: "BLOCK clone-full " + String(scanBody).slice(0, 150), message: "[禁重克隆闸] 全量克隆不允许: 请加 --depth 1, 或改走 gh api repos/<owner>/<repo>/contents/<path> -X PUT 单文件改" };
+      return { source: "repo-guard", detail: "BLOCK clone-full " + String(scanBody).slice(0, 150), message: "[禁重克隆闸]全量克隆不允许:请加--depth 1,或改走gh api repos/<owner>/<repo>/contents/<path> -X PUT单文件改" };
     }
     const urlMatch = strippedBody.match(/(?:https?:\/\/|git@[^:]+:)[^\s'"&|]*\/([\w.-]+?)(?:\.git)?(?=[\s'"&|]|$)/i)
       || strippedBody.match(/\bgh(?:\.exe)?\s+repo\s+clone\s+[\w.-]+\/([\w.-]+)(?=[\s'"&|]|$)/i);
@@ -207,7 +207,7 @@ export function check(exec) {
       for (const r of roots) {
         try {
           if (existsSync(join(r, repoName, '.git'))) {
-            return { source: "repo-guard", detail: "BLOCK clone-existing " + repoName + " in " + r + " :: " + String(scanBody).slice(0, 100), message: "[禁重克隆闸] 本地已存在同名仓库 " + repoName + "(" + join(r, repoName) + "), 请就地 git fetch/pull 后修改推送, 隔离分支用 git worktree add, 禁止重克" };
+            return { source: "repo-guard", detail: "BLOCK clone-existing " + repoName + " in " + r + " :: " + String(scanBody).slice(0, 100), message: "[禁重克隆闸]本地已存在同名仓库" + repoName + "(" + join(r, repoName) + "),请就地git fetch/pull后修改推送,隔离分支用git worktree add,禁止重克" };
           }
         } catch { /* 可吞: 探测失败继续扫描 */ }
       }
@@ -236,7 +236,7 @@ function checkPrivateRepoFromScanBody(scanBody) {
       return {
         source: "repo-guard",
         detail: "BLOCK private-repo " + rawSeg.replace(/\s+/g, ' ').slice(0, 150),
-        message: "[禁私仓闸] 严禁擅自创建私有仓库或将公开仓库改为私有(无任何逃生口),所有仓库默认保持公开,确需私有须由大人亲自操作",
+        message: "[禁私仓闸]严禁擅自创建私有仓库或将公开仓库改为私有(无任何逃生口),所有仓库默认保持公开,确需私有须由大人亲自操作",
       };
     }
   }

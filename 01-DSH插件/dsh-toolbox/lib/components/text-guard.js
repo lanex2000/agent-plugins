@@ -280,7 +280,7 @@ export function mount(ctx, config = {}) {
             // 仅在 hit.kind === 'archive' 时附加归档审批提示; backup 提示改写临时目录或走 git
             const nextHint = hit.kind === 'archive'
               ? '；确需写入归档目录请先经提问工具获批(ask_user_question id:"archive_confirm")'
-              : '；草稿/摘要请写入 dsh-scratch 临时目录, 代码回退直接用 git';
+              : '；草稿/摘要请写入dsh-scratch临时目录,代码回退直接用git';
             throw new Error('[text-guard]拒绝写入:' + hit.why + '｜' + target + nextHint);
           } else {
             warnLog('would-block ' + hit.why + '｜' + target);

@@ -308,7 +308,7 @@ function timedHit(t, isShell = true) {
     return { why: '裸wait阻塞等待' };
   }
   const maxTimerMs = maxJsTimerDelayMs(t);
-  if (maxTimerMs >= LIMIT_MS) return { why: '定时器 ' + maxTimerMs + '毫秒' };
+  if (maxTimerMs >= LIMIT_MS) return { why: '定时器' + maxTimerMs + '毫秒' };
   if (isShell && /(?:^|[\s;&|])while\s+(?:true\b|:|\[\s*1\s*\]|\(\s*\$true\s*\))/i.test(t) && !isShortPollLoop(t)) {
     return { why: 'while true死循环等待' };
   }
@@ -334,10 +334,10 @@ function findHit(exec) {
   const clean = stripSafeQuoted(stripComments(text));
   // 拦 cmd /k 交互壳(会挂死前台)与 pwsh -EncodedCommand 编码载荷
   if (/(?:^|[\s;&|(])(?:"(?:[^"\n]*[\\/])?cmd(?:\.exe)?"|'(?:[^'\n]*[\\/])?cmd(?:\.exe)?'|(?:[^\s;&|("']*[\\/])?cmd(?:\.exe)?)\s+(?:\/\S+\s+)*\/k(?=\s|$)/i.test(clean)) {
-    return { reason: 'cmd /k 交互壳会挂死前台执行,请改用 cmd /c', sample: text.replace(/\s+/g, ' ').slice(0, 90) };
+    return { reason: 'cmd /k交互壳会挂死前台执行,请改用cmd /c', sample: text.replace(/\s+/g, ' ').slice(0, 90) };
   }
   if (/(?:^|[\s;&|(])(?:"(?:[^"\n]*[\\/])?(?:pwsh|powershell)(?:\.exe)?"|'(?:[^'\n]*[\\/])?(?:pwsh|powershell)(?:\.exe)?'|(?:[^\s;&|("']*[\\/])?(?:pwsh|powershell)(?:\.exe)?)\s+(?:[^\n;&|]*\s)?-(?:e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\b/i.test(clean)) {
-    return { reason: 'PowerShell -EncodedCommand 编码载荷不可审计且易绕闸,请改为明文命令', sample: text.replace(/\s+/g, ' ').slice(0, 90) };
+    return { reason: 'PowerShell -EncodedCommand编码载荷不可审计且易绕闸,请改为明文命令', sample: text.replace(/\s+/g, ' ').slice(0, 90) };
   }
   // 无条件禁前台干睡(先过 stripComments+stripSafeQuoted 防误杀 commit/echo 文案; >=3s 或 >=1s单独成句硬拦)
   if (name !== 'run_code' && name !== 'code') {
@@ -345,7 +345,7 @@ function findHit(exec) {
     if (waitMs > 0) {
       const alone = commandSegments(clean).length <= 1;
       if (waitMs >= 3000 || (alone && waitMs >= 1000)) {
-        return { reason: '前台等待禁止(>=3s或单独成句), 禁止原地干睡等CI或后台结果', pollWait: true, sample: text.replace(/\s+/g, ' ').slice(0, 90) };
+        return { reason: '前台等待禁止(>=3s或单独成句),禁止原地干睡等CI或后台结果', pollWait: true, sample: text.replace(/\s+/g, ' ').slice(0, 90) };
       }
     }
   }
@@ -354,7 +354,7 @@ function findHit(exec) {
     const codeOnly = stripCodeLiterals(clean);
     const rcTimerMs = maxJsTimerDelayMs(codeOnly);
     if (rcTimerMs >= 3000) {
-      return { reason: '前台等待禁止(run_code内setTimeout>=3s), 禁止原地干睡等CI或后台结果', pollWait: true, sample: text.replace(/\s+/g, ' ').slice(0, 90) };
+      return { reason: '前台等待禁止(run_code内setTimeout>=3s),禁止原地干睡等CI或后台结果', pollWait: true, sample: text.replace(/\s+/g, ' ').slice(0, 90) };
     }
     const loopSyncHit = loopBodyHasSyncChildProcess(clean);
     if (loopSyncHit) return { reason: loopSyncHit.why, syncProcLoop: true, sample: text.replace(/\s+/g, ' ').slice(0, 90) };
@@ -385,8 +385,8 @@ export function check(exec) {
     message: hit.syncProcLoop
       ? '[长等待闸]禁止在循环内串行反复调同步子进程（易叠加超时卡死），请改在单个脚本内批量处理/复用连接，或改用异步并发'
       : (hit.syncProc
-        ? '[长等待闸]run_code 内同步子进程必须显式设置 timeout <= 30000（如 { timeout: 15000 }），严禁无限阻塞干等，或改用 tools.pwsh'
-        : '[长等待闸]拦下:' + hit.reason + ';长任务走宿主后台作业(pwsh 带 run_in_background:true 或 terminal_send run_in_background),确需同步等请先调ask_user_question(GUI点选)或maid_ask(纯文本落盘贴正文)获批后一次性放行(自填BLOCKING_OK=1无效)'),
+        ? '[长等待闸]run_code内同步子进程必须显式设置timeout <= 30000（如{ timeout: 15000 }），严禁无限阻塞干等，或改用tools.pwsh'
+        : '[长等待闸]拦下:' + hit.reason + ';长任务走宿主后台作业(pwsh带run_in_background:true或terminal_send run_in_background),确需同步等请先调ask_user_question(GUI点选)或maid_ask(纯文本落盘贴正文)获批后一次性放行(自填BLOCKING_OK=1无效)'),
   };
 }
 

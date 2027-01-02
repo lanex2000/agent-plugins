@@ -624,23 +624,23 @@ export function check(exec, mode = defaultMode) {
       decision: hit.subagent ? 'subagent-block' : 'hard-block',
     });
     const msg = hit.kind === 'ci-dispatch'
-      ? '[CI审批闸] 禁止擅自触发或轮询 CI，推完代码立即停手汇报 commit hash，等大人明确批准后再手动触发'
+      ? '[CI审批闸]禁止擅自触发或轮询CI，推完代码立即停手汇报commit hash，等大人明确批准后再手动触发'
       : hit.kind === 'local-check'
-      ? '[重门禁闸] 本地严禁任何形式的语法、Lint、类型、干跑或单测检查(' + hit.matched + '),改完直接 git commit + push 并停手汇报'
+      ? '[重门禁闸]本地严禁任何形式的语法、Lint、类型、干跑或单测检查(' + hit.matched + '),改完直接git commit + push并停手汇报'
       : hit.kind === 'no-backup-copy'
-      ? '[重门禁闸] Git 仓库内禁止物理备份、before/ 目录或工作克隆(' + hit.matched + ');原始版本已在 git HEAD,对比请用 git diff,暂存用 git stash,回退用 git restore(无任何逃生口)'
+      ? '[重门禁闸]Git仓库内禁止物理备份、before/目录或工作克隆(' + hit.matched + ');原始版本已在git HEAD,对比请用git diff,暂存用git stash,回退用git restore(无任何逃生口)'
       : hit.kind === 'no-dumb-diff'
-        ? '[重门禁闸] 禁止跨目录/无索引全量对比或逐文件对比(' + hit.matched + ');Git 仓内请用标准 git diff,补丁包读完说明后直接覆盖(无任何逃生口)'
-        : '[重门禁闸] 严禁在本地运行 AB/DSH/反重力 仓库测试与门禁(' + hit.matched + '),无任何逃生口(GATE_OK/GATE_RUN_OK/GATE_GUARD_OFF/审批票均不可绕过);请推送仓库走 GitHub Actions CI';
+        ? '[重门禁闸]禁止跨目录/无索引全量对比或逐文件对比(' + hit.matched + ');Git仓内请用标准git diff,补丁包读完说明后直接覆盖(无任何逃生口)'
+        : '[重门禁闸]严禁在本地运行AB/DSH/反重力仓库测试与门禁(' + hit.matched + '),无任何逃生口(GATE_OK/GATE_RUN_OK/GATE_GUARD_OFF/审批票均不可绕过);请推送仓库走GitHub Actions CI';
     const fixHint = hit.kind === 'ci-dispatch'
-      ? '停手汇报当前 commit hash, 等大人明确批准后再触发 CI'
+      ? '停手汇报当前commit hash,等大人明确批准后再触发CI'
       : hit.kind === 'local-check'
-      ? '跳过本地检查, 直接执行 git add + git commit + git push 并停手汇报'
+      ? '跳过本地检查,直接执行git add + git commit + git push并停手汇报'
       : hit.kind === 'no-backup-copy'
-      ? '删除备份参数, 对比用 git diff, 暂存用 git stash, 回退用 git restore'
+      ? '删除备份参数,对比用git diff,暂存用git stash,回退用git restore'
       : hit.kind === 'no-dumb-diff'
-        ? '改用标准 git diff 或 git diff --stat'
-        : '停止本地跑测, 改用 git commit + git push 走 GitHub Actions CI';
+        ? '改用标准git diff或git diff --stat'
+        : '停止本地跑测,改用git commit + git push走GitHub Actions CI';
     return {
       source: NAME,
       detail: 'HARD_BLOCK ' + hit.kind + ' :: ' + hit.matched,
@@ -658,7 +658,7 @@ export function check(exec, mode = defaultMode) {
       source: NAME,
       detail: 'BLOCK subagent ' + hit.kind + ' count=' + count + ' :: ' + hit.matched,
       message: '[重门禁闸]女仆子格禁自跑重门禁或触发CI,请报女仆长经提问工具向大人确认(已拦截' + count + '次,子格不认GATE_RUN_OK=1)',
-      fixHint: '停止子格自跑, 报主格由主格调 ask_user_question 请大人确认',
+      fixHint: '停止子格自跑,报主格由主格调ask_user_question请大人确认',
     };
   }
 
@@ -677,7 +677,7 @@ export function check(exec, mode = defaultMode) {
     source: NAME,
     detail: 'BLOCK lead heavy-gate :: ' + hit.matched,
     message: '[重门禁闸]拦下重门禁命令:' + hit.matched + ';请先调ask_user_question(GUI点选卡片)或maid_ask(纯文本落盘,须把题面贴进对话)请大人确认Y/N,获批后带GATE_RUN_OK=1再执行',
-    fixHint: '先调 ask_user_question(id:"gate_confirm") 获批, 再前缀 GATE_RUN_OK=1 重跑该命令',
+    fixHint: '先调ask_user_question(id:"gate_confirm")获批,再前缀GATE_RUN_OK=1重跑该命令',
   };
 }
 

@@ -136,7 +136,7 @@ export async function checkReadiness({ pluginRoot = PLUGIN_ROOT } = {}) {
   const extras = [];
   if (mod) {
     if (!Array.isArray(mod.RULE_SECTIONS) || mod.RULE_SECTIONS.length === 0) {
-      issues.push({ kind: 'rule-table', rel: tableRel, path: tablePath, why: 'RULE_SECTIONS 不是非空数组' });
+      issues.push({ kind: 'rule-table', rel: tableRel, path: tablePath, why: 'RULE_SECTIONS不是非空数组' });
     } else {
       const referenced = new Set();
       for (const s of mod.RULE_SECTIONS) {

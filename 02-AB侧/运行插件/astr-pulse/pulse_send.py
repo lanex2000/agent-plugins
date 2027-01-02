@@ -515,9 +515,10 @@ class SendMixin:
     def _commit_send(
         self, st, text, reason, drives, target_umo, *,
         tier, reason_src, exempt, reserved, uncertain=False,
-        msg_id=None, via_context=False,
+        msg_id=None, via_context=False, ctx_meta=None,
     ):
         """合并发送后落盘与 quota 更新（同步执行，供正常/uncertain/CancelledError 共用）。"""
+        _ctxm = ctx_meta if isinstance(ctx_meta, dict) else {}
         now_dt = _now()
         now_iso = now_dt.isoformat(timespec="seconds")
         save_kw = {}
@@ -548,20 +549,31 @@ class SendMixin:
                     _qh = round((now_dt - _lm).total_seconds() / 3600, 2)
             except Exception:  # noqa: BLE001
                 swallow("pulse_send._commit_send")
+            _meta = {
+                "reason": str(reason), "src": _src, "quiet_h": _qh,
+                "delivery": "unknown" if uncertain else "confirmed",
+                "dom": _dom, "top": round(_top, 1),
+                "mood_tier": str(getattr(self, "_last_mood_tier", "") or st.get("mood_tier") or ""),
+                "msg_type": "" if str(reason) in ("boot_notice", "reminder") else str(getattr(self, "_last_msg_type", "") or ""),
+                "quota": self._quota(st), "noreply": self._noreply(st),
+                "boost": round(float(st.get("boost") or 0.0), 3),
+                "thr": self._last_thr_all,
+            }
+            if _ctxm:
+                # 复核闸 off 时不往普通发送日志塞空 ctx_* 字段
+                _meta.update({
+                    "ctx_verdict": str(_ctxm.get("verdict") or ""),
+                    "ctx_mode": str(_ctxm.get("mode") or ""),
+                    "ctx_code": str(_ctxm.get("code") or ""),
+                    "ctx_latency_ms": int(_ctxm.get("latency_ms") or 0),
+                    "ctx_draft_hash": str(_ctxm.get("draft_hash") or ""),
+                    "ctx_n": int(_ctxm.get("ctx_n") or 0),
+                })
             self._log(
                 ("unknown:%s" if uncertain else "sent:%s") % _src,
                 drives,
                 "[%s|%s=%.0f] %s" % (str(reason), _dom, _top, str(text)[:180]),
-                meta={
-                    "reason": str(reason), "src": _src, "quiet_h": _qh,
-                    "delivery": "unknown" if uncertain else "confirmed",
-                    "dom": _dom, "top": round(_top, 1),
-                    "mood_tier": str(getattr(self, "_last_mood_tier", "") or st.get("mood_tier") or ""),
-                    "msg_type": "" if str(reason) in ("boot_notice", "reminder") else str(getattr(self, "_last_msg_type", "") or ""),
-                    "quota": self._quota(st), "noreply": self._noreply(st),
-                    "boost": round(float(st.get("boost") or 0.0), 3),
-                    "thr": self._last_thr_all,
-                },
+                meta=_meta,
             )
         except Exception:  # noqa: BLE001
             self._log("unknown" if uncertain else "sent", drives, text)
@@ -639,7 +651,7 @@ class SendMixin:
                 _abshared.consume_intimate_abandoned(target_umo)
 
     async def _send(self, text, reason, drives, respect_quota=True, umo="", is_burst=False,
-                    tier=None, reason_src=None, force=False):
+                    tier=None, reason_src=None, force=False, ctx_meta=None):
         try:
             target_umo = str(umo or self._umo or "")
             _reserved = None
@@ -773,6 +785,7 @@ class SendMixin:
                         tier=_cur_tier, reason_src=_cur_src,
                         exempt=_exempt, reserved=_eff_reserved,
                         uncertain=_uncertain, msg_id=_msg_id, via_context=_via_context,
+                        ctx_meta=ctx_meta,
                     )
 
                 await asyncio.shield(self._run_db(_post_send, _allow_closing=True))
@@ -800,7 +813,7 @@ class SendMixin:
                                 st, text, reason, drives, target_umo,
                                 tier=_cur_tier, reason_src=_cur_src,
                                 exempt=_exempt, reserved=_cancel_reserved,
-                                uncertain=True,
+                                uncertain=True, ctx_meta=ctx_meta,
                             )
                         await asyncio.shield(self._run_db(_on_cancel, _allow_closing=True))
                     else:

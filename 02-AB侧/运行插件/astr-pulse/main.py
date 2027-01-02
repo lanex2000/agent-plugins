@@ -8,6 +8,8 @@
 # 变更:2026-12-29: 触碰包收口: 删 _inc 补刀与 reply_landed 数值，间隔档改读 touch_scale，正向统一 damp_up，兜底改 DEFAULTS
 # 变更:2026-12-29: 她回复落账时把 proactive_batch 收成最新一条，旧批次不再回灌
 # 变更:2026-12-29: 主动回声余量改落 pulse_state(recall_key/recall_left)，删内存账本与清理分支
+# 变更:2027-01-02(P1-5): 外出连聊满 AWAY_AUTO_HOME_CHAT_N 条或 away_until 到期/超时自动回 home 并清 away 系字段；away_ask_pending 仅静默到期置位，用户再说话即取消
+# 判据:自动回 home 统一走 _run_db 内 save_fields(CAS)，仅明确回家才写 return_confirmed_at；away 到期后无消息才排「回来了吗」
 # 踩过:卸载钩子必须是类体内的 async def terminate(self)；__init__ 须显式设 self.config = config
 from datetime import timedelta
 import asyncio
@@ -29,15 +31,18 @@ from .abshared import intimate_phase
 from .pluginlog import exc, info
 from .pulse_alert import note
 from .pulse_arbiter import _umo_is_group
+from .pulse_beat import _deadline_active
 from .pulse_compose import ComposeMixin
 from .pulse_drives import DEFAULTS, OVER_NEED, damp_up, touch_scale
 from .pulse_engine import EngineMixin
 from .pulse_remind import RemindMixin
 from .pulse_rules import (
+    AWAY_AUTO_HOME_CHAT_N,
     AWAY_SILENT_HOURS,
     DATA_DIR,
     MIN_QUIET_HOURS,
     TICK_SECONDS,
+    away_home_fields,
 )
 from .pulse_send import SendMixin
 from .pulse_store import StoreMixin, _close_conn, _parse_proactive_batch, parse_unknown_target
@@ -48,6 +53,128 @@ from .pulse_text import _now, _parse, _scene
 _BUSY_HOLD_RE = re.compile(
     r"别催|别打扰|先自己待着|等我自己找你|等我忙完再?找你|忙完再找你|先别找我|有事情[^\n]{0,8}先[^\n]{0,4}待着"
 )
+_RETURN_RE = re.compile(r"回来了|回来啦|回来喽|回来咯|到家了|到家啦|到家喽|到家咯|到家|到楼下|进家门|回屋了|忙完了|忙完啦|忙完喽|忙完咯|忙完")
+_RETURN_NEG_RE = re.compile(r"(?:不|没|没有|未|别|甭|还没|还没有|尚未|赶不|回不|来不)$")
+_RETURN_OTHER_RE = re.compile(r"(?:他|她|它|他们|她们|你们|你|您|别人|人家)(?:刚|才|也|都|已经|已)?$")
+_RETURN_SUFFIX_RE = re.compile(r"^(?:吗|么|没|不|吧|再|就|以后|之后|后|？|\?)")
+_RETURN_ASK_RE = re.compile(r"几点|什么时候|啥时候|何时|多久|哪里|哪儿|怎么|是否|能不能|会不会|要不要|是不是|有没有|吗|什么")
+_RETURN_FUTURE_RE = re.compile(r"明天|后天|明早|明晚|待会|等会|等下|一会儿|晚点|马上|快要|快|就要|准备|这就|要")
+_RETURN_OBJ_RE = re.compile(r"快递|包裹|外卖|东西|行李|衣服|文件|信件|物件")
+_RETURN_TIME_PRE_RE = re.compile(
+    r"\d{1,2}\s*(?:点|时|:|：)|[零一二两三四五六七八九十]{1,3}\s*(?:点|时)"
+    r"|今天|明天|后天|今早|今晚|明早|明晚|早上|上午|中午|下午|傍晚|晚上|凌晨"
+)
+_RETURN_BARE_OK_RE = re.compile(r"^(?:[了啦喽咯](?:$|[，,。.!！~～\s])|[，,。.!！~～\s]|$)")
+
+
+def _is_return_signal(text):
+    s = str(text or "")
+    for m in _RETURN_RE.finditer(s):
+        _tok = m.group(0)
+        pre = s[max(0, m.start() - 8):m.start()]
+        post = s[m.end():m.end() + 4]
+        if _RETURN_NEG_RE.search(pre[-4:]) or _RETURN_OTHER_RE.search(pre[-4:]):
+            continue
+        if _RETURN_OBJ_RE.search(pre):
+            continue
+        if _RETURN_ASK_RE.search(pre) or _RETURN_FUTURE_RE.search(pre):
+            continue
+        if not _tok.endswith(("了", "啦", "喽", "咯")):
+            # 无完成语气词的「到家/忙完」只在独立成句或带标点时才确认，避免「到家给你发」「忙完这个再说」误判
+            if _RETURN_TIME_PRE_RE.search(pre) or not _RETURN_BARE_OK_RE.search(post):
+                continue
+        if _RETURN_SUFFIX_RE.search(post):
+            continue
+        return True
+    return False
+
+
+def _return_text_plan(text):
+    """明显是行程/问句口吻的「到家/忙完」不算已回家确认。"""
+    s = str(text or "")
+    if "？" in s or "?" in s or _RETURN_ASK_RE.search(s) or _RETURN_FUTURE_RE.search(s):
+        return True
+    for m in _RETURN_RE.finditer(s):
+        pre = s[max(0, m.start() - 8):m.start()]
+        if _RETURN_OBJ_RE.search(pre):
+            return True
+        if m.group(0).endswith(("了", "啦", "喽", "咯")):
+            continue
+        if _RETURN_TIME_PRE_RE.search(pre):
+            return True
+    return False
+
+
+_AWAY_ETA_RE = re.compile(
+    r"(今天|今晚|今早|明天|明早|明晚|后天)?\s*"
+    r"(凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|夜里)?\s*"
+    r"(\d{1,2}|[零一二两三四五六七八九十]{1,3})\s*(?:点|时|:|：)\s*"
+    r"(半|\d{1,2})?\s*分?\s*(?:左右|前后)?\s*(?:才|才能|就)?\s*(?:回|回来|到家)"
+)
+_CN_NUM = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+
+def _cn_int(raw):
+    s = str(raw or "")
+    if s.isdigit():
+        return int(s)
+    if s == "十":
+        return 10
+    if "十" in s:
+        left, right = s.split("十", 1)
+        l = _CN_NUM.get(left, 0) if left else 1
+        r = _CN_NUM.get(right, 0) if right else 0
+        return l * 10 + r
+    return _CN_NUM.get(s)
+
+
+def _parse_away_eta(text, now_dt):
+    """从明确回程句解析 ETA；仅说「下午回」这类模糊表述返回空串，不猜时间."""
+    try:
+        m = _AWAY_ETA_RE.search(str(text or ""))
+        if not m:
+            return ""
+        day_word, period, hh_raw, mm_raw = m.groups()
+        _implied_period = {"今晚": "晚上", "明晚": "晚上", "明早": "上午", "今早": "上午"}.get(day_word or "", "")
+        if not period:
+            period = _implied_period
+        hh = _cn_int(hh_raw)
+        if hh is None or hh < 0 or hh > 23:
+            return ""
+        if mm_raw == "半":
+            mm = 30
+        elif mm_raw:
+            if not str(mm_raw).isdigit():
+                return ""
+            mm = int(mm_raw)
+        else:
+            mm = 0
+        if mm < 0 or mm > 59:
+            return ""
+        _midnight_roll = False
+        if period in ("晚上", "夜里") and hh == 12:
+            hh = 0
+            _midnight_roll = True
+        elif period in ("下午", "傍晚", "晚上", "夜里") and hh < 12:
+            hh += 12
+        elif period == "中午" and hh < 11:
+            hh += 12
+        elif period == "凌晨" and hh == 12:
+            hh = 0
+        elif period in ("早上", "早晨", "上午") and hh == 12:
+            hh = 0
+        elif not period and hh < 12:
+            return ""
+        day_offset = {"今晚": 0, "今早": 0, "今天": 0, "明天": 1, "明早": 1, "明晚": 1, "后天": 2}.get(day_word or "", 0)
+        if _midnight_roll:
+            day_offset += 1
+        eta = now_dt.replace(hour=hh, minute=mm, second=0, microsecond=0) + timedelta(days=day_offset)
+        if eta <= now_dt:
+            return ""
+        return eta.isoformat(timespec="seconds")
+    except Exception:  # noqa: BLE001
+        # 可吞: ETA 仅辅助信息，解析失败按无 ETA 处理
+        return ""
 
 
 def is_intimate(umo="") -> bool:
@@ -169,7 +296,9 @@ Args:
     async def terminate(self) -> None:
         self._stopping = True
         self._closing = True
-        tasks = [t for t in (self._task, self._burst_task, *list(self._manual_tasks), *list(getattr(self, "_bg_tasks", ())))
+        tasks = [t for t in (self._task, self._burst_task, *list(self._manual_tasks),
+                             *list(getattr(self, "_bg_tasks", ())),
+                             *list(getattr(self, "_ctx_review_tasks", ())))
                  if t is not None and not t.done()]
         for task in tasks:
             task.cancel()
@@ -183,6 +312,8 @@ Args:
         self._manual_tasks.clear()
         if hasattr(self, "_bg_tasks"):
             self._bg_tasks.clear()
+        if hasattr(self, "_ctx_review_tasks"):
+            self._ctx_review_tasks.clear()
         self._terminated = True
         self._last_reply_asked = False
         try:
@@ -362,34 +493,70 @@ Args:
             _now_m = _now()
             _na = _parse(st.get("next_allowed") or "")
             _move = str(getattr(event, "_ab_intent_move", "") or "").lower()
-            _is_return = _move == "return"
-            _is_away = (_move == "away") or (not _is_return and bool(_BUSY_HOLD_RE.search(_t_strip)))
+            _is_return = _is_return_signal(_t_strip) or (_move == "return" and not _return_text_plan(_t_strip))
+            _is_away = (not _is_return) and ((_move == "away") or bool(_BUSY_HOLD_RE.search(_t_strip)))
             if _is_away:
+                _away_kind = "trip" if _move == "away" else "busy_hold"
+                _away_eta = _parse_away_eta(_t_strip, _now_m) if _away_kind == "trip" else ""
                 _away_until = _now_m + timedelta(hours=AWAY_SILENT_HOURS)
+                _eta_dt = _parse(_away_eta or "")
+                if _eta_dt and _eta_dt > _away_until:
+                    _away_until = min(_eta_dt, _now_m + timedelta(hours=12))
                 if not _na or _na < _away_until:
                     fields["next_allowed"] = _away_until.isoformat(timespec="seconds")
                 fields["away_until"] = _away_until.isoformat(timespec="seconds")
                 fields["away_chat_n"] = 0
-                info("decide", what="away_quiet", why="她说了出门/去忙，静默 %.0f 小时不打扰" % AWAY_SILENT_HOURS)
+                fields["away_state"] = "away"
+                fields["away_since"] = _now_m.isoformat(timespec="seconds")
+                fields["away_kind"] = _away_kind
+                fields["away_note"] = str(_t_strip or "")[:80]
+                fields["away_eta"] = _away_eta
+                fields["return_confirmed_at"] = ""
+                fields["away_ask_pending"] = 0
+                fields["away_ask_at"] = ""
+                info("decide", what="away_quiet", why="她说了出门/去忙，静默 %.0f 小时不打扰" % AWAY_SILENT_HOURS,
+                     away_kind=_away_kind, away_until=fields["away_until"], away_eta=_away_eta or "-")
             elif _is_return:
                 fields["next_allowed"] = (_now_m + timedelta(hours=MIN_QUIET_HOURS)).isoformat(timespec="seconds")
                 fields["away_until"] = ""
                 fields["away_chat_n"] = 0
+                fields["away_state"] = "home"
+                fields["away_since"] = ""
+                fields["away_eta"] = ""
+                fields["away_note"] = ""
+                fields["away_kind"] = ""
+                fields["return_confirmed_at"] = _now_m.isoformat(timespec="seconds")
+                fields["away_ask_pending"] = 0
+                fields["away_ask_at"] = ""
+                info("decide", what="away_return_confirm", why="明确听到她回家/到家，解除外出标记")
             else:
                 _min_until = _now_m + timedelta(hours=MIN_QUIET_HOURS)
                 if not _na or _na < _min_until:
                     fields["next_allowed"] = _min_until.isoformat(timespec="seconds")
                 _aw_cur = _parse(st.get("away_until") or "")
-                if _aw_cur and _aw_cur > _now_m:
+                _away_on = str(st.get("away_state") or "home") == "away"
+                if _deadline_active(_aw_cur, _now_m, 12 * 3600):
+                    if not _away_on:
+                        fields["away_state"] = "away"
                     _acn = int(st.get("away_chat_n") or 0) + 1
-                    if _acn >= 3:
-                        fields["away_until"] = ""
-                        fields["away_chat_n"] = 0
+                    if _acn >= AWAY_AUTO_HOME_CHAT_N:
+                        fields.update(away_home_fields(ask_pending=0))
                         # 同步回调由 away 推迟的 next_allowed，不误清短冷却或更长的独立锁定
                         if _na and _min_until < _na <= _aw_cur:
                             fields["next_allowed"] = _min_until.isoformat(timespec="seconds")
+                        info("decide", what="away_auto_home", why="外出中连聊%d条，自动回 home" % AWAY_AUTO_HOME_CHAT_N, ask_pending=0)
                     else:
                         fields["away_chat_n"] = _acn
+                        if int(st.get("away_ask_pending") or 0):
+                            fields["away_ask_pending"] = 0
+                            fields["away_ask_at"] = ""
+                elif _away_on:
+                    fields.update(away_home_fields(ask_pending=0))
+                    info("decide", what="away_auto_home", why="away_until 到期/超时，收到她的消息，自动回 home", ask_pending=0)
+                elif int(st.get("away_ask_pending") or 0):
+                    fields["away_ask_pending"] = 0
+                    fields["away_ask_at"] = ""
+                    info("decide", what="away_ask_cancel", why="她已主动说话，取消回来了吗询问")
             if (bool(st.get("last_proactive_text")) or bool(_parse_proactive_batch(st.get("proactive_batch")))) and st.get("last_proactive_replied") in (0, -1):
                 fields["last_proactive_replied"] = 1
                 fields["noreply"] = 0

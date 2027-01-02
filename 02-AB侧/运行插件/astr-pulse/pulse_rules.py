@@ -6,6 +6,8 @@
 # 变更:2026-12-29: 新增 TOPIC_GUARD 主题词表与 topic_hits_of，作为 compose 与 hooks 共用的语义重复护栏真源
 # 变更:2026-12-29: 主题词表扩到工作插件/休息犯困/出门走动/名分关系
 # 变更:2026-12-30: 静默时段 QUIET_HOURS 由 0-6 改为 0-8，白昼窗口同步从 8 点起
+# 变更:2027-01-02(P1-5): 新增 AWAY_AUTO_HOME_CHAT_N/AWAY_ASK_TEXT/away_home_fields 作为自动回 home 清字段唯一真源
+# 判据:away_home_fields 必清 away_until/away_since/away_eta/away_note/away_kind/away_chat_n/return_confirmed_at/away_ask_at 并置 away_state=home
 # 踩过:TICK_BASE_SECONDS 必须是 TICK_SECONDS 的整数倍；MOOD_STYLES 迁出时须清掉旧家务/查岗脏词
 import os
 import re
@@ -36,6 +38,43 @@ SHAPE_SILENT_S = 3600      # 连拒三次静默(秒)
 SNAPSHOT_SECONDS = 300     # pulse_history 快照间隔：5 分钟一行
 MIN_QUIET_HOURS = 2.0      # 静默 2 小时才允许开口，避免刚聊完 1 小时就催
 AWAY_SILENT_HOURS = 4.0    # 她明确说出门/去忙后静默 4 小时，等她回来再说
+AWAY_INVITE_KEYS = frozenset({"over_close", "over_taste"})
+AWAY_INVITE_ACTS = frozenset({"ask_touch", "lean_in", "hold_me", "come_here", "want_held", "ask_for_it"})
+AWAY_INVITE_RE = re.compile(
+    r"(?:你|快点?|赶紧|马上)过来(?:吧|呀|啊|嘛)?"
+    r"|过来(?:吧|呀|啊|嘛|坐|一下|陪我|一起|睡|待)"
+    r"|来我这儿|来我这|来找我|到我这儿|来坐|来陪|靠过来"
+    r"|靠近(?:我|一点|些|点)"
+    r"|挨着(?:我|坐|睡|待|一起)"
+    r"|一起坐|一起睡|一起待|见面|到楼下|开门|留门|抱抱|抱一下|要抱|来抱|贴贴|亲亲|陪陪我|陪我(?:吧|嘛)?"
+    r"|在干嘛|在干什么|在忙什么|忙什么呢|在吗|在不在|怎么不回|快回来|等你"
+)
+AWAY_AUTO_HOME_CHAT_N = 3      # 外出中连聊满 3 条自动回 home
+AWAY_ASK_TEXT = "回来了吗？"    # away_until 到期/超时自动回 home 后的一次确认问句
+
+
+def away_home_fields(*, ask_pending=0):
+    """自动回 home 的清字段表；显式回家确认由调用方另写 return_confirmed_at。"""
+    return {
+        "away_state": "home",
+        "away_until": "",
+        "away_since": "",
+        "away_eta": "",
+        "away_note": "",
+        "away_kind": "",
+        "away_chat_n": 0,
+        "return_confirmed_at": "",
+        "away_ask_pending": int(ask_pending or 0),
+        "away_ask_at": "",
+    }
+
+# 上下文复核闸(Phase B): off 不调不写; shadow 只记 review 日志不拦; enforce 仅 pass 才发
+CTX_REVIEW_MODE = "off"
+CTX_REVIEW_TIMEOUT_S = 8
+CTX_REVIEW_MAX_TOKENS = 96
+CTX_REVIEW_CTX_N = 20
+CTX_REVIEW_CTX_CHARS = 200
+CTX_REVIEW_REASONS = ("over_close", "over_taste")
 LONG_ABSENT_HOURS = 12.0   # 久未出现 12 小时
 PRESENCE_MINUTES = 30
 ASK_QUIET_IN_SCENE = 0.25

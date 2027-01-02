@@ -33,8 +33,8 @@ export function getMode() {
     throw e;
   }
   let m;
-  try { m = JSON.parse(raw).mode; } catch (e) { throw new Error('migration.json 损坏，未按 off 继续：' + e.message); }
-  if (!MODES.includes(m)) throw new Error('migration.json 的 mode 非法：' + String(m));
+  try { m = JSON.parse(raw).mode; } catch (e) { throw new Error('migration.json损坏，未按off继续：' + e.message); }
+  if (!MODES.includes(m)) throw new Error('migration.json的mode非法：' + String(m));
   return m;
 }
 
@@ -49,7 +49,7 @@ export function state() {
 /** flow写入口闸:窗口期board-only直接拒 */
 export function assertFlowWritable(op = 'write') {
   if (getMode() === 'board-only') {
-    const e = new Error('[FLOW_MIGRATION] 迁移窗口 board-only：flow 只读，拒绝 ' + op);
+    const e = new Error('[FLOW_MIGRATION] 迁移窗口board-only：flow只读，拒绝 ' + op);
     e.code = 'FLOW_MIGRATION_BOARD_ONLY';
     throw e;
   }

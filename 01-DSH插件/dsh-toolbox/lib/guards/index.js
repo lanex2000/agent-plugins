@@ -286,7 +286,7 @@ function toolResultFailed(res) {
 }
 
 const BINARY_READ_ERR_RE = /(?:binary|utf-?8|encoding|null\s*byte|二进制)/i;
-const BINARY_READ_HINT = "[read-hint] 二进制/非UTF-8文件勿重复read, 改用 python/node 按字节只读探查";
+const BINARY_READ_HINT = "[read-hint]二进制/非UTF-8文件勿重复read,改用python/node按字节只读探查";
 
 function extractErrorText(val, seen = new WeakSet()) {
   if (!val) return "";
@@ -484,7 +484,7 @@ export function apply(ctx, config = {}) {
       state.guardBlockStreaks.set(skey, { ts: normExec._ts, count: streak, tool: normExec._tool, ...(normExec._rootCallId ? { rootCallId: normExec._rootCallId } : {}) });
       const prefix = labelSuffix ? ("[script-inspect:" + labelSuffix + "] ") : "";
       const baseMsg = streak >= 2
-        ? ("[STOP-RETRY] 90秒防抖：同会话同闸计数第 " + streak + " 次（距上次撞闸≤90秒" + (sameRoot ? "；同一次run_code不重复计" : "") + "），本次已拦，勿换写法继续重试，请改用合规工具或如实汇报阻塞. 停止撞闸满90秒后再撞重计1；取得该闸对应的有效审批后是否清零，以该闸计数规则为准\n" + prefix + hit.message)
+        ? ("[STOP-RETRY] 90秒防抖：同会话同闸计数第" + streak + "次（距上次撞闸≤90秒" + (sameRoot ? "；同一次run_code不重复计" : "") + "），本次已拦，勿换写法继续重试，请改用合规工具或如实汇报阻塞.停止撞闸满90秒后再撞重计1；取得该闸对应的有效审批后是否清零，以该闸计数规则为准\n" + prefix + hit.message)
         : (prefix + hit.message);
       const msg = hintLine && !String(baseMsg).includes(hintLine) ? (baseMsg + "\n[fixHint] " + hintLine) : baseMsg;
       const blockErr = new Error(msg);
@@ -563,7 +563,7 @@ export function apply(ctx, config = {}) {
     const evidenceBudget = consumeEvidenceReadBudget(normExec, sid, state);
     if (evidenceBudget?.blocked) {
       const budgetHint = "停止调用session_event_read,改用聚合统计或搜索定位,并向大人回报证据缺口";
-      const budgetErr = new Error("[取证预算闸] 本回合session_event_read已用满10次,停手回报缺口;改用聚合统计/搜索定位\n[fixHint] " + budgetHint);
+      const budgetErr = new Error("[取证预算闸]本回合session_event_read已用满10次,停手回报缺口;改用聚合统计/搜索定位\n[fixHint] " + budgetHint);
       budgetErr.code = "EVIDENCE_BUDGET_EXCEEDED";
       budgetErr.fixHint = budgetHint;
       budgetErr.budget = Object.freeze({ tool: "session_event_read", used: evidenceBudget.used, limit: evidenceBudget.limit, turnKey: evidenceBudget.turnKey });
@@ -573,7 +573,7 @@ export function apply(ctx, config = {}) {
     const innerReadGate = noteInnerReadRepeat(exec, normExec, state);
     if (innerReadGate?.blocked) {
       const repeatHint = "直接复用本run_code第一次读取的返回值;文件写入更新后,写盘完成再读;不要对同一路径同一分片再次调用读工具";
-      const repeatErr = new Error("[重复读闸] 本次run_code内已读过同一路径的同一分片,第二次读取已在入口拦截: " + innerReadGate.path + ". 请直接复用第一次返回内容;若文件刚修改,写盘完成后再重读.\n[fixHint] " + repeatHint);
+      const repeatErr = new Error("[重复读闸]本次run_code内已读过同一路径的同一分片,第二次读取已在入口拦截: " + innerReadGate.path + ".请直接复用第一次返回内容;若文件刚修改,写盘完成后再重读.\n[fixHint] " + repeatHint);
       repeatErr.code = "INNER_READ_REPEAT_BLOCK";
       repeatErr.fixHint = repeatHint;
       repeatErr.innerReadRepeat = Object.freeze({ tool: innerReadGate.tool, slice: innerReadGate.path });
@@ -684,11 +684,11 @@ export function apply(ctx, config = {}) {
       try {
         return runPostExecute(exec, result, downstream, { state, outCfg, rcCfg, getModes: liveModesOf, emit });
       } catch (e) {
-        if (!postWarned) { postWarned = true; emit({ source: "output-guard:err", detail: "post-execute 处理失败(已降级透传):" + String((e && e.message) || e) }); }
+        if (!postWarned) { postWarned = true; emit({ source: "output-guard:err", detail: "post-execute处理失败(已降级透传):" + String((e && e.message) || e) }); }
         return downstream;
       }
     });
-  } catch (e) { emit({ source: "output-guard:err", detail: "post-execute 钩子未挂:" + String((e && e.message) || e) }); }
+  } catch (e) { emit({ source: "output-guard:err", detail: "post-execute钩子未挂:" + String((e && e.message) || e) }); }
 
   if (typeof ctx?.effect === "function") {
     ctx.effect(() => () => {

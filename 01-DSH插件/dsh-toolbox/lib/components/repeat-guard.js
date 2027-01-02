@@ -582,7 +582,7 @@ function checkUnchangedReadRepeat(st, exec, name, now) {
       hits.length > 1 || evaluated.length > 1
         ? '[重复闸]批量读取命中未修改已读文件(' + hitList + '),已整批拦截;请剔除已读项后仅请求未读文件,严格模式不可用repeat_ok绕过'
         : '[重复闸]文件未修改(' + first.entry.normPath + '),该区间[' + first.entry.rangeDesc + ']在5分钟内已重复读取第' + first.count + '次;请直接复用上下文或改用diff/不重叠分片读取,严格模式不可用repeat_ok绕过',
-      { fixHint: '复用已有上下文,仅在文件修改后或读取不重叠区间时重读 ' + hitList },
+      { fixHint: '复用已有上下文,仅在文件修改后或读取不重叠区间时重读' + hitList },
     );
   }
 
@@ -667,8 +667,8 @@ function checkTrackB(st, exec, name, turnId, now) {
         : '[重复闸]作业' + jid + '第' + attempt + '次空轮询(无新增输出且仍在运行);建议先等执行结束后再回报结果,第3次将拦截',
       {
         fixHint: isBlock
-          ? '停止轮询作业 ' + jid + ',等后台结束后再回报结果'
-          : '暂缓轮询作业 ' + jid + ',等待产生新输出或结束后再查',
+          ? '停止轮询作业' + jid + ',等后台结束后再回报结果'
+          : '暂缓轮询作业' + jid + ',等待产生新输出或结束后再查',
       },
     );
   }
@@ -687,9 +687,9 @@ function checkTrackB(st, exec, name, turnId, now) {
         attempt,
         (isBlock ? 'BLOCK' : 'WARN') + ' board-unchanged-poll ' + boardKind + ' x' + attempt,
         isBlock
-          ? '[重复闸] ' + boardKind + ' 连续第' + attempt + '次结果无变化;请停止重复查板,等状态变化后再查;确需强查请传 repeat_ok:true'
-          : '[重复闸] ' + boardKind + ' 第' + attempt + '次结果无变化;第3次将拦截,建议暂缓查板或先推动在办项',
-        { fixHint: '等待派单/改卡或新消息后再调用 ' + boardKind + ',确需强查传 repeat_ok:true' },
+          ? '[重复闸]' + boardKind + '连续第' + attempt + '次结果无变化;请停止重复查板,等状态变化后再查;确需强查请传repeat_ok:true'
+          : '[重复闸] ' + boardKind + '第' + attempt + '次结果无变化;第3次将拦截,建议暂缓查板或先推动在办项',
+        { fixHint: '等待派单/改卡或新消息后再调用' + boardKind + ',确需强查传repeat_ok:true' },
       );
     }
     return null;
@@ -740,7 +740,7 @@ function checkTrackB(st, exec, name, turnId, now) {
           : '[重复闸]同目录连续拆查dsh_find(第' + prev.count + '次);建议列齐同义词并用|合并为一次调用:' + suggestion;
         return trackBHit('warn', 'find-fragment', name, prev.count, 'WARN find-fragment x' + prev.count + ' ' + suggestion, msg, {
           suggestion,
-          fixHint: '合并为单次 dsh_find(' + suggestion + ') 检索',
+          fixHint: '合并为单次dsh_find(' + suggestion + ')检索',
         });
       }
     }
@@ -825,7 +825,7 @@ function checkTrackB(st, exec, name, turnId, now) {
         ? '[重复闸]跨轮第' + count + '次对同一文件做<=20行极窄切片读取(' + target + ');建议加大单次读取行数减少往返'
         : '[重复闸]跨轮第' + count + '次小步分段读同一文件(' + target + ');建议扩大单次读取窗口减少往返';
       return trackBHit('warn', kind, name, count, 'WARN ' + kind + ' ' + target + ' x' + count, msg, {
-        fixHint: '增大单次读取窗口(如 limit:200)减少对 ' + target + ' 的分段往返',
+        fixHint: '增大单次读取窗口(如limit:200)减少对' + target + '的分段往返',
       });
     }
     return null;
@@ -858,7 +858,7 @@ function checkTrackB(st, exec, name, turnId, now) {
         'warn', 'edit-fragment', name, prev.count,
         'WARN edit-fragment ' + target + ' x' + prev.count,
         '[重复闸]跨轮连续第' + prev.count + '次改同一文件(' + target + ');' + advice,
-        { fixHint: '合并 ' + target + ' 剩余修改一次性写入,改完直接提交推送走 CI' },
+        { fixHint: '合并' + target + '剩余修改一次性写入,改完直接提交推送走CI' },
       );
     }
     return null;
@@ -914,7 +914,7 @@ function netFuseCheck(st, exec, now) {
   for (const key of keys) {
     const rec = st.netFails.get(key);
     if (rec && (now - rec.lastTs) <= NET_FUSE_WINDOW_MS && rec.count >= 2) {
-      return { track: 'B', action: 'block', kind: 'net-fuse', name: exec._tool, count: rec.count + 1, detail: 'BLOCK net-fuse ' + key + ' x' + (rec.count + 1), message: '[网络熔断] ' + key + ' 已连续 ' + rec.count + ' 次连接失败,禁止原地 Start-Sleep 重试,请立即停止并向大人汇报网络/代理故障', fixHint: '停止原地重试,向大人汇报网络/代理故障' };
+      return { track: 'B', action: 'block', kind: 'net-fuse', name: exec._tool, count: rec.count + 1, detail: 'BLOCK net-fuse ' + key + ' x' + (rec.count + 1), message: '[网络熔断]' + key + '已连续' + rec.count + '次连接失败,禁止原地Start-Sleep重试,请立即停止并向大人汇报网络/代理故障', fixHint: '停止原地重试,向大人汇报网络/代理故障' };
     }
   }
   return null;
@@ -967,7 +967,7 @@ export function decide(exec) {
       name,
       count: 6,
       detail: 'BLOCK alt-loop ' + name + ' x6',
-      message: '[重复闸]检测到 A-B 交替重复调用循环(连续6次),请跳出重试循环并改换排查路径(确需放行加REPEAT_OK=1)',
+      message: '[重复闸]检测到A-B交替重复调用循环(连续6次),请跳出重试循环并改换排查路径(确需放行加REPEAT_OK=1)',
       fixHint: '停止交替重试,检查前置状态或换用不同参数/工具',
     };
   }
@@ -1139,7 +1139,7 @@ export function check(exec) {
     action: 'block',
     detail: 'BLOCK repeat ' + hit.name + ' x' + hit.count,
     message: '[重复闸]同一调用已连续第' + hit.count + '次:' + hit.name + ';先读上次结果再决定,确实要重发请加REPEAT_OK=1或传repeat_ok=true',
-    fixHint: '先核对上次 ' + hit.name + ' 结果并调整参数,确需重发传 repeat_ok:true',
+    fixHint: '先核对上次' + hit.name + '结果并调整参数,确需重发传repeat_ok:true',
   };
 }
 

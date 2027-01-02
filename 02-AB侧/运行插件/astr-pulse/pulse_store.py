@@ -8,6 +8,7 @@
 # 变更:2027-01-01: pulse_state 增 day_fired(YYYY-MM-DD)：节日由头当天发送成功后记一次，同节点同天不再注入
 # 变更:2026-12-29: pulse_state 增加 recall_key/recall_left，主动回声余量持久化跨重启
 # 变更:2026-12-30: 补 _recent_msg_types 供主动消息类型轮换
+# 变更:2027-01-02(P1-5): pulse_state 增 away_ask_pending/away_ask_at 支持静默到期单次询问去重
 # 踩过:老库可能带 19 个历史废弃列且无 proactive_batch，绝不 DROP/重建表，只幂等 ADD COLUMN 并忽略旧列；严禁在 _run_db 闭包内嵌套调用 _run_db
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
@@ -158,6 +159,9 @@ _STATE_EXTRA_COLS = (
     ("first_seen", "TEXT"), ("veto_streak", "INTEGER DEFAULT 0"),
     ("last_clock_at", "TEXT"), ("proactive_batch", "TEXT"),
     ("away_until", "TEXT"), ("away_chat_n", "INTEGER DEFAULT 0"),
+    ("away_state", "TEXT DEFAULT 'home'"), ("away_since", "TEXT"), ("away_eta", "TEXT"),
+    ("away_note", "TEXT"), ("away_kind", "TEXT"), ("return_confirmed_at", "TEXT"),
+    ("away_ask_pending", "INTEGER DEFAULT 0"), ("away_ask_at", "TEXT"),
     ("cold_streak", "INTEGER DEFAULT 0"), ("cold_at", "TEXT"),
     ("empathy_until", "TEXT"),
 )
@@ -349,6 +353,13 @@ class StoreMixin:
             else:
                 c.execute("UPDATE pulse_state SET first_seen=? WHERE id=1 AND (first_seen IS NULL OR first_seen='')",
                           (_now().isoformat(timespec="seconds"),))
+            # 升级回填：旧行没有 away_state，away_until 未到期时按 away 处理，避免新护栏失效
+            c.execute(
+                "UPDATE pulse_state SET away_state='away' "
+                "WHERE id=1 AND (away_state IS NULL OR away_state='home') "
+                "AND away_until IS NOT NULL AND away_until <> '' AND away_until > ?",
+                (_now().isoformat(timespec="seconds"),),
+            )
 
     @staticmethod
     # === 状态加载与字段落库 ===

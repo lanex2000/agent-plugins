@@ -14,7 +14,7 @@ export function probeLineEnding(filePath) {
     return profileFromText(readFileSync(filePath, 'utf8'));
   } catch (e) {
     // 可吞:文件不存在＝没有行尾档(absent就是它的语义)；其余留痕
-    if (e && e.code !== 'ENOENT') console.warn('[procedure] probeLineEnding 读取失败：', e.message);
+    if (e && e.code !== 'ENOENT') console.warn('[procedure] probeLineEnding读取失败：', e.message);
     return 'absent';
   }
 }

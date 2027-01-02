@@ -82,23 +82,23 @@ export function restrictSearchTools(ctx, logger = console) {
   if (!noSearchGateEnabled()) return { ok: false, why: 'MAID_GATE_NOSEARCH=0' };
   let t = null;
   try { t = typeof ctx?.get === 'function' ? (ctx.get('tools') || ctx?.tools) : ctx?.tools; } catch { t = ctx?.tools; }
-  if (!t || typeof t.restrict !== 'function') return { ok: false, why: 'tools.restrict 不可用' };
+  if (!t || typeof t.restrict !== 'function') return { ok: false, why: 'tools.restrict不可用' };
   let present = [];
   try {
     if (typeof t.definitions !== 'function') {
-      logger?.warn?.('[maid-agent-team-dsh] restrictSearchTools: tools.definitions 不可用，无法确认 dsh_find 存在，暂不摘除宿主 glob/grep');
+      logger?.warn?.('[maid-agent-team-dsh] restrictSearchTools: tools.definitions不可用，无法确认dsh_find存在，暂不摘除宿主glob/grep');
       return { ok: false, why: 'no-dsh-find' };
     }
     const defs = t.definitions();
     const hasDshFind = Array.isArray(defs) && defs.some((d) => d?.name === 'dsh_find');
     if (!hasDshFind) {
-      logger?.warn?.('[maid-agent-team-dsh] restrictSearchTools: 工具面未见 dsh_find，暂不摘除宿主 glob/grep 防搜索死锁');
+      logger?.warn?.('[maid-agent-team-dsh] restrictSearchTools: 工具面未见dsh_find，暂不摘除宿主glob/grep防搜索死锁');
       return { ok: false, why: 'no-dsh-find' };
     }
     const names = new Set(SEARCH_TOOL_NAMES);
     present = defs.map((d) => d?.name).filter((n) => names.has(n));
   } catch (e) {
-    logger?.warn?.('[maid-agent-team-dsh] restrictSearchTools: 读取 tools.definitions 失败，暂不摘除宿主搜索工具：' + String((e && e.message) || e));
+    logger?.warn?.('[maid-agent-team-dsh] restrictSearchTools: 读取tools.definitions失败，暂不摘除宿主搜索工具：' + String((e && e.message) || e));
     return { ok: false, why: 'no-dsh-find' };
   }
   if (present.length === 0) return { ok: true, deny: [], dispose: null };
@@ -144,7 +144,7 @@ export function wireDesktopStrips(ctx, opts = {}) {
   const record = typeof opts.record === 'function' ? opts.record : () => {};
   const countMembers = typeof opts.countMembers === 'function' ? opts.countMembers : () => null;
   const spawnTickets = typeof opts.spawnTickets === 'function' ? opts.spawnTickets : () => 0;
-  if (!ctx || typeof ctx.on !== 'function') return { wired: false, why: 'ctx.on 不可用' };
+  if (!ctx || typeof ctx.on !== 'function') return { wired: false, why: 'ctx.on不可用' };
   const seen = new Set();
   const note = (text) => {
     if (seen.has(text)) return;
@@ -199,9 +199,9 @@ export function wireDesktopStrips(ctx, opts = {}) {
       const allowByEnv = newSlotRequested();
       // 默认全摘 spawn_teammate(不信任滞后名册); 仅持一次性拉人票(tickets>0)或显式置 MAID_NEW_SLOT=1 放行, 仍受 n>=6 硬封顶
       if (reuseGateEnabled() && !allowByEnv && !allowByTicket) {
-        applyStrip(stripSpawnTool, () => '默认禁新起(拉人票0) ⇒ 摘 spawn_teammate(现役名册' + (n == null ? '未知' : Number(n) + '人') + ';开团走maid_mode confirm=true领票或置MAID_NEW_SLOT=1)');
+        applyStrip(stripSpawnTool, () => '默认禁新起(拉人票0) ⇒ 摘spawn_teammate(现役名册' + (n == null ? '未知' : Number(n) + '人') + ';开团走maid_mode confirm=true领票或置MAID_NEW_SLOT=1)');
       } else if (n != null && Number(n) >= 6) {
-        applyStrip(stripSpawnTool, () => '现役' + Number(n) + '人 ⇒ 摘 spawn_teammate(已达上限)');
+        applyStrip(stripSpawnTool, () => '现役' + Number(n) + '人 ⇒ 摘spawn_teammate(已达上限)');
       } else if (allowByTicket) {
         steps.push('持一次性拉人票' + tickets + '张(spawn放行,起满自动回摘)');
       } else if (allowByEnv) {
@@ -212,7 +212,7 @@ export function wireDesktopStrips(ctx, opts = {}) {
         steps.push('人数未知(spawn保留,不误拦)');
       }
     }
-    note('已挂 scope=' + (isRootScope ? 'root' : 'agent') + '｜' + (steps.join('；') || '无改动'));
+    note('已挂scope=' + (isRootScope ? 'root' : 'agent') + '｜' + (steps.join('；') || '无改动'));
     return out;
   });
   if (typeof ctx.effect === 'function') {

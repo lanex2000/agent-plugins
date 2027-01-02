@@ -261,7 +261,7 @@ export function mountObsLog(ctx, config = {}) {
       if (res.cached === true && res.unchanged === true) return true
       if (res.value && typeof res.value === 'object' && res.value.cached === true && res.value.unchanged === true) return true
       if (Array.isArray(res.content)) {
-        return res.content.some((b) => b && b.type === 'text' && typeof b.text === 'string' && b.text.includes('[read-cache 重复读短路]'))
+        return res.content.some((b) => b && b.type === 'text' && typeof b.text === 'string' && b.text.includes('[read-cache重复读短路]'))
       }
       return false
     } catch { return false }

@@ -392,7 +392,7 @@ function evaluateCache({ sessionId, tool, exec, result, blocks, config = {}, all
 
 // === 短路响应构造 ===
 function shortItemMessage(sp) {
-  return '[read-cache 重复读短路] 文件未变(' + sp.displayPath + ', 行段:' + sp.rangeDesc + ', revision:' + sp.revision + '); 内容仍在近期上下文热区内; 若确需重看再读一次将放行全文';
+  return '[read-cache重复读短路]文件未变(' + sp.displayPath + ',行段:' + sp.rangeDesc + ', revision:' + sp.revision + ');内容仍在近期上下文热区内;若确需重看再读一次将放行全文';
 }
 
 function buildPartialBlocks(resolvedSpecs, itemHits, result, blocks) {
@@ -511,13 +511,13 @@ export function maybeShortCircuit({ sessionId, tool, exec, result, blocks, confi
     const { tn, resolvedSpecs } = ev;
     const msg = resolvedSpecs.length === 1
       ? shortItemMessage(resolvedSpecs[0])
-      : '[read-cache 重复读短路] 以下' + resolvedSpecs.length + '个文件均未变且仍在近期上下文热区内; 若确需重看再读一次将放行全文\n'
+      : '[read-cache重复读短路]以下' + resolvedSpecs.length + '个文件均未变且仍在近期上下文热区内;若确需重看再读一次将放行全文\n'
         + resolvedSpecs.map((s) => '- ' + s.displayPath + ' (' + s.rangeDesc + ', revision:' + s.revision + ')').join('\n');
     return {
       shortCircuited: true,
       blocks: [{ type: 'text', text: msg }],
       detail: 'SHORT_CIRCUIT ' + tn + ' ' + resolvedSpecs.map((s) => s.displayPath).join(','),
-      fixHint: '文件未变可直接复用上下文内容,确需重读请传 repeat_ok:true 或再读一次',
+      fixHint: '文件未变可直接复用上下文内容,确需重读请传repeat_ok:true或再读一次',
     };
   }
   if (ev.partialHit) {
@@ -534,7 +534,7 @@ export function maybeShortCircuit({ sessionId, tool, exec, result, blocks, confi
       partial: true,
       blocks: partialBlocks,
       detail: 'PARTIAL_SHORT_CIRCUIT ' + tn + ' ' + hitSpecs.length + '/' + resolvedSpecs.length + ' ' + hitSpecs.map((s) => s.displayPath).join(','),
-      fixHint: '未变文件已短路保留上下文,新增或已变文件已完整返回,确需重读传 repeat_ok:true 或再读一次',
+      fixHint: '未变文件已短路保留上下文,新增或已变文件已完整返回,确需重读传repeat_ok:true或再读一次',
     };
   }
   return { shortCircuited: false };
@@ -568,8 +568,8 @@ export function maybeInnerShortCircuit(exec, res, opts = {}) {
     revision: resolvedSpecs.map((s) => s.revision).join(','),
     path: resolvedSpecs.map((s) => s.displayPath).join(','),
     hint: resolvedSpecs.length === 1
-      ? '文件未变(revision:' + resolvedSpecs[0].revision + '),复用前文已读结果,确需重读传 repeat_ok:true 或再读一次'
-      : '全部' + resolvedSpecs.length + '个文件未变,复用前文已读结果,确需重读传 repeat_ok:true 或再读一次',
+      ? '文件未变(revision:' + resolvedSpecs[0].revision + '),复用前文已读结果,确需重读传repeat_ok:true或再读一次'
+      : '全部' + resolvedSpecs.length + '个文件未变,复用前文已读结果,确需重读传repeat_ok:true或再读一次',
   };
 
   const hasHostEnvelope = Object.hasOwn(res, 'isError') && Object.hasOwn(res, 'value');

@@ -1,0 +1,2 @@
+# 仅依赖AstrBot宿主与标准库,无第三方包
+# 静态依赖:asyncio、ast、json、os、re、shutil、subprocess、sqlite3、time、datetime、urllib、winreg

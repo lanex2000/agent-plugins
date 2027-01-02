@@ -14,10 +14,10 @@ import { toolName } from "./shared.js";
 
 // === 常量与阈值表 ===
 export const NAME = "output-guard";
-export const MARKER = "[output-guard 已截断";
+export const MARKER = "[output-guard已截断";
 const SHORT_MARKER = "[输出已截断]";
 
-const MARKER_BANNER_RE = /\[output-guard 已截断 \| 原长:\d+B\/\d+字\/\d+行 \| 工具:[a-z0-9_-]+ \| (?:完整输出已落盘:[^|\]]+|落盘跳过) \| 按需用read(?:\/ops_read_file)?分片读取\]/;
+const MARKER_BANNER_RE = /\[output-guard\s*已截断\s*\|\s*原长:\d+B\/\d+字\/\d+行\s*\|\s*工具:[a-z0-9_-]+\s*\|\s*(?:完整输出已落盘:[^|\]]+|落盘跳过)\s*\|\s*按需用read(?:\/ops_read_file)?分片读取\]/;
 const FULL_OK_LINE_RE = /^\s*(?:\/\/\s*|#\s*)?FULL_OUTPUT_OK(?:\s*=\s*1)?\s*(?:\r?\n|$)/;
 
 const DEFAULT_MAX_BYTES = 20480;
@@ -263,7 +263,7 @@ export function buildStructureIndex(text, opts = {}) {
     return { line: it.line, endLine, chars, kind: it.kind, title: it.title };
   });
   const formatted = items.length
-    ? "[结构目录 " + items.length + "/" + raw.length + " 项]\n"
+    ? "[结构目录" + items.length + "/" + raw.length + "项]\n"
       + items.map((it) => `L${it.line}-L${it.endLine} (${it.chars}字) [${it.kind}] ${it.title}`).join("\n")
     : "";
   return { totalLines: lines.length, totalChars: lines.reduce((sum, l) => sum + l.length, 0) + Math.max(0, lines.length - 1), items, formatted };
@@ -323,10 +323,10 @@ export function truncateText(text, meta = {}) {
   const ext = validJson ? "json" : "txt";
   const spillPath = meta.skipSpill ? null : writeSpillFile(text, tool, ext, meta);
   const banner = "\n\n" + MARKER
-    + " | 原长:" + check.bytes + "B/" + check.chars + "字/" + check.lines.length + "行"
-    + " | 工具:" + sanitizeToolToken(tool)
-    + (spillPath ? (" | 完整输出已落盘:" + spillPath) : " | 落盘跳过")
-    + " | 按需用read分片读取]\n\n";
+    + " |原长:" + check.bytes + "B/" + check.chars + "字/" + check.lines.length + "行"
+    + " |工具:" + sanitizeToolToken(tool)
+    + (spillPath ? (" |完整输出已落盘:" + spillPath) : " |落盘跳过")
+    + " |按需用read分片读取]\n\n";
 
   let head = check.lines.length <= 2
     ? safeSliceHead(text, HEAD_MAX_CHARS)
@@ -381,9 +381,9 @@ export function truncateText(text, meta = {}) {
   const out = (avail > 0 || preserveHeadTail) ? (head + usedBanner + usedErr + usedToc + tail) : SHORT_MARKER;
   const fixHint = spillPath
     ? (usedToc
-      ? '先看上方[结构目录], 再用 read(file_path:"' + spillPath + '",offset:起始行,limit:行数) 并发按需读取'
-      : '用 read(file_path:"' + spillPath + '",offset:1,limit:200) 分片读落盘全文,或传 no_truncate:true 重跑')
-    : '缩小输出范围或传 no_truncate:true / 首行加 FULL_OUTPUT_OK 重跑';
+      ? '先看上方[结构目录],再用read(file_path:"' + spillPath + '",offset:起始行,limit:行数)并发按需读取'
+      : '用read(file_path:"' + spillPath + '",offset:1,limit:200)分片读落盘全文,或传no_truncate:true重跑')
+    : '缩小输出范围或传no_truncate:true /首行加FULL_OUTPUT_OK重跑';
   const finalText = preserveHeadTail
     ? out
     : (avail > 0 ? (out.length <= cap ? out : safeSliceHead(out, cap)) : out);
