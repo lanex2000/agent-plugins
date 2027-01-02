@@ -3,6 +3,7 @@
  * 入口:name、inject、normalizeExec、mountTeamGate、mountResidentProcessGuard、mountForeground、mountRepoGuard、mountBlockingGuard、mountDeleteGuard
  *   mountWaitAgentGuard、mountSearchGuard、mountIrreversibleGuard、mountRepeatGuard、mountApprovalGate、mountGateGuard、mountPeriodGuard、mountHashGuard、saveAskPartial、noteAskApproval、buildChain、apply
  * 判据:node --check本文件；红＝任一mount缺失或链顺序错；textGuard.mount(ctx 须位于 ctx.on("tools/execute" 之前
+ * 变更:2027-01-02(女仆1 霓·群青): tools/execute 入口加 file_path/path 形态预检(E3, 非空字符串/盘符或相对路径/长度<=260, 不查存在性, 错即 throw FILE_PATH_SHAPE_INVALID 不调 next); task-19 返修: 裸文件名中文放行(只禁控制字符与<>:"|?*), throw 补 [fixHint]/err.fixHint, PATH_PRECHECK_TOOLS 去 ops_* 与 view_file
  * 变更:2026-12-12(Gemini 4 Neon): 纯编排器化(拆出 team-gate/resident-process-guard/ask-lifecycle/ptc-monitor/guard-state,复用 _shared/core/{session-id,obs-writer}.mjs);透传 emit 给 noteAskApproval 并在卸载时调用 askLifecycle.reset()
  * 2026-12-14(Gemini 4 Neon): 冻结 arguments 时浅拷贝回写 exec.arguments;guardBlockStreaks 按 rootCallId 去重计数;卸载时清 periodGuard 审批复用表
  * 2026-12-17(Gemini 4 Neon): v10 P0-3——repeatGuard.noteOutcome 移至 appendHintToRes 之前防告警文案污染指纹;warnHints 去重且限最多2条、每条<=120字
@@ -410,6 +411,25 @@ function normalizeJobArgs(exec, normExec) {
   try { if (!exec || exec.arguments !== patched) Object.assign(rawArgs, patch); } catch { /* 可吞:两层都只读则只能尽力而为 */ }
 }
 
+// === 文件路径参数形态预检(E3, 系统边界; 不查存在性) ===
+// read/write/edit 及其别名(shared.js READ_TOOLS/WRITE_INVALIDATE_TOOLS 里的现役名); ops_* 为已退役 dsh-ops, 不入表; view_file 参数名未核不列入
+const PATH_PRECHECK_TOOLS = new Set(['read', 'write', 'edit', 'read_file', 'write_file', 'edit_file']);
+const MAX_PATH_LEN = 260;
+
+/** 返回 null 表示形态过关; 否则返回明确原因 */
+function precheckFilePathShape(tool, args) {
+  if (!PATH_PRECHECK_TOOLS.has(String(tool || '').toLowerCase())) return null;
+  const raw = args?.file_path ?? args?.path ?? args?.filePath;
+  if (typeof raw !== 'string' || !raw.trim()) return '缺少 file_path/path 参数(须为非空字符串)';
+  const p = raw.trim();
+  if (p.length > MAX_PATH_LEN) return 'file_path 过长(' + p.length + ' > ' + MAX_PATH_LEN + ')';
+  if (/[\u0000-\u001f]/.test(p)) return 'file_path 含控制字符';
+  if (/^[A-Za-z]:$/.test(p)) return 'file_path 只有盘符没有路径';
+  const tail = p.replace(/^[A-Za-z]:/, '');
+  if (/[<>:"|?*]/.test(tail)) return 'file_path 含非法字符(<>:"|?*)';
+  return null;
+}
+
 // === 入口与钩子编排 ===
 export function apply(ctx, config = {}) {
   if (config.enabled === false) return { enabled: false, reason: "disabled" };
@@ -448,6 +468,15 @@ export function apply(ctx, config = {}) {
     const sid = normExec._sessionId;
     normExec._writtenScripts = state.sessionWrittenScripts.get(sid) || null;
     const warnHints = [];
+    const pathErr = precheckFilePathShape(normExec._tool, normExec.arguments);
+    if (pathErr) {
+      const pathHint = '传合法非空 file_path/path(盘符或相对路径)';
+      const err = new Error('[工序闸·拦]' + pathErr + '(工具:' + normExec._tool + ')\n[fixHint] ' + pathHint);
+      err.code = 'FILE_PATH_SHAPE_INVALID';
+      err.fixHint = pathHint;
+      emit({ source: 'file-path-precheck:block', detail: 'BLOCK ' + normExec._tool + ' ' + pathErr, fixHint: pathHint });
+      throw err;
+    }
 
     // 统一命中处理(供主链与下方前置脚本载荷检查复用)
     const handleHit = (c, hit, mode, labelSuffix = "") => {

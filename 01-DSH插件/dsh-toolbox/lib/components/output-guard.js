@@ -2,6 +2,7 @@
  * 做什么:components/output-guard.js —— 超长工具输出写时落盘截断护栏(保Prefix Cache不二次改写历史)
  * 入口:NAME、MARKER、isExemptTool、isCommandTool、truncateText、guardResult、cleanupSpills、startCleanupTimer
  * 判据:node --check;node test/output-guard.cases.mjs末行CASES PASS;红=超长未截/短输出误截/破代理对/改写豁免工具/清理误删
+ * 变更:2027-01-02(女仆1 霓·群青): 截断 fixHint 无结构目录分支禁引导整文件回读, 改指行段 offset/limit 读取
  * 变更:2026-12-20(Gemini 4 Neon) 收敛:写时单次截断<=6800字(低于tool-result-pruner 8192)+落盘+TTL/LRU双上限清理;行数截断增加8KB字节下限(MIN_LINE_TRUNC_BYTES=8192);兼容MCP content数组、多槽总长预算分摊HARD_CAP(非命令JSON<=6800字免截对齐预算)、结构化横幅(改指宿主read并兼容旧ops_read_file)与首行FULL_OUTPUT_OK;中段关键错误行最多摘录8行
  * ⚠ 踩过:只可在tools/execute返回瞬间写时截断,绝不在llm/stream改写历史;嵌套PTC须靠结构化横幅防二次截断
  */
@@ -382,7 +383,7 @@ export function truncateText(text, meta = {}) {
   const fixHint = spillPath
     ? (usedToc
       ? '先看上方[结构目录],再用read(file_path:"' + spillPath + '",offset:起始行,limit:行数)并发按需读取'
-      : '用read(file_path:"' + spillPath + '",offset:1,limit:200)分片读落盘全文,或传no_truncate:true重跑')
+      : '用read(file_path:"' + spillPath + '",offset:起始行,limit:行数)只取所需行段,不要整文件回读;或传no_truncate:true重跑')
     : '缩小输出范围或传no_truncate:true /首行加FULL_OUTPUT_OK重跑';
   const finalText = preserveHeadTail
     ? out
